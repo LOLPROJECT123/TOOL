@@ -722,13 +722,56 @@ async fn file_write_and_edit_are_approved_only_on_this_computer() {
     assert_eq!(st, StatusCode::OK, "{resp}");
 }
 
-/// Guard: agents playbook approvals name the action but not the draft.
+/// Guard: approvals the agents playbooks made may still be stored. Their
+/// summary names an action but not the draft. They stay listed, can be denied,
+/// are approved only on this computer, and approving one runs nothing.
 #[tokio::test]
 async fn agents_playbook_approvals_are_approved_only_on_this_computer() {
     let e = env();
     let (tok, _) = phone(&e, BOTH).await;
-    let (id, code) = approval(&e, AGENTS_INBOX_SESSION, "Send drafted message reply to 'bob'", "high", 10);
-    approve_refused_then_deny(&e, &tok, &id, &code).await;
+    // Rows as stored then: no action binding and no requester.
+    let stored = |id: &str, code: &str, summary: &str| {
+        let exp = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+        e.state
+            .db
+            .with_conn(|c| {
+                Ok(c.execute(
+                    "INSERT INTO approvals (id, session_id, action_summary, risk_level, code, status, expires_at, created_at) VALUES (?1, ?2, ?3, 'high', ?4, 'pending', ?5, ?6)",
+                    params![id, AGENTS_INBOX_SESSION, summary, code, exp, Utc::now().to_rfc3339()],
+                )?)
+            })
+            .unwrap();
+    };
+    stored("old-reply", "0A1B2C3D", "Send drafted message reply to 'bob'");
+    stored("old-invite", "4E5F6A7B", "Send calendar invite for 'sync'");
+
+    approve_refused_then_deny(&e, &tok, "old-reply", "0A1B2C3D").await;
+
+    let (st, listed) = call(&e.app, "GET", "/api/approvals", Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert!(listed.contains("Send calendar invite for 'sync'"), "{listed}");
+
+    // A tool call that offers the code is refused and leaves it pending.
+    let run = json!({
+        "session_id": AGENTS_INBOX_SESSION,
+        "actor": "owner",
+        "tool_name": "shell_exec",
+        "command": "echo sync",
+        "source_trust": "user",
+        "sandbox_mode": "workspace_write",
+        "approval_policy": "untrusted",
+        "approval_code": "4E5F6A7B",
+    });
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(run.clone())).await;
+    assert_eq!(j(&resp)["status"], "blocked_approval_mismatch", "{resp}");
+    assert_eq!(status_of(&e, "old-invite").0, "pending");
+
+    // Approved on this computer: the code is used up and still runs nothing.
+    let (st, resp) = call(&e.app, "POST", "/api/approvals/4E5F6A7B/decide", Some(ROOT), Some(json!({ "decision": "approved" }))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(status_of(&e, "old-invite").0, "approved");
+    let (_, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(run)).await;
+    assert_eq!(j(&resp)["status"], "approval_required", "{resp}");
 }
 
 /// Guard: list and decide read pending approvals directly. With more than
