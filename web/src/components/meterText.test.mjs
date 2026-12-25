@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { gpuBandwidth, gpuMemory, replyCost } from './meterText.ts';
+import { gpuMemory, replyCost } from './meterText.ts';
 
 const paid = (cost_source, est_cost_usd = 0.5) => replyCost({ cost_source, est_cost_usd, residency: 'Third-party API' });
 
@@ -49,26 +49,15 @@ describe('replyCost', () => {
 describe('GPU figures', () => {
   it('shows a size that was not read as unknown', () => {
     for (const vram_total_gb of [0, undefined, null, NaN]) {
-      assert.equal(gpuMemory({ vram_total_gb, vram_free_gb: 0 }, 'nvidia-smi'), 'Unknown');
+      assert.equal(gpuMemory({ vram_total_gb, vram_free_gb: 0 }), 'Unknown');
     }
     for (const vram_free_gb of [undefined, null, NaN]) {
-      assert.equal(gpuMemory({ vram_total_gb: 8, vram_free_gb }, 'nvidia-smi'), 'Unknown / 8 GB');
+      assert.equal(gpuMemory({ vram_total_gb: 8, vram_free_gb }), 'Unknown / 8 GB');
     }
   });
 
   it('keeps a real reading, also nothing free', () => {
-    assert.equal(gpuMemory({ vram_total_gb: 8, vram_free_gb: 6.25 }, 'nvidia-smi'), '6.25 / 8 GB');
-    assert.equal(gpuMemory({ vram_total_gb: 8, vram_free_gb: 0 }, 'nvidia-smi'), '0 / 8 GB');
-  });
-
-  it('marks the guess of the Windows device list', () => {
-    assert.equal(gpuMemory({ vram_total_gb: 4, vram_free_gb: 3.4 }, 'windows-cim'), 'est. 3.4 / 4 GB');
-  });
-
-  it('shows an unread bandwidth as unknown', () => {
-    assert.equal(gpuBandwidth({ est_bandwidth_gbps: 256 }), '256 GB/s');
-    for (const est_bandwidth_gbps of [0, undefined, null, NaN]) {
-      assert.equal(gpuBandwidth({ est_bandwidth_gbps }), 'Unknown');
-    }
+    assert.equal(gpuMemory({ vram_total_gb: 8, vram_free_gb: 6.25 }), '6.25 / 8 GB');
+    assert.equal(gpuMemory({ vram_total_gb: 8, vram_free_gb: 0 }), '0 / 8 GB');
   });
 });

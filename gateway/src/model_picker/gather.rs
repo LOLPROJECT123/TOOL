@@ -35,7 +35,7 @@ const MAX_HEADER_KEYS: u64 = 4096;
 const HEADER_BUDGET: u64 = 16 << 20;
 const MAX_LICENCE_BYTES: u64 = 256;
 const RECORDS_UNREADABLE: &str = "The file check records could not be read.";
-/// The engine's own working memory, the figure `detect::fit` uses.
+/// The engine's own working memory, an estimate.
 const ENGINE_OVERHEAD_GB: f64 = 0.65;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// The context sizes that are suggested, largest first.
@@ -581,7 +581,9 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
     // graphics reading says nothing about what is left.
     let left_gb = total_gb
         .zip(hw.kept_free_gb)
-        .filter(|_| !loaded && hw.gpu_reading_reliable)
+        // Also where the graphics memory is not known and the model fits in
+        // system memory, so that what the system keeps free counts.
+        .filter(|(total, _)| !loaded && (hw.gpu_reading_reliable || (hw.free_gpu_gb.is_none() && *total <= hw.free_ram_gb)))
         .map(|(total, kept)| round2(free_gb - total - kept));
     let sum = Some(Sum {
         weights_gb,
@@ -621,15 +623,25 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
     let gpu_free = |gpu: f64| format!("{} GB free on the graphics card at the last scan", gpu);
     match hw.free_gpu_gb {
         Some(gpu) if total <= gpu => done(Badge::Fits, format!("About {} GB needed, {} (estimate).", total, gpu_free(gpu))),
-        None if total <= hw.free_ram_gb => done(Badge::Fits, format!("About {} GB needed, {} GB of memory free (estimate).", total, hw.free_ram_gb)),
+        None if total <= hw.free_ram_gb => {
+            let mut reason = format!("About {} GB needed, {} GB of memory free (estimate).", total, hw.free_ram_gb);
+            if !hw.gpu_reading_reliable {
+                reason.push_str(" How much graphics memory is free is not known.");
+            }
+            done(Badge::Fits, reason)
+        }
         // More than a doubtful reading says: nothing can be concluded.
         Some(gpu) if !hw.gpu_reading_reliable => done(
             Badge::Unknown,
             format!("About {} GB needed. This computer reports {} GB of graphics memory, which may be wrong.", total, gpu),
         ),
-        None if !hw.gpu_reading_reliable => {
-            done(Badge::Unknown, format!("About {} GB needed. The graphics memory could not be read.", total))
-        }
+        None if !hw.gpu_reading_reliable => done(
+            Badge::Unknown,
+            format!(
+                "About {} GB needed, more than the {} GB of memory free. How much graphics memory is free is not known.",
+                total, hw.free_ram_gb
+            ),
+        ),
         Some(gpu) if total <= all_free => done(
             Badge::PartlyOnGpu,
             format!("About {} GB needed, {}; the rest uses RAM and is slower (estimate).", total, gpu_free(gpu)),

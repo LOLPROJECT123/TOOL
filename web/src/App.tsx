@@ -27,7 +27,8 @@ import {
   type Level, type LockState,
 } from './components/privacyLevel';
 import { DesktopMeter } from './components/DesktopMeter';
-import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
+import { replyCost } from './components/meterText';
+import { EngineList, HardwareFacts } from './components/HardwareFacts';
 import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
@@ -130,6 +131,7 @@ export default function App() {
   }, []);
 
   const [discovery, setDiscovery] = useState<SystemDiscoveryReport | null>(null);
+  const [scanFailed, setScanFailed] = useState(false);
   const [scanning, setScanning] = useState(false);
 
   const [keyProvider, setKeyProvider] = useState<string>('openrouter');
@@ -333,6 +335,7 @@ export default function App() {
       if (lockRead === lockAsked.current) showLock(answer);
       return answer;
     });
+    let scanned = false;
     try {
       const [discRes, sessRes, adaptRes, warmRes, useRes] = await Promise.all([
         fetch('/api/discovery'),
@@ -343,9 +346,11 @@ export default function App() {
       ]);
       const lockData = await lockAnswer;
       const gatewayOff = lockData?.enabled === false;
+      setScanFailed(!discRes.ok);
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
+        scanned = true;
         void (async () => {
           try {
             const res = await fetch('/api/model-picker/starting-model', { signal: AbortSignal.timeout(10000) });
@@ -391,6 +396,7 @@ export default function App() {
       if (useRes.ok) setUsage(await useRes.json());
     } catch {
       // Gateway may still be booting
+      if (!scanned) setScanFailed(true);
       setAdapters((now) => now ?? null);
       if (lockRead === lockAsked.current) showLock(await lockAnswer);
     }
@@ -434,7 +440,7 @@ export default function App() {
     const detected = (discovery?.local_models ?? []).map((m) => ({
       provider: chatProvider(m.source_runtime),
       model_id: m.path_or_ref || m.name,
-      label: `${m.name} (${m.source_runtime}, ${m.quant})`,
+      label: `${m.name} (${m.source_runtime}${m.quant === 'unknown' ? '' : `, ${m.quant}`})`,
       residency: 'Local',
       endpoint: m.endpoint ?? undefined,
     }));
@@ -519,6 +525,9 @@ export default function App() {
     try {
       const res = await fetch('/api/discovery/rescan', { method: 'POST' });
       if (res.ok) setDiscovery(await res.json());
+      setScanFailed(!res.ok);
+    } catch {
+      setScanFailed(true);
     } finally {
       setScanning(false);
     }
@@ -1400,166 +1409,12 @@ export default function App() {
 
         {tab === 'discovery' && (
           <div className="content-scroll">
-            <div className="container-wide">
-              {!discovery ? (
-                <div className="card">Probing OS, CPU, memory, GPUs, storage, and local model runtimes…</div>
-              ) : (
+            <div className="container-wide hardware-view">
+              <HardwareFacts discovery={discovery} failed={scanFailed} onOpenChat={() => setTab('chat')} />
+              {discovery && (
                 <>
-                  <section className="summary-banner">
-                    <div>
-                      <h2>What TOOL found on this computer ({discovery.probe_duration_ms} ms)</h2>
-                      <p>{discovery.os.value.name} ({discovery.os.value.arch}), {discovery.memory.value.total_gb} GB of memory, graphics processors: {discovery.gpus.value.length}, local models: {discovery.local_models.length}.</p>
-                    </div>
-                    <button className="btn primary" onClick={() => setTab('chat')}>
-                      Open Chat
-                    </button>
-                  </section>
-
                   <div className="grid-2">
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title">Operating System &amp; Topology</h3>
-                        <span className="badge local">{discovery.os.confidence}</span>
-                      </div>
-                      <div className="kv-list">
-                        <div className="kv-row">
-                          <span className="kv-key">OS</span>
-                          <span className="kv-val">{discovery.os.value.name}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Family / Arch</span>
-                          <span className="kv-val">{discovery.os.value.family} / {discovery.os.value.arch}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Kernel</span>
-                          <span className="kv-val">{discovery.os.value.kernel}</span>
-                        </div>
-                      </div>
-                      {discovery.os.value.topology_note && (
-                        <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 10, marginBottom: 0 }}>
-                          {discovery.os.value.topology_note}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title">Compute: CPU, Memory &amp; Storage</h3>
-                        <span className="badge local">{discovery.cpu.source}</span>
-                      </div>
-                      <div className="kv-list">
-                        <div className="kv-row">
-                          <span className="kv-key">CPU</span>
-                          <span className="kv-val">{discovery.cpu.value.brand}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Cores (Decode / Prefill)</span>
-                          <span className="kv-val">
-                            {discovery.cpu.value.physical_cores}P / {discovery.cpu.value.logical_cores}L (
-                            {discovery.cpu.value.recommended_decode_threads}t / {discovery.cpu.value.recommended_prefill_threads}t)
-                          </span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">SIMD</span>
-                          <span className="kv-val">{discovery.cpu.value.simd_features.join(', ') || 'baseline'}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">RAM (Usable for models)</span>
-                          <span className="kv-val">
-                            {discovery.memory.value.available_gb} / {discovery.memory.value.total_gb} GB (usable {discovery.memory.value.usable_for_models_gb} GB)
-                          </span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Storage ({discovery.storage.value.disk_kind})</span>
-                          <span className="kv-val">
-                            {discovery.storage.value.free_gb} / {discovery.storage.value.total_gb} GB free
-                          </span>
-                        </div>
-                      </div>
-                      {discovery.storage.value.warning && (
-                        <div className="badge warn" style={{ marginTop: 10 }}>
-                          {discovery.storage.value.warning}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="card" style={{ marginBottom: 20 }}>
-                    <div className="card-header">
-                      <h3 className="card-title">Detected GPUs &amp; Accelerators</h3>
-                      <span className="badge">{discovery.gpus.source}</span>
-                    </div>
-                    {discovery.gpus.value.length === 0 ? (
-                      <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                        No graphics processor was detected.
-                      </p>
-                    ) : (
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>Vendor</th>
-                            <th>Device</th>
-                            <th>VRAM (Free / Total)</th>
-                            <th>Primary / Fallback</th>
-                            <th>Est. BW</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {discovery.gpus.value.map((g, i) => (
-                            <tr key={i}>
-                              <td>{g.vendor}</td>
-                              <td className="mono">{g.name}</td>
-                              <td className="mono">{gpuMemory(g, discovery.gpus.source)}</td>
-                              <td>{g.primary_backend} / {g.fallback_backend}</td>
-                              <td className="mono">{gpuBandwidth(g)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-                  </div>
-
-                  <div className="grid-2">
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title">Detected Local Runtimes &amp; Models</h3>
-                        <span className="badge">{discovery.local_models.length} model(s)</span>
-                      </div>
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>Runtime</th>
-                            <th>Status</th>
-                            <th>License</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {discovery.runtimes.map((rt) => (
-                            <tr key={rt.id}>
-                              <td>{rt.name}</td>
-                              <td>
-                                <span className={`badge ${rt.status === 'running' ? 'local' : ''}`}>
-                                  {rt.status}
-                                </span>
-                              </td>
-                              <td className="mono">{rt.license}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                      {discovery.local_models.length > 0 && (
-                        <div style={{ marginTop: 12 }}>
-                          <div className="section-label" style={{ paddingLeft: 0 }}>Discovered Local Models</div>
-                          {discovery.local_models.map((m) => (
-                            <div className="kv-row" key={m.id}>
-                              <span>{m.name} ({m.source_runtime})</span>
-                              <span className="kv-val">{m.quant} · {m.size_gb} GB</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
+                    <EngineList discovery={discovery} />
                     <ModelPicker
                       sessionId={activeSessionId}
                       privacyClass={sentAs}
@@ -2064,7 +1919,7 @@ export default function App() {
             </div><span className={`badge ${sentAs==='api_ok'?'api':'local'}`}>{lockState === 'on' ? badgeWords(sentAs, lockState) : sentAs === 'api_ok' ? 'Your choice: API allowed (BYOK)' : `Your choice: ${levelName(sentAs)}`}</span></section>
             <div className="grid-2">
               <div className="card"><div className="card-header"><h3 className="card-title">Local models</h3></div>
-                <p className="muted-sm">Auto-detected on this machine: {discovery ? `${discovery.local_models.length} local model(s), ${discovery.runtimes.filter(r=>r.status==='running').length} runtime(s) running` : 'scanning…'}</p>
+                <p className="muted-sm">Auto-detected on this machine: {discovery ? `${discovery.local_models.length} local model(s), ${discovery.runtimes.filter(r=>r.status==='running').length} runtime(s) running` : scanFailed ? 'the scan failed' : 'scanning…'}</p>
                 <button className="btn sm" onClick={()=>setTab('discovery')}>Open Hardware &amp; Models</button>
               </div>
               <div className="card"><div className="card-header"><h3 className="card-title">Paid &amp; enterprise providers</h3><span className="badge api">Optional BYOK</span></div>
