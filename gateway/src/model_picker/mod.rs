@@ -8,13 +8,17 @@
 pub mod choose;
 pub mod gather;
 pub mod load;
+pub mod remember;
+pub mod resolve;
+#[cfg(test)]
+mod auto_tests;
 #[cfg(test)]
 mod tests;
 
 use crate::api::AppState;
 use crate::principal::OwnerOnly;
 use axum::{
-    extract::{Query, State},
+    extract::{rejection::JsonRejection, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -52,6 +56,8 @@ fn router(loads: load::Loads) -> Router<AppState> {
         .route("/model-picker", post(list))
         .route("/model-picker/use", post(use_model))
         .route("/model-picker/pin", get(read_pin).put(set_pin))
+        .route("/model-picker/chat", get(remember::read_chat).put(remember::set_chat))
+        .route("/model-picker/resolve", post(resolve::resolve))
         .route("/model-picker/allow-paid", put(set_allow_paid))
         .route("/model-picker/starting-model", get(starting_model))
         .route("/model-picker/loads", get(load::view))
@@ -65,6 +71,16 @@ fn router(loads: load::Loads) -> Router<AppState> {
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+/// The request a route expects, or a fixed answer: the extractor's own words
+/// can quote the body, so they are never passed on.
+fn typed<T>(body: Result<Json<T>, JsonRejection>, why: &'static str) -> Result<T, Response> {
+    match body {
+        Ok(Json(req)) => Ok(req),
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.")),
+        Err(_) => Err(fail(StatusCode::BAD_REQUEST, why)),
+    }
 }
 
 /// The chat's class and the caller's, the stricter one. With neither, Local Only.
