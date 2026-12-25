@@ -678,6 +678,21 @@ async fn a_stopped_team_run_keeps_no_result() {
     assert!(rows.iter().any(|status| status == "settled"), "the finished call stays counted: {rows:?}");
 }
 
+#[tokio::test]
+async fn a_stopped_prompt_improvement_leaves_no_open_reservation() {
+    let e = env();
+    let s = stand_in(true).await;
+    crate::spend::slots::set(&e.db, "improve", "ollama", "qwen3", Some(&s.endpoint), "owner").unwrap();
+    let id = new_id();
+    let run = sending(&e, "/api/prompt/improve", &id, json!({ "text": "a draft" }));
+    until("the model has the draft", || s.got() == 1).await;
+    assert_eq!(stop_state(&e, &id).await, "stopped");
+    assert_stopped(run.await.unwrap());
+    until("the connection to the model is closed", || s.closed() == 1).await;
+    let rows: Vec<String> = ledger(&e).into_iter().map(|r| r.0).collect();
+    assert_eq!(rows, vec!["unconfirmed"], "{rows:?}");
+}
+
 struct SlowToDrop(Arc<AtomicBool>);
 
 impl Drop for SlowToDrop {

@@ -15,7 +15,8 @@ registerHooks({
 const { AgentHubView } = await import('./AgentHubView.tsx');
 const { TeamWorkspacePanel } = await import('./TeamWorkspacePanel.tsx');
 const { TeamsAndRouterView } = await import('./Phase2Views.tsx');
-const { BOT_STOP_FAILED, BOT_STOPPED, CHANNEL_STOPPED, TEAM_LOST, TEAM_STOPPED } = await import('../stops.ts');
+const { ImprovePromptButton } = await import('./ImprovePromptButton.tsx');
+const { BOT_STOP_FAILED, BOT_STOPPED, CHANNEL_STOPPED, STOP_FAILED, TEAM_LOST, TEAM_STOPPED } = await import('../stops.ts');
 
 const json = (status, body) => new Response(JSON.stringify(body), { status });
 const event = (value) => ({ preventDefault() {}, target: { value } });
@@ -72,6 +73,64 @@ const places = [
     },
   },
 ];
+
+const suggestion = { changed: true, improved: 'A better draft', model: 'qwen3' };
+
+for (const [how, reply, then] of [
+  ['the reply says it was stopped', () => json(409, { stopped: true }), /TOOL ended the request/],
+  ['the suggestion arrives', () => json(200, suggestion), /better/],
+]) {
+  test(`Improve prompt: a lost Stop answer goes away when ${how}`, async () => {
+    const turn = held();
+    gateway(turn, lost);
+    const view = mount(ImprovePromptButton, { text: 'A draft', onAccept() {} });
+    await view.settle();
+    button(view.tree, 'Improve').props.onClick();
+    await view.settle();
+    button(view.tree, 'Stop improving').props.onClick({ detail: 1 });
+    await view.settle();
+    assert.ok(words(view.tree).includes(STOP_FAILED), words(view.tree));
+    turn.give(reply());
+    await view.settle();
+    assert.ok(!words(view.tree).includes(STOP_FAILED), words(view.tree));
+    assert.match(words(view.tree), then);
+    if (how === 'the suggestion arrives') {
+      // Nor does it come back when the suggestion is turned down.
+      button(view.tree, 'Reject').props.onClick();
+      await view.settle();
+      assert.ok(!words(view.tree).includes(STOP_FAILED), words(view.tree));
+    }
+    view.unmount();
+  });
+}
+
+test('Improve prompt: a late suggestion after Stopped is not shown', async () => {
+  const turn = held();
+  gateway(turn, () => json(200, { state: 'stopped' }));
+  const view = mount(ImprovePromptButton, { text: 'A draft', onAccept() {} });
+  await view.settle();
+  button(view.tree, 'Improve').props.onClick();
+  await view.settle();
+  button(view.tree, 'Stop improving').props.onClick({ detail: 1 });
+  await view.settle();
+  turn.give(json(200, suggestion));
+  await view.settle();
+  assert.match(words(view.tree), /TOOL ended the request/);
+  assert.doesNotMatch(words(view.tree), /better/);
+  view.unmount();
+});
+
+test('Improve prompt: when both answers are lost, plain words are announced', async () => {
+  gateway({ get promise() { return Promise.reject(new TypeError('Failed to fetch')); } }, lost);
+  const view = mount(ImprovePromptButton, { text: 'A draft', onAccept() {} });
+  await view.settle();
+  button(view.tree, 'Improve').props.onClick();
+  await view.settle();
+  const said = elements(view.tree).filter((e) => e.props.role === 'status').map(words);
+  assert.deepEqual(said, ['The connection was lost. Improve prompt got no answer.']);
+  assert.doesNotMatch(words(view.tree), /TypeError|Failed to fetch/);
+  view.unmount();
+});
 
 for (const { where, Component, stopped, send, result = {} } of places) {
   test(`${where}: Stop says stopped only after the gateway does`, async () => {
@@ -288,6 +347,24 @@ test('a team run: an earlier result is not left below a stopped run', async () =
   assert.ok(!words(view.tree).includes(note));
   view.unmount();
 });
+test('Improve prompt: a success answer that cannot be read is an error, not "no changes"', async () => {
+  for (const [how, answer] of [
+    ['not JSON', () => new Response('<html>ok</html>', { status: 200 })],
+    ['null', () => json(200, null)],
+    ['empty', () => json(200, {})],
+    ['changed without a text', () => json(200, { changed: true })],
+  ]) {
+    gateway({ get promise() { return Promise.resolve(answer()); } }, lost);
+    const view = mount(ImprovePromptButton, { text: 'A draft', onAccept() {} });
+    await view.settle();
+    button(view.tree, 'Improve').props.onClick();
+    await view.settle();
+    const said = elements(view.tree).filter((e) => e.props.role === 'status').map(words);
+    assert.deepEqual(said, ['Improve prompt got an answer it could not read.'], how);
+    view.unmount();
+  }
+});
+
 test('a team run: an answer that is valid JSON but empty counts as unreadable', async () => {
   for (const [status, body] of [[200, null], [502, null], [200, {}]]) {
     gateway({ get promise() { return Promise.resolve(json(status, body)); } }, lost);

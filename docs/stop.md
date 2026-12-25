@@ -3,7 +3,7 @@
 A normal chat reply is streamed and has its own Stop
 (`POST /api/sessions/{id}/cancel`). This page is about the replies that arrive
 in one piece. The side question (`/btw`), a bot's chat, a hand-off, a team
-channel post and a team project run have this Stop.
+channel post, a team project run and Improve prompt have this Stop.
 
 ## How it works
 

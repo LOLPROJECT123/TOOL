@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { isStoppedReply, Run, STOP_FAILED, stoppedNote } from '../stops';
 
 // Improve prompt (#71): asks the local "improve" utility model for a clearer
 // version of the draft. It never replaces or sends anything by itself: the
@@ -58,6 +59,9 @@ export const ImprovePromptButton: React.FC<Props> = ({ text, sessionId, onAccept
   const [includeContext, setIncludeContext] = useState(false);
   const [suggestion, setSuggestion] = useState<{ original: string; improved: string; model: string; contextUsed: boolean } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
+  // The request a Stop would end.
+  const running = useRef<Run | null>(null);
 
   // Drop the suggestion as soon as the draft is edited.
   useEffect(() => {
@@ -67,8 +71,31 @@ export const ImprovePromptButton: React.FC<Props> = ({ text, sessionId, onAccept
     }
   }, [text, suggestion]);
 
+  const release = () => {
+    running.current = null;
+    setBusy(false);
+    setStopping(false);
+  };
+
+  const stop = async () => {
+    const run = running.current;
+    if (!run) return;
+    setNotice(null);
+    const result = await run.stop(() => setStopping(true));
+    if (result === null || running.current !== run) return;
+    if (result === 'stopped') {
+      release();
+      setNotice(stoppedNote(false));
+      return;
+    }
+    setStopping(false);
+    if (result === 'failed') setNotice(STOP_FAILED);
+  };
+
   const improve = async () => {
     if (!text.trim() || busy) return;
+    const run = new Run();
+    running.current = run;
     setBusy(true);
     setNotice(null);
     setSuggestion(null);
@@ -76,35 +103,60 @@ export const ImprovePromptButton: React.FC<Props> = ({ text, sessionId, onAccept
     try {
       const res = await fetch('/api/prompt/improve', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...run.headers() },
         body: JSON.stringify({ text: asked, include_context: includeContext, session_id: includeContext ? sessionId : null }),
       });
-      const d = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setNotice(d.error || `Improve prompt failed (HTTP ${res.status}).`);
+      const d = await res.json().catch(() => null);
+      // Already stopped: nothing that comes now is shown.
+      if (run.over) return;
+      if (isStoppedReply(res.status, d)) {
+        setNotice(stoppedNote(false));
+      } else if (!res.ok) {
+        setNotice(d?.error || `Improve prompt failed (HTTP ${res.status}).`);
+      } else if (typeof d?.changed !== 'boolean' || (d.changed && typeof d.improved !== 'string')) {
+        setNotice('Improve prompt got an answer it could not read.');
       } else if (!d.changed) {
         setNotice('No changes suggested.');
       } else {
+        setNotice(null);
         setSuggestion({ original: asked, improved: d.improved, model: d.model, contextUsed: !!d.context_used });
       }
-    } catch (e) {
-      setNotice(String(e));
+    } catch {
+      if (!run.over) setNotice('The connection was lost. Improve prompt got no answer.');
     } finally {
-      setBusy(false);
+      run.finish();
+      if (running.current === run) release();
     }
   };
 
   return (
     <>
-      <button
-        type="button"
-        className="btn sm"
-        onClick={improve}
-        disabled={busy || !text.trim()}
-        title="Suggest a clearer version using your local Improve model. Nothing is sent to a paid service."
-      >
-        {busy ? 'Improving…' : 'Improve'}
-      </button>
+      {busy ? (
+        <button
+          key="stop"
+          type="button"
+          className="btn sm"
+          disabled={stopping}
+          style={{ minHeight: 44, minWidth: 44 }}
+          // The second click of a double click on Improve lands here.
+          onClick={(e) => {
+            if (e.detail < 2) void stop();
+          }}
+        >
+          {stopping ? 'Stopping…' : 'Stop improving'}
+        </button>
+      ) : (
+        <button
+          key="improve"
+          type="button"
+          className="btn sm"
+          onClick={improve}
+          disabled={!text.trim()}
+          title="Suggest a clearer version using your local Improve model. Nothing is sent to a paid service."
+        >
+          Improve
+        </button>
+      )}
       <label style={{ fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 4 }} title="Off by default. Recent messages stay on your local model.">
         <input type="checkbox" checked={includeContext} onChange={(e) => setIncludeContext(e.target.checked)} />
         use recent chat
@@ -128,7 +180,7 @@ export const ImprovePromptButton: React.FC<Props> = ({ text, sessionId, onAccept
         >
           {notice && !suggestion && (
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13 }}>
-              <span>{notice}</span>
+              <span role="status">{notice}</span>
               <button type="button" className="btn sm" onClick={() => setNotice(null)}>
                 Close
               </button>
