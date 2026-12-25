@@ -24,11 +24,31 @@ fn git_folder(g: &Path, config: &str) {
     std::fs::create_dir_all(g.join("refs/heads")).unwrap();
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let o = std::process::Command::new("git")
-        .current_dir(dir)
+/// Real git that reads no settings of the machine it runs on.
+fn plain_git(dir: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new("git");
+    c.current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    c
+}
+
+/// Whether git can start a shell there, for the message of a failed proof.
+fn shell_probe(dir: &Path) -> String {
+    match plain_git(dir).args(["-c", "alias.probe=!echo a shell ran", "probe"]).output() {
+        Ok(o) => {
+            let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            format!("{}: {out}{err}", o.status)
+        }
+        Err(e) => format!("git did not start: {e}"),
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let o = plain_git(dir)
+        // Else a commit leaves git tidying up behind it, and that removes the
+        // made-up worktree folders of these tests while they run.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(["-c", "user.name=T", "-c", "user.email=t@local", "-c", "protocol.file.allow=always"])
         .args(args)
         .output()
@@ -679,13 +699,20 @@ fn what_a_new_pointer_leads_to_is_judged_even_when_it_was_there() {
         one(&lines, &said, "core.fsmonitor");
         assert!(!proof.exists());
         let from = if by_commondir { ws.join(under) } else { ws.join("a") };
-        let mut c = std::process::Command::new("git");
-        c.env("GIT_CONFIG_NOSYSTEM", "1").current_dir(&from);
+        let mut c = plain_git(&from);
+        // git then says on stderr what it ran and how that ended.
+        c.env("GIT_TRACE", "1").env("GIT_TRACE_FSMONITOR", "1");
         if by_commondir {
             c.env("GIT_DIR", &from).env("GIT_WORK_TREE", &ws);
         }
-        c.args(["status", "--porcelain"]).output().unwrap();
-        assert!(proof.exists(), "git reads the settings from there");
+        let o = c.args(["status", "--porcelain"]).output().unwrap();
+        assert!(
+            proof.exists(),
+            "git reads the settings from there (by commondir: {by_commondir}): {}: {}\nshell probe: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr),
+            shell_probe(&from)
+        );
     }
 }
 

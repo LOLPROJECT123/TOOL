@@ -140,6 +140,7 @@ pub fn build_router(state: AppState) -> Router {
         // Mobile Images & Library (#138): owner only.
         .merge(crate::images::routes())
         .merge(crate::library::routes())
+        .route("/stops/{run_id}", post(crate::stops::stop_handler))
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatBtwCost, isSideAnswer } from './coreHelpers';
+import { isStoppedReply, NOTHING_SENT, Run, stopFailed, stoppedNote } from '../stops';
 
 // Side questions (/btw, #110): asked about a chat without changing it. Answers
 // are shown as plain text with the recorded data they were given.
@@ -73,6 +74,10 @@ export const BtwPanel: React.FC<Props> = ({
   const [quote, setQuote] = useState<{ key: string; label: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  // The question being answered, and whether it went to a paid model.
+  const running = useRef<{ run: Run; paid: boolean } | null>(null);
   const [items, setItems] = useState<Item[]>([]);
   const [limit, setLimit] = useState(20);
   const [shown, setShown] = useState<string | null>(null);
@@ -109,8 +114,40 @@ export const BtwPanel: React.FC<Props> = ({
     // With neither, the gateway picks the chat's or the utility local model.
     ...(model ? { provider: model.provider, model_id: model.model_id, endpoint: model.endpoint } : {}),
   });
-  const post = (path: string, payload: object) =>
-    fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  const post = (path: string, payload: object, extra?: Record<string, string>) =>
+    fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(payload) });
+
+  // The typed question stays, and a paid model has to be picked again.
+  const showStopped = (text: string) => {
+    // A stop that could not be confirmed earlier is no longer the news.
+    setError(null);
+    setNote(text);
+    setChoice('');
+    input.current?.focus();
+  };
+
+  // The question that was on its way is over for this panel.
+  const release = () => {
+    running.current = null;
+    inFlightSessionRef.current = null;
+    setBusy(false);
+    setStopping(false);
+  };
+
+  const stop = async () => {
+    const current = running.current;
+    if (!current) return;
+    setError(null);
+    const result = await current.run.stop(() => setStopping(true));
+    if (result === null || !mountedRef.current || running.current !== current) return;
+    if (result === 'unsent' || result === 'stopped') {
+      release();
+      showStopped(result === 'unsent' ? NOTHING_SENT : stoppedNote(current.paid));
+      return;
+    }
+    setStopping(false);
+    if (result === 'failed') setError(stopFailed(current.paid));
+  };
 
   const ask = async (text: string, picked: BtwModel | undefined) => {
     const askedSid = askedSessionRef.current;
@@ -122,13 +159,21 @@ export const BtwPanel: React.FC<Props> = ({
       return;
     }
     inFlightSessionRef.current = askedSid;
+    const run = new Run();
+    running.current = { run, paid: Boolean(picked) };
     setBusy(true);
     setError(null);
+    setNote(null);
+    input.current?.focus();
+    // Once it has left, a lost connection does not say what became of it.
+    let sent = false;
     try {
       let model = picked;
       if (!model) {
         const checked = await checkCurrent(askedSid);
         if (!mountedRef.current || askedSessionRef.current !== askedSid) return;
+        // Stopped before it was sent.
+        if (run.over) return;
         if ('error' in checked) {
           setError(checked.error);
           return;
@@ -140,12 +185,14 @@ export const BtwPanel: React.FC<Props> = ({
         setError('Paid models are not allowed by the current privacy setting.');
         return;
       }
-      const res = await post('/api/btw/ask', {
-        ...body(text, model, askedSid),
-        allow_paid: Boolean(picked),
-      });
+      sent = true;
+      const res = await post('/api/btw/ask', { ...body(text, model, askedSid), allow_paid: Boolean(picked) }, run.headers());
       const data = await res.json().catch(() => ({}));
-      if (!mountedRef.current || askedSessionRef.current !== askedSid) return;
+      if (!mountedRef.current || askedSessionRef.current !== askedSid || run.over) return;
+      if (isStoppedReply(res.status, data)) {
+        showStopped(stoppedNote(Boolean(picked)));
+        return;
+      }
       if (!res.ok) {
         setError(data.error ?? `The question was not answered (${res.status}).`);
         return;
@@ -154,28 +201,33 @@ export const BtwPanel: React.FC<Props> = ({
         setError(`TOOL could not read the answer.${picked ? ' The paid model may still have charged for it.' : ''}`);
         return;
       }
+      setError(null);
       setItems((prev) => [data as Item, ...prev.filter((i) => i.id !== data.id)].slice(0, limit));
       setDraft('');
       // A paid model is picked for one question only.
       setChoice('');
     } catch {
-      if (mountedRef.current && askedSessionRef.current === askedSid) {
-        setError('Could not reach the gateway. The question was not answered.');
+      if (mountedRef.current && askedSessionRef.current === askedSid && !run.over) {
+        setError(
+          sent
+            ? "Could not reach the gateway, so TOOL can't tell whether the question was answered. A paid model may still bill it."
+            : 'Could not reach the gateway. The question was not answered.',
+        );
       }
     } finally {
-      if (inFlightSessionRef.current === askedSid) {
-        inFlightSessionRef.current = null;
-      }
-      if (mountedRef.current && askedSessionRef.current === askedSid) {
-        setBusy(false);
-      }
+      run.finish();
+      // Not after a stop or a change of chat: a newer question may be running.
+      if (running.current?.run === run) release();
     }
   };
 
   useEffect(() => {
     if (askedSessionRef.current !== sessionId) {
       askedSessionRef.current = sessionId;
+      running.current = null;
       inFlightSessionRef.current = null;
+      setStopping(false);
+      setNote(null);
       setItems([]);
       setShown(null);
       setError(null);
@@ -321,15 +373,32 @@ export const BtwPanel: React.FC<Props> = ({
             </option>
           ))}
         </select>
-        <button
-          type="button"
-          className="btn sm primary"
-          disabled={!canAsk}
-          style={{ overflowWrap: 'anywhere', maxWidth: '100%' }}
-          onClick={() => void ask(draft, paid)}
-        >
-          {paid ? `Ask ${paid.model_id} for this question` : 'Ask'}
-        </button>
+        {busy ? (
+          <button
+            key="stop"
+            type="button"
+            className="btn sm"
+            style={{ minHeight: 44, minWidth: 44 }}
+            disabled={stopping}
+            // The second click of a double click on Ask lands here.
+            onClick={(e) => {
+              if (e.detail < 2) void stop();
+            }}
+          >
+            {stopping ? 'Stopping…' : 'Stop'}
+          </button>
+        ) : (
+          <button
+            key="ask"
+            type="button"
+            className="btn sm primary"
+            disabled={!canAsk}
+            style={{ overflowWrap: 'anywhere', maxWidth: '100%' }}
+            onClick={() => void ask(draft, paid)}
+          >
+            {paid ? `Ask ${paid.model_id} for this question` : 'Ask'}
+          </button>
+        )}
       </div>
       {paid && (
         <p className="muted-sm" style={{ overflowWrap: 'anywhere', maxWidth: '100%' }}>
@@ -337,7 +406,8 @@ export const BtwPanel: React.FC<Props> = ({
         </p>
       )}
       <div role="status" aria-live="polite">
-        {busy && <p className="muted-sm">Answering…</p>}
+        {busy && <p className="muted-sm">{stopping ? 'Stopping…' : 'Answering…'}</p>}
+        {note && <p className="muted-sm">{note}</p>}
       </div>
       {error && (
         <div role="alert">
