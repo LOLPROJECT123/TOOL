@@ -55,6 +55,7 @@ mod context_tests;
 mod phone;
 #[cfg(test)]
 mod spend_tests;
+mod v1_provider;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -3102,31 +3103,20 @@ struct OpenAiV1ChatReq {
     privacy_class: Option<String>,
 }
 
-fn infer_provider_from_model(model: &str) -> String {
-    if model.contains('/') {
-        "openrouter".to_string()
-    } else if model.starts_with("gemini") {
-        "gemini".to_string()
-    } else if model.starts_with("claude") {
-        "claude".to_string()
-    } else if model.starts_with("gpt-") || model.starts_with("o1") || model.starts_with("o3") {
-        "openai".to_string()
-    } else if model.contains("local") {
-        "local_builtin".to_string()
-    } else {
-        "openrouter".to_string()
-    }
-}
-
 async fn openai_v1_chat_completions(
     State(state): State<AppState>,
     principal: crate::principal::Principal,
     Json(req): Json<OpenAiV1ChatReq>,
 ) -> impl IntoResponse {
-    let provider = req
-        .provider
-        .clone()
-        .unwrap_or_else(|| infer_provider_from_model(&req.model));
+    // The list is read only when the request names no provider.
+    let listed = match req.provider {
+        Some(_) => Vec::new(),
+        None => state.pricing.snapshot(None, 500).models,
+    };
+    let provider = match v1_provider::resolve(req.provider.as_deref(), &req.model, &listed) {
+        Ok(p) => p,
+        Err(refused) => return refused.into_response(),
+    };
 
     if let Err(reason) = crate::model_integrity::gate_chat_request(&state.db, "openai_v1", &[&req.model]) {
         return (

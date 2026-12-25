@@ -70,8 +70,8 @@ pub fn served_key(id: &str) -> String {
     id.strip_suffix(":latest").map(str::to_string).unwrap_or(id)
 }
 
-/// Ids this gateway sends to a hosted provider by their name alone (the
-/// prefixes `infer_provider_from_model` uses).
+/// Names that look like a hosted provider's models (the families
+/// `api/v1_provider.rs` knows, compared more loosely).
 pub fn is_known_cloud_id(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
     ["gemini", "claude", "gpt-", "o1", "o3"].iter().any(|p| id.starts_with(p))
