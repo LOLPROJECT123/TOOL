@@ -33,6 +33,17 @@ fn plain_git(dir: &Path) -> std::process::Command {
     c
 }
 
+/// Whether git can start a shell there, for the message of a failed proof.
+fn shell_probe(dir: &Path) -> String {
+    match plain_git(dir).args(["-c", "alias.probe=!echo a shell ran", "probe"]).output() {
+        Ok(o) => {
+            let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            format!("{}: {out}{err}", o.status)
+        }
+        Err(e) => format!("git did not start: {e}"),
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let o = plain_git(dir)
         .args(["-c", "user.name=T", "-c", "user.email=t@local", "-c", "protocol.file.allow=always"])
@@ -694,9 +705,10 @@ fn what_a_new_pointer_leads_to_is_judged_even_when_it_was_there() {
         let o = c.args(["status", "--porcelain"]).output().unwrap();
         assert!(
             proof.exists(),
-            "git reads the settings from there (by commondir: {by_commondir}): {}: {}",
+            "git reads the settings from there (by commondir: {by_commondir}): {}: {}\nshell probe: {}",
             o.status,
-            String::from_utf8_lossy(&o.stderr)
+            String::from_utf8_lossy(&o.stderr),
+            shell_probe(&from)
         );
     }
 }
