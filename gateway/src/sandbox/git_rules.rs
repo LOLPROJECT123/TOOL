@@ -48,7 +48,7 @@ fn check_workspace(map: &GitMap) -> Result<(), String> {
 /// macOS takes other letter case for a folder, its rules match letters: a
 /// kept folder of the work tree is named as the disk spells it.
 fn check_spelling(map: &GitMap) -> Result<(), String> {
-    let hooks = map.hooks_dirs.iter().map(|d| (d, "core.hooksPath spells"));
+    let hooks = map.hooks_dirs.iter().map(|d| (d, "the git settings spell"));
     let submodules = map.submodule_dirs.iter().map(|d| (d, "the repository's index spells"));
     for (dir, who) in hooks.chain(submodules).filter(|(d, _)| !map.git_dirs.iter().any(|g| d.starts_with(g))) {
         let mut at = map.workspace.clone();
@@ -90,7 +90,7 @@ fn check_hooks_folders(map: &GitMap) -> Result<(), String> {
     });
     match missing {
         Some(dir) => Err(git_map::refused(&format!(
-            "the hooks folder {} does not exist: create it (empty). If this repository is yours, you can instead run the hook tool's own install in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.",
+            "the folder {} that core.hooksPath, init.templateDir or GIT_TEMPLATE_DIR names does not exist: create it (empty). If this repository is yours, you can instead run the hook tool's own install in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.",
             dir.strip_prefix(&map.workspace).unwrap_or(dir).display()
         ))),
         None => Ok(()),
@@ -121,7 +121,7 @@ fn kept(map: &GitMap) -> Kept<'_> {
     Kept { folders, files, names }
 }
 
-const NEW_REPOSITORY_NOTE: &str = "Sandboxed commands cannot make a new repository in the project on macOS. Make it from a normal terminal.";
+const NEW_REPOSITORY_NOTE: &str = "Sandboxed commands cannot make a new repository in the project on macOS. If this repository is yours, make it from a normal terminal. If a command made it, look at its settings and hooks first, or remove it.";
 const CROSS_DEVICE_NOTE: &str = "For a sandboxed command, each folder above a git or hooks folder is its own mount: a direct rename or hard link across it fails with \"cross-device\", while `mv` works.";
 
 /// A line to add to a command's output when it shows one of the two refusals
@@ -797,6 +797,7 @@ mod tests {
         let init = b"fatal: cannot mkdir /w s/new/.git: Operation not permitted";
         let link = b"ln: failed to create hard link 'a' => 'sub/b': Invalid cross-device link";
         assert_eq!(note_for_output(&m, true, b"", init), Some(NEW_REPOSITORY_NOTE));
+        assert!(NEW_REPOSITORY_NOTE.contains("If this repository is yours, make it"), "{NEW_REPOSITORY_NOTE}");
         assert_eq!(note_for_output(&m, false, b"", link), Some(CROSS_DEVICE_NOTE));
         assert_eq!(note_for_output(&m, true, b"", b"x: Operation not permitted"), None);
         assert_eq!(note_for_output(&m, false, b"", init), None);

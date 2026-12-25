@@ -56,7 +56,7 @@ pub(super) fn if_yours_in(command: &str, for_what: &str) -> String {
     format!("{THEIRS} `{command}`{for_what} in a normal terminal. If a command made it, look at its settings and hooks first, or remove it.")
 }
 
-pub(crate) const NOT_SAVED_NOTE: &str = "Sandboxed commands cannot change a repository's git folder or settings. Commit from a normal terminal.";
+pub(crate) const NOT_SAVED_NOTE: &str = "Sandboxed commands cannot change a repository's git folder or settings. If this repository is yours, commit from a normal terminal. If a command made it, look at its settings and hooks first, or remove it.";
 
 /// Set for every sandboxed command: hook installers that honor these do
 /// nothing.
@@ -73,6 +73,8 @@ pub(crate) fn refused(reason: &str) -> String {
     if reason.starts_with("Not run: ") {
         return reason.to_string();
     }
+    // A sentence brings its own full stop.
+    let reason = reason.strip_suffix('.').unwrap_or(reason);
     format!("Not run: TOOL could not keep this repository's git settings read-only for this command ({}).", reason)
 }
 
@@ -162,7 +164,41 @@ impl GitMap {
 
 /// List what stays read-only in `workspace`.
 pub(crate) fn scan(workspace: &Path) -> Result<GitMap, String> {
-    scan_with(workspace, MAX_ENTRIES, &outer_settings_files(workspace)?)
+    let template = std::env::var_os("GIT_TEMPLATE_DIR");
+    let outer = outer_settings_files(workspace)?;
+    scan_full(workspace, MAX_ENTRIES, &outer, home_folders(), template, git_reads_optional(workspace))
+}
+
+/// Whether every git that could read these settings reads `:(optional)`. Asked
+/// once per start; without such an answer from each one the letters are part of
+/// a name.
+fn git_reads_optional(workspace: &Path) -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let ask = |git: &Path| {
+            let out = super::scrubbed_host_command(git).arg("--version").output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        gits_asked(workspace).is_ok_and(|gits| all_read_optional(&gits, &ask))
+    })
+}
+
+fn all_read_optional(gits: &[PathBuf], ask: &dyn Fn(&Path) -> Option<String>) -> bool {
+    !gits.is_empty() && gits.iter().all(|git| ask(git).is_some_and(|text| version_reads_optional(&text)))
+}
+
+/// Linux and macOS: the git on `PATH`.
+#[cfg(not(windows))]
+fn gits_asked(_workspace: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(vec![PathBuf::from("git")])
+}
+
+/// `text` is what `git --version` prints.
+fn version_reads_optional(text: &str) -> bool {
+    let Some(version) = text.trim().strip_prefix("git version ") else { return false };
+    let mut numbers = version.split('.').map(|n| n.parse::<u32>().ok());
+    let (Some(Some(major)), Some(Some(minor))) = (numbers.next(), numbers.next()) else { return false };
+    (major, minor) >= (2, 52)
 }
 
 #[cfg(test)]
@@ -172,14 +208,38 @@ fn scan_capped(workspace: &Path, max_entries: usize) -> Result<GitMap, String> {
 
 /// `outer` are the settings files that apply to every repository (the
 /// owner's and the system's). They are only read.
+#[cfg(test)]
 fn scan_with(workspace: &Path, max_entries: usize, outer: &[PathBuf]) -> Result<GitMap, String> {
     scan_in(workspace, max_entries, outer, home_folders())
 }
 
 /// `homes` are the folders a leading `~` in a setting can stand for.
+#[cfg(test)]
 fn scan_in(workspace: &Path, max_entries: usize, outer: &[PathBuf], homes: Vec<PathBuf>) -> Result<GitMap, String> {
+    scan_full(workspace, max_entries, outer, homes, None, true)
+}
+
+/// `template` is the gateway's `GIT_TEMPLATE_DIR`.
+fn scan_full(
+    workspace: &Path,
+    max_entries: usize,
+    outer: &[PathBuf],
+    homes: Vec<PathBuf>,
+    template: Option<std::ffi::OsString>,
+    reads_optional: bool,
+) -> Result<GitMap, String> {
     let ws = canonical(workspace).map_err(|e| format!("the workspace could not be read: {}", e))?;
-    let mut s = Scan { ws: ws.clone(), left: max_entries, max: max_entries, homes, ..Default::default() };
+    // The rules of macOS match letters, and it takes other letter case for a
+    // name: paths are named as the disk spells them.
+    let mut listed = Listed::default();
+    let mut spelled = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+        match cfg!(target_os = "macos") {
+            true => paths.iter().map(|p| spelled_in(&ws, p, &mut listed)).collect(),
+            false => paths,
+        }
+    };
+    let (homes, outer) = (spelled(homes), spelled(outer.to_vec()));
+    let mut s = Scan { ws: ws.clone(), left: max_entries, max: max_entries, homes, reads_optional, ..Default::default() };
     if root_is_a_git_folder(&ws) {
         s.add_git_dir(ws.clone());
     }
@@ -188,31 +248,258 @@ fn scan_in(workspace: &Path, max_entries: usize, outer: &[PathBuf], homes: Vec<P
         s.visit_git_dir(&g)?;
     }
     s.hooks_from_settings()?;
-    s.hooks_from_outside(outer)?;
+    s.hooks_from_outside(&outer)?;
+    if let Some(value) = template {
+        let value = value.to_str().ok_or(
+            "GIT_TEMPLATE_DIR is not valid text, so the folder it names cannot be told: set it again or unset it, then restart TOOL.",
+        )?;
+        s.template_value("GIT_TEMPLATE_DIR", "unset it, then restart TOOL", value, false)?;
+    }
     s.submodule_folders()?;
+    s.check_second_names()?;
     s.finish()
 }
 
 /// The owner's and the system's git settings files, where git looks for them.
 #[cfg(not(windows))]
-fn outer_settings_files(_workspace: &Path) -> Result<Vec<PathBuf>, String> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = var("HOME").or_else(|| var("USERPROFILE"));
+fn outer_settings_files(workspace: &Path) -> Result<Vec<PathBuf>, String> {
+    let system = ["/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig"].map(PathBuf::from);
+    let ws = canonical(workspace).map_err(|e| format!("the workspace could not be read: {}", e))?;
+    unix_settings_files(&|k| std::env::var_os(k), &system, &ws)
+}
+
+/// The settings files of Linux and macOS. A variable adds a file and takes
+/// none away: the owner's terminal may not have the variables TOOL was
+/// started with, so every file git could read counts.
+#[cfg_attr(windows, allow(dead_code))]
+fn unix_settings_files(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    system: &[PathBuf],
+    ws: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let named = whole_settings_variables(env)?;
+    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let homes = match var("HOME").or_else(|| var("USERPROFILE")) {
+        Some(home) => vec![home],
+        None => home_folders(),
+    };
     let mut files = Vec::new();
-    match var("GIT_CONFIG_GLOBAL") {
-        Some(f) => files.push(f),
-        None => {
-            files.extend(home.as_ref().map(|h| h.join(".gitconfig")));
-            let xdg = var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
-            files.extend(xdg.map(|x| x.join("git").join("config")));
+    files.extend(var("GIT_CONFIG_GLOBAL"));
+    files.extend(var("GIT_CONFIG_SYSTEM"));
+    files.extend(var("XDG_CONFIG_HOME").map(|x| x.join("git").join("config")));
+    for home in homes {
+        files.push(home.join(".gitconfig"));
+        files.push(home.join(".config").join("git").join("config"));
+    }
+    files.extend_from_slice(system);
+    none_could_be_made(&files, &named, ws)?;
+    let mut seen = BTreeSet::new();
+    files.retain(|f| f.is_absolute() && f.is_file() && seen.insert(f.clone()));
+    Ok(files)
+}
+
+/// git reads a relative settings file named by a variable from the top folder
+/// of each repository, so no one file can be kept. Gives back the files the
+/// variables name.
+fn whole_settings_variables(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let mut named = Vec::new();
+    const VARIABLES: [(&str, &[&str]); 3] =
+        [("GIT_CONFIG_GLOBAL", &[]), ("GIT_CONFIG_SYSTEM", &[]), ("XDG_CONFIG_HOME", &["git", "config"])];
+    for (name, below) in VARIABLES {
+        let Some(value) = env(name).filter(|v| !v.is_empty()) else { continue };
+        // git's ways to say "no file".
+        if below.is_empty() && (value.to_str() == Some("/dev/null") || (cfg!(windows) && value.eq_ignore_ascii_case("nul"))) {
+            continue;
+        }
+        let mut file = PathBuf::from(value);
+        // On Windows a path without a drive is not a full one.
+        if !file.is_absolute() {
+            return Err(format!(
+                "{name} is a relative path, which git reads from each repository's top folder: unset it or write it in full, then restart TOOL."
+            ));
+        }
+        file.extend(below);
+        named.push((name, file));
+    }
+    Ok(named)
+}
+
+/// A settings file that is not there is left out, unless a command could make
+/// it: git would then read it. `named` are the files that variables name.
+fn none_could_be_made(files: &[PathBuf], named: &[(&str, PathBuf)], ws: &Path) -> Result<(), String> {
+    // On Windows a settings file in the project is turned down, so making it
+    // there would not help.
+    let create = if cfg!(windows) { "" } else { "create it (empty), or " };
+    let here = top_key(ws).map_err(|u| u.say())?;
+    for file in files.iter().filter(|f| f.is_absolute()) {
+        if !could_be_made_in(file, here)? {
+            continue;
+        }
+        let shown = plain(file);
+        return Err(match named.iter().find(|(_, f)| f == file) {
+            Some((name, _)) => format!(
+                "{name} names a git settings file, {shown}, that is not there and would be made in this project, so a command could make it and git would read it: {create}name a file outside the project or unset the variable, then restart TOOL."
+            ),
+            None => format!(
+                "git looks for your settings in {shown}. That file is not there and would be made in this project, so a command could make it and git would read it: {create}open a project folder that does not hold that place."
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Why it cannot be told whether something lies in a folder.
+#[derive(Debug)]
+enum Untold {
+    Unreadable(PathBuf),
+    NoNumbers(PathBuf),
+    NoDrive(PathBuf),
+}
+
+impl Untold {
+    /// The reason and what to do, for the owner.
+    fn say(&self) -> String {
+        match self {
+            Untold::Unreadable(at) => format!(
+                "{} could not be read, so whether a command could make a git settings file or hooks folder cannot be told: give your account read access to that folder, or change the variable that names it, then restart TOOL.",
+                plain(at)
+            ),
+            Untold::NoNumbers(at) => format!(
+                "{}: this disk gives folders no numbers that TOOL can use: open the project on another disk.",
+                plain(at)
+            ),
+            Untold::NoDrive(root) => format!(
+                "the drive {} is not there: connect it, or change the variable or setting that names it (HOME, or HOMEDRIVE and HOMEPATH), then restart TOOL.",
+                plain(root)
+            ),
         }
     }
-    match var("GIT_CONFIG_SYSTEM") {
-        Some(f) => files.push(f),
-        None => files.extend(["/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig"].map(PathBuf::from)),
+}
+
+/// The drive of `path`, when nothing on the way up to it is there.
+fn missing_drive(path: &Path) -> Untold {
+    Untold::NoDrive(path.ancestors().last().unwrap_or(path).to_path_buf())
+}
+
+/// Where `path` would be made. Links are followed by hand where the system
+/// cannot name a path, so that one which leads nowhere counts too.
+fn place_of(path: &Path) -> Result<PathBuf, Untold> {
+    let mut path = path.to_path_buf();
+    for _ in 0..=MAX_LINKS_FOLLOWED {
+        let nearest = path.ancestors().find_map(|a| canonical(a).ok().map(|c| (a, c)));
+        let Some((above, real)) = nearest else { return Err(missing_drive(&path)) };
+        let Ok(rest) = path.strip_prefix(above) else { return Err(Untold::Unreadable(path)) };
+        let mut parts = rest.components();
+        let Some(first) = parts.next() else { return Ok(real) };
+        let next = real.join(first);
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let Ok(target) = std::fs::read_link(&next) else { return Err(Untold::Unreadable(next)) };
+                let target = super::strip_verbatim_prefix(&target);
+                let mut to = real.clone();
+                for part in target.components() {
+                    match part {
+                        Component::ParentDir => {
+                            to.pop();
+                        }
+                        Component::CurDir => {}
+                        other => to.push(other),
+                    }
+                }
+                to.extend(parts);
+                path = to;
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(real.join(rest)),
+            _ => return Err(Untold::Unreadable(next)),
+        }
     }
-    files.retain(|f| f.is_absolute() && f.is_file());
-    Ok(files)
+    Err(Untold::Unreadable(path))
+}
+
+/// Which folder or file a name is: volume and number.
+type Key = (u64, u64);
+
+fn folder_key(path: &Path) -> std::io::Result<Key> {
+    #[cfg(test)]
+    held_back(path)?;
+    #[cfg(test)]
+    if let Some(answer) = TOLD.with(|t| t.borrow().as_ref().filter(|(at, _)| at == path).map(|(_, key)| *key)) {
+        return answer.ok_or_else(|| ErrorKind::PermissionDenied.into());
+    }
+    Ok(identity(path)?.key)
+}
+
+/// A disk that keeps no numbers answers with none or with all ones.
+fn no_number(key: Key) -> bool {
+    key.1 == 0 || key.1 == u64::MAX
+}
+
+/// The key of a folder that others are compared with.
+fn top_key(folder: &Path) -> Result<Key, Untold> {
+    match folder_key(folder) {
+        Ok(key) if no_number(key) => Err(Untold::NoNumbers(folder.to_path_buf())),
+        Ok(key) => Ok(key),
+        Err(_) => Err(Untold::Unreadable(folder.to_path_buf())),
+    }
+}
+
+/// Whether `path` is the folder `top` or lies below it, by which folder each
+/// name above it is and not by how it is spelled. Only the names on the way up
+/// are asked for.
+fn lies_in(path: &Path, top: Key) -> Result<bool, Untold> {
+    // Windows: the workspace is on this computer's own disks, so a place on a
+    // share is outside it. Its server is not asked.
+    if cfg!(windows) && super::names_a_share(path) {
+        return Ok(false);
+    }
+    let mut untold = None;
+    for above in path.ancestors() {
+        match folder_key(above) {
+            // On another volume than `top` it is another folder all the same.
+            Ok(key) if no_number(key) => {
+                if key.0 == top.0 {
+                    untold.get_or_insert_with(|| Untold::NoNumbers(above.to_path_buf()));
+                }
+            }
+            Ok(key) if key == top => return Ok(true),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(_) => {
+                untold.get_or_insert_with(|| Untold::Unreadable(above.to_path_buf()));
+            }
+        }
+    }
+    untold.map_or(Ok(false), Err)
+}
+
+/// Whether `folder` is not there and a command could make it: the nearest folder
+/// above it that is there lies in the workspace and in none of its git folders.
+fn could_be_made(folder: &Path, ws: &Path, git_dirs: &BTreeSet<PathBuf>) -> Result<bool, Untold> {
+    if std::fs::symlink_metadata(folder).is_ok() {
+        return Ok(false);
+    }
+    let nearest = folder.ancestors().skip(1).find_map(|a| canonical(a).ok());
+    let Some(nearest) = nearest else { return Err(missing_drive(folder)) };
+    if !lies_in(&nearest, top_key(ws)?)? {
+        return Ok(false);
+    }
+    for git_dir in git_dirs {
+        if lies_in(&nearest, top_key(git_dir)?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `file` is not there, and the place where it would be made is in the
+/// workspace.
+fn could_be_made_in(file: &Path, ws: Key) -> Result<bool, String> {
+    if std::fs::metadata(file).is_ok_and(|m| m.is_file()) {
+        return Ok(false);
+    }
+    place_of(file)
+        .and_then(|place| lies_in(&place, ws))
+        .map_err(|u| format!("where the settings file {} leads could not be told: {}", plain(file), u.say()))
 }
 
 #[cfg(not(windows))]
@@ -236,6 +523,17 @@ struct Computer<'a> {
 /// Which of those gits the owner uses is not guessed: every file is read.
 #[cfg(windows)]
 fn outer_settings_files(workspace: &Path) -> Result<Vec<PathBuf>, String> {
+    this_computer(workspace, windows_settings_files)
+}
+
+/// Windows: every git whose settings are read.
+#[cfg(windows)]
+fn gits_asked(workspace: &Path) -> Result<Vec<PathBuf>, String> {
+    this_computer(workspace, windows_gits)
+}
+
+#[cfg(windows)]
+fn this_computer<T>(workspace: &Path, ask: fn(&Computer, &Path) -> Result<T, String>) -> Result<T, String> {
     let var = |k: &str| std::env::var_os(k);
     let computer = Computer {
         var: &var,
@@ -244,7 +542,27 @@ fn outer_settings_files(workspace: &Path) -> Result<Vec<PathBuf>, String> {
         homes: home_folders(),
     };
     let ws = canonical(workspace).map_err(|e| format!("the workspace could not be read: {}", e))?;
-    windows_settings_files(&computer, &ws)
+    ask(&computer, &ws)
+}
+
+/// The `git.exe` of every installation found, and each one on `PATH`. None
+/// that lies in the workspace is listed, so none of those is started.
+#[cfg(windows)]
+fn windows_gits(computer: &Computer, ws: &Path) -> Result<Vec<PathBuf>, String> {
+    let here = top_key(ws).map_err(|u| u.say())?;
+    // Where it cannot be told, it counts as inside: not started.
+    let inside = |p: &Path| canonical(p).ok().and_then(|real| lies_in(&real, here).ok()).unwrap_or(true);
+    let mut roots = install_roots(computer, &computer.homes)?;
+    roots.extend(path_roots(&computer.path, &inside)?);
+    let folders = ["cmd", "bin"].into_iter().map(PathBuf::from).chain(PLATFORMS.iter().map(|p| Path::new(p).join("bin")));
+    let folders: Vec<PathBuf> = folders.collect();
+    let mut found: BTreeSet<PathBuf> = roots.iter().flat_map(|r| folders.iter().map(|f| r.join(f).join("git.exe"))).collect();
+    // As for the roots, nothing on a network is contacted.
+    for entry in computer.path.iter().filter(|e| e.is_absolute()) {
+        let Ok(folder) = follow(Path::new(""), entry, 0) else { continue };
+        found.extend(follow(Path::new(""), &folder.join("git.exe"), 0).ok());
+    }
+    Ok(found.into_iter().filter(|git| git.is_file() && !inside(git)).collect())
 }
 
 #[cfg(windows)]
@@ -275,6 +593,7 @@ fn windows_homes(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBu
 #[cfg(windows)]
 fn windows_settings_files(computer: &Computer, ws: &Path) -> Result<Vec<PathBuf>, String> {
     let var = |k: &str| (computer.var)(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let named = whole_settings_variables(computer.var)?;
     let homes = &computer.homes;
     let mut files = Vec::new();
     files.extend(var("GIT_CONFIG_GLOBAL"));
@@ -293,6 +612,7 @@ fn windows_settings_files(computer: &Computer, ws: &Path) -> Result<Vec<PathBuf>
     for root in path_roots(&computer.path, &inside)? {
         files.extend(system_files(&root).into_iter().filter(|f| !inside(f)));
     }
+    none_could_be_made(&files, &named, ws)?;
     let mut seen = BTreeSet::new();
     // A file that is there but cannot be looked at stays, so that reading it
     // stops the command.
@@ -442,6 +762,10 @@ fn installed_git() -> Vec<PathBuf> {
 
 #[derive(Default)]
 struct Scan {
+    /// The git in use reads `:(optional)`.
+    reads_optional: bool,
+    /// The settings being read are reached through the project's `.git`.
+    in_git_chain: bool,
     ws: PathBuf,
     homes: Vec<PathBuf>,
     left: usize,
@@ -455,6 +779,8 @@ struct Scan {
     /// Repositories that hold the workspace: git folder and working folder.
     above: Vec<(PathBuf, PathBuf)>,
     submodules: BTreeSet<PathBuf>,
+    /// Settings files outside the workspace that have more names than one.
+    watched: BTreeMap<(u64, u64), PathBuf>,
 }
 
 impl Scan {
@@ -524,6 +850,7 @@ impl Scan {
             .strip_prefix(b"gitdir: ")
             .and_then(path_text)
             .ok_or_else(|| format!("{} does not name a git folder", path.display()))?;
+        written_local(&target, "`gitdir`", path)?;
         match self.locate(tree, &target)? {
             Located::Inside(g) => {
                 self.add_git_dir(g.clone());
@@ -562,6 +889,12 @@ impl Scan {
             }
             Err(e) => Err(format!("{} could not be read: {}", p.display(), e)),
         }
+    }
+
+    /// Whether the settings file `file` counts as the project's: one that its
+    /// `.git` leads to, wherever it lies, or one inside it.
+    fn in_project(&self, file: &Path) -> bool {
+        self.in_git_chain || file.starts_with(&self.ws) || self.would_be_inside(file)
     }
 
     /// Whether the nearest existing folder of `p` is in the workspace.
@@ -636,6 +969,7 @@ impl Scan {
         }
         if let Some(text) = read_small(&g.join("commondir"))? {
             let raw = path_text(&text).ok_or_else(|| format!("{} is not readable", g.join("commondir").display()))?;
+            written_local(&raw, "`commondir`", &g.join("commondir"))?;
             if let Located::Inside(common) = self.locate(g, &raw)? {
                 self.add_git_dir(common);
             }
@@ -643,6 +977,7 @@ impl Scan {
         // The working folder of a linked worktree. It may be gone.
         if let Some(text) = read_small(&g.join("gitdir"))? {
             let raw = path_text(&text).ok_or_else(|| format!("{} is not readable", g.join("gitdir").display()))?;
+            written_local(&raw, "`gitdir`", &g.join("gitdir"))?;
             let pointer = normalize(g, &raw)?;
             if let (Some(tree), true) = (pointer.parent(), pointer.is_file()) {
                 if let Located::Inside(tree) = self.locate(g, &tree.to_string_lossy())? {
@@ -681,10 +1016,14 @@ impl Scan {
         Ok(())
     }
 
-    /// The folders `core.hooksPath` names, when they are in the workspace.
+    /// The folders `core.hooksPath` and `init.templateDir` name, when they are
+    /// in the workspace.
     fn hooks_from_settings(&mut self) -> Result<(), String> {
         let folders: BTreeSet<PathBuf> = self.git_dirs.iter().chain(self.trees.keys()).cloned().collect();
+        // What is read from here on is reached through the project's `.git`.
+        self.in_git_chain = true;
         for g in folders {
+            repository_here(&g)?;
             let common = match read_small(&g.join("commondir"))? {
                 Some(t) => {
                     let raw = path_text(&t).ok_or_else(|| format!("{} is not readable", g.join("commondir").display()))?;
@@ -692,28 +1031,37 @@ impl Scan {
                 }
                 None => g.clone(),
             };
+            repository_here(&common)?;
             let mut found = Found::default();
             for file in [common.join("config"), g.join("config.worktree")] {
                 self.read_settings(&file, 0, &mut found)?;
             }
-            let Found { hooks_paths, worktree, .. } = found;
-            if hooks_paths.is_empty() {
+            let Found { hooks_paths, template_dirs, worktrees, .. } = found;
+            if hooks_paths.is_empty() && template_dirs.is_empty() {
                 continue;
             }
+            for named in &template_dirs {
+                self.template_dir(named)?;
+            }
             let mut trees = self.trees.get(&g).cloned().unwrap_or_default();
-            if let Some(w) = worktree {
+            for (w, file) in worktrees {
+                whole_drive_path(&w).map_err(|e| in_file(e, &file))?;
+                if self.in_project(&file) {
+                    written_local(&w, "`core.worktree`", &file)?;
+                }
                 trees.insert(normalize(&g, &w)?);
             }
             if trees.is_empty() && common == g {
                 // A repository without a working folder runs hooks in itself.
                 trees.insert(g.clone());
             }
-            for (value, file) in &hooks_paths {
+            for named in &hooks_paths {
                 for tree in &trees {
-                    self.hooks_path(tree, value, file)?;
+                    self.hooks_path(tree, named)?;
                 }
             }
         }
+        self.in_git_chain = false;
         Ok(())
     }
 
@@ -746,30 +1094,38 @@ impl Scan {
                 }
                 Err(_) => continue,
             };
+            repository_here(&git_dir)?;
             let common = match read_small(&git_dir.join("commondir"))?.as_deref().and_then(path_text) {
                 Some(raw) => normalize(&git_dir, &raw)?,
                 None => git_dir.clone(),
             };
+            repository_here(&common)?;
             let mut found = Found::default();
             for file in [common.join("config"), git_dir.join("config.worktree")] {
                 self.read_settings(&file, 0, &mut found)?;
             }
-            for (value, file) in &found.hooks_paths {
-                self.hooks_path(&tree, value, file)?;
+            for named in &found.hooks_paths {
+                self.hooks_path(&tree, named)?;
+            }
+            for named in &found.template_dirs {
+                self.template_dir(named)?;
             }
             self.above.push((git_dir, tree.clone()));
             trees.insert(tree);
         }
-        for (value, file) in &shared.hooks_paths {
+        for named in &shared.hooks_paths {
             // With `~` in front it is absolute, whichever home it stands for.
-            let expanded = expand_home(value, &self.homes).map_err(|e| in_file(e, file))?;
+            let expanded = expand_home(&named.value, &self.homes).map_err(|e| in_file(e, &named.file))?;
             if expanded.iter().all(|p| Path::new(p).is_absolute()) {
-                self.hooks_path(&self.ws.clone(), value, file)?;
+                self.hooks_path(&self.ws.clone(), named)?;
             } else {
                 for tree in &trees {
-                    self.hooks_path(tree, value, file)?;
+                    self.hooks_path(tree, named)?;
                 }
             }
+        }
+        for named in &shared.template_dirs {
+            self.template_dir(named)?;
         }
         Ok(())
     }
@@ -782,15 +1138,25 @@ impl Scan {
             return Ok(());
         }
         let Some(text) = read_small(file)? else { return Ok(()) };
+        self.watch_names(file)?;
         // Some editors start a file with a byte order mark; git accepts it.
         let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
         let s = parse_settings(text).ok_or_else(|| format!("{} could not be understood", file.display()))?;
-        found.hooks_paths.extend(s.hooks_path.map(|value| (value, file.to_path_buf())));
-        found.worktree = found.worktree.take().or(s.worktree);
+        let reads_optional = self.reads_optional;
+        found.hooks_paths.extend(s.hooks_path.map(|value| Named::new(value, file, reads_optional)));
+        found.template_dirs.extend(s.template_dir.map(|value| Named::new(value, file, reads_optional)));
+        // git takes a file's last `core.worktree`, and none from an included
+        // file.
+        if level == 0 {
+            found.worktrees.extend(s.worktree.map(|value| (value, file.to_path_buf())));
+        }
         let folder = file.parent().unwrap_or(file);
         for include in &s.includes {
             if level == MAX_INCLUDE_LEVELS {
                 return Err(format!("{} includes too many levels of settings files", file.display()));
+            }
+            if self.in_project(file) {
+                written_local(include, "`include.path`", file)?;
             }
             for expanded in expand_home(include, &self.homes).map_err(|e| in_file(e, file))? {
                 let target = normalize(folder, &expanded)?;
@@ -806,20 +1172,84 @@ impl Scan {
         Ok(())
     }
 
-    fn hooks_path(&mut self, tree: &Path, value: &str, file: &Path) -> Result<(), String> {
+    fn hooks_path(&mut self, tree: &Path, named: &Named) -> Result<(), String> {
+        let (value, file) = (named.value.as_str(), named.file.as_path());
         // The usual ways to say "no hooks".
         if value == "/dev/null" || (cfg!(windows) && value.eq_ignore_ascii_case("nul")) {
             return Ok(());
         }
+        // As written: a `~` stands for the owner's own home folder.
+        if self.in_project(file) {
+            written_local(value, "`core.hooksPath`", file)?;
+        }
         for expanded in expand_home(value, &self.homes).map_err(|e| in_file(e, file))? {
-            self.hooks_folder(normalize(tree, &expanded)?)?;
+            let folder = normalize(tree, &expanded)?;
+            if named.optional {
+                self.optional_is_there("core.hooksPath", &folder, "take the hooks from it", "; git then uses it instead of the repository's own hooks")
+                    .map_err(|e| in_file(e, file))?;
+            }
+            self.named_folder("core.hooksPath", folder)?;
         }
         Ok(())
     }
 
-    fn hooks_folder(&mut self, p: PathBuf) -> Result<(), String> {
+    /// git copies the hooks in this folder into each repository it makes, so
+    /// it is kept like a hooks folder.
+    fn template_dir(&mut self, named: &Named) -> Result<(), String> {
+        let (value, file) = (named.value.as_str(), named.file.as_path());
+        // Empty means no template, and has no `~` to expand.
+        if value.is_empty() {
+            return Ok(());
+        }
+        let no_template = cfg!(windows) && value.eq_ignore_ascii_case("nul");
+        if !no_template && self.in_project(file) {
+            written_local(value, "`init.templateDir`", file)?;
+        }
+        for expanded in expand_home(value, &self.homes).map_err(|e| in_file(e, file))? {
+            self.template_value("init.templateDir", "remove the line", &expanded, named.optional)
+                .map_err(|e| in_file(e, file))?;
+        }
+        Ok(())
+    }
+
+    /// `value` is a template folder as git gets it; `otherwise` is what to do
+    /// besides writing it in full.
+    fn template_value(&mut self, setting: &str, otherwise: &str, value: &str, optional: bool) -> Result<(), String> {
+        // Each of these means no template.
+        if value.is_empty() || value == "/dev/null" || (cfg!(windows) && value.eq_ignore_ascii_case("nul")) {
+            return Ok(());
+        }
+        if !Path::new(value).has_root() {
+            return Err(format!(
+                "{setting} is a relative path, which git takes from whichever folder a new repository is made in: write it in full, or {otherwise}"
+            ));
+        }
+        let folder = normalize(&self.ws, value)?;
+        if optional {
+            self.optional_is_there(setting, &folder, "copy its hooks into each repository it makes", "")?;
+        }
+        self.named_folder(setting, folder)
+    }
+
+    /// git leaves out an optional folder that is not there, and takes it as
+    /// soon as it is. One that a command could make stops the run, and nothing
+    /// is made here.
+    fn optional_is_there(&self, setting: &str, folder: &Path, git_would: &str, then: &str) -> Result<(), String> {
+        match could_be_made(folder, &self.ws, &self.git_dirs) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(u) => return Err(format!("{setting}: {}", u.say())),
+        }
+        Err(format!(
+            "{setting} names an optional folder that is not there, {}: a command could make the folder, and git would then {git_would}. Take `:(optional)` out of the line, or make the folder yourself{then}.",
+            shown_name(folder.strip_prefix(&self.ws).unwrap_or(folder))
+        ))
+    }
+
+    /// A folder that `setting` names: kept when it is in the workspace.
+    fn named_folder(&mut self, setting: &str, p: PathBuf) -> Result<(), String> {
         if self.ws.starts_with(&p) {
-            return Err("core.hooksPath names a folder that holds the whole workspace".into());
+            return Err(format!("{setting} names a folder that holds the whole workspace"));
         }
         self.no_links(&p).map_err(|link| self.linked_hook(&link, LINK_FIX))?;
         if !self.would_be_inside(&p) {
@@ -827,7 +1257,7 @@ impl Scan {
         }
         let p = match canonical(&p) {
             Ok(c) if c.is_dir() => c,
-            Ok(_) => return Err(format!("core.hooksPath names {}, which is not a folder", p.display())),
+            Ok(_) => return Err(format!("{setting} names {}, which is not a folder", p.display())),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // Canonical for the part that exists.
                 let (mut base, mut rest) = (p.as_path(), Vec::new());
@@ -848,9 +1278,73 @@ impl Scan {
             return Ok(());
         }
         if p == self.ws || self.git_dirs.iter().any(|g| g.starts_with(&p)) {
-            return Err("core.hooksPath names a folder that holds the repository".into());
+            return Err(format!("{setting} names a folder that holds the repository"));
         }
         self.hooks.insert(p);
+        Ok(())
+    }
+
+    /// A settings file outside the workspace that has a second name may have
+    /// it inside, where a command could write to the file through it.
+    fn watch_names(&mut self, file: &Path) -> Result<(), String> {
+        if self.would_be_inside(file) {
+            return Ok(());
+        }
+        let id = canonical(file)
+            .and_then(|real| identity(&real))
+            .map_err(|e| format!("{} could not be read: {}", file.display(), e))?;
+        if id.names > 1 {
+            self.watched.insert(id.key, file.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Look for the other names of those files in the workspace. Git folders
+    /// are left out: a command cannot write in them.
+    fn check_second_names(&mut self) -> Result<(), String> {
+        if self.watched.is_empty() {
+            return Ok(());
+        }
+        self.left = self.max;
+        let started = std::time::Instant::now();
+        // The files with a second name, for a message.
+        let watched = self.watched.values().map(|f| shown_name(f)).collect::<Vec<_>>().join(", ");
+        let mut todo = vec![self.ws.clone()];
+        while let Some(dir) = todo.pop() {
+            let entries = match self.list(&dir) {
+                Err(_) if self.left == 0 => {
+                    return Err(format!(
+                        "Not run: your git settings file {watched} has a second name (hard link), and telling whether that name is in this project means looking at more than {} files and folders. Make the file a plain copy, from a normal terminal.",
+                        self.max
+                    ))
+                }
+                listed => listed?,
+            };
+            for (name, kind) in entries {
+                let p = dir.join(&name);
+                if kind.is_dir() {
+                    if !is_dot_git(&name) && !self.git_dirs.contains(&p) {
+                        todo.push(p);
+                    }
+                } else if kind.is_file() {
+                    let id = match identity(&p) {
+                        Ok(id) => id,
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(format!("{} could not be read: {}", p.display(), e)),
+                    };
+                    if let Some(file) = self.watched.get(&id.key) {
+                        return Err(format!(
+                            "Not run: {} is a second name (hard link) of your git settings file {}, so a command could change that file. Remove this name, or make it a copy, from a normal terminal.",
+                            shown_name(p.strip_prefix(&self.ws).unwrap_or(&p)),
+                            shown_name(file)
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(line) = long_look_line(&watched, started.elapsed()) {
+            tracing::warn!("{line}");
+        }
         Ok(())
     }
 
@@ -948,11 +1442,7 @@ impl Scan {
             }
             let ids: Vec<Vec<u8>> = folded.iter().map(|(_, id)| id.clone()).collect();
             let below = git_trees::submodules_below(&tree, &common_dir(&git_dir)?, format, &ids).map_err(|why| {
-                let said = format!("what is below the folded folders of {} could not be listed: {why}", git_dir.join("index").display());
-                match git_trees::is_too_much(&why) {
-                    true => format!("Not run: {said}. {}", if_yours(&self.git_in(&tree, "sparse-checkout reapply --no-sparse-index"))),
-                    false => said,
-                }
+                not_listed(&git_dir.join("index"), &why, &self.git_in(&tree, "sparse-checkout reapply --no-sparse-index"))
             })?;
             for ((folder, _), paths) in folded.iter().zip(below) {
                 for path in paths.iter() {
@@ -1128,15 +1618,75 @@ fn follow(folder: &Path, text: &Path, links_followed: usize) -> Result<PathBuf, 
     Ok(at)
 }
 
+/// A path as `file`, one of the project's, writes it for `what`. A network or
+/// device place is turned down by its text: nothing is looked at.
+fn written_local(value: &str, what: &str, file: &Path) -> Result<(), String> {
+    whole_drive_path(value).map_err(|e| in_file(e, file))?;
+    local_form(Path::new(value)).map(drop).map_err(|_| {
+        in_file(
+            format!("Not run: {what} names a network or device place. Sandboxed commands work only with places on this computer's own disks: change it from a normal terminal, or clone the repository to a local disk and open that."),
+            file,
+        )
+    })
+}
+
+/// Windows: the git folders of the project are on this computer's own disks.
+/// The settings of one on a share are not left unread: the command is not run.
+fn repository_here(folder: &Path) -> Result<(), String> {
+    // Linux and macOS have no such text, and nothing is looked at.
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    // By the text and the drive letter first; then where a junction leads.
+    let away = on_the_network(folder) || canonical(folder).is_ok_and(|real| names_a_network_share(&real));
+    if !away {
+        return Ok(());
+    }
+    let shown = PathBuf::from(folder.to_string_lossy().replace('/', r"\"));
+    Err(format!(
+        "Not run: the repository of this project is in a network share or WSL folder ({}). Sandboxed commands work only with a repository on this computer's own disks: clone the repository to a local disk and open that.",
+        shown_name(&shown)
+    ))
+}
+
+/// Windows: whether the text of `path` names a place on a network share.
+fn names_a_network_share(path: &Path) -> bool {
+    cfg!(windows) && super::names_a_share(path)
+}
+
+/// Windows: whether `path` names a share, or a drive that is one. Looks at the
+/// text and the drive letter only: nothing is contacted.
+pub(super) fn on_the_network(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', r"\");
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    names_a_network_share(path) || matches!(plain.as_bytes(), [letter, b':', ..] if on_a_remote_drive(*letter))
+}
+
+#[cfg(windows)]
+fn on_a_remote_drive(letter: u8) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    #[cfg(test)]
+    if REMOTE_DRIVE.get() == Some(letter) {
+        return true;
+    }
+    let root: Vec<u16> = format!("{}:\\", letter as char).encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `root` ends in zero.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn on_a_remote_drive(_letter: u8) -> bool {
+    false
+}
+
 /// A link's text, when it names a place on this computer's own drives. Looks
 /// at the text and the drive letter only: nothing is contacted.
 #[cfg(windows)]
 fn local_form(text: &Path) -> Result<PathBuf, &'static str> {
     const ELSEWHERE: &str = "is a link to a network or device place";
-    const DRIVE_REMOTE: u32 = 4;
-    extern "system" {
-        fn GetDriveTypeW(root: *const u16) -> u32;
-    }
     let text = text.to_str().ok_or(ELSEWHERE)?.replace('/', "\\");
     let text = match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
@@ -1146,9 +1696,7 @@ fn local_form(text: &Path) -> Result<PathBuf, &'static str> {
         return Err(ELSEWHERE);
     }
     if let [letter, b':', rest @ ..] = text.as_bytes() {
-        let root: Vec<u16> = format!("{}:\\", *letter as char).encode_utf16().chain(Some(0)).collect();
-        // SAFETY: `root` ends in zero.
-        if rest.first() != Some(&b'\\') || unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE {
+        if rest.first() != Some(&b'\\') || on_a_remote_drive(*letter) {
             return Err(ELSEWHERE);
         }
     }
@@ -1172,9 +1720,33 @@ fn local_form(text: &Path) -> Result<PathBuf, &'static str> {
 #[derive(Default)]
 struct Found {
     seen: BTreeSet<PathBuf>,
-    /// Each value, with the file that has it.
-    hooks_paths: Vec<(String, PathBuf)>,
-    worktree: Option<String>,
+    hooks_paths: Vec<Named>,
+    template_dirs: Vec<Named>,
+    /// The `core.worktree` of each of the repository's own settings files.
+    worktrees: Vec<(String, PathBuf)>,
+}
+
+/// A folder as a settings file names it.
+struct Named {
+    value: String,
+    /// The file that has it.
+    file: PathBuf,
+    /// Written with `:(optional)`.
+    optional: bool,
+}
+
+impl Named {
+    /// git 2.52 and later take `:(optional)` before a path: "unset when it is
+    /// not there". The folder counts all the same, as it can be made. An older
+    /// git takes those letters as part of the name. git does not apply the
+    /// prefix to `include.path` (measured with 2.56.1).
+    fn new(value: String, file: &Path, reads_optional: bool) -> Named {
+        let (value, optional) = match value.strip_prefix(":(optional)") {
+            Some(path) if reads_optional => (path.to_string(), true),
+            _ => (value, false),
+        };
+        Named { value, file: file.to_path_buf(), optional }
+    }
 }
 
 enum Located {
@@ -1182,7 +1754,9 @@ enum Located {
     Outside(PathBuf),
 }
 
-fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+pub(super) fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    held_back(p)?;
     std::fs::canonicalize(p).map(|c| super::strip_verbatim_prefix(&c))
 }
 
@@ -1254,12 +1828,159 @@ fn in_file(message: String, file: &Path) -> String {
     format!("{message} (in {})", shown_name(file))
 }
 
+/// What is said when the folded folders of `index` cannot be listed. `smaller`
+/// is the git command that unfolds them.
+fn not_listed(index: &Path, why: &str, smaller: &str) -> String {
+    let said = format!("what is below the folded folders of {} could not be listed: {why}", index.display());
+    if !git_trees::is_too_much(why) && !git_trees::is_missing(why) {
+        return said;
+    }
+    // What was listed is kept, so a slow one gets further each time.
+    let again = match git_trees::is_too_slow(why) {
+        true => "Run the command again; TOOL goes on where it stopped. ",
+        false => "",
+    };
+    format!("Not run: {said}. {again}{}", if_yours(smaller))
+}
+
+/// What the log says after a long look for second names.
+fn long_look_line(watched: &str, took: std::time::Duration) -> Option<String> {
+    (took.as_secs() >= 5).then(|| {
+        format!(
+            "Your git settings file {watched} has a second name (hard link): looking for it in the project took {} s. Make the file a plain copy.",
+            took.as_secs()
+        )
+    })
+}
+
+/// On Windows `C:hooks` means a folder below wherever drive C: happens to be,
+/// which cannot be known here.
+fn whole_drive_path(value: &str) -> Result<(), String> {
+    let b = value.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if cfg!(windows) && drive && !matches!(b.get(2), Some(b'/' | b'\\')) {
+        return Err("a path in the git settings names a drive without a folder separator, such as C:hooks: write it in full, such as C:/hooks".into());
+    }
+    Ok(())
+}
+
+/// The names of each folder listed so far in one scan.
+type Listed = BTreeMap<PathBuf, Vec<std::ffi::OsString>>;
+
+#[cfg(test)]
+thread_local! {
+    /// The folders listed for their spelling.
+    static LISTINGS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What a test says the disk answers for one folder; no key: unreadable.
+    static TOLD: std::cell::RefCell<Option<(PathBuf, Option<Key>)>> = const { std::cell::RefCell::new(None) };
+    /// The network places that were about to be looked at.
+    static ASKED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A drive letter that a test says is a network drive.
+    #[cfg(windows)]
+    static REMOTE_DRIVE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn asked_of_the_network() -> Vec<PathBuf> {
+    ASKED.take()
+}
+
+/// Tests: the letter is a network drive until this is dropped.
+#[cfg(all(test, windows))]
+pub(super) struct RemoteDrive;
+
+#[cfg(all(test, windows))]
+impl RemoteDrive {
+    pub(super) fn new(letter: u8) -> RemoteDrive {
+        REMOTE_DRIVE.set(Some(letter));
+        RemoteDrive
+    }
+}
+
+#[cfg(all(test, windows))]
+impl Drop for RemoteDrive {
+    fn drop(&mut self) {
+        REMOTE_DRIVE.set(None);
+    }
+}
+
+/// In tests, a network place that is about to be looked at is written down and
+/// not looked at, so that no test contacts another computer.
+#[cfg(test)]
+fn held_back(path: &Path) -> std::io::Result<()> {
+    if on_the_network(path) {
+        ASKED.with(|a| a.borrow_mut().push(path.to_path_buf()));
+        return Err(ErrorKind::NotFound.into());
+    }
+    Ok(())
+}
+
+/// Every name in `folder`; none when it cannot be listed.
+fn names_in(folder: &Path) -> Vec<std::ffi::OsString> {
+    #[cfg(test)]
+    LISTINGS.with(|l| l.borrow_mut().push(folder.to_path_buf()));
+    std::fs::read_dir(folder).map(|all| all.flatten().map(|e| e.file_name()).collect()).unwrap_or_default()
+}
+
+/// The name of the last part of `path`, which is there, as the disk has it,
+/// when only the letter case differs. A folder is listed once in a scan.
+fn other_case(path: &Path, name: &OsStr, listed: &mut Listed) -> Option<std::ffi::OsString> {
+    let folder = path.parent()?;
+    let names = listed.entry(folder.to_path_buf()).or_insert_with(|| names_in(folder));
+    // Listed under this name: it is spelled right.
+    if names.iter().any(|n| n == name) {
+        return None;
+    }
+    names.iter().find(|n| n.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase()).cloned()
+}
+
+/// `path` with each name as the disk has it, where only the letter case
+/// differs. A name that is not there stays as written.
+fn as_disk_spells_in(path: &Path, listed: &mut Listed) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        let Component::Normal(name) = c else {
+            out.push(c.as_os_str());
+            continue;
+        };
+        let at = out.join(name);
+        let there = std::fs::symlink_metadata(&at).is_ok();
+        let other = if there { other_case(&at, name, listed) } else { None };
+        out.push(other.as_deref().unwrap_or(name));
+    }
+    out
+}
+
+#[cfg(test)]
+fn as_disk_spells(path: &Path) -> PathBuf {
+    as_disk_spells_in(path, &mut Listed::default())
+}
+
+/// `path` as the disk spells it; when that leads into `ws`, with `ws` in
+/// front, spelled like the rest of the list.
+fn spelled_in(ws: &Path, path: &Path, listed: &mut Listed) -> PathBuf {
+    let disk = as_disk_spells_in(path, listed);
+    match disk.strip_prefix(as_disk_spells_in(ws, listed)) {
+        Ok(rest) if rest.as_os_str().is_empty() => ws.to_path_buf(),
+        Ok(rest) => ws.join(rest),
+        Err(_) => disk,
+    }
+}
+
+#[cfg(test)]
+fn spelled_for(ws: &Path, path: &Path) -> PathBuf {
+    spelled_in(ws, path, &mut Listed::default())
+}
+
 /// The paths a setting can stand for: one, or one for each home folder.
 fn expand_home(value: &str, homes: &[PathBuf]) -> Result<Vec<String>, String> {
     if value.is_empty() || value.starts_with("%(") {
         return Err("a path in the git settings could not be understood".into());
     }
-    let Some(rest) = value.strip_prefix('~') else { return Ok(vec![value.to_string()]) };
+    let Some(rest) = value.strip_prefix('~') else {
+        whole_drive_path(value)?;
+        return Ok(vec![value.to_string()]);
+    };
     let rest = match rest.strip_prefix('/') {
         Some(r) => r,
         None if rest.is_empty() => "",
@@ -1268,7 +1989,8 @@ fn expand_home(value: &str, homes: &[PathBuf]) -> Result<Vec<String>, String> {
     if homes.is_empty() {
         return Err("the home folder is unknown".into());
     }
-    Ok(homes.iter().map(|home| home.join(rest).to_string_lossy().into_owned()).collect())
+    let in_home = |home: &PathBuf| home.join(rest).into_os_string().into_string();
+    homes.iter().map(in_home).collect::<Result<_, _>>().map_err(|_| "the home folder's name is not valid text".into())
 }
 
 fn check_plain_file(path: &Path, kind: FileType) -> Result<(), String> {
@@ -1301,9 +2023,11 @@ fn identity(path: &Path) -> std::io::Result<Identity> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Without it a folder cannot be opened.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let f = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     let id = file_id(&f)?;
     Ok(Identity { key: (id.volume.into(), id.index), names: id.names })
@@ -1428,6 +2152,7 @@ fn path_text(bytes: &[u8]) -> Option<String> {
 #[derive(Debug, Default, PartialEq)]
 struct Settings {
     hooks_path: Option<String>,
+    template_dir: Option<String>,
     worktree: Option<String>,
     includes: Vec<String>,
 }
@@ -1439,6 +2164,7 @@ fn parse_settings(bytes: &[u8]) -> Option<Settings> {
         let text = || value.and_then(|v| String::from_utf8(v.to_vec()).ok());
         let slot = match (section, subsection, name) {
             ("core", false, "hookspath") => &mut out.hooks_path,
+            ("init", false, "templatedir") => &mut out.template_dir,
             ("core", false, "worktree") => &mut out.worktree,
             // `include.path` and `includeIf.<condition>.path`.
             ("include" | "includeif", _, "path") => {
@@ -1862,7 +2588,7 @@ pub(super) mod tests {
     }
 
     /// A junction on Windows (needs no extra right), a folder link elsewhere.
-    fn folder_link(link: &Path, target: &Path) {
+    pub(in super::super) fn folder_link(link: &Path, target: &Path) {
         let (link, target): (PathBuf, PathBuf) = (link.components().collect(), target.components().collect());
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         #[cfg(unix)]
@@ -1879,7 +2605,7 @@ pub(super) mod tests {
     }
 
     /// False only on Windows, when this account may not make file links.
-    fn file_link(link: &Path, target: &str) -> bool {
+    pub(in super::super) fn file_link(link: &Path, target: &str) -> bool {
         let link: PathBuf = link.components().collect();
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         #[cfg(unix)]
@@ -2308,3 +3034,5 @@ pub(super) mod tests {
 
 #[cfg(test)]
 mod submodule_tests;
+#[cfg(test)]
+mod value_tests;
