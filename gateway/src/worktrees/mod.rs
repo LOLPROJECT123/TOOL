@@ -1082,6 +1082,49 @@ fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], e
     Ok(names)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a `FilterList` had git read the names.
+    pub(crate) static FILTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The filter driver names of one repository, for calls that follow each
+/// other. git reads them before the first of those calls, and again when the
+/// repository's settings files are not the bytes they were then. Where the
+/// settings include another file, which may depend on the branch, git reads
+/// them before every call.
+#[derive(Default)]
+pub(crate) struct FilterList(std::cell::RefCell<Option<(SettingsBytes, Vec<String>)>>);
+
+/// The repository's `config` and `config.worktree`.
+type SettingsBytes = [Option<String>; 2];
+
+/// `None` when the two files do not say all that git would read.
+fn settings_bytes(at: &GitAt) -> Option<SettingsBytes> {
+    let (_, git_dir) = discover(at).ok()??;
+    let common = common_dir(&git_dir).ok()?;
+    let files = [read_git_file(&common.join("config")).ok()?, read_git_file(&git_dir.join("config.worktree")).ok()?];
+    let includes = files.iter().flatten().any(|text| text.to_ascii_lowercase().contains("[include"));
+    (!includes).then_some(files)
+}
+
+impl FilterList {
+    fn names(&self, at: &GitAt, read: impl FnOnce() -> std::result::Result<Vec<String>, String>) -> std::result::Result<Vec<String>, String> {
+        // Taken before git reads: a change meanwhile shows at the next call.
+        let now = settings_bytes(at);
+        if let (Some(now), Some((then, names))) = (&now, &*self.0.borrow()) {
+            if now == then {
+                return Ok(names.clone());
+            }
+        }
+        #[cfg(test)]
+        FILTER_READS.set(FILTER_READS.get() + 1);
+        let names = read()?;
+        *self.0.borrow_mut() = now.map(|now| (now, names.clone()));
+        Ok(names)
+    }
+}
+
 /// Whether there is nothing git could have read: no repository here, or a
 /// config file that is missing or holds only comments and section headers.
 fn has_no_settings(at: &GitAt) -> std::result::Result<bool, String> {
@@ -1126,6 +1169,12 @@ fn hardened_git_ctx(run: &GitAt, ctx: &[&GitAt]) -> Result<(Command, Vec<String>
 /// `hardened_git_ctx` with the user's `safe.directory` entries and extra
 /// environment given by the caller (tests).
 fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[(String, String)]) -> Result<(Command, Vec<String>)> {
+    hardened_git_from(run, ctx, safe, extra_env, None)
+}
+
+/// `hardened_git_with`, the filter names taken from `list` where one is
+/// given. `list` is of one repository: `ctx` holds that one only.
+fn hardened_git_from(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[(String, String)], list: Option<&FilterList>) -> Result<(Command, Vec<String>)> {
     let not_run = |e: String| anyhow!("Not run: {}.", e);
     let mut read_env = hardened_git_env();
     read_env.extend_from_slice(extra_env);
@@ -1134,7 +1183,12 @@ fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
     let mut folders = Folders::default();
     for d in ctx {
         let checked = check_repository(d, &mut folders).map_err(not_run)?;
-        filters.extend(read_filter_drivers(d, checked.as_ref(), safe, &read_env).map_err(not_run)?);
+        let read = || read_filter_drivers(d, checked.as_ref(), safe, &read_env);
+        let names = match list {
+            Some(list) => list.names(d, read),
+            None => read(),
+        };
+        filters.extend(names.map_err(not_run)?);
         if std::ptr::eq(*d, run) {
             of_run = Some(checked);
         }
@@ -1182,6 +1236,12 @@ fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
 /// Also used by the egress handoff file list (#37).
 pub(crate) fn hardened_git(at: &GitAt) -> Result<Command> {
     hardened_git_ctx(at, &[at]).map(|(c, _)| c)
+}
+
+/// `hardened_git` for one of several calls in the same repository that follow
+/// each other, with their `list`. The repository is checked for every call.
+pub(crate) fn hardened_git_listed(at: &GitAt, list: &FilterList) -> Result<Command> {
+    hardened_git_from(at, &[at], &global_carryover().safe_directories, &[], Some(list)).map(|(c, _)| c)
 }
 
 #[cfg(test)]

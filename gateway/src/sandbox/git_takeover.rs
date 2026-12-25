@@ -18,7 +18,7 @@
 //! `git status` afterwards reads every file again.
 
 use super::git_private::{self, Record};
-use crate::worktrees::{hardened_git, GitAt};
+use crate::worktrees::{hardened_git, hardened_git_listed, FilterList, GitAt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +55,9 @@ const CHECK_REFUSED: &str = "git's check of the command's objects did not pass, 
 /// committed.
 const NOT_WRITTEN_COMMIT: &str = "the command's objects were not brought into this repository. The files are as the command left them: commit them in a normal terminal, or run the command again";
 const NOT_WRITTEN: &str = "the command's objects were not brought into this repository: run the command again";
+
+/// For a part that was in the repository already and is not there any more.
+const NOT_ALL_THERE: &str = "a part of the command's commits is not in this repository: run the command again";
 
 /// Why the objects of the pack did not come in.
 enum NotIn {
@@ -294,6 +297,8 @@ thread_local! {
     static AFTER_UNPACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// The arguments git was handed to unpack with.
     static UNPACK_ARGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For each call made, the filters it is told to leave alone.
+    static CARRIED: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// What the check of the pack ends with, in place of what git says.
     static CHECK_ENDS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Calls that fail, each once: what names the call, and whether it is made
@@ -501,6 +506,8 @@ struct Taking<'a> {
     unsettled: bool,
     /// Until when objects may be received.
     deadline: Option<Instant>,
+    /// The repository's filter names, for the calls of this take-over.
+    filters: FilterList,
 }
 
 /// What the command left in the private folder.
@@ -550,7 +557,7 @@ impl<'a> Taking<'a> {
         };
         let mode = if earlier.is_some() { Mode::Recover } else { mode };
         let journal = earlier.clone().unwrap_or(Journal { step: Step::Objects, lock: None, plan: None, unsettled: false });
-        Ok(Taking { run_dir, git_dir, tree, private, work, name, record, mode, journal, earlier, deadline: None, unchecked: Default::default(), unsettled: false })
+        Ok(Taking { run_dir, git_dir, tree, private, work, name, record, mode, journal, earlier, deadline: None, unchecked: Default::default(), unsettled: false, filters: Default::default() })
     }
 
     fn empty_work(&self) -> Result<(), Stop> {
@@ -637,8 +644,18 @@ impl<'a> Taking<'a> {
         let mut installed = plan.install
             && (earlier.lock.as_ref().is_some_and(|l| file_sha(&index).as_ref() == Some(&l.sha256))
                 || self.owners_listing().ok().flatten().map(|l| sha(&l)) == plan.listing);
-        let refs = self.owners_refs()?;
-        let head = self.owners_head()?;
+        let (refs, head) = match (self.owners_refs(), self.owners_head()) {
+            (Ok(refs), Ok(head)) => (refs, head),
+            (Err(why), _) | (_, Err(why)) => {
+                // Nothing can be compared. TOOL's lock goes all the same; the
+                // journal stays, so the next start puts the refs back.
+                if let Some(lock) = &earlier.lock {
+                    remove_own_lock(&lock_file, lock);
+                }
+                out.left_behind.push("an unfinished change that could not be checked: check `git status` before the next commit".into());
+                return Err(why);
+            }
+        };
         let mut finishing = earlier.step == Step::Refs && (ours || installed);
         let odd = plan.refs.iter().find(|(n, old, new)| refs.get(n) != Some(new) && refs.get(n) != old.as_ref());
         let odd_head = plan.head.as_ref().is_some_and(|(old, new)| head != *old && head != *new);
@@ -652,7 +669,27 @@ impl<'a> Taking<'a> {
             || plan.head.as_ref().is_some_and(|(_, new)| head != *new);
         let mut refused = false;
         if finishing && (pending || plan.install && !installed) {
-            if let Some(why) = self.in_the_way(plan)? {
+            // A question git cannot be asked counts as a no, so that the lock
+            // and the refs are settled all the same.
+            let not_asked = |stop: Stop| {
+                match stop {
+                    Stop::Nothing(why) => tracing::warn!(why, "An unfinished change could not be checked"),
+                    #[cfg(test)]
+                    Stop::Here => {}
+                }
+                "it could not be checked"
+            };
+            let head = plan.head.iter().map(|(_, new)| new).filter(|new| is_id(new));
+            let new: BTreeSet<&str> = plan.refs.iter().map(|(_, _, new)| new).chain(head).map(String::as_str).collect();
+            let no = match self.in_the_way(plan) {
+                Ok(None) => match self.all_there(&new) {
+                    Ok(there) => (!there).then_some("a part of it is not in the repository"),
+                    Err(stop) => Some(not_asked(stop)),
+                },
+                Ok(said) => said,
+                Err(stop) => Some(not_asked(stop)),
+            };
+            if let Some(why) = no {
                 let then = if installed { "check `git status`" } else { "it was not finished" };
                 out.left_behind.push(format!("an unfinished change: {why}, so {then}"));
                 (finishing, refused) = (false, true);
@@ -900,6 +937,11 @@ impl<'a> Taking<'a> {
         let (submodules, mut objects) = self.receive(&left, &look, out)?;
 
         self.step(Step::Kept)?;
+        // What was in the repository already may have gone since it was asked
+        // for. Asked once more before the first ref moves.
+        if !self.all_there(&self.tips(&left))? {
+            return Err(Stop::Nothing(NOT_ALL_THERE.into()));
+        }
         for (n, id) in left.stashes.iter().enumerate() {
             let command = (!submodules.contains(id)).then(|| format!("git stash store {id}"));
             self.hold(&format!("stash-{}", n + 1), id, Why::Stash, command, out)?;
@@ -1266,6 +1308,22 @@ impl<'a> Taking<'a> {
             tips.insert(&left.head);
         }
         tips
+    }
+
+    /// Whether all that `tips` reach and no ref reaches is in the repository
+    /// itself, without the run's folder. git asks for each object. `Err` when
+    /// git could not be asked.
+    fn all_there(&self, tips: &BTreeSet<&str>) -> Result<bool, Stop> {
+        if tips.is_empty() {
+            return Ok(true);
+        }
+        let input: String = tips.iter().map(|tip| format!("{tip}\n")).collect();
+        let args = ["rev-list", "--objects", "--quiet", "--stdin", "--not", "--all"];
+        match self.git(&[], &args, input.as_bytes()) {
+            Ok(_) => Ok(true),
+            Err(why) if why == git_failed("rev-list") => Ok(false),
+            Err(why) => Err(why.into()),
+        }
     }
 
     /// Why a commit among those is held.
@@ -2296,7 +2354,7 @@ impl<'a> Taking<'a> {
     fn command(&self, env: &[(&str, &Path)], args: &[&str]) -> Result<std::process::Command, String> {
         #[cfg(test)]
         CALLS.with_borrow_mut(|c| c.push(verb(args).to_string()));
-        let mut command = hardened_git(&GitAt::repo(self.tree)).map_err(|e| e.to_string())?;
+        let mut command = hardened_git_listed(&GitAt::repo(self.tree), &self.filters).map_err(|e| e.to_string())?;
         let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
         command
             .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -2305,6 +2363,8 @@ impl<'a> Taking<'a> {
             .env("GIT_COMMITTER_EMAIL", "tool@localhost")
             .envs(env.iter().copied())
             .args(args);
+        #[cfg(test)]
+        CARRIED.with_borrow_mut(|all| all.push(command.get_args().map(|a| a.to_string_lossy().into_owned()).filter(|a| a.starts_with("filter.") && a.ends_with(".clean=")).collect()));
         #[cfg(test)]
         if verb(args) == "unpack-objects" {
             UNPACK_ARGS.set(command.get_args().map(|a| a.to_string_lossy().into_owned()).collect());

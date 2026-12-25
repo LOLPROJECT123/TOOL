@@ -1,9 +1,17 @@
 use super::*;
 use crate::sandbox::git_private::{snapshot, Private, Seen, Settings};
+use crate::worktrees::FILTER_READS;
 use std::process::Command;
 
 fn host_git(args: &[&str], dir: &Path, input: &[u8]) -> std::process::Output {
+    // Kept apart from this computer's own global and system settings.
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut child = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("XDG_CONFIG_HOME", std::env::temp_dir().join("no-git-settings-here"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false"])
         .args(args)
         .current_dir(dir)
@@ -2401,3 +2409,185 @@ fn no_command_is_given_for_a_switch_to_an_unchecked_commit() {
 #[cfg(unix)]
 #[path = "linux_tests.rs"]
 mod linux;
+
+#[test]
+fn the_tests_git_reads_no_global_or_system_settings() {
+    let run = Run::new();
+    let scopes = run.owner(&["config", "--list", "--show-scope"]);
+    assert!(scopes.lines().all(|l| l.starts_with("local") || l.starts_with("command")), "{scopes}");
+}
+
+/// A repository with a filter driver in its settings.
+fn with_a_filter() -> Run {
+    Run::after(|ws| {
+        done_with(&["config", "filter.x.clean", "cat"], ws, &[]);
+    })
+}
+
+/// How often git read the filter names in `take`, and what each call carried.
+fn reads_of(run: &Run) -> (Outcome, usize, Vec<Vec<String>>) {
+    FILTER_READS.set(0);
+    CARRIED.with_borrow_mut(Vec::clear);
+    let out = run.take();
+    (out, FILTER_READS.get(), CARRIED.with_borrow(Clone::clone))
+}
+
+#[test]
+fn the_filter_names_are_read_once_and_every_call_carries_them() {
+    let run = with_a_filter();
+    let new = run.commit("b.txt");
+    let (out, reads, carried) = reads_of(&run);
+    assert_eq!(run.id("main"), new, "{out:?}");
+    assert_eq!(reads, 1, "{out:?}");
+    assert!(carried.len() > 10 && carried.iter().all(|c| c == &["filter.x.clean="]), "{carried:?}");
+}
+
+#[test]
+fn the_filter_names_are_read_again_after_the_settings_change() {
+    let run = with_a_filter();
+    let new = run.commit("b.txt");
+    let ws = run.ws.clone();
+    MEANWHILE.set(Some((Step::Kept, Box::new(move || {
+        done_with(&["config", "filter.y.clean", "cat"], &ws, &[]);
+    }))));
+    let (out, reads, carried) = reads_of(&run);
+    assert_eq!(run.id("main"), new, "{out:?}");
+    assert_eq!(reads, 2, "{out:?}");
+    assert_eq!(carried.last().unwrap(), &["filter.x.clean=", "filter.y.clean="], "{carried:?}");
+}
+
+#[test]
+fn settings_that_include_a_file_are_read_before_every_call() {
+    let run = Run::after(|ws| {
+        // Outside the repository: a file of the git folder cannot be included.
+        std::fs::write(ws.parent().unwrap().join("more"), "[filter \"z\"]\n\tclean = cat\n").unwrap();
+        done_with(&["config", "includeIf.onbranch:main.path", "../../more"], ws, &[]);
+    });
+    let new = run.commit("b.txt");
+    let (out, reads, carried) = reads_of(&run);
+    assert_eq!(run.id("main"), new, "{out:?}");
+    assert_eq!(reads, carried.len(), "{out:?}");
+    assert!(carried.iter().all(|c| c == &["filter.z.clean="]), "{carried:?}");
+}
+
+#[test]
+fn a_setting_that_refuses_git_is_seen_during_a_take_over() {
+    let run = with_a_filter();
+    let old = run.id("main");
+    run.commit("b.txt");
+    let ws = run.ws.clone();
+    MEANWHILE.set(Some((Step::Kept, Box::new(move || {
+        done_with(&["config", "hook.h.command", "true"], &ws, &[]);
+    }))));
+    let out = run.take();
+    assert!(MEANWHILE.with_borrow(Option::is_none), "{out:?}");
+    assert!(out.moved.is_empty(), "{out:?}");
+    assert!(out.nothing_taken.as_deref().is_some_and(|why| why.contains("defines a hook")), "{out:?}");
+    run.owner(&["config", "--unset", "hook.h.command"]);
+    assert_eq!(run.id("main"), old, "{out:?}");
+}
+
+/// A run whose commit has a file that the repository holds already, in an
+/// object that no ref reaches; and the file of that object.
+fn with_an_object_that_was_there() -> (Run, PathBuf) {
+    let run = Run::new();
+    let id = run.command_with(&["hash-object", "--stdin"], b"held\n");
+    done_with(&["hash-object", "-w", "--stdin"], &run.ws, b"held\n");
+    std::fs::write(run.ws.join("b.txt"), "held\n").unwrap();
+    run.command(&["add", "b.txt"]);
+    run.command(&["commit", "-qm", "two"]);
+    let object = run.git_dir.join("objects").join(&id[..2]).join(&id[2..]);
+    assert!(object.is_file(), "{id}");
+    (run, object)
+}
+
+fn remove_object(object: &Path) {
+    let mut permissions = std::fs::metadata(object).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(object, permissions).unwrap();
+    std::fs::remove_file(object).unwrap();
+}
+
+#[test]
+fn an_object_that_went_before_the_refs_move_takes_nothing_over() {
+    // One that the repository held before, and one that this take-over brought.
+    for brought in [false, true] {
+        let (run, object) = if brought {
+            let run = Run::new();
+            run.commit("b.txt");
+            let id = run.command(&["rev-parse", "HEAD:b.txt"]);
+            let object = run.git_dir.join("objects").join(&id[..2]).join(&id[2..]);
+            (run, object)
+        } else {
+            with_an_object_that_was_there()
+        };
+        let old = run.id("main");
+        let gone = object.clone();
+        MEANWHILE.set(Some((Step::Kept, Box::new(move || remove_object(&gone)))));
+        let out = run.take();
+        assert!(MEANWHILE.with_borrow(Option::is_none) && !object.exists(), "{brought}: {out:?}");
+        assert_eq!(out.nothing_taken.as_deref(), Some(NOT_ALL_THERE), "{brought}: {out:?}");
+        assert!(out.folder_kept.is_some() && out.kept.is_empty() && out.moved.is_empty(), "{brought}: {out:?}");
+        assert_eq!(run.id("main"), old, "{brought}: {out:?}");
+    }
+}
+
+#[test]
+fn an_unfinished_change_is_not_finished_when_an_object_went() {
+    let (run, object) = with_an_object_that_was_there();
+    let old = run.id("main");
+    STOP_AT.set(Some(Step::Refs));
+    run.take();
+    STOP_AT.set(None);
+    assert_eq!(run.id("main"), old);
+    remove_object(&object);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.left_behind.iter().any(|l| l.contains("not in the repository")), "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+}
+
+/// A take-over that stopped with the branch moved, the new staging area not yet
+/// in and TOOL's lock in place; and the branch's value from before.
+fn stopped_before_the_index(prepare: impl FnOnce(&Path)) -> (Run, String) {
+    let run = Run::after(prepare);
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    assert_eq!(run.id("main"), new);
+    assert!(run.git_dir.join("index.lock").exists());
+    (run, old)
+}
+
+#[test]
+fn an_unfinished_change_is_undone_when_git_cannot_be_asked() {
+    // One case for each question that is asked before finishing.
+    for (question, worktree) in [("rev-list", false), ("worktree", true)] {
+        let (run, old) = stopped_before_the_index(|ws| {
+            if worktree {
+                done_with(&["worktree", "add", "-q", "../other", "side"], ws, &[]);
+            }
+        });
+        FAILING.set(vec![(question.to_string(), false)]);
+        let out = recover(&run.private.run_dir, &run.git_dir);
+        assert!(FAILING.with_borrow(Vec::is_empty), "{question}: {out:?}");
+        assert!(out.left_behind.iter().any(|l| l.contains("could not be checked")), "{question}: {out:?}");
+        assert!(!run.git_dir.join("index.lock").exists(), "{question}: {out:?}");
+        assert_eq!(run.id("main"), old, "{question}: {out:?}");
+    }
+}
+
+#[test]
+fn the_lock_goes_when_git_cannot_be_asked_where_the_refs_are() {
+    let (run, old) = stopped_before_the_index(|_| {});
+    FAILING.set(vec![("for-each-ref".to_string(), false)]);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{out:?}");
+    assert!(!run.git_dir.join("index.lock").exists(), "{out:?}");
+    assert!(out.folder_kept.is_some(), "{out:?}");
+    // The next start puts the branch back.
+    let again = recover(&run.private.run_dir, &run.git_dir);
+    assert_eq!(run.id("main"), old, "{again:?}");
+}
