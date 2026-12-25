@@ -24,7 +24,6 @@ import {
   normalizeBgJobs,
   normalizeInboxSummary,
   normalizeLifecycles,
-  normalizeOverview,
   normalizeOwnerTasks,
   normalizeStopBgResult,
   parseRecentItemId,
@@ -365,19 +364,6 @@ describe('normalizeInboxSummary', () => {
     assert.throws(() => normalizeInboxSummary({ counts: {} }));
     assert.throws(() => normalizeInboxSummary({ counts: { needs_you: '2', working: 0, unread: 0 } }));
     assert.throws(() => normalizeInboxSummary({ counts: { needs_you: Number.NaN, working: 0, unread: 0 } }));
-  });
-});
-
-describe('normalizeOverview', () => {
-  it('normalizes roster and inbox counts', () => {
-    assert.deepEqual(normalizeOverview({ roster: [1, 2], inbox: [3] }), {
-      rosterCount: 2,
-      inboxCount: 1,
-    });
-  });
-
-  it('throws on malformed overview', () => {
-    assert.throws(() => normalizeOverview({}));
   });
 });
 
