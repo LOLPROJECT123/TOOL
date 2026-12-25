@@ -52,11 +52,22 @@ const TOO_MANY_TREES: &str = "there are too many folder trees to list";
 const TOO_DEEP: &str = "the folder trees are nested too deeply";
 const TOO_MANY_FOUND: &str = "there are too many submodules below a folder";
 const TOO_SLOW: &str = "git took too long to list the folder trees";
+const NOT_THERE: &str = "a folder tree is not in the repository";
 
 /// Whether the listing stopped because there is too much of it, so that a
 /// smaller one would get through.
 pub(super) fn is_too_much(why: &str) -> bool {
     [TOO_LARGE, TOO_MANY_TREES, TOO_DEEP, TOO_MANY_FOUND, TOO_SLOW].iter().any(|s| why.starts_with(s))
+}
+
+/// Whether git ran out of the time it has for this.
+pub(super) fn is_too_slow(why: &str) -> bool {
+    why.starts_with(TOO_SLOW)
+}
+
+/// Whether a tree is not there, as in a clone made without them.
+pub(super) fn is_missing(why: &str) -> bool {
+    why == NOT_THERE
 }
 
 /// Submodule paths below one tree, relative to it.
@@ -308,7 +319,7 @@ fn read_answer(output: &mut impl BufRead, asked: &str, left: &mut u64) -> Result
                 _ => Err(wrong()),
             }
         }
-        (Some("missing"), None, None) => Err("a folder tree is not in the repository".into()),
+        (Some("missing"), None, None) => Err(NOT_THERE.into()),
         _ => Err(wrong()),
     }
 }
