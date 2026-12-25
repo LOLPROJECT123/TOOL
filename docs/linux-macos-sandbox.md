@@ -19,11 +19,19 @@ What does not work:
   sandboxed commands: run these in a normal terminal.
 - Every git folder of the project (`.git`, nested repositories) and every hooks
   folder is read-only for the command as a whole.
-- With `core.hooksPath` naming a folder in the project, a command cannot change
-  anything in it.
+- With `core.hooksPath` or `init.templateDir` naming a folder in the project, a
+  command cannot change anything in it.
+- These settings are read from `~/.gitconfig`, `~/.config/git/config`, the
+  system files and, when they are set, the files that `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME` name. A variable adds a file and
+  takes none away. Every folder any of them names counts, and so does the one
+  `GIT_TEMPLATE_DIR` names.
 - Submodule folders that aren't set up yet are read-only for sandboxed
   commands. TOOL finds them in each repository's `index` file, without starting
-  git. With a sparse index git is asked for the folder trees.
+  git. With a sparse index git is asked for the folder trees. In a very large
+  project the first command after TOOL starts, or after a checkout that changes
+  a folded folder, can take several seconds; past 10 seconds it isn't started
+  and says so.
 
 A command is not started when TOOL cannot be certain that it can keep these
 folders as they are; the message says why. Cases you can fix yourself (where
@@ -36,9 +44,29 @@ remove it):
   a copy (see below).
 - The folder you opened is itself a git folder (a bare repository): open a
   folder with a working tree instead.
-- `core.hooksPath` names a folder in the project that does not exist (husky
-  before its install, for example): create it (empty), or run the hook tool's
-  own install.
+- `init.templateDir` or `GIT_TEMPLATE_DIR` is a relative path, or
+  `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` or `XDG_CONFIG_HOME` is one: write it
+  in full.
+- One of those three variables names a settings file in the project that is not
+  there: create it, or unset the variable.
+- A folder written with `:(optional)` is in the project and not there: take the
+  prefix out, or make the folder yourself. git then uses it. TOOL reads
+  `:(optional)` as git 2.52 and later do; if an older git is also used on this
+  computer, take the prefix out.
+- A settings file git looks for is not there and would be made in the project,
+  also through a link (the project is your home folder, or a settings folder
+  links into it): create it (empty), or open a folder that does not hold that
+  place.
+- TOOL cannot tell whether a command could make a settings file or an
+  `:(optional)` folder: your account can't read a folder on the way to it (give
+  it read access, or change the variable that names it), or the project is on a
+  disk that gives folders no numbers TOOL can use (open it on another disk).
+  Restart TOOL after changing a variable.
+- A file in the project is a second name (a hard link) of a git settings file
+  outside it: remove that name, or make it a copy.
+- `core.hooksPath` or `init.templateDir` names a folder in the project that does
+  not exist (husky before its install, for example): create it (empty), or run
+  the hook tool's own install.
 - A submodule folder is missing or is a link: make it again as an empty folder,
   or run `git submodule update --init`.
 - Linux only: a sparse checkout leaves a submodule's folder out and it is not
@@ -101,8 +129,8 @@ installed but user namespaces turned off, commands are not run.
 - A new repository cannot be made in the project: `git init`, `git clone` and
   `git worktree add` into it fail. Run them in a normal terminal. TOOL's own
   worktrees are not affected.
-- `core.hooksPath` has to spell a folder in the project with the letter case
-  the disk uses.
+- `core.hooksPath` and `init.templateDir` have to spell a folder in the project
+  with the letter case the disk uses.
 - On a macOS version that does not accept a rule TOOL needs for this, commands
   are not run.
 - A git settings file of yours that lies in the project is read-only for the

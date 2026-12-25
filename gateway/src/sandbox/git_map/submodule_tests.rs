@@ -320,6 +320,7 @@ fn a_folder_tree_that_is_not_there_is_not_run() {
     std::fs::remove_file(&object).unwrap();
     let said = scan_here(&ws).unwrap_err();
     assert!(said.contains("could not be listed") && said.contains("not in the repository"), "{said}");
+    assert!(said.ends_with("If this repository is yours, run `git sparse-checkout reapply --no-sparse-index` in a normal terminal. If a command made it, look at its settings and hooks first, or remove it."), "{said}");
 }
 
 #[test]

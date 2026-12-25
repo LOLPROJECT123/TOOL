@@ -187,10 +187,13 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        .merge(crate::plan_usage::routes())
         // Automatic compaction (#145): owner only.
         .merge(crate::autocompact::routes())
         // Provider balances (#145): owner only, off until turned on.
         .merge(crate::balances::routes())
+        // Strategist step (#44): owner only.
+        .merge(crate::router::strategist::routes())
         .merge(crate::model_downloads::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
