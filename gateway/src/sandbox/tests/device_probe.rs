@@ -553,6 +553,116 @@ mod windows {
             assert!(ran_confined(&r), "{program}: {r:?}");
         }
     }
+
+    /// A new folder to run sandboxed commands in.
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = crate::sandbox::strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap());
+        (dir, ws)
+    }
+
+    /// Run `parts` in the sandbox, with the product's own device check.
+    async fn sandboxed(ws: &Path, parts: &[&str]) -> Result<LaunchOutput, String> {
+        let tier = SandboxTier::WindowsAppContainer;
+        run_isolated(&tier, &SandboxMode::ReadOnly, ws, parts, Duration::from_secs(60)).await
+    }
+
+    /// How a run ended, on one line and bounded.
+    fn shown(r: &Result<LaunchOutput, String>) -> String {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().chars().take(300).collect::<String>();
+        match r {
+            Ok(o) => format!("exit {:?} stdout {:?} stderr {:?}", o.exit_code, text(&o.stdout), text(&o.stderr)),
+            Err(e) => format!("not run: {e:?}"),
+        }
+    }
+
+    /// The device check and git on a CI Windows image. CI runs it before the
+    /// device grant (the image as installed) and after it;
+    /// `HARNESS_STOCK_DEVICE_CHECK` says which answer is expected.
+    #[tokio::test]
+    #[ignore = "runs only in its own CI steps"]
+    async fn stock_windows_device_check() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"), "this test runs only in GitHub Actions");
+        let expected = std::env::var("HARNESS_STOCK_DEVICE_CHECK").expect("set HARNESS_STOCK_DEVICE_CHECK");
+        assert!(matches!(expected.as_str(), "denied" | "works"), "HARNESS_STOCK_DEVICE_CHECK is denied or works");
+        assert!(crate::sandbox::real_sandbox_or_skip("stock_windows_device_check"), "no OS sandbox here");
+
+        let devices = GATE.check(true, DEADLINE, super::super::real::probe).await;
+        println!("STOCK_DEVICE_CHECK {}", serde_json::to_string(&devices).unwrap());
+        let known = |s: DeviceState| !matches!(s, DeviceState::CouldNotCheck { .. });
+        assert!(
+            known(devices.nul) && known(devices.mount_point_manager),
+            "could not check: {devices:?}; launch: {}",
+            TEST_LAUNCH.with(|t| t.borrow().clone())
+        );
+        let refusal = devices.git_refusal();
+        let got = if refusal.is_some() { "denied" } else { "works" };
+        assert_eq!(got, expected, "the runner image changed, or this step now runs after the CI grant");
+
+        let (_dir, ws) = workspace();
+        let git = sandboxed(&ws, &["git", "--version"]).await;
+        let Some(refusal) = refusal else {
+            let ran = git.as_ref().is_ok_and(|o| o.exit_code == Some(0) && o.stdout.starts_with(b"git version "));
+            assert!(ran, "git: {}", shown(&git));
+            return;
+        };
+        // `Err` means nothing was run.
+        assert_eq!(git.as_ref().err(), Some(&refusal), "git: {}", shown(&git));
+        let other = sandboxed(&ws, &["whoami.exe", "/groups"]).await;
+        assert!(ran_confined(&other), "{}", shown(&other));
+        // What other programs do with NUL here is printed, not judged.
+        let discard = "import os; open(os.devnull, 'w').write('x'); print('HARNESS_NUL_OK')";
+        for (label, parts) in [
+            ("STOCK_NUL_CMD", &["cmd.exe", "/D", "/C", "echo x> NUL"][..]),
+            ("STOCK_NUL_PYTHON", &["python", "-I", "-c", discard]),
+        ] {
+            let ran = sandboxed(&ws, parts).await;
+            println!("{label} {}", shown(&ran));
+            assert!(ran.is_ok(), "{label} was not started");
+        }
+    }
+
+    /// Whether git can start a shell in the sandbox, which hooks, `!` aliases
+    /// and some helpers need. It runs with the full suite, after the CI grant.
+    #[tokio::test]
+    async fn git_starting_a_shell_in_the_sandbox() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            println!("SH_IN_SANDBOX not tried: this is checked in GitHub Actions only");
+            return;
+        }
+        if !crate::sandbox::real_sandbox_or_skip("git_starting_a_shell_in_the_sandbox") {
+            return;
+        }
+        let (_dir, ws) = workspace();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let dirs = crate::sandbox::sandbox_search_dirs(&root, &ws);
+        let git = crate::sandbox::win_appcontainer::resolve_program("git", &dirs).expect("git on PATH");
+        if crate::sandbox::user_profile_dir().is_some_and(|home| git.starts_with(home)) {
+            println!("SH_IN_SANDBOX not tried: git is installed for one user, which the sandbox cannot run");
+            return;
+        }
+        // A repository, so git does not look for one in the folders above,
+        // which the sandbox cannot read. Automatic housekeeping is off.
+        let init = crate::sandbox::scrubbed_host_command(&git)
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0", "init", "-q"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
+
+        let ran = sandboxed(&ws, &["git", "-c", "alias.x=!echo ok", "x"]).await;
+        let out = ran.as_ref().unwrap_or_else(|_| panic!("git was not started: {}", shown(&ran)));
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // The error of the MSYS shell that comes with Git for Windows.
+        let denied = ["NtCreateDirectoryObject", "msys-2.0", "0xC0000022"].iter().all(|part| said.contains(part));
+        if out.exit_code == Some(0) && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
+            println!("SH_IN_SANDBOX works");
+        } else if out.exit_code != Some(0) && denied {
+            println!("SH_IN_SANDBOX named_object_denied");
+        } else {
+            panic!("an answer that is neither: {}", shown(&ran));
+        }
+    }
 }
 
 /// A check folder as the gateway leaves it: the name, and the checker.

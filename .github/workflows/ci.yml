@@ -234,22 +234,50 @@ jobs:
           "session id: $((Get-Process -Id $PID).SessionId)"
           [Environment]::OSVersion.VersionString
 
+      # What Windows Server does as installed: the product's own device check
+      # and git refusal, BEFORE the grant below changes anything. It changes
+      # no device permission. The test program built here is the one the
+      # later steps use.
+      - name: Device check on Windows as installed (Windows)
+        if: runner.os == 'Windows'
+        working-directory: gateway
+        env:
+          HARNESS_STOCK_DEVICE_CHECK: denied
+        run: |
+          log="$RUNNER_TEMP/stock-device-check.log"
+          cargo test --locked -- --ignored --exact sandbox::device_probe::tests::windows::stock_windows_device_check --nocapture 2>&1 | tee "$log"
+          # A test name that matches nothing would pass, so the exact answer
+          # is looked for.
+          grep -qF 'STOCK_DEVICE_CHECK {"nul":{"state":"denied","code":5},"mount_point_manager":{"state":"denied","code":5}}' "$log"
+
       # CI-ONLY FIXTURE, Windows. Windows Server 2022/2025 (these runners)
       # ship two device DACLs with no entry for AppContainers (S-1-15-2-1,
-      # S-1-15-2-2), which Windows 11 (24H2+) has by default:
+      # S-1-15-2-2). On the one Windows 11 computer tested both have them:
       #   NUL: git opens /dev/null at start, so it cannot run in the sandbox;
       #   MountPointManager: git cannot find its working directory
       #   (GetFinalPathNameByHandleW VOLUME_NAME_DOS is denied).
       # This adds the same allow ACEs as Windows 11 (NUL 0x1201bf, mount
       # point manager 0x1200a0), keeping every existing entry, and fails if
       # it cannot. It is job-wide: the Windows evidence below is for Windows
-      # 11-class device DACLs, NOT for stock Windows Server. The product-side
-      # probe and opt-in setup are issue #111.
+      # 11-class device DACLs, NOT for stock Windows Server. The steps above
+      # and below run the product's check without and with it (issue #111).
       - name: Grant AppContainers NUL and the mount point manager, as on Windows 11 (Windows, CI only)
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           & ./.github/scripts/grant-appcontainer-devices.ps1
+
+      # The same test from the same program as before the grant, which must
+      # now get the other answer.
+      - name: Device check after the CI grant (Windows)
+        if: runner.os == 'Windows'
+        working-directory: gateway
+        env:
+          HARNESS_STOCK_DEVICE_CHECK: works
+        run: |
+          log="$RUNNER_TEMP/granted-device-check.log"
+          cargo test --locked -- --ignored --exact sandbox::device_probe::tests::windows::stock_windows_device_check --nocapture 2>&1 | tee "$log"
+          grep -qF 'STOCK_DEVICE_CHECK {"nul":{"state":"works"},"mount_point_manager":{"state":"works"}}' "$log"
 
       - name: Sandbox evidence (must run, never skip)
         id: evidence
