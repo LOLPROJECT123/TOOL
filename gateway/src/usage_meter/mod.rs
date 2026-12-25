@@ -37,6 +37,8 @@ pub enum Source {
     EngineReported,
     #[serde(rename = "owner entered")]
     OwnerEntered,
+    #[serde(rename = "reported by a local program")]
+    LocalProgram,
     #[serde(rename = "TOOL's estimate")]
     ToolEstimate,
 }

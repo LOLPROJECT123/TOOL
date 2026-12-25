@@ -187,10 +187,13 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::failure_mining::routes::routes())
         // Usage meter (#145): owner only.
         .merge(crate::usage_meter::routes())
+        .merge(crate::plan_usage::routes())
         // Automatic compaction (#145): owner only.
         .merge(crate::autocompact::routes())
         // Provider balances (#145): owner only, off until turned on.
         .merge(crate::balances::routes())
+        // Strategist step (#44): owner only.
+        .merge(crate::router::strategist::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -291,7 +294,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/remote/link-check", get(link_check_handler))
         // Buzz / OpenAgents / Paperclip: Shared Usage Pool, @mention Channel Routing & Goal/Ticket Board
         .route("/workspace/members", get(list_workspace_members_handler).post(add_workspace_member_handler))
-        .route("/workspace/members/{handle}/spend", post(record_member_spend_handler))
+        .route("/workspace/bots/{id}/monthly-limit", axum::routing::put(set_bot_monthly_limit_handler))
         .route("/channels/{id}/messages", post(post_channel_message_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)).get(list_channel_messages_handler))
         .route("/tickets", get(list_tickets_handler).post(create_ticket_handler))
         .route("/tickets/{id}/update", post(update_ticket_handler))
@@ -4051,10 +4054,13 @@ async fn run_bot_turn(
     };
 
     // Spend gate (#71): one run per bot reply; the principal is the bot
-    // record's id (server-side), never a request field.
+    // record's id (server-side), never a request field. A bot that is a
+    // workspace member is also held to that member's monthly limit.
+    let month = crate::spend::month_cap::MonthCap::new(&bot.id, &bot.name);
+    let principal = crate::spend::month_cap::bot_principal(&bot.id);
     let permit = crate::spend::RunLimits::from_env()
-        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&format!("bot:{}", bot.id), l), &gen_req))
-        .map_err(|e| failed(e.to_string()))?;
+        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&principal, l).with_month_cap(month), &gen_req))
+        .map_err(|e| (e.status(), e.to_string()))?;
     let gen = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_ms).await {
         Ok(mut g) => {
             permit.settle(&mut g.metrics);
@@ -4269,8 +4275,17 @@ async fn send_bot_message_handler(
                 .ok();
             (StatusCode::OK, Json(serde_json::json!({ "reply": msg, "cost_usd": cost, "cut_off": cut_off }))).into_response()
         }
-        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err((status, e)) => (status, Json(failed_turn(status, serde_json::json!({ "error": e })))).into_response(),
     }
+}
+
+/// What a bot route says of a turn that failed. In a turn only the spend gate
+/// answers 402 or 503, and it does so before anything is sent.
+fn failed_turn(status: StatusCode, mut said: serde_json::Value) -> serde_json::Value {
+    if matches!(status, StatusCode::PAYMENT_REQUIRED | StatusCode::SERVICE_UNAVAILABLE) {
+        said["sent"] = serde_json::json!(false);
+    }
+    said
 }
 
 #[derive(Debug, Deserialize)]
@@ -4375,7 +4390,7 @@ async fn delegate_bot_handler(
             )
                 .into_response()
         }
-        Err((status, e)) => (status, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err((status, e)) => (status, Json(failed_turn(status, serde_json::json!({ "error": e })))).into_response(),
     }
 }
 
@@ -4729,16 +4744,54 @@ async fn link_check_handler() -> impl IntoResponse {
 // ---------- Buzz / OpenAgents / Paperclip Handlers ----------
 
 async fn list_workspace_members_handler(State(state): State<AppState>) -> impl IntoResponse {
-    match state.collab.list_members() {
-        Ok(members) => {
-            let total_pool_budget: f64 = members.iter().map(|m| m.monthly_budget_usd).sum();
-            let total_pool_spent: f64 = members.iter().map(|m| m.spent_this_month_usd).sum();
+    match state.collab.list_members().and_then(|m| Ok((m, state.superbot.list_bots()?))) {
+        Ok((members, bots)) => {
+            // The totals are of bots only, with a limit or without: only a
+            // bot's calls are in the ledger under its name. A total is null
+            // once a figure it adds up cannot be read.
+            let mut total_pool_budget = 0.0;
+            let mut total_pool_spent = Some(0.0);
+            let mut total_pool_unconfirmed = Some(0.0);
+            let mut spend_of = |bot_id: &str| {
+                let principal = crate::spend::month_cap::bot_principal(bot_id);
+                let spent = crate::spend::month_cap::month_spent(&state.db, &principal).ok();
+                total_pool_spent = total_pool_spent.zip(spent).map(|(t, s)| t + s.used_usd);
+                total_pool_unconfirmed = total_pool_unconfirmed.zip(spent).map(|(t, s)| t + s.unconfirmed_usd);
+                spent
+            };
+            let mut rows = Vec::new();
+            for m in &members {
+                let bot = bots.iter().find(|b| b.id.eq_ignore_ascii_case(&m.handle));
+                let spent = bot.and_then(|b| spend_of(&b.id));
+                if bot.is_some() {
+                    // NaN (an unreadable limit) stays, and is sent as null.
+                    total_pool_budget += m.monthly_budget_usd;
+                }
+                let mut row = serde_json::json!(m);
+                row["bot_id"] = serde_json::json!(bot.map(|b| &b.id));
+                row["spend_tracked"] = serde_json::json!(bot.is_some());
+                row["spent_this_month_usd"] = serde_json::json!(spent.map(|s| s.used_usd));
+                row["unconfirmed_usd"] = serde_json::json!(spent.map(|s| s.unconfirmed_usd));
+                rows.push(row);
+            }
+            let mut unlimited = Vec::new();
+            for b in bots.iter().filter(|b| !members.iter().any(|m| m.handle.eq_ignore_ascii_case(&b.id))) {
+                let spent = spend_of(&b.id);
+                unlimited.push(serde_json::json!({
+                    "id": b.id,
+                    "name": b.name,
+                    "spent_this_month_usd": spent.map(|s| s.used_usd),
+                    "unconfirmed_usd": spent.map(|s| s.unconfirmed_usd),
+                }));
+            }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "total_pool_budget_usd": total_pool_budget,
                     "total_pool_spent_usd": total_pool_spent,
-                    "members": members
+                    "total_pool_unconfirmed_usd": total_pool_unconfirmed,
+                    "members": rows,
+                    "bots_without_limit": unlimited
                 })),
             )
                 .into_response()
@@ -4784,23 +4837,41 @@ async fn add_workspace_member_handler(
     }
 }
 
+const MAX_MONTHLY_LIMIT_USD: f64 = 100_000.0;
+
 #[derive(Debug, Deserialize)]
-struct RecordMemberSpendReq {
-    amount_usd: f64,
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetMonthlyLimitReq {
+    monthly_limit_usd: f64,
 }
 
-async fn record_member_spend_handler(
+/// Owner only. A lowered limit counts from the next paid call; a call that
+/// is already reserved goes on.
+pub(crate) async fn set_bot_monthly_limit_handler(
+    _owner: crate::principal::OwnerOnly,
     State(state): State<AppState>,
-    Path(handle): Path<String>,
-    Json(req): Json<RecordMemberSpendReq>,
-) -> impl IntoResponse {
-    match state.collab.record_member_spend(&handle, req.amount_usd) {
-        Ok(m) => (StatusCode::OK, Json(m)).into_response(),
-        Err(e) => (
-            StatusCode::PAYMENT_REQUIRED,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+    Path(id): Path<String>,
+    body: Result<Json<SetMonthlyLimitReq>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    let refused = |status: StatusCode, error: String| (status, Json(serde_json::json!({ "error": error }))).into_response();
+    let limit = match body {
+        // Adding 0.0 turns -0.0 into 0.0.
+        Ok(Json(req)) if (0.0..=MAX_MONTHLY_LIMIT_USD).contains(&req.monthly_limit_usd) => req.monthly_limit_usd + 0.0,
+        _ => {
+            return refused(
+                StatusCode::BAD_REQUEST,
+                "Send only monthly_limit_usd, a number of dollars from 0 to 100000.".into(),
+            )
+        }
+    };
+    let bot = match state.superbot.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, format!("Bot '{}' not found", id)),
+        Err(e) => return refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    match state.collab.set_monthly_limit(&bot.id, &bot.name, limit) {
+        Ok(stored) => (StatusCode::OK, Json(serde_json::json!({ "bot_id": bot.id, "monthly_limit_usd": stored }))).into_response(),
+        Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -4877,7 +4948,6 @@ async fn post_channel_message_handler(
         {
             match execute_bot_turn(&state, bot, &req.content, req.simulate_only.unwrap_or(false)).await {
                 Ok((reply_text, _model, cost, _cut_off)) => {
-                    let _ = state.collab.record_member_spend(&bot.id, cost);
                     if let Ok(bot_msg) = state.collab.append_channel_message(
                         &channel_id,
                         &bot.id,
@@ -4890,7 +4960,7 @@ async fn post_channel_message_handler(
                 }
                 // Surface why a bot stayed silent (e.g. blocked by Local Only)
                 // instead of dropping the error.
-                Err((_, e)) => agent_errors.push(serde_json::json!({ "bot": bot.id, "error": e })),
+                Err((status, e)) => agent_errors.push(failed_turn(status, serde_json::json!({ "bot": bot.id, "error": e }))),
             }
         }
     }
