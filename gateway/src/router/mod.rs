@@ -1,4 +1,5 @@
 pub mod pareto;
+pub mod strategist;
 
 use crate::providers::{approx_tokens, is_third_party_api};
 use serde::{Deserialize, Serialize};

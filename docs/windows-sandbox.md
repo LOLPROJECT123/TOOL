@@ -88,14 +88,16 @@ Your own git keeps working while a sandboxed command runs: TOOL holds no file
 open and changes none of your rights. For the length of the run these stop
 inheriting permissions from the folder above, and get them back afterwards:
 
-- every git folder in the workspace, hooks folders named by `core.hooksPath`,
-  and `.git` files: readable, not changeable;
+- every git folder in the workspace, folders named by `core.hooksPath` or
+  `init.templateDir`, and `.git` files: readable, not changeable;
 - folders between those and the workspace: their content stays writable, the
   folders themselves cannot be renamed or removed by the command.
 
 Submodule folders that aren't set up yet are read-only for sandboxed commands.
 TOOL finds them in each repository's `index` file, without starting git. With a
-sparse index git is asked for the folder trees.
+sparse index git is asked for the folder trees. In a very large project the
+first command after TOOL starts, or after a checkout that changes a folded
+folder, can take several seconds; past 10 seconds it isn't started and says so.
 
 A command is not started in the cases below. Where one says to run git: if this
 repository is yours, run it in a normal terminal; if a command made it, look at
@@ -111,6 +113,27 @@ its settings and hooks first, or remove it.
   `git sparse-checkout reapply --no-sparse-index`;
 - a hook, a settings file or the `index` has a second name (a hard link)
   elsewhere, or something directly in a git folder is a link;
+- a file in the project is a second name of a git settings file outside it;
+- a settings value names a drive without a folder separator, such as `C:hooks`;
+- `init.templateDir` or `GIT_TEMPLATE_DIR` is a relative path, or
+  `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` or `XDG_CONFIG_HOME` is not a full
+  path: write it in full;
+- one of those three variables names a settings file in the workspace that is
+  not there: name a file outside the workspace, or unset the variable;
+- a settings file git looks for is not there and would be made in the
+  workspace, also through a link (your home folder as workspace, for example):
+  open a folder that does not hold that place;
+- TOOL cannot tell whether a command could make a settings file or an
+  `:(optional)` folder: your account can't read a folder on the way to it (give
+  it read access, or change the variable that names it), the project is on a
+  disk that gives folders no numbers TOOL can use (open it on another disk), or
+  the place is on a drive that isn't there (connect it, or change the variable or
+  setting that names it: `HOME`, or `HOMEDRIVE` and `HOMEPATH`). Restart TOOL
+  after changing a variable;
+- a folder written with `:(optional)` is in the workspace and not there: take
+  the prefix out, or make the folder yourself (git then uses it). TOOL reads
+  `:(optional)` as git 2.52 and later do; if an older git is also used on this
+  computer, take the prefix out;
 - a settings file of yours, or one that git includes, lies in the work tree
   (keep it outside the project; a file that `.git/config` includes can go into
   `.git`);
@@ -129,6 +152,15 @@ its settings and hooks first, or remove it.
 - a file TOOL has to read for this is not a plain file, or is over 1 MiB;
 - the workspace is itself a git folder, or holds TOOL's data folder;
 - the drive keeps no permissions (FAT, exFAT, some network shares);
+- the project is on a network share, a mapped network drive or in a WSL folder:
+  copy or clone it to a local folder;
+- the project's git folder is in such a place, or a path in the git settings
+  that the project's `.git` leads to names one (also when that repository is
+  outside the project, as for a linked worktree): clone the repository to a
+  local disk. Your own git settings outside the project may name a share;
+- the command gets a home folder of its own (a background command, the probe)
+  and TOOL's data folder is in such a place: set `HARNESS_DATA_DIR` to a local
+  folder;
 - the workspace holds more than 1,000,000 files and folders. Open a smaller
   folder, or move generated files out of it.
 
@@ -142,8 +174,8 @@ WSL, Cygwin or MSYS2), so a `core.hooksPath` set only there does not count. If
 your home folder is on a network drive, each command waits until that drive has
 answered.
 
-If `core.hooksPath` names a folder in the workspace that does not exist, TOOL
-makes it, empty, so that a command cannot.
+If `core.hooksPath` or `init.templateDir` names a folder in the workspace that
+does not exist, TOOL makes it, empty, so that a command cannot.
 
 `HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
 `CARGO_HUSKY_DONT_INSTALL_HOOKS=true` are set for sandboxed commands, unless
