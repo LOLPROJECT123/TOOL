@@ -522,6 +522,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       } else if (event === 'error') {
         outcome = 'error';
         setError(typeof payload.error === 'string' && payload.error ? payload.error : 'Streaming error');
+        // The chat holds what was shown, so the live copy would be a second one.
+        if (payload.saved === true) setStreamingText(null);
       } else if (event === 'cancelled') {
         outcome = 'cancelled';
         if (payload.saved === false) {

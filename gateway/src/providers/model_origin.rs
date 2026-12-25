@@ -23,7 +23,6 @@ use super::{
 };
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::time::Duration;
 
 pub(crate) const FORWARDED: &str = "This Ollama model runs on another company's computer, not on yours. TOOL can't check its cost or keep it private, so nothing was sent. Choose a model that is downloaded to this computer.";
 pub(crate) const UNCHECKED: &str = "TOOL could not check where this model runs, so nothing was sent.";
@@ -43,7 +42,6 @@ impl std::fmt::Display for Unreachable {
 
 impl std::error::Error for Unreachable {}
 
-const TIMEOUT: Duration = Duration::from_secs(3);
 /// `/api/show` carries the license, template and tensor list of a model.
 const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
@@ -165,8 +163,8 @@ async fn check_over(provider: &str, base_url: &str, model_id: &str, routed: Opti
         url
     };
     let client = match routed {
-        Some(routed) => routed.client(TIMEOUT)?,
-        None => net::route(base_url).await?.client(TIMEOUT)?,
+        Some(routed) => routed.client(net::waits().model_check)?,
+        None => net::route(base_url).await?.client(net::waits().model_check)?,
     };
     let ollama = provider == "ollama";
     // Is the server Ollama? `Ok` only when it clearly is not. A name Ollama
@@ -249,6 +247,7 @@ pub(crate) mod tests {
     use crate::spend::Permit;
     use std::sync::{Arc, Mutex};
     use std::task::Poll;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const PROMPT: &str = "PRIVATE-PROMPT-TEXT";

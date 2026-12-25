@@ -733,6 +733,30 @@ async fn cancel_stops_the_call_in_flight_and_only_one_run_goes_at_a_time() {
     assert_eq!(finished(&e, &local(&m)).await["status"], "done");
 }
 
+/// A run has a Cancel button, so a local model gets the longer limit.
+#[tokio::test]
+async fn a_call_of_a_run_waits_as_long_as_a_stoppable_one() {
+    use crate::providers::net::{SHORT_WAITS, TEST_WAITS};
+    TEST_WAITS.set(Some(SHORT_WAITS));
+    let e = env();
+    let m = mock(0, Arc::new(|_: &Value| ok("x"))).await;
+    let (id, job) = start(&e, &local(&m)).await;
+    until("the first call", || m.hits() == 1).await;
+    let asked = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while m.hits() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the next call");
+    // Between the two limits: the one without Stop is 800 ms.
+    assert!(asked.elapsed() > Duration::from_millis(1100), "{:?}", asked.elapsed());
+    let (st, _) = call(&e.app, "POST", &format!("/api/benchmark/runs/{id}/cancel"), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK);
+    job.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_run_in_progress_shows_no_reply_and_no_expected_answer() {
     let e = env();

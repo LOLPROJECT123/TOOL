@@ -908,6 +908,25 @@ fn a_doubtful_graphics_reading_never_says_too_large() {
     assert!(fit(&two, Some(4.0), Some(1.0), 0.0, 8192, false).reason.contains("2 graphics cards"));
 }
 
+#[test]
+fn free_graphics_memory_that_could_not_be_read_is_said_as_unknown() {
+    let mut unread = report("nvidia-smi", &[(8.0, 0.0)]);
+    unread.gpus.value[0].vram_free_known = false;
+    for ram in [4.0, 32.0] {
+        let h = gather::hardware(&unread, ram);
+        assert_eq!((h.free_gpu_gb, h.gpu_reading_reliable, h.cards), (None, false, 1), "{ram} GB");
+        let f = fit(&h, Some(6.0), Some(1.0), 0.0, 8192, false);
+        assert_eq!(f.sum.unwrap().free_gpu_gb, None);
+        assert!(!f.reason.contains("on the graphics card"), "{}", f.reason);
+        if ram < 6.0 {
+            assert_eq!(f.badge, Badge::Unknown, "{}", f.reason);
+            assert!(f.reason.contains("could not be read"), "{}", f.reason);
+        } else {
+            assert_eq!(f.badge, Badge::Fits, "{}", f.reason);
+        }
+    }
+}
+
 // ---------- context, reasons, pins ----------
 
 #[tokio::test]
@@ -1495,7 +1514,6 @@ fn quick() -> LoadConfig {
         cooldown: std::time::Duration::ZERO,
         confirm_tries: 2,
         confirm_pause: std::time::Duration::from_millis(10),
-        stale_after: PATIENT * 60,
     }
 }
 
@@ -1725,10 +1743,18 @@ async fn a_model_that_is_answering_is_not_unloaded() {
     let later = Loads::new(engines.clone(), quick());
     let (status, v) = ollama(&s, &later, "unload", json!({})).await;
     assert_eq!((status, v["needs"].as_str()), (StatusCode::CONFLICT, Some("confirm_in_use")), "{v}");
-    // So does one that has been open longer than a reply takes.
-    let patient = Loads::new(engines.clone(), LoadConfig { stale_after: std::time::Duration::ZERO, ..quick() });
-    let (_, v) = ollama(&s, &patient, "unload", json!({})).await;
-    assert_eq!(v["needs"], "confirm_in_use", "{v}");
+    // One made since the gateway started is a reply that is being written,
+    // however long ago that was: no confirmation unloads under it.
+    let day = chrono::Duration::days(1);
+    let asked = chrono::Utc::now() - day;
+    s.db.with_conn(|c| Ok(c.execute("UPDATE spend_ledger SET created_at = ?1", [asked.to_rfc3339()])?)).unwrap();
+    let running = Loads::new(engines.clone(), quick()).running_since(asked - day);
+    let (status, v) = ollama(&s, &running, "unload", json!({"confirm_in_use": true})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("answering"), "{v}");
+    let (_, v) = via(&s, &running, "GET", "/model-picker/loads", json!({})).await;
+    assert_eq!(v["ollama"]["loaded"][0]["in_use"], "yes", "{v}");
+    assert_eq!(fake.lock().unwrap().generates().len(), 0);
 
     // A reply that failed or was stopped releases the record.
     drop(permit);
