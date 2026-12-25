@@ -6,10 +6,14 @@
 //!
 //! * `taxonomy.rs`: the types and their rules.
 //! * `finder.rs`: the bounded, read-only scan.
+//! * `chat_turns.rs`: chat turns without a reply, from the timing records.
 //! * `cases.rs`: what a saved regression case holds, and saving one.
 //! * `routes.rs`: owner-only HTTP routes.
 
 pub mod cases;
+pub mod chat_turns;
+#[cfg(test)]
+mod chat_turns_tests;
 pub mod finder;
 pub mod routes;
 pub mod taxonomy;

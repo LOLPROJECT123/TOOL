@@ -2,7 +2,8 @@
 //! hold of the database, limited to its newest rows, and sorted after the
 //! hold ends.
 
-use super::taxonomy::{self, audit_type, run_type, Kind, UNKNOWN};
+use super::chat_turns;
+use super::taxonomy::{audit_type, run_type, Kind, UNKNOWN};
 use crate::benchmark::grade::answer_key;
 use crate::benchmark::store::{Trial, TRIAL_FORMAT};
 use crate::benchmark::tasks::{self, Grader, Task};
@@ -42,7 +43,7 @@ impl Default for Limits {
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     pub type_id: &'static str,
-    /// eval_trials | eval_runs | audit_log | events
+    /// eval_trials | eval_runs | audit_log | events | trace_spans
     pub table: &'static str,
     /// `run|arm|task|trial` for a trial, else the row id.
     pub row_id: String,
@@ -84,11 +85,12 @@ pub struct Report {
 }
 
 pub const NOT_RECORDED: &[&str] = &[
-    "A chat reply or side question that fails is not kept as a record, so those failures are not counted.",
+    "A side question that fails is not kept as a record, so those failures are not counted.",
+    "Failed chat replies are known only from timing records.",
     "Refused tool calls with bad arguments are only counted on the tools side, not kept as rows.",
     "A command that ends with an error code is stored as executed, so it is not counted as a failure.",
     "A command stopped at its time limit can be stored as a sandbox error, not as a timeout.",
-    "A model refused because it runs elsewhere is only kept as a record for eval trials, not for chats or other calls.",
+    "A model refused because it runs elsewhere is named as that only for eval trials. In a chat it is listed as a request that was not sent; other calls keep no record.",
 ];
 
 struct Scan {
@@ -125,30 +127,44 @@ impl Drop for ReadOnly<'_> {
 /// Every finding, newest first within each source, and why the counts may be
 /// short.
 pub fn scan_all(db: &Database, limits: Limits) -> Result<(Vec<Finding>, Vec<String>)> {
+    collect(db, limits, 0)
+}
+
+fn collect(db: &Database, limits: Limits, dropped: u64) -> Result<(Vec<Finding>, Vec<String>)> {
     let mut s = Scan { out: Vec::new(), incomplete: Vec::new() };
     runs(db, limits, &mut s)?;
     trials(db, limits, &mut s)?;
     audit(db, limits, &mut s)?;
     events(db, limits, &mut s)?;
+    let (turns, gaps) = chat_turns::read(db, limits, dropped);
+    s.out.extend(turns);
+    s.incomplete.extend(gaps);
     Ok((s.out, s.incomplete))
 }
 
+#[cfg(test)]
 pub fn scan(db: &Database, limits: Limits) -> Result<Report> {
-    let (all, incomplete_reasons) = scan_all(db, limits)?;
+    scan_with_drops(db, limits, 0)
+}
+
+/// The report. `dropped`: timing records the recorder has lost.
+pub fn scan_with_drops(db: &Database, limits: Limits, dropped: u64) -> Result<Report> {
+    let (all, incomplete_reasons) = collect(db, limits, dropped)?;
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for f in &all {
         *counts.entry(f.type_id).or_default() += 1;
     }
     let of_kind = |kind: Kind| -> Vec<Count> {
-        taxonomy::TYPES
-            .iter()
+        chat_turns::all_types()
             .filter(|t| t.kind == kind)
             .filter_map(|t| counts.get(t.id).map(|n| Count { type_id: t.id, count: *n }))
             .collect()
     };
     let (failures, refusals, unclear) = (of_kind(Kind::Failure), of_kind(Kind::Refusal), of_kind(Kind::Unclear));
     let mut all = all;
-    all.sort_by(|a, b| b.at.cmp(&a.at));
+    // Newest first; an entry with no time goes after the dated ones.
+    let dated = |f: &Finding| f.at.starts_with(|c: char| c.is_ascii_digit());
+    all.sort_by(|a, b| dated(b).cmp(&dated(a)).then_with(|| b.at.cmp(&a.at)));
     let mut listed: HashMap<&'static str, usize> = HashMap::new();
     let (mut findings, mut refusal_findings, mut unclear_findings) = (Vec::new(), Vec::new(), Vec::new());
     for f in all {
@@ -157,7 +173,7 @@ pub fn scan(db: &Database, limits: Limits) -> Result<Report> {
         if *n > MAX_LISTED {
             continue;
         }
-        match taxonomy::get(f.type_id).map(|t| t.kind) {
+        match chat_turns::get(f.type_id).map(|t| t.kind) {
             Some(Kind::Refusal) => refusal_findings.push(f),
             Some(Kind::Unclear) => unclear_findings.push(f),
             _ => findings.push(f),

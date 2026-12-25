@@ -56,7 +56,7 @@ export interface LiveMetrics {
   tokPerSec: number | null;
   tokSource: 'measured' | 'reported' | 'estimated';
   ttftMs: number | null;
-  ttftSource: 'measured' | 'reported' | 'estimated';
+  ttftSource?: string;
 }
 
 async function readPin(sessionId: string): Promise<Key | null> {
@@ -503,8 +503,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         text += delta;
         setStreamingText(text);
         const elapsed = Math.max((performance.now() - started) / 1000, 0.05);
-        const ttftSource =
-          payload.ttft_source === 'measured' ? 'measured' : payload.ttft_source === 'upper_bound_full_response' ? 'reported' : 'estimated';
+        const ttftSource = typeof payload.ttft_source === 'string' ? payload.ttft_source : undefined;
         const tokSource =
           payload.tok_per_sec_source === 'measured' ? 'measured' : payload.tok_per_sec_source === 'reported' ? 'reported' : 'estimated';
         const ttft =
