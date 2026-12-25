@@ -594,7 +594,8 @@ async fn set_local_only_lock(
     }
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug`: it would print the key.
+#[derive(Deserialize)]
 struct ProviderKeyReq {
     provider: String, // claude | gemini | openai | openrouter
     api_key: String,
@@ -604,14 +605,29 @@ async fn set_provider_key(
     State(state): State<AppState>,
     Json(req): Json<ProviderKeyReq>,
 ) -> impl IntoResponse {
-    state.vault.set_key(&req.provider, req.api_key);
+    let removing = req.api_key.trim().is_empty();
+    let notice = if removing {
+        Some("If TOOL was already hiding this key, it goes on until it restarts.")
+    } else {
+        crate::sandbox::why_not_hidden(&req.api_key)
+    };
+    let kept = state.vault.set_key(&req.provider, req.api_key);
+    let note = if removing {
+        "Key removed."
+    } else if kept {
+        "Stored in the system's key store. Never written to plaintext config or logs."
+    } else {
+        "Kept in memory only. Never written to plaintext config or logs."
+    };
     crate::balances::key_stored(&state.db, &req.provider);
     // Invalidate discovery cache so api_providers reflects configured status immediately
     *state.discovery.write().unwrap() = None;
     Json(serde_json::json!({
         "ok": true,
         "provider": req.provider,
-        "note": "Stored in in-memory vault only (OS keychain planned) (never written to plaintext config or logs)."
+        "notice": notice,
+        "kept": kept,
+        "note": note
     }))
 }
 
@@ -2551,7 +2567,8 @@ async fn create_inbox_card(
     }
 }
 
-#[derive(Debug, Deserialize)]
+// No `Debug`: it would print the secret.
+#[derive(Deserialize)]
 struct SubmitInboxSecretReq {
     payload_hash: String,
     secret: String,
@@ -2567,11 +2584,12 @@ async fn submit_inbox_secret(
         .inbox
         .submit_secret(&card_id, &req.payload_hash, &req.secret, &state.vault, &state.db)
     {
-        Ok(card) => {
+        Ok((card, kept)) => {
             if let Some(provider) = &card.provider {
                 crate::balances::key_stored(&state.db, provider);
             }
-            Json(serde_json::json!({ "ok": true, "card": card })).into_response()
+            let notice = crate::sandbox::why_not_hidden(&req.secret);
+            Json(serde_json::json!({ "ok": true, "card": card, "notice": notice, "kept": kept })).into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -5207,6 +5225,73 @@ mod security_tests {
             inbox: crate::inbox::InboxState::open(&dir.join("test.db"), "test-token-0123456789abcdef0123456789").unwrap(),
             bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
         }
+    }
+
+    /// A store that cannot keep a key, so that saving one logs a line.
+    struct Refusing;
+
+    impl crate::providers::keychain::KeychainBackend for Refusing {
+        fn label(&self) -> &'static str {
+            "refusing"
+        }
+        fn is_persistent(&self) -> bool {
+            false
+        }
+        fn set_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("refused"))
+        }
+        fn get_secret(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_key_is_in_no_log_line_answer_or_database() {
+        let logs = Lines::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // With a second dispatcher alive, a log line first reached by another
+        // test is not switched off for this one.
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        state.vault = SecretVault::with_backend(Arc::new(Refusing));
+        let key = ["zzmade-up-", "key-saved-by-the-page"].concat();
+        let req = ProviderKeyReq { provider: "deepseek".into(), api_key: key.clone() };
+        let res = set_provider_key(State(state.clone()), Json(req)).await.into_response();
+        let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&answer).contains(&key), "the answer holds the key");
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert!(answer["kept"] == false, "a refused key is said to be kept");
+        let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(logged.contains("Failed to persist key"), "nothing was logged");
+        assert!(!logged.contains(&key), "a log line holds the key");
+        let mut databases = 0;
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()), "a file holds the key");
+            if bytes.starts_with(b"SQLite format 3") {
+                databases += 1;
+            }
+        }
+        assert!(databases >= 1, "no database file was read");
     }
 
     #[tokio::test]

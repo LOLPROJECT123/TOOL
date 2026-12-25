@@ -341,6 +341,7 @@ impl InboxState {
     /// Submit a secret for a `SecretRequest` card. Enforces keyed `payload_hash` integrity,
     /// expiry, provider allowlist, and anti-clobber check; stores the secret ONLY in
     /// `SecretVault` and never writes the secret into SQLite cards, audit logs, or transcripts.
+    /// The second value says whether the system's key store kept it.
     pub fn submit_secret(
         &self,
         card_id: &str,
@@ -348,7 +349,7 @@ impl InboxState {
         secret_value: &str,
         vault: &SecretVault,
         db: &Database,
-    ) -> Result<InboxCard> {
+    ) -> Result<(InboxCard, bool)> {
         if secret_value.trim().is_empty() {
             return Err(anyhow!("Secret value cannot be empty."));
         }
@@ -375,7 +376,7 @@ impl InboxState {
         }
 
         // Route secret strictly to OS-keychain-backed SecretVault (never persisted to SQLite/logs/transcripts).
-        vault.set_key(&provider, secret_value.to_string());
+        let kept = vault.set_key(&provider, secret_value.to_string());
 
         {
             let conn = self.conn.lock().unwrap();
@@ -399,7 +400,7 @@ impl InboxState {
             "Secret stored in SecretVault via keyed-hash inbox card; raw secret omitted from DB, logs, and transcripts.",
         );
 
-        Ok(card)
+        Ok((card, kept))
     }
 
     /// Resolve a `Question` card: persists the answer in SQLite AND routes it into the
@@ -709,7 +710,7 @@ mod tests {
             .is_err());
 
         // Matching keyed hash succeeds
-        let resolved = inbox_restarted
+        let (resolved, _) = inbox_restarted
             .submit_secret(&card.id, &card.payload_hash, sentinel_secret, &vault, &db)
             .unwrap();
         assert_eq!(resolved.status, "resolved");
