@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 pub const ARMED_FOR: Duration = Duration::from_secs(60);
 pub const CARD_WAITS: Duration = Duration::from_secs(120);
+/// How long after the key or click the proof of it counts.
+pub const PROOF_LASTS: Duration = Duration::from_secs(1);
 pub const NOES_PAUSE: u32 = 3;
 pub const QUIET: Duration = Duration::from_millis(1500);
 pub const HAND_BACK_LIMIT: Duration = Duration::from_secs(20);

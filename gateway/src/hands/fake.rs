@@ -2,7 +2,7 @@
 //! it touches a screen, a keyboard or a mouse. The stand-in watch is in
 //! `watch.rs`.
 
-use super::desk::{Clock, Desk, Outcome, Record, StepRecord};
+use super::desk::{Clock, Desk, Outcome, Record, Sign, StepRecord};
 use super::gate::Cleared;
 use super::types::*;
 use super::watch::stand_in::FakeWatch;
@@ -61,6 +61,45 @@ impl Record for MemoryRecord {
     }
 }
 
+/// A sign held in memory: what it shows, whether it can still be seen, and
+/// whether what it is given is painted yet.
+#[derive(Default)]
+pub struct FakeSign(Mutex<(Option<SignView>, bool, bool)>);
+
+impl FakeSign {
+    pub fn lose(&self) {
+        self.0.lock().unwrap().1 = true;
+    }
+    /// From here on the sign stays up and paints nothing new, or paints again.
+    pub fn not_painted(&self, behind: bool) {
+        self.0.lock().unwrap().2 = behind;
+    }
+    pub fn shown(&self) -> Option<SignView> {
+        self.0.lock().unwrap().0.clone()
+    }
+    pub fn status(&self) -> Option<String> {
+        self.shown().map(|view| view.status)
+    }
+}
+
+impl Sign for FakeSign {
+    fn show(&self, view: &SignView) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let painted = !state.1 && !state.2;
+        if painted {
+            state.0 = Some(view.clone());
+        }
+        painted
+    }
+    fn hide(&self) {
+        self.0.lock().unwrap().0 = None;
+    }
+    fn up(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        state.0.is_some() && !state.1
+    }
+}
+
 type Change = Box<dyn FnOnce(&mut World) + Send>;
 
 #[derive(Default)]
@@ -84,6 +123,8 @@ pub struct World {
     pub acts: Vec<Step>,
     /// Happens between the gate's check and the act.
     pub before_act: Option<Change>,
+    /// Happens once, when the window in front is next asked for.
+    pub at_front: Option<Box<dyn FnOnce() + Send>>,
     /// The owner touches something between the gate's check and the act.
     pub touch_before_act: bool,
     /// Elements that exist once the element with this name was acted on.
@@ -131,6 +172,10 @@ impl Desk for FakeDesk {
         top_at(&self.world.lock().unwrap(), point)
     }
     fn front(&self) -> Option<u64> {
+        let now = self.world.lock().unwrap().at_front.take();
+        if let Some(happens) = now {
+            happens();
+        }
         self.world.lock().unwrap().front
     }
     fn focused(&self) -> Option<Element> {

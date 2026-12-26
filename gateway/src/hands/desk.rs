@@ -27,8 +27,14 @@ pub trait Desk {
 }
 
 pub trait Sign {
-    fn show(&self, view: &SignView);
+    /// Shows this; `true` once it is on the screen. The same view asked again
+    /// stays `true` and needs no new painting. A changed view is `false` until
+    /// it is painted, and `up` stays `true` meanwhile. A part that changes by
+    /// itself, such as the minutes left, is not part of what is compared.
+    fn show(&self, view: &SignView) -> bool;
     fn hide(&self);
+    /// Whether the sign can be seen.
+    fn up(&self) -> bool;
 }
 
 pub trait Clock {

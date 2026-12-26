@@ -12,10 +12,10 @@ use super::never::{why_never, why_never_program};
 use super::run::{Head, Run};
 use super::state::*;
 use super::types::*;
-use super::watch::{Halt, RealInput, Watch};
+use super::watch::{Answered, Halt, Watch};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub type SharedClock = Arc<dyn Clock + Send + Sync>;
@@ -40,6 +40,9 @@ pub struct Session {
     /// The steps running now.
     run: Option<Run>,
     notice: Option<Refusal>,
+    /// Since when the sign has shown what there is to answer now: the start, a
+    /// card or a pause. An answer proven before then counts for nothing.
+    shown_since: Option<Instant>,
 }
 
 impl Session {
@@ -61,6 +64,7 @@ impl Session {
             unanswered: 0,
             run: None,
             notice: None,
+            shown_since: None,
         }
     }
 
@@ -78,6 +82,21 @@ impl Session {
 
     pub fn now(&self) -> Instant {
         self.clock.now()
+    }
+
+    pub(in crate::hands) fn apps(&self) -> &[AppRef] {
+        &self.apps
+    }
+
+    pub(in crate::hands) fn time_limit(&self) -> Duration {
+        self.limits.time
+    }
+
+    /// Whether the sign has what there is to answer on the screen. The first
+    /// time it has is kept until the session waits for something new.
+    pub(in crate::hands) fn sign_shows(&mut self, on_screen: bool) {
+        let now = self.now();
+        self.shown_since = on_screen.then(|| self.shown_since.unwrap_or(now));
     }
 
     /// The last thing the owner was told.
@@ -260,6 +279,7 @@ impl Session {
             return;
         }
         self.run = None;
+        self.shown_since = None;
         self.state = State::Held { why, pending };
     }
 
@@ -277,7 +297,7 @@ impl Session {
     pub(in crate::hands) fn halted(&mut self, halt: Halt) {
         match halt {
             Halt::OwnerInput => self.owner_input(),
-            Halt::StopKey | Halt::System => self.end(None),
+            ending => self.end(ending.ending()),
         }
     }
 
@@ -293,6 +313,8 @@ impl Session {
         // pause beats what was still to be answered.
         if matches!(self.state, State::On | State::HandBack { .. } | State::Held { pending: Some(_), .. }) {
             self.hold(Why::OwnerPause, None);
+        } else if matches!(self.state, State::Held { .. }) {
+            self.shown_since = None;
         }
     }
 
@@ -303,15 +325,43 @@ impl Session {
         }
     }
 
-    /// An answer given on the sign. Start, yes and continue need the proof of
-    /// a real key or click.
+    /// An answer to the sign. Start, yes and continue need the sign still up and
+    /// the proof of a real key or click, given just now and after the sign
+    /// showed what is being answered.
     pub fn on_sign(
         &mut self,
-        answer: SignAnswer,
-        proof: Option<RealInput>,
+        input: Answered,
         desk: &dyn Desk,
         watch: &dyn Watch,
+        sign: &dyn Sign,
     ) -> Result<(), Refusal> {
+        let answered = self.take_answer(input, desk, watch, sign);
+        self.draw(sign, watch);
+        answered
+    }
+
+    fn take_answer(
+        &mut self,
+        input: Answered,
+        desk: &dyn Desk,
+        watch: &dyn Watch,
+        sign: &dyn Sign,
+    ) -> Result<(), Refusal> {
+        let (answer, proof) = match input {
+            Answered::Real(proof) => {
+                // A time ahead of the session's clock is no age at all.
+                let age = self.now().checked_duration_since(proof.at());
+                let fresh = age.is_some_and(|age| age < PROOF_LASTS);
+                (proof.answer(), fresh.then_some(proof))
+            }
+            Answered::Unproven(answer) => (answer, None),
+        };
+        // A stop, a lock or sleep is asked about before anything else.
+        let ending = watch.halted().filter(|h| h.ending().is_some());
+        if let Some(halt) = ending.filter(|_| !matches!(self.state, State::Off)) {
+            self.halted(halt);
+            return Err(Refusal::Off);
+        }
         let needs_hand = matches!(answer, SignAnswer::Start | SignAnswer::Yes(_) | SignAnswer::Continue);
         if needs_hand && proof.is_none() {
             return Err(Refusal::NeedsRealHand);
@@ -323,18 +373,24 @@ impl Session {
             self.end(None);
             return Ok(());
         }
-        if let Some(halt @ (Halt::StopKey | Halt::System)) = watch.halted() {
-            self.halted(halt);
-            return Err(Refusal::Off);
-        }
         let problem = if self.time_up() {
             Some(Refusal::TimeUp)
+        } else if !watch.alive() {
+            Some(Refusal::NotSeen)
+        } else if watch.stop_key().is_none() {
+            Some(Refusal::NoStopKey)
         } else {
-            (!watch.alive()).then_some(Refusal::NotSeen)
+            (needs_hand && !sign.up()).then_some(Refusal::NoSign)
         };
         if let Some(problem) = problem {
             self.end(Some(problem.clone()));
             return Err(problem);
+        }
+        // Only what the sign has shown can be answered.
+        // The key or the button went down after that; the same moment is not.
+        let proof = proof.filter(|p| self.shown_since.is_some_and(|shown| p.at() > shown));
+        if needs_hand && proof.is_none() {
+            return Err(Refusal::NeedsRealHand);
         }
         let next = match answer {
             SignAnswer::Start => match self.state {
@@ -412,9 +468,17 @@ impl Session {
     }
 
     /// Time passing: limits, the card's wait and the hand-back.
-    pub fn tick(&mut self, desk: &dyn Desk, watch: &dyn Watch) {
+    pub fn tick(&mut self, desk: &dyn Desk, watch: &dyn Watch, sign: &dyn Sign) {
+        self.time_passes(desk, watch, sign);
+        self.draw(sign, watch);
+    }
+
+    fn time_passes(&mut self, desk: &dyn Desk, watch: &dyn Watch, sign: &dyn Sign) {
         if matches!(self.state, State::Off) {
             return;
+        }
+        if let Some(halt) = watch.halted().filter(|h| h.ending().is_some()) {
+            return self.halted(halt);
         }
         if self.time_up() {
             return self.end(Some(Refusal::TimeUp));
@@ -422,8 +486,12 @@ impl Session {
         if !watch.alive() {
             return self.end(Some(Refusal::NotSeen));
         }
-        if let Some(halt @ (Halt::StopKey | Halt::System)) = watch.halted() {
-            return self.halted(halt);
+        if watch.stop_key().is_none() {
+            return self.end(Some(Refusal::NoStopKey));
+        }
+        self.draw(sign, watch);
+        if !sign.up() {
+            return self.end(Some(Refusal::NoSign));
         }
         let now = self.now();
         match &self.state {
@@ -488,42 +556,6 @@ impl Session {
             }
             Some(Pending::Free(waiting)) => self.run = Some(Run::free(waiting.step, self.look.as_ref())),
             None => {}
-        }
-    }
-
-    /// What the sign shows, or `None` when there is no sign.
-    pub fn view(&self) -> Option<SignView> {
-        let apps = self.apps.iter().map(|a| app_name(&a.exe)).collect::<Vec<_>>().join(", ");
-        let mut lines = Vec::new();
-        let status = match &self.state {
-            State::Off => return None,
-            State::Armed { .. } => format!(
-                "TOOL will control: {apps}. {} minutes. Press Ctrl+Alt+Enter to start.",
-                self.limits.time.as_secs() / 60
-            ),
-            State::HandBack { .. } => GOES_ON.to_string(),
-            State::On => format!("TOOL is controlling {apps}"),
-            State::Held { why, pending } => {
-                match pending {
-                    Some(Pending::Card(card)) => lines.push(card.shown().to_string()),
-                    Some(Pending::Free(waiting)) => lines.push(waiting.line.clone()),
-                    None => {}
-                }
-                match why {
-                    Why::Card | Why::StepWaiting | Why::AskedOwner | Why::NotInFront => Refusal::Waiting.to_string(),
-                    Why::OwnerInput | Why::HandBackTooLong => Refusal::UsingComputer.to_string(),
-                    Why::OwnerPause | Why::ThreeNos => "Paused".to_string(),
-                }
-            }
-        };
-        lines.extend(self.notice.iter().map(Refusal::to_string));
-        Some(SignView { status, lines })
-    }
-
-    pub fn draw(&self, sign: &dyn Sign) {
-        match self.view() {
-            Some(view) => sign.show(&view),
-            None => sign.hide(),
         }
     }
 }
