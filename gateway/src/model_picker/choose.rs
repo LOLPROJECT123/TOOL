@@ -181,15 +181,12 @@ pub fn context_short(e: &Entry, needed: u64) -> Option<String> {
     ))
 }
 
-/// May anything be sent to this entry at this privacy class?
-/// Unknown classes count as Local Only.
+/// May anything be sent to this entry at this privacy class? The levels that
+/// allow this computer only also leave out models of other devices.
 pub fn privacy_allows(privacy_class: &str, e: &Entry) -> bool {
-    match crate::privacy::normalize(privacy_class) {
-        "api_ok" => true,
-        "self_hosted" => e.destination != Destination::Internet,
-        "fleet" => e.destination != Destination::Internet && e.destination != Destination::LocalNetwork,
-        _ => matches!(e.destination, Destination::InProcess | Destination::ThisComputer) && e.group != Group::Fleet,
-    }
+    let own_devices = matches!(crate::privacy::normalize(privacy_class), "api_ok" | "self_hosted");
+    crate::privacy::may_send(privacy_class, e.destination, crate::providers::is_third_party_api(&e.provider))
+        && (own_devices || e.group != Group::Fleet)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
@@ -446,9 +443,19 @@ fn describe(input: &Input, e: &Entry) -> Vec<String> {
         }
     }
     if let Some(s) = e.tok_per_sec.value {
-        r.push(format!("About {} tokens per second here (estimate).", s));
+        r.push(format!("About {} tokens per second here ({}).", s, source_word(e.tok_per_sec.source)));
     }
     r
+}
+
+/// How a reason names where its number came from.
+fn source_word(source: Source) -> &'static str {
+    match source {
+        Source::Measured => "measured",
+        Source::Reported => "reported",
+        Source::Estimated => "estimated",
+        Source::Unknown => "source unknown",
+    }
 }
 
 /// The usual automatic choice.
@@ -486,12 +493,7 @@ fn order_reason(input: &Input, order: Order, choice: &Choice) -> Option<String> 
                 .iter()
                 .filter(|e| privacy_allows(input.privacy_class, e) && excluded(input, e).is_none())
                 .any(|e| difference(input, order, best, e).is_some_and(|(_, why)| why == SMALLER));
-            let source = match best.disk_gb.source {
-                Source::Measured => "measured",
-                Source::Reported => "reported",
-                Source::Estimated => "estimated",
-                Source::Unknown => "source unknown",
-            };
+            let source = source_word(best.disk_gb.source);
             by_size.then(|| format!("Larger model (estimate): its file is {gb} GB ({source})."))
         }
     }

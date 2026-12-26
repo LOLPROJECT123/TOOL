@@ -80,6 +80,7 @@ describe('mobile screen entry.tsx contract', () => {
       'scheduled',
       'settings',
       'temp',
+      'usage',
       'voice',
     ]) {
       assert.ok(folders.includes(expected), `missing entry.tsx for "${expected}"`);

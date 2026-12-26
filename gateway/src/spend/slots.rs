@@ -5,20 +5,20 @@
 //! - `decide`: the decision lane (`/api/decide`, #28): picks one label or
 //!   fills a few typed fields.
 //!
-//! `improve` and `decide` must be a real local model on loopback or the
-//! private LAN (never a third-party API and never the built-in echo stub).
+//! `improve` and `decide` must be a real local model on this computer
+//! (never a third-party API and never the built-in echo stub).
 //!
 //! An unset slot is an error for the feature that needs it. There is no
 //! fallback to a paid model.
 
 use crate::db::Database;
-use crate::providers::{classify_host, HostClass};
+use crate::providers::host_destination;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 pub const SLOTS: &[&str] = &["draft", "improve", "decide"];
 
-/// Slots whose model must be on this computer or the local network.
+/// Slots whose model must be on this computer.
 pub const LOCAL_ONLY_SLOTS: &[&str] = &["improve", "decide"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,15 +84,15 @@ pub fn local_only_target(provider: &str, endpoint: Option<&str>) -> Result<Strin
 }
 
 /// The endpoint a local-only slot's call goes to, or why it may not be
-/// used: a local engine (not `local_builtin`) whose host is loopback, the
-/// private LAN or an mDNS name. `feature` names the feature in messages.
+/// used: a local engine (not `local_builtin`) on this computer. `feature`
+/// names the feature in messages.
 pub fn local_only_target_for(feature: &str, provider: &str, endpoint: Option<&str>) -> Result<String, String> {
     if provider == "local_builtin" {
         return Err("The built-in diagnostic engine only echoes text; pick a real local model (Ollama, llama.cpp, LM Studio, vLLM).".into());
     }
     if !LOCAL_ENGINES.contains(&provider) {
         return Err(format!(
-            "'{}' is not a local engine. {} only uses a model on this computer or your local network.",
+            "'{}' is not a local engine. {} only uses a model on this computer.",
             provider, feature
         ));
     }
@@ -104,12 +104,10 @@ pub fn local_only_target_for(feature: &str, provider: &str, endpoint: Option<&st
     // The same parser and classifier as `validate_endpoint`.
     let parsed = crate::providers::parse_endpoint(&ep).map_err(|e| e.to_string())?;
     let host = parsed.host_str().unwrap_or_default().to_string();
-    match classify_host(&host) {
-        HostClass::Loopback | HostClass::PrivateLan | HostClass::LocalName => Ok(ep),
-        _ => Err(format!(
-            "'{}' is not on this computer or the local network, so it cannot be used for {}.",
-            host, feature
-        )),
+    if crate::privacy::may_send(crate::privacy::LOCAL_ONLY, host_destination(&host), false) {
+        Ok(ep)
+    } else {
+        Err(format!("'{}' is not on this computer, so it cannot be used for {}.", host, feature))
     }
 }
 

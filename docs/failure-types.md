@@ -60,10 +60,12 @@ same as when it was asked.
 
 Untrusted-text command, secret trap, read-only or approval-limit policy,
 workspace boundary, approval or step check (unusable, locked out, wrong or
-mismatched approval), workspace state check, model integrity, adapter check,
-spec change check, agent access ended (audit outcomes), and spend limit, Local
-Only and pinned setting changed (eval run status). Also a model that runs on
-another computer, or whose location could not be checked (eval trials).
+mismatched approval), file changed or not read
+([agent-files.md](agent-files.md)), workspace state check, model integrity,
+adapter check, spec change check, agent access ended (audit outcomes), and spend
+limit, Local Only and pinned setting changed (eval run status). Also a model
+that runs on another computer, or whose location could not be checked (eval
+trials).
 
 ## Refused or not completed
 
@@ -74,7 +76,7 @@ The record uses one word for both, so it cannot say which:
   that was not found
 - engine host start `refused`: a check refused it, or the program could not be
   started
-- pull request feedback `denied`: Local Only, or the pull request changed
+- pull request feedback `denied`: Local Only or the privacy level, or the pull request changed
   after approval
 
 ## Chat turns

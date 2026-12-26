@@ -43,7 +43,7 @@ export const ar: MessageCatalog = {
   'privacy.localOnly': 'محلي فقط',
   'privacy.localOnlyTitle': 'محلي فقط',
   'privacy.localOnlyDescription':
-    'لا يتم إرسال أي شيء إلى مزودي ذكاء اصطناعي مدفوعين أو خارجيين. يمكن استخدام النماذج الموجودة على جهازك أو شبكتك الخاصة.',
+    'لا يتم إرسال أي شيء إلى مزودي ذكاء اصطناعي مدفوعين أو خارجيين. لا يمكن استخدام سوى النماذج الموجودة على هذا الجهاز.',
   'privacy.toggleLabel': 'حظر مزوّدي الذكاء الاصطناعي المدفوعين أو الخارجيين',
   'privacy.leavesComputer': 'يغادر هذا جهازك.',
   'privacy.mayCostMoney': 'قد يكلّف هذا مالاً.',

@@ -2,6 +2,7 @@ pub mod device_probe;
 pub mod git_guard;
 mod hidden_values;
 pub mod lifecycle;
+pub(crate) mod seen_files;
 /// Private git folders for sandboxed runs. Nothing calls it yet.
 mod git_private;
 /// Taking over what a run wrote there. Nothing calls it yet.
@@ -477,8 +478,8 @@ fn effect_err(status: &str, reason: String) -> EffectOut {
     (status.to_string(), None, String::new(), reason.clone(), reason)
 }
 
-fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> EffectOut {
-    let Ok(e) = serde_json::from_str::<EditCommand>(command) else {
+fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxTier) -> EffectOut {
+    let Ok(e) = serde_json::from_str::<EditCommand>(&req.command) else {
         return effect_err("error", "Malformed edit request; nothing was changed.".into());
     };
     if e.old_string.is_empty() {
@@ -505,14 +506,19 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
         );
     }
-    match git_guard::write_edit(&target, updated.as_bytes(), &src, git_guard::holds_placeholder(&e.new_string), &carried) {
-        Ok(()) => (
-            "executed".into(),
-            Some(0),
-            String::new(),
-            String::new(),
-            format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
-        ),
+    let turn = git_guard::turn();
+    let typed_mark = git_guard::holds_placeholder(&e.new_string);
+    match git_guard::write_edit(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried) {
+        Ok(()) => {
+            seen_files::note_edit(req, &target, src.as_bytes(), updated.as_bytes());
+            (
+                "executed".into(),
+                Some(0),
+                String::new(),
+                String::new(),
+                format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
+            )
+        }
         Err(e @ git_guard::NotWritten::Linked) => effect_err("blocked_confinement", e.to_string()),
         Err(err) => effect_err("error", format!("Failed to write file: {}", err)),
     }
@@ -882,6 +888,14 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
             }
             Component::Normal(c) => normalized.push(c),
         }
+    }
+
+    // Windows: a link is judged by its own text first.
+    if git_map::link_leads_away(&normalized) {
+        return Err(format!(
+            "Path '{}' goes through a link to a network or device place, or through too many links: the file tools work only on this computer's own disks.",
+            trimmed
+        ));
     }
 
     // Canonicalize the deepest component that exists (as anything, including
@@ -2698,7 +2712,7 @@ fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     let left = git_rules::unfinished_runs(&runs);
     Some(std::thread::spawn(move || {
         for line in git_rules::end_unfinished_runs(&runs, left) {
-            tracing::info!(detail = %line, "Sandbox: ended a run of an earlier gateway");
+            git_rules::log_start_line(&line);
         }
     }))
 }
@@ -3491,6 +3505,31 @@ pub(crate) fn authorize(
     let expected_summary = expected_action_summary(req, &audit_cmd, head);
 
     if needs_approval {
+        // An agent's write that cannot happen is refused here: the owner is not
+        // asked, and an approval already given is not used up.
+        if let Some((status, reason)) = seen_files::before_asking(workspace_dir, req) {
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                None,
+                None,
+                status,
+                &reason,
+            )?;
+            return Ok(Authz::Refused(ToolExecResult {
+                status: status.into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                audit_id,
+                approval: None,
+                reason,
+                sandbox_tier: tier_info,
+            }));
+        }
         if let Some(grant_id) = approval_id {
             use crate::db::GrantOutcome;
             match db.consume_granted_approval(grant_id, &req.session_id, &action_hash)? {
@@ -3773,7 +3812,7 @@ async fn perform_effect(
     // 6a. Canonical edit / search (in-process, workspace-confined).
     if req.tool_name == "file_edit" || req.tool_name == "file_search" {
         let (status, exit_code, stdout, stderr, reason) = if req.tool_name == "file_edit" {
-            file_edit_effect(workspace_dir, &req.command, &tier_info.tier)
+            file_edit_effect(workspace_dir, req, &tier_info.tier)
         } else {
             file_search_effect(workspace_dir, &req.command, &tier_info.tier)
         };
@@ -3806,6 +3845,8 @@ async fn perform_effect(
             Ok(target) => {
                 let (status, exit_code, stdout, stderr, reason) = match std::fs::read_to_string(&target) {
                     Ok(content) => {
+                        // The file's own bytes, not the redacted text.
+                        seen_files::note(req, &target, content.as_bytes());
                         let clean = redact_persisted(&content);
                         (
                             "executed".to_string(),
@@ -3879,13 +3920,30 @@ async fn perform_effect(
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let (status, exit_code, stderr, reason) = match git_guard::write_file(&target, content.as_bytes()) {
+                // The turn ends with this block, after the new text is noted.
+                let written = {
+                    let turn = git_guard::turn();
+                    let over = seen_files::may_replace(req, &target);
+                    let written = git_guard::write_file(&turn, &target, content.as_bytes(), &over);
+                    if written.is_ok() {
+                        seen_files::note(req, &target, content.as_bytes());
+                    }
+                    written
+                };
+                let (status, exit_code, stderr, reason) = match written {
                     Ok(()) => (
                         "executed".to_string(),
                         Some(0),
                         String::new(),
                         format!("Wrote confined workspace file under tier {:?}.", tier_info.tier),
                     ),
+                    Err(e @ git_guard::NotWritten::Unread(_)) => {
+                        ("blocked_not_read".to_string(), None, e.to_string(), e.to_string())
+                    }
+                    Err(git_guard::NotWritten::Changed(name)) => {
+                        let why = seen_files::changed(&name);
+                        ("blocked_file_changed".to_string(), None, why.clone(), why)
+                    }
                     Err(e @ git_guard::NotWritten::Linked) => (
                         "blocked_confinement".to_string(),
                         None,

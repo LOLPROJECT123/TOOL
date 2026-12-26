@@ -70,7 +70,8 @@ fn request_is_always_local_only() {
 fn improve_slot_must_be_a_local_engine_on_a_local_address() {
     use crate::spend::slots::local_only_target;
     assert!(local_only_target("ollama", Some("http://127.0.0.1:11434")).is_ok());
-    assert!(local_only_target("llamacpp", Some("http://192.168.1.20:8080")).is_ok());
+    assert!(local_only_target("llamacpp", Some("http://192.168.1.20:8080")).is_err(), "another computer");
+    assert!(local_only_target("ollama", Some("http://localhost:11434")).is_ok());
     assert!(local_only_target("ollama", None).is_ok(), "default local port");
     assert!(local_only_target("local_builtin", None).is_err(), "the built-in echo stub is not a model");
     for paid in ["claude", "openai", "openrouter", "gemini"] {

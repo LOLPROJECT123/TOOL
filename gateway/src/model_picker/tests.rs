@@ -295,7 +295,7 @@ fn discovery(files: &[&Path], api: &[&str]) -> serde_json::Value {
         .collect();
     json!({
         "detected_at": "t", "probe_duration_ms": 0,
-        "os": field(json!({"family":"linux","name":"l","version":"1","kernel":"1","arch":"x86_64","is_wsl2":false,"recommended_channel":"","topology_note":""})),
+        "os": field(json!({"family":"linux","name":"l","version":"1","kernel":"1","arch":"x86_64","is_wsl2":false,"topology_note":""})),
         "cpu": field(json!({"brand":"c","physical_cores":4,"logical_cores":8,"simd_features":[],"recommended_decode_threads":4,"recommended_prefill_threads":8})),
         "memory": field(json!({"total_gb":16.0,"available_gb":8.0,"swap_total_gb":0.0,"swap_used_gb":0.0,"unified_memory":false,"usable_for_models_gb":8.0})),
         "gpus": field(json!([])),
@@ -920,11 +920,45 @@ fn free_graphics_memory_that_could_not_be_read_is_said_as_unknown() {
         assert!(!f.reason.contains("on the graphics card"), "{}", f.reason);
         if ram < 6.0 {
             assert_eq!(f.badge, Badge::Unknown, "{}", f.reason);
-            assert!(f.reason.contains("could not be read"), "{}", f.reason);
+            assert!(f.reason.contains("more than the 4 GB of memory free"), "{}", f.reason);
         } else {
             assert_eq!(f.badge, Badge::Fits, "{}", f.reason);
         }
+        assert!(f.reason.contains("How much graphics memory is free is not known."), "{}", f.reason);
     }
+}
+
+#[test]
+fn a_fit_from_system_memory_alone_says_that_the_graphics_memory_is_unknown() {
+    let mut unread = report("amd-sysfs", &[(8.0, 0.0)]);
+    unread.gpus.value[0].vram_free_known = false;
+    let mut h = gather::hardware(&unread, 32.0);
+    h.kept_free_gb = Some(3.0);
+    let f = fit(&h, Some(18.35), Some(1.0), 0.0, 8192, false);
+    assert_eq!(f.badge, Badge::Fits);
+    assert_eq!(f.reason, "About 20 GB needed, 32 GB of memory free (estimate). How much graphics memory is free is not known.");
+    let sum = f.sum.unwrap();
+    assert_eq!((sum.free_gpu_gb, sum.left_gb), (None, Some(9.0)));
+    // More than the memory free: nothing is said about what is left.
+    assert_eq!(fit(&h, Some(40.0), Some(1.0), 0.0, 8192, false).sum.unwrap().left_gb, None);
+    // With no card there is nothing unknown to say.
+    let none = fit(&hw(32.0, None), Some(18.35), Some(1.0), 0.0, 8192, false);
+    assert!(!none.reason.contains("graphics"), "{}", none.reason);
+}
+
+#[test]
+fn what_the_system_keeps_free_counts_where_the_graphics_memory_is_unknown() {
+    // 32 GB in all, 29 free, 3 kept for the system.
+    let mut h = hw(29.0, None);
+    h.kept_free_gb = Some(3.0);
+    h.gpu_reading_reliable = false;
+    h.cards = 1;
+    // 64K of context makes 27.5 GB in all: within what is free, not within what
+    // is left after the reserve.
+    let over = fit(&h, Some(18.85), gigabyte_per_8k().context_gb(65536, "f16"), 0.0, 65536, false).sum.unwrap();
+    assert_eq!((over.total_gb, over.left_gb), (Some(27.5), Some(-1.5)));
+    let suggested = gather::suggest_context(&h, Some(18.85), &gigabyte_per_8k(), 0.0, Some(131072), false);
+    assert_eq!(suggested.tokens, Some(32768));
 }
 
 // ---------- context, reasons, pins ----------
@@ -2665,4 +2699,89 @@ async fn the_context_of_tools_server_is_what_it_reports_not_what_was_asked() {
     let e = v["entries"].as_array().unwrap().iter().find(|e| e["hosted"] == true).unwrap();
     assert_eq!(e["loaded_ctx"]["value"], serde_json::Value::Null, "{v}");
     l.host.stop(&l.s.db, "owner").await;
+}
+
+// ---------- speed from past replies ----------
+
+#[test]
+fn the_reason_names_where_the_speed_came_from() {
+    for (source, word) in [(Source::Reported, "reported"), (Source::Estimated, "estimated")] {
+        let mut e = local("a");
+        e.tok_per_sec = Field::of(source, Some(20.0));
+        let c = pick(&[e], "api_ok", false, None, None);
+        let said = format!("About 20 tokens per second here ({word}).");
+        assert!(c.reasons.contains(&said), "{:?}", c.reasons);
+    }
+}
+
+/// One past reply of the stand-in engine's model, saved as the chat saves it.
+fn past_reply(s: &AppState, tok_per_sec: f64, source: &str) {
+    let m = crate::providers::GenerationMetrics { tok_per_sec, tok_per_sec_source: source.into(), ..Default::default() };
+    s.db.record_usage(&crate::db::UsageRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: "s".into(),
+        provider: "ollama".into(),
+        model_id: "tiny:1b".into(),
+        residency: "Local".into(),
+        input_tokens: 1,
+        output_tokens: 1,
+        cached_tokens: 0,
+        ttft_ms: 0.0,
+        cold_load_ms: 0.0,
+        tok_per_sec: m.tok_per_sec,
+        cache_hit_rate: 0.0,
+        context_used: 0,
+        context_limit: 8192,
+        est_cost_usd: 0.0,
+        cost_source: "estimated".into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        cache: crate::db::UsageCacheFields::from_metrics(&m),
+    })
+    .unwrap();
+}
+
+async fn listed_speed(s: &AppState) -> (Option<f64>, Source) {
+    let got = gather::gather(s, &fake_ollama().await, 8192).await;
+    let m = got.entries.iter().find(|e| e.model_id == "tiny:1b").unwrap();
+    (m.tok_per_sec.value, m.tok_per_sec.source)
+}
+
+#[tokio::test]
+async fn speed_is_reported_when_every_reply_in_it_had_a_reported_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    for speed in [10.0, 30.0, 20.0] {
+        past_reply(&s, speed, "whole_reply");
+    }
+    // A reply with no speed is not part of the median.
+    past_reply(&s, 0.0, "estimated");
+    assert_eq!(listed_speed(&s).await, (Some(20.0), Source::Reported));
+}
+
+#[tokio::test]
+async fn speed_over_mixed_replies_is_estimated() {
+    for other in ["estimated", ""] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), discovery(&[], &[]));
+        past_reply(&s, 10.0, "whole_reply");
+        past_reply(&s, 30.0, other);
+        past_reply(&s, 20.0, "whole_reply");
+        assert_eq!(listed_speed(&s).await, (Some(20.0), Source::Estimated), "{other:?}");
+    }
+}
+
+#[tokio::test]
+async fn speed_from_an_older_database_is_estimated() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    past_reply(&s, 10.0, "whole_reply");
+    drop(s);
+    rusqlite::Connection::open(dir.path().join("test.db"))
+        .unwrap()
+        .execute_batch("ALTER TABLE usage_ledger DROP COLUMN tok_per_sec_source;")
+        .unwrap();
+
+    let s = state(dir.path(), discovery(&[], &[]));
+    assert_eq!(s.db.list_usage(None).unwrap()[0].cache.tok_per_sec_source, None);
+    assert_eq!(listed_speed(&s).await, (Some(10.0), Source::Estimated));
 }

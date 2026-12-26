@@ -196,6 +196,12 @@ pub(crate) struct Outcome {
     pub index_before: Option<String>,
     /// The private folder, when it is kept for a while.
     pub folder_kept: Option<PathBuf>,
+    /// Set when what an earlier attempt had begun could not be settled: the
+    /// run stays unfinished, and this is all that is said of it.
+    pub unfinished: Option<&'static str>,
+    /// The journal is left for a later gateway start to finish: the folder is
+    /// not marked as kept.
+    pub for_next_start: bool,
 }
 
 impl Outcome {
@@ -219,6 +225,9 @@ impl Outcome {
             || !self.left_behind.is_empty()
     }
 }
+
+/// Said of a run whose unfinished change could not be settled.
+const UNFINISHED: &str = "an unfinished change could not be checked; a branch may hold the command's commit while your staging area is from before: check `git status` before the next commit";
 
 /// The steps that change the owner's repository, in order. Each one is written
 /// into the run's folder before it is taken.
@@ -393,13 +402,18 @@ pub(crate) fn recover(run_dir: &Path, git_dir: &Path) -> Outcome {
 
 fn run(run_dir: &Path, git_dir: &Path, mode: Mode) -> Outcome {
     let mut out = Outcome::default();
-    let taken = Taking::open(run_dir, git_dir, mode).and_then(|mut t| {
-        let all = t.all(&mut out);
-        t.mark_rewound(&mut out);
-        all
-    });
+    let taken = Taking::open(run_dir, git_dir, mode)
+        // A run that was begun and cannot be opened now is looked at again.
+        .inspect_err(|_| out.unfinished = may_have_begun(run_dir).then_some(UNFINISHED))
+        .and_then(|mut t| {
+            let all = t.all(&mut out);
+            t.mark_rewound(&mut out);
+            all
+        });
     match taken {
         Ok(()) => {}
+        // What was taken and what was not is not known.
+        Err(Stop::Nothing(why)) if out.unfinished.is_some() => tracing::warn!(why, "An unfinished change could not be settled"),
         // Never "nothing" once something was applied.
         Err(Stop::Nothing(why)) if out.anything_applied() => {
             out.left_behind.push(format!("the rest of the take-over, which stopped: {why}"))
@@ -410,6 +424,17 @@ fn run(run_dir: &Path, git_dir: &Path, mode: Mode) -> Outcome {
     }
     finish_folder(run_dir, &mut out);
     out
+}
+
+/// Whether a take-over of this run has begun, or it cannot be told that none
+/// has.
+pub(crate) fn may_have_begun(run_dir: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(run_dir.join("takeover.json")), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+/// What is said of a run that was begun and whose record cannot be read.
+pub(crate) fn unopened() -> Outcome {
+    Outcome { unfinished: Some(UNFINISHED), ..Default::default() }
 }
 
 /// Asked before a command is started: the sentence to show when this git can
@@ -472,8 +497,15 @@ fn list_included(mut command: std::process::Command, tree: &Path, limit: Duratio
 }
 
 /// Keep the run's folder for a while when something in it was not taken,
-/// otherwise delete it.
+/// otherwise delete it. An unfinished one is left as it is, for the next start.
 fn finish_folder(run_dir: &Path, out: &mut Outcome) {
+    if out.unfinished.is_some() {
+        return;
+    }
+    if out.for_next_start {
+        out.folder_kept = Some(run_dir.to_path_buf());
+        return;
+    }
     let (Some(root), Some(run)) = (run_dir.parent(), run_dir.file_name().and_then(|n| n.to_str())) else { return };
     if out.anything_left() {
         match git_private::keep(root, run) {
@@ -641,18 +673,30 @@ impl<'a> Taking<'a> {
         let ours = earlier.lock.as_ref().is_some_and(|l| lock_id(&lock_file).as_ref() == Some(l));
         let index = self.git_dir.join("index");
         // By its bytes, or by what it lists when git has rewritten it since.
+        // `untold`: git could not list it and TOOL's lock is not there, so it
+        // is not known whether the new staging area is in.
+        let mut untold = None;
         let mut installed = plan.install
             && (earlier.lock.as_ref().is_some_and(|l| file_sha(&index).as_ref() == Some(&l.sha256))
-                || self.owners_listing().ok().flatten().map(|l| sha(&l)) == plan.listing);
+                || match self.owners_listing() {
+                    Ok(listed) => listed.map(|l| sha(&l)) == plan.listing,
+                    Err(why) => {
+                        untold = (!ours).then_some(why);
+                        false
+                    }
+                });
         let (refs, head) = match (self.owners_refs(), self.owners_head()) {
             (Ok(refs), Ok(head)) => (refs, head),
             (Err(why), _) | (_, Err(why)) => {
-                // Nothing can be compared. TOOL's lock goes all the same; the
-                // journal stays, so the next start puts the refs back.
+                // Nothing can be compared. TOOL's lock goes all the same, and
+                // the refs go back if git answers by now.
                 if let Some(lock) = &earlier.lock {
                     remove_own_lock(&lock_file, lock);
                 }
-                out.left_behind.push("an unfinished change that could not be checked: check `git status` before the next commit".into());
+                if earlier.step == Step::Refs && plan.install && !installed && untold.is_none() && self.move_back(plan, out).is_ok() {
+                    out.left_behind.push("an unfinished change: it could not be checked, so it was not finished".into());
+                    return self.report(plan, installed, out);
+                }
                 return Err(why);
             }
         };
@@ -740,8 +784,17 @@ impl<'a> Taking<'a> {
         // Never the branch moved with the staging area from before: the next
         // commit would take the run's changes out again.
         if earlier.step == Step::Refs && (plan.install || refused) && !installed {
-            self.move_back(plan, out);
+            // Nor moved back under a staging area that may be the new one.
+            if let Some(why) = untold {
+                return Err(why);
+            }
+            self.move_back(plan, out)?;
         }
+        self.report(plan, installed, out)
+    }
+
+    /// Say what of `plan` is in the owner's repository.
+    fn report(&self, plan: &Plan, installed: bool, out: &mut Outcome) -> Result<(), Stop> {
         let (refs, head) = (self.owners_refs()?, self.owners_head()?);
         for (name, old, new) in plan.refs.iter().filter(|(n, _, new)| refs.get(n) == Some(new)) {
             self.applied(name, old.as_deref(), new, out);
@@ -802,59 +855,72 @@ impl<'a> Taking<'a> {
         }
     }
     /// Move HEAD and the refs of `plan` that are at their new values back,
-    /// each only while it still is. A branch that a rebase or bisect has, or
-    /// another worktree than this one, stays and is named.
-    fn move_back(&self, plan: &Plan, out: &mut Outcome) {
-        let done = match (self.owners_refs(), self.owners_head()) {
-            (Ok(refs), Ok(head)) => {
-                let back = plan.head.as_ref().filter(|(_, new)| head == *new);
-                // Only a switch that HEAD's log shows to be TOOL's, and to be
-                // the last thing that happened to HEAD, is undone.
-                let ours = back.filter(|(old, _)| self.head_logged_last(old));
-                if let (Some((_, new)), None) = (back, ours) {
-                    out.left_behind.push(head_left(new));
-                }
-                let head_back = ours.map_or(back.is_none(), |(old, new)| self.switch_head(new, old).is_ok());
-                match (self.elsewhere_now(), self.owners_head()) {
-                    (Ok(elsewhere), Ok(head)) => {
-                        let mut lines = String::new();
-                        let mut stood_on = false;
-                        // A branch HEAD has come to stand on is not moved.
-                        let stands_on = target(&head).filter(|name| target(&self.record.head) != Some(*name));
-                        for (n, old, new) in plan.refs.iter().filter(|(n, _, new)| refs.get(n) == Some(new)) {
-                            let held = if self.in_use(n) {
-                                Some("a rebase or bisect has it")
-                            } else if stands_on == Some(n.as_str()) {
-                                stood_on = true;
-                                Some("HEAD stands on it")
-                            } else if elsewhere.contains(n) && target(&head) != Some(n.as_str()) {
-                                Some("it is checked out in another worktree")
-                            } else {
-                                None
-                            };
-                            if let Some(why) = held {
-                                out.left_behind.push(format!(
-                                    "an unfinished change: {} was left where the run put it, because {why}",
-                                    shown(n)
-                                ));
-                                continue;
-                            }
-                            lines.push_str(&match old {
-                                Some(old) => format!("update {n} {old} {new}\n"),
-                                None => format!("delete {n} {new}\n"),
-                            });
-                        }
-                        let moved = lines.is_empty() || self.update_refs(&lines).is_ok();
-                        head_back && !stood_on && moved
-                    }
-                    _ => false,
-                }
+    /// each only while it still is. What the owner's own state holds in place
+    /// (a rebase or bisect, another worktree, HEAD standing on it, or what
+    /// HEAD's log shows) stays and is named, and that settles it. `Err` when
+    /// git could not be asked or did not take a change.
+    fn move_back(&self, plan: &Plan, out: &mut Outcome) -> Result<(), Stop> {
+        let back = self.try_move_back(plan, out);
+        if !matches!(back, Ok(true)) {
+            out.left_behind.push("an unfinished change: check `git status` before the next commit".into());
+        }
+        back.map(|_| ())
+    }
+
+    /// `move_back`; `Ok(true)` when all of it is back.
+    fn try_move_back(&self, plan: &Plan, out: &mut Outcome) -> Result<bool, Stop> {
+        let (refs, head) = (self.owners_refs()?, self.owners_head()?);
+        let back = plan.head.as_ref().filter(|(_, new)| head == *new);
+        // Only a switch that HEAD's log shows to be TOOL's, and to be the last
+        // thing that happened to HEAD, is undone. Not between branches of
+        // which one is gone.
+        let logged = match back {
+            Some((old, new)) if [old, new].iter().all(|at| target(at).is_none_or(|b| refs.contains_key(b))) => {
+                self.head_logged_last(old)?
             }
             _ => false,
         };
-        if !done {
-            out.left_behind.push("an unfinished change: check `git status` before the next commit".into());
+        let ours = back.filter(|_| logged);
+        if let (Some((_, new)), None) = (back, ours) {
+            out.left_behind.push(head_left(new));
         }
+        // A switch git does not take is reported after the branches.
+        let switched = ours.map_or(Ok(()), |(old, new)| self.switch_head(new, old));
+        let head_back = back.is_none() || ours.is_some();
+        let elsewhere = self.elsewhere_now()?;
+        let head = self.owners_head()?;
+        let Some(worked_on) = self.being_worked_on() else {
+            return Err(Stop::Nothing("it cannot be told what a rebase or bisect works on".into()));
+        };
+        let mut lines = String::new();
+        let mut stood_on = false;
+        // A branch HEAD has come to stand on is not moved.
+        let stands_on = target(&head).filter(|name| target(&self.record.head) != Some(*name));
+        for (n, old, new) in plan.refs.iter().filter(|(n, _, new)| refs.get(n) == Some(new)) {
+            let held = if worked_on.contains(n) {
+                Some("a rebase or bisect has it")
+            } else if stands_on == Some(n.as_str()) {
+                stood_on = true;
+                Some("HEAD stands on it")
+            } else if elsewhere.contains(n) && target(&head) != Some(n.as_str()) {
+                Some("it is checked out in another worktree")
+            } else {
+                None
+            };
+            if let Some(why) = held {
+                out.left_behind.push(format!("an unfinished change: {} was left where the run put it, because {why}", shown(n)));
+                continue;
+            }
+            lines.push_str(&match old {
+                Some(old) => format!("update {n} {old} {new}\n"),
+                None => format!("delete {n} {new}\n"),
+            });
+        }
+        if !lines.is_empty() {
+            self.update_refs(&lines)?;
+        }
+        switched?;
+        Ok(head_back && !stood_on)
     }
 
     /// Hold the tree of the owner's staging area: the ref's name, or `None`
@@ -910,7 +976,7 @@ impl<'a> Taking<'a> {
             self.remove_left_probe();
         }
         if let Some(earlier) = self.earlier.clone() {
-            self.finish(&earlier, out)?;
+            self.finish(&earlier, out).inspect_err(|_| out.unfinished = Some(UNFINISHED))?;
         }
         // What these hold is not in git, so nothing that refers to it is taken.
         if ["lfs", "annex"].iter().any(|d| std::fs::symlink_metadata(self.private.join(d)).is_ok()) {
@@ -1731,8 +1797,9 @@ impl<'a> Taking<'a> {
 
     /// After a try that changed nothing, the journal no longer says that a
     /// change had begun. After a change that could not be undone it stays.
-    fn forget_try(&mut self, out: &Outcome) -> Result<(), Stop> {
+    fn forget_try(&mut self, out: &mut Outcome) -> Result<(), Stop> {
         if self.unsettled {
+            out.for_next_start = true;
             self.journal.unsettled = true;
             return self.step(self.journal.step);
         }
@@ -1742,6 +1809,7 @@ impl<'a> Taking<'a> {
         // Its lock could not be removed: recovery needs the id to remove it.
         let lock_file = self.git_dir.join("index.lock");
         if self.journal.lock.as_ref().is_some_and(|lock| lock_id(&lock_file).as_ref() == Some(lock)) {
+            out.for_next_start = true;
             return Ok(());
         }
         (self.journal.lock, self.journal.plan) = (None, None);
@@ -2053,19 +2121,19 @@ impl<'a> Taking<'a> {
     /// Whether the last line of HEAD's log is of this run's calls, starts at
     /// the commit `old` (HEAD before the switch) is at now and ends at the one
     /// HEAD is at now.
-    fn head_logged_last(&self, old: &str) -> bool {
-        let Some(tail) = self.head_log_from(self.head_log_len().saturating_sub(4096)) else { return false };
-        let Some(line) = tail.split(|b| *b == b'\n').rfind(|line| !line.is_empty()) else { return false };
-        let commit = |name: &str| self.git(&[], &["rev-parse", "--verify", name], &[]).ok();
+    fn head_logged_last(&self, old: &str) -> Result<bool, Stop> {
+        let Some(tail) = self.head_log_from(self.head_log_len().saturating_sub(4096)) else { return Ok(false) };
+        let Some(line) = tail.split(|b| *b == b'\n').rfind(|line| !line.is_empty()) else { return Ok(false) };
+        let commit = |name: &str| self.git(&[], &["rev-parse", "--verify", name], &[]);
         let was = match target(old) {
-            Some(branch) => commit(branch),
-            None => Some(old.as_bytes().to_vec()),
+            Some(branch) => commit(branch)?,
+            None => old.as_bytes().to_vec(),
         };
-        let (Some(was), Some(at)) = (was, commit("HEAD")) else { return false };
+        let at = commit("HEAD")?;
         let mut ids = line.split(|b| *b == b' ');
         let (first, second) = (ids.next(), ids.next());
         let ours = line.ends_with(format!("\t{}", self.reason()).as_bytes());
-        ours && first == Some(was.trim_ascii()) && second == Some(at.trim_ascii())
+        Ok(ours && first == Some(was.trim_ascii()) && second == Some(at.trim_ascii()))
     }
 
     /// HEAD's log after its first `from` bytes; `None` when it cannot be read.

@@ -42,7 +42,7 @@ export const en = {
   'privacy.localOnly': 'Local only',
   'privacy.localOnlyTitle': 'Local Only',
   'privacy.localOnlyDescription':
-    'Nothing is sent to paid or outside AI providers. Models on your own computer or your own network can be used.',
+    'Nothing is sent to paid or outside AI providers. Only models on this computer can be used.',
   'privacy.toggleLabel': 'Block paid and outside AI providers',
   'privacy.leavesComputer': 'This leaves your computer.',
   'privacy.mayCostMoney': 'This may cost money.',

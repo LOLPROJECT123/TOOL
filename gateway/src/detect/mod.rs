@@ -28,6 +28,9 @@ pub struct CapabilityField<T> {
     pub source: String,
     pub confidence: Confidence,
     pub timestamp: String,
+    /// The checks behind this value that gave no answer, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanswered: Vec<String>,
 }
 
 impl<T> CapabilityField<T> {
@@ -37,6 +40,7 @@ impl<T> CapabilityField<T> {
             source: source.into(),
             confidence,
             timestamp: Utc::now().to_rfc3339(),
+            unanswered: Vec::new(),
         }
     }
 }
@@ -49,22 +53,21 @@ pub struct OsInfo {
     pub kernel: String,
     pub arch: String,     // x86_64 | aarch64
     pub is_wsl2: bool,
-    pub recommended_channel: String,
     pub topology_note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CpuInfo {
     pub brand: String,
+    /// Both counts are 0 when the system does not say.
     pub physical_cores: usize,
     pub logical_cores: usize,
     pub simd_features: Vec<String>,
-    pub recommended_decode_threads: usize,
-    pub recommended_prefill_threads: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryInfo {
+    /// 0 when it could not be read.
     pub total_gb: f64,
     pub available_gb: f64,
     pub swap_total_gb: f64,
@@ -77,6 +80,7 @@ pub struct MemoryInfo {
 pub struct GpuDevice {
     pub vendor: String, // NVIDIA | AMD | Apple | Intel | Unknown
     pub name: String,
+    /// 0 when it could not be read.
     pub vram_total_gb: f64,
     pub vram_free_gb: f64,
     /// False when the free memory could not be read; `vram_free_gb` is then 0
@@ -84,10 +88,7 @@ pub struct GpuDevice {
     #[serde(default = "known")]
     pub vram_free_known: bool,
     pub unified: bool,
-    pub primary_backend: String,  // CUDA | Metal/MLX | ROCm | Vulkan | OpenVINO/SYCL | CPU
-    pub fallback_backend: String,
     pub driver_version: Option<String>,
-    pub est_bandwidth_gbps: f64,
 }
 
 fn known() -> bool {
@@ -97,10 +98,10 @@ fn known() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageInfo {
     pub model_dir: String,
+    /// Both sizes are 0 when the disk holding the folder was not found.
     pub free_gb: f64,
     pub total_gb: f64,
-    pub disk_kind: String, // NVMe/SSD | HDD | Unknown
-    pub est_read_gbps: f64,
+    pub disk_kind: String, // SSD | HDD | Unknown
     pub warning: Option<String>,
 }
 
@@ -108,7 +109,6 @@ pub struct StorageInfo {
 pub struct DetectedRuntime {
     pub id: String,       // llamacpp | ollama | lmstudio | mlx | vllm | sglang
     pub name: String,
-    pub license: String,
     pub status: String,   // running | installed | not_found
     pub endpoint: Option<String>,
     pub version: Option<String>,
@@ -121,9 +121,10 @@ pub struct DetectedLocalModel {
     pub name: String,
     pub source_runtime: String, // ollama | lmstudio | llamacpp_dir | hf_cache | vllm | mlx
     pub format: String,         // GGUF | MLX | safetensors | Ollama
+    /// "unknown" when nothing says.
     pub quant: String,
-    pub size_gb: f64,
-    pub est_params_b: f64,
+    /// `None` when nothing says.
+    pub size_gb: Option<f64>,
     pub path_or_ref: String,
     pub license_hint: String,
     pub endpoint: Option<String>,
@@ -150,7 +151,7 @@ pub struct SystemDiscoveryReport {
     pub runtimes: Vec<DetectedRuntime>,
     pub local_models: Vec<DetectedLocalModel>,
     pub api_providers: Vec<ApiProviderStatus>,
-    pub recommendations: fit::AutoConfigPlan,
+    pub recommendations: fit::ComputeBudget,
     pub never_auto_changed: Vec<String>,
 }
 
@@ -389,14 +390,7 @@ pub async fn discover_system(
     let (runtimes, local_models) = detect_runtimes_and_models(model_dir, &os_cap.value).await;
     let api_providers = detect_api_providers(configured_providers);
 
-    let recommendations = fit::build_auto_config_plan(
-        &os_cap.value,
-        &cpu_cap.value,
-        &mem_cap.value,
-        &gpus_cap.value,
-        &storage_cap.value,
-        &local_models,
-    );
+    let recommendations = fit::compute_budget(&mem_cap.value, &gpus_cap.value);
 
     SystemDiscoveryReport {
         detected_at: Utc::now().to_rfc3339(),
@@ -438,24 +432,8 @@ fn detect_os() -> CapabilityField<OsInfo> {
         && (kernel.to_lowercase().contains("microsoft")
             || std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists());
 
-    let (recommended_channel, topology_note) = match family.as_str() {
-        "macos" => (
-            "iMessage (primary) + WhatsApp (backup)".to_string(),
-            "macOS host supports Metal/MLX unified-memory inference and native iMessage bridge.".to_string(),
-        ),
-        "windows" => (
-            "WhatsApp (dedicated number) or Messenger; pair a small Mac for iMessage".to_string(),
-            "Windows host excels at NVIDIA CUDA / Vulkan inference. Pair any 8GB Mac (e.g. M1 Mac mini or MacBook Neo) if you want iMessage.".to_string(),
-        ),
-        _ => (
-            "WhatsApp (dedicated number) or Messenger; pair a small Mac for iMessage".to_string(),
-            if is_wsl2 {
-                "WSL2 detected: store GGUF models on ext4 (never /mnt/c) to avoid a 3-5x I/O cliff.".to_string()
-            } else {
-                "Linux host is ideal for always-on daemon, CUDA/ROCm/Vulkan inference, and subnet-router/exit-node duties.".to_string()
-            },
-        ),
-    };
+    // Only what detection found; empty means the page shows no line.
+    let topology_note = if is_wsl2 { "WSL2 detected." } else { "" }.to_string();
 
     CapabilityField::new(
         OsInfo {
@@ -465,7 +443,6 @@ fn detect_os() -> CapabilityField<OsInfo> {
             kernel,
             arch,
             is_wsl2,
-            recommended_channel,
             topology_note,
         },
         "sysinfo+os_consts",
@@ -480,8 +457,7 @@ fn detect_cpu(sys: &System) -> CapabilityField<CpuInfo> {
         .map(|c| c.brand().trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("{} CPU", std::env::consts::ARCH));
-    let logical_cores = sys.cpus().len().max(1);
-    let physical_cores = sys.physical_core_count().unwrap_or(logical_cores).max(1);
+    let (physical_cores, logical_cores) = core_counts(sys.physical_core_count(), sys.cpus().len());
 
     let mut simd = Vec::new();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -504,22 +480,21 @@ fn detect_cpu(sys: &System) -> CapabilityField<CpuInfo> {
         simd.push("NEON".to_string());
     }
 
-    // Physical cores for decode (avoid SMT bandwidth contention), more for prefill
-    let recommended_decode_threads = physical_cores.clamp(1, 16);
-    let recommended_prefill_threads = logical_cores.clamp(1, 32);
-
     CapabilityField::new(
         CpuInfo {
             brand,
             physical_cores,
             logical_cores,
             simd_features: simd,
-            recommended_decode_threads,
-            recommended_prefill_threads,
         },
         "sysinfo+cpufeatures",
         Confidence::High,
     )
+}
+
+/// (physical, logical). A count the system does not give stays 0: not known.
+fn core_counts(physical: Option<usize>, logical: usize) -> (usize, usize) {
+    (physical.unwrap_or(0), logical)
 }
 
 fn detect_memory(sys: &System, os: &OsInfo) -> CapabilityField<MemoryInfo> {
@@ -529,13 +504,8 @@ fn detect_memory(sys: &System, os: &OsInfo) -> CapabilityField<MemoryInfo> {
     let swap_used_gb = sys.used_swap() as f64 / (1024.0 * 1024.0 * 1024.0);
     let unified_memory = os.family == "macos" && os.arch == "aarch64";
 
-    // Apple Silicon unified memory: ~70% usable before swapping; discrete RAM: leave >= 4GB OS headroom (or 25% on small machines)
-    let usable_for_models_gb = if unified_memory {
-        (total_gb * 0.70).min(available_gb * 0.92).max(1.0)
-    } else {
-        let reserve = (total_gb * 0.20).clamp(2.0, 6.0);
-        (available_gb - reserve * 0.5).max((total_gb - reserve).min(available_gb)).max(1.0)
-    };
+    let usable_for_models_gb = usable_for_models(total_gb, available_gb, unified_memory);
+    let confidence = if total_gb > 0.0 { Confidence::High } else { Confidence::Unknown };
 
     CapabilityField::new(
         MemoryInfo {
@@ -547,8 +517,22 @@ fn detect_memory(sys: &System, os: &OsInfo) -> CapabilityField<MemoryInfo> {
             usable_for_models_gb: round2(usable_for_models_gb),
         },
         "sysinfo",
-        Confidence::High,
+        confidence,
     )
+}
+
+/// An estimate of the memory models may use; 0 when the size was not read.
+fn usable_for_models(total_gb: f64, available_gb: f64, unified_memory: bool) -> f64 {
+    if total_gb <= 0.0 {
+        return 0.0;
+    }
+    // Apple Silicon unified memory: ~70% usable before swapping; discrete RAM: leave >= 4GB OS headroom (or 25% on small machines)
+    if unified_memory {
+        (total_gb * 0.70).min(available_gb * 0.92).max(1.0)
+    } else {
+        let reserve = (total_gb * 0.20).clamp(2.0, 6.0);
+        (available_gb - reserve * 0.5).max((total_gb - reserve).min(available_gb)).max(1.0)
+    }
 }
 
 async fn detect_gpus(os: &OsInfo, mem: &MemoryInfo) -> CapabilityField<Vec<GpuDevice>> {
@@ -586,10 +570,7 @@ fn amd_sysfs_gpus(drm: &Path) -> Vec<GpuDevice> {
             vram_free_gb: round2(free.unwrap_or(0.0)),
             vram_free_known: free.is_some(),
             unified: false,
-            primary_backend: "Vulkan".into(),
-            fallback_backend: "ROCm".into(),
             driver_version: None,
-            est_bandwidth_gbps: 384.0,
         });
     }
     devices
@@ -600,6 +581,8 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
     let mut sources = Vec::new();
     // Said when no card is found, so that "none" is not read as "there is none".
     let mut unanswered = Vec::new();
+    // The same checks by name, also when another one found a card.
+    let mut silent = Vec::new();
 
     // 1. NVIDIA probe via isolated nvidia-smi subprocess
     let nvidia = nvidia_smi(
@@ -614,6 +597,7 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
     .await;
     if nvidia.is_none() {
         unanswered.push("no answer from nvidia-smi (not found, or it failed)");
+        silent.push("nvidia-smi".to_string());
     }
     if let Some(out) = nvidia {
         for line in out.lines() {
@@ -624,7 +608,6 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
                 // `[N/A]`, for one, when the driver cannot say.
                 let free_mb: Option<f64> = parts[2].parse().ok();
                 let driver = parts[3].to_string();
-                let est_bw = estimate_nvidia_bandwidth(&name);
                 devices.push(GpuDevice {
                     vendor: "NVIDIA".into(),
                     name,
@@ -632,10 +615,7 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
                     vram_free_gb: round2(free_mb.unwrap_or(0.0) / 1024.0),
                     vram_free_known: free_mb.is_some(),
                     unified: false,
-                    primary_backend: "CUDA".into(),
-                    fallback_backend: "Vulkan".into(),
                     driver_version: Some(driver),
-                    est_bandwidth_gbps: est_bw,
                 });
             }
         }
@@ -651,7 +631,6 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
             sources.push("chip name unknown: no answer from sysctl");
         }
         let chip = chip.unwrap_or_else(|| "Apple Silicon GPU".into());
-        let est_bw = estimate_apple_bandwidth(&chip);
         devices.push(GpuDevice {
             vendor: "Apple".into(),
             name: chip,
@@ -659,10 +638,7 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
             vram_free_gb: mem.usable_for_models_gb,
             vram_free_known: true,
             unified: true,
-            primary_backend: "Metal/MLX".into(),
-            fallback_backend: "CPU".into(),
-            driver_version: Some(os.version.clone()),
-            est_bandwidth_gbps: est_bw,
+            driver_version: None,
         });
         sources.push("macos-sysctl-metal");
     }
@@ -690,6 +666,7 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
         .await;
         if cim.is_none() {
             unanswered.push("no answer from the Windows graphics query (PowerShell)");
+            silent.push("windows-device-list".to_string());
         }
         if let Some(out) = cim {
             for line in out.lines().skip(1) {
@@ -699,26 +676,24 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
                     let name = parts[0].trim().to_string();
                     let ram_bytes: f64 = parts[1].trim().parse().unwrap_or(0.0);
                     let drv = parts[2].trim().to_string();
-                    let (vendor, primary, fallback) = if name.to_lowercase().contains("nvidia") {
-                        ("NVIDIA", "CUDA", "Vulkan")
+                    let vendor = if name.to_lowercase().contains("nvidia") {
+                        "NVIDIA"
                     } else if name.to_lowercase().contains("amd") || name.to_lowercase().contains("radeon") {
-                        ("AMD", "Vulkan", "CPU")
+                        "AMD"
                     } else if name.to_lowercase().contains("intel") {
-                        ("Intel", "OpenVINO/SYCL", "Vulkan")
+                        "Intel"
                     } else {
-                        ("Unknown", "Vulkan", "CPU")
+                        "Unknown"
                     };
                     devices.push(GpuDevice {
                         vendor: vendor.into(),
                         name,
                         vram_total_gb: round2(ram_bytes / (1024.0 * 1024.0 * 1024.0)),
-                        vram_free_gb: round2((ram_bytes * 0.85) / (1024.0 * 1024.0 * 1024.0)),
-                        vram_free_known: true,
+                        // The device list says nothing about free memory.
+                        vram_free_gb: 0.0,
+                        vram_free_known: false,
                         unified: vendor == "Intel",
-                        primary_backend: primary.into(),
-                        fallback_backend: fallback.into(),
                         driver_version: Some(drv),
-                        est_bandwidth_gbps: 256.0,
                     });
                 }
             }
@@ -736,92 +711,66 @@ async fn detect_gpus_in(os: &OsInfo, mem: &MemoryInfo, drm: &Path) -> Capability
         Confidence::High
     };
 
-    CapabilityField::new(devices, sources.join("+"), confidence)
-}
-
-fn estimate_nvidia_bandwidth(name: &str) -> f64 {
-    let n = name.to_lowercase();
-    if n.contains("5090") {
-        1792.0
-    } else if n.contains("4090") || n.contains("3090") {
-        1008.0
-    } else if n.contains("4080") {
-        716.0
-    } else if n.contains("4070") && n.contains("laptop") {
-        256.0
-    } else if n.contains("4070") {
-        504.0
-    } else if n.contains("4060") || n.contains("3060") {
-        288.0
-    } else if n.contains("a100") || n.contains("h100") {
-        2000.0
-    } else {
-        360.0
-    }
-}
-
-fn estimate_apple_bandwidth(chip: &str) -> f64 {
-    let c = chip.to_lowercase();
-    if c.contains("ultra") {
-        800.0
-    } else if c.contains("max") {
-        480.0
-    } else if c.contains("pro") {
-        250.0
-    } else {
-        120.0
-    }
+    let mut field = CapabilityField::new(devices, sources.join("+"), confidence);
+    field.unanswered = silent;
+    field
 }
 
 fn detect_storage(model_dir: &Path) -> CapabilityField<StorageInfo> {
-    let disks = Disks::new_with_refreshed_list();
-    let target_str = model_dir.to_string_lossy().to_string();
+    let disks: Vec<DiskFigures> = Disks::new_with_refreshed_list()
+        .list()
+        .iter()
+        .map(|d| DiskFigures {
+            mount: d.mount_point().to_path_buf(),
+            free_bytes: d.available_space(),
+            total_bytes: d.total_space(),
+            kind: match d.kind() {
+                sysinfo::DiskKind::SSD => "SSD",
+                sysinfo::DiskKind::HDD => "HDD",
+                _ => "Unknown",
+            },
+        })
+        .collect();
+    let info = storage_info(model_dir, &disks);
+    let confidence = if info.total_gb > 0.0 { Confidence::High } else { Confidence::Unknown };
+    CapabilityField::new(info, "sysinfo-disks", confidence)
+}
 
-    // Pick the disk with the longest matching mount point
-    let mut best_disk = None;
-    let mut best_len = 0usize;
-    for d in disks.list() {
-        let mp = d.mount_point().to_string_lossy();
-        if target_str.starts_with(mp.as_ref()) && mp.len() >= best_len {
-            best_len = mp.len();
-            best_disk = Some(d);
-        }
-    }
+/// What the system says about one disk.
+struct DiskFigures {
+    mount: PathBuf,
+    free_bytes: u64,
+    total_bytes: u64,
+    kind: &'static str,
+}
 
-    let (free_gb, total_gb, kind) = if let Some(d) = best_disk.or_else(|| disks.list().first()) {
-        let free = d.available_space() as f64 / (1024.0 * 1024.0 * 1024.0);
-        let total = d.total_space() as f64 / (1024.0 * 1024.0 * 1024.0);
-        let kind = match d.kind() {
-            sysinfo::DiskKind::SSD => "NVMe/SSD".to_string(),
-            sysinfo::DiskKind::HDD => "HDD".to_string(),
-            _ => "Unknown (SSD assumed)".to_string(),
-        };
-        (round2(free), round2(total), kind)
-    } else {
-        (0.0, 0.0, "Unknown".to_string())
-    };
-
-    let est_read_gbps = if kind.contains("HDD") { 0.15 } else { 3.5 };
+/// The figures of the disk that holds `model_dir`. Where no mount point holds
+/// it they are unknown: another disk's figures are never given for it.
+fn storage_info(model_dir: &Path, disks: &[DiskFigures]) -> StorageInfo {
+    // `./data` is under no mount point as written. This reads only the name of
+    // the working folder, not the disk.
+    let folder = std::path::absolute(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+    let disk = disks
+        .iter()
+        .filter(|d| folder.starts_with(&d.mount))
+        .max_by_key(|d| d.mount.components().count());
+    let gb = |bytes: u64| round2(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    let (free_gb, total_gb, kind) =
+        disk.map_or((0.0, 0.0, "Unknown"), |d| (gb(d.free_bytes), gb(d.total_bytes), d.kind));
     let warning = if total_gb > 0.0 && (free_gb / total_gb) < 0.15 {
-        Some("Disk is >85% full — keep >=15% free for NVMe SLC cache and SSD wear health.".into())
-    } else if kind.contains("HDD") {
-        Some("Rotational HDD detected — model loading and KV restore will be slow; prefer internal NVMe.".into())
+        Some("Less than 15% of this disk is free.".into())
+    } else if kind == "HDD" {
+        Some("This is a spinning disk, so models load slowly from it.".into())
     } else {
         None
     };
-
-    CapabilityField::new(
-        StorageInfo {
-            model_dir: target_str,
-            free_gb,
-            total_gb,
-            disk_kind: kind,
-            est_read_gbps,
-            warning,
-        },
-        "sysinfo-disks",
-        Confidence::High,
-    )
+    StorageInfo {
+        model_dir: model_dir.to_string_lossy().to_string(),
+        free_gb,
+        total_gb,
+        disk_kind: kind.to_string(),
+        warning,
+    }
 }
 
 async fn detect_runtimes_and_models(
@@ -860,11 +809,10 @@ async fn detect_runtimes_and_models(
         runtimes.push(DetectedRuntime {
             id: "ollama".into(),
             name: "Ollama".into(),
-            license: "MIT".into(),
             status: "running".into(),
             endpoint: Some("http://127.0.0.1:11434".into()),
             version: ver,
-            note: "Local daemon detected; models can be used in place without copying.".into(),
+            note: "Answers at 127.0.0.1:11434.".into(),
         });
         if let Ok(tags_resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
             if let Ok(tags_json) = tags_resp.json::<serde_json::Value>().await {
@@ -877,14 +825,18 @@ async fn detect_runtimes_and_models(
         }
     } else {
         let installed = run_isolated_probe("ollama", &["--version"], 400).await;
+        let note = if installed.is_some() {
+            "Its program answered. Start Ollama to use its models.".into()
+        } else {
+            not_seen("ollama.com")
+        };
         runtimes.push(DetectedRuntime {
             id: "ollama".into(),
             name: "Ollama".into(),
-            license: "MIT".into(),
             status: if installed.is_some() { "installed" } else { "not_found" }.into(),
             endpoint: None,
             version: installed,
-            note: "Optional local runner; start `ollama serve` to auto-connect.".into(),
+            note,
         });
     }
 
@@ -896,10 +848,16 @@ async fn detect_runtimes_and_models(
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false);
+    let note = if llama_running {
+        "A server answers at 127.0.0.1:8080. TOOL takes it for llama.cpp.".into()
+    } else if llama_ver.is_some() {
+        "Its program answered a version check.".into()
+    } else {
+        not_seen("github.com/ggml-org/llama.cpp")
+    };
     runtimes.push(DetectedRuntime {
         id: "llamacpp".into(),
         name: "llama.cpp (llama-server)".into(),
-        license: "MIT".into(),
         status: if llama_running {
             "running"
         } else if llama_ver.is_some() {
@@ -914,10 +872,11 @@ async fn detect_runtimes_and_models(
             None
         },
         version: llama_ver,
-        note: "Primary recommended portable engine (GGUF, CUDA/Metal/Vulkan/ROCm/CPU, q8 KV).".into(),
+        note,
     });
 
     // 3. LM Studio (proprietary — detect/import in place only, never bundle)
+    // Only its local server is looked for.
     let lms_resp = client
         .get("http://127.0.0.1:1234/v1/models")
         .send()
@@ -927,11 +886,10 @@ async fn detect_runtimes_and_models(
         runtimes.push(DetectedRuntime {
             id: "lmstudio".into(),
             name: "LM Studio".into(),
-            license: "Proprietary (detect/import only, never bundled)".into(),
             status: "running".into(),
             endpoint: Some("http://127.0.0.1:1234/v1".into()),
             version: None,
-            note: "Detected running local server; models referenced in place.".into(),
+            note: "A server answers at 127.0.0.1:1234. TOOL takes it for LM Studio.".into(),
         });
         if let Ok(j) = resp.json::<serde_json::Value>().await {
             if let Some(arr) = j["data"].as_array() {
@@ -943,8 +901,7 @@ async fn detect_runtimes_and_models(
                         source_runtime: "lmstudio".into(),
                         format: "GGUF/MLX".into(),
                         quant: infer_quant(&mid),
-                        size_gb: 0.0,
-                        est_params_b: parse_params_b(&mid, 4.5),
+                        size_gb: None,
                         path_or_ref: mid,
                         license_hint: "Check model card".into(),
                         endpoint: Some("http://127.0.0.1:1234/v1".into()),
@@ -956,11 +913,10 @@ async fn detect_runtimes_and_models(
         runtimes.push(DetectedRuntime {
             id: "lmstudio".into(),
             name: "LM Studio".into(),
-            license: "Proprietary (detect/import only)".into(),
             status: "not_found".into(),
             endpoint: None,
             version: None,
-            note: "Optional user-installed endpoint; never bundled.".into(),
+            note: format!("No local server answers at 127.0.0.1:1234. {}", official_site("lmstudio.ai")),
         });
     }
 
@@ -971,10 +927,14 @@ async fn detect_runtimes_and_models(
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false);
+    let note = if vllm_running {
+        "A server answers at 127.0.0.1:8000. TOOL takes it for vLLM.".into()
+    } else {
+        format!("No server answers at 127.0.0.1:8000. {}", official_site("docs.vllm.ai"))
+    };
     runtimes.push(DetectedRuntime {
         id: "vllm".into(),
         name: "vLLM".into(),
-        license: "Apache-2.0".into(),
         status: if vllm_running { "running" } else { "not_found" }.into(),
         endpoint: if vllm_running {
             Some("http://127.0.0.1:8000/v1".into())
@@ -982,22 +942,21 @@ async fn detect_runtimes_and_models(
             None
         },
         version: None,
-        note: "Best for multi-user Linux GPU serving & continuous batching.".into(),
+        note,
     });
 
-    // 5. Basalt (NVIDIA Blackwell NVFP4 / STQ-Trellis engine on :8080 or `basalt` binary)
+    // 5. Basalt: only its program is looked for.
     let basalt_ver = run_isolated_probe("basalt", &["--version"], 400).await;
     runtimes.push(DetectedRuntime {
         id: "basalt".into(),
-        name: "Basalt (NVIDIA Blackwell NVFP4 / STQ)".into(),
-        license: "MIT".into(),
+        name: "Basalt".into(),
         status: if basalt_ver.is_some() { "installed" } else { "not_found" }.into(),
-        endpoint: Some("http://127.0.0.1:8080/v1".into()),
+        endpoint: None,
+        note: if basalt_ver.is_some() { "Its program answered a version check." } else { NOT_SEEN }.into(),
         version: basalt_ver,
-        note: "Ultra-fast NVFP4/STQ-Trellis engine + speculative drafters on NVIDIA Blackwell GPUs.".into(),
     });
 
-    // 6. Magnitude (Universal GPU + RAM + NVMe SSD GGUF streaming engine on :11435)
+    // 6. Magnitude, on :11435
     let mag_ver = run_isolated_probe("magnitude", &["--version"], 400).await;
     let mag_running = client
         .get("http://127.0.0.1:11435/v1/models")
@@ -1005,10 +964,16 @@ async fn detect_runtimes_and_models(
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false);
+    let note = if mag_running {
+        "A server answers at 127.0.0.1:11435. TOOL takes it for Magnitude."
+    } else if mag_ver.is_some() {
+        "Its program answered a version check."
+    } else {
+        NOT_SEEN
+    };
     runtimes.push(DetectedRuntime {
         id: "magnitude".into(),
-        name: "Magnitude (GPU + RAM + SSD Streaming)".into(),
-        license: "Apache-2.0".into(),
+        name: "Magnitude".into(),
         status: if mag_running {
             "running"
         } else if mag_ver.is_some() {
@@ -1023,7 +988,7 @@ async fn detect_runtimes_and_models(
             None
         },
         version: mag_ver,
-        note: "Runs models larger than VRAM across Apple Silicon, NVIDIA, AMD, Intel, or CPU.".into(),
+        note: note.into(),
     });
 
     // 7. MLX on Apple Silicon
@@ -1034,11 +999,14 @@ async fn detect_runtimes_and_models(
         runtimes.push(DetectedRuntime {
             id: "mlx".into(),
             name: "MLX / mlx-lm".into(),
-            license: "MIT".into(),
             status: if mlx_ok { "installed" } else { "not_found" }.into(),
             endpoint: None,
             version: None,
-            note: "Fastest native backend on Apple Silicon unified memory.".into(),
+            note: if mlx_ok {
+                "Python finds the mlx_lm module.".into()
+            } else {
+                not_seen("github.com/ml-explore/mlx-lm")
+            },
         });
     }
 
@@ -1046,6 +1014,17 @@ async fn detect_runtimes_and_models(
     scan_model_dirs(model_dir, &mut models);
 
     (runtimes, models)
+}
+
+const NOT_SEEN: &str = "Not found, or it did not answer.";
+
+/// Where to get an engine, in words. TOOL fetches and runs no installer.
+pub(crate) fn official_site(site: &str) -> String {
+    format!("Its official site is {site}. TOOL does not download or install engines.")
+}
+
+fn not_seen(site: &str) -> String {
+    format!("{NOT_SEEN} {}", official_site(site))
 }
 
 /// The models in Ollama's `/api/tags` answer that run on this computer, and
@@ -1059,23 +1038,22 @@ fn ollama_local_models(tags: &serde_json::Value) -> (Vec<DetectedLocalModel>, us
             elsewhere += 1;
             continue;
         }
-        let size_gb = m["size"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0);
+        let size_gb = m["size"]
+            .as_f64()
+            .filter(|bytes| *bytes > 0.0)
+            .map(|bytes| round2(bytes / (1024.0 * 1024.0 * 1024.0)));
         let quant = m["details"]["quantization_level"]
             .as_str()
-            .unwrap_or("Q4_K_M")
+            .filter(|q| !q.is_empty())
+            .unwrap_or(UNKNOWN_QUANT)
             .to_string();
-        let params_b = parse_params_b(
-            m["details"]["parameter_size"].as_str().unwrap_or(&name),
-            size_gb,
-        );
         models.push(DetectedLocalModel {
             id: format!("ollama:{}", name),
             name: name.clone(),
             source_runtime: "ollama".into(),
             format: "Ollama/GGUF".into(),
             quant,
-            size_gb: round2(size_gb),
-            est_params_b: params_b,
+            size_gb,
             path_or_ref: name,
             license_hint: "Check model card".into(),
             endpoint: Some("http://127.0.0.1:11434/v1".into()),
@@ -1099,15 +1077,18 @@ fn scan_model_dirs(model_dir: &Path, models: &mut Vec<DetectedLocalModel>) {
         scan_dirs.push((home.join(".lmstudio/models"), "lmstudio"));
         scan_dirs.push((home.join(".cache/huggingface/hub"), "hf_cache"));
     }
-    if let Ok(extra) = std::env::var("HARNESS_MODEL_DIRS") {
-        for p in extra.split(':').filter(|s| !s.is_empty()) {
-            scan_dirs.push((PathBuf::from(p), "llamacpp_dir"));
-        }
+    if let Some(extra) = std::env::var_os("HARNESS_MODEL_DIRS") {
+        scan_dirs.extend(extra_model_dirs(&extra).into_iter().map(|p| (p, "llamacpp_dir")));
     }
 
     for (dir, source_tag) in scan_dirs {
         scan_gguf_dir(&dir, source_tag, 0, models);
     }
+}
+
+/// The folders `HARNESS_MODEL_DIRS` names, written as `PATH` is on this system.
+fn extra_model_dirs(value: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(value).filter(|p| !p.as_os_str().is_empty()).collect()
 }
 
 fn scan_gguf_dir(dir: &Path, source_tag: &str, depth: usize, out: &mut Vec<DetectedLocalModel>) {
@@ -1130,12 +1111,11 @@ fn scan_gguf_dir(dir: &Path, source_tag: &str, depth: usize, out: &mut Vec<Detec
                     .and_then(|n| n.to_str())
                     .unwrap_or("model.gguf")
                     .to_string();
-                let size_gb = entry
-                    .metadata()
-                    .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
-                    .unwrap_or(0.0);
-                let quant = if is_basalt { "NVFP4/STQ".to_string() } else { infer_quant(&fname) };
-                let est_params_b = parse_params_b(&fname, size_gb);
+                // Of the file itself, also where the name here is a link to it.
+                let size_gb = std::fs::metadata(&path)
+                    .ok()
+                    .map(|m| round2(m.len() as f64 / (1024.0 * 1024.0 * 1024.0)));
+                let quant = infer_quant(&fname);
                 out.push(DetectedLocalModel {
                     id: format!("file:{}", fname),
                     name: fname
@@ -1143,10 +1123,9 @@ fn scan_gguf_dir(dir: &Path, source_tag: &str, depth: usize, out: &mut Vec<Detec
                         .trim_end_matches(".basalt")
                         .to_string(),
                     source_runtime: if is_basalt { "basalt".into() } else { source_tag.into() },
-                    format: if is_basalt { "Basalt NVFP4".into() } else { "GGUF".into() },
+                    format: if is_basalt { "Basalt".into() } else { "GGUF".into() },
                     quant,
-                    size_gb: round2(size_gb),
-                    est_params_b,
+                    size_gb,
                     path_or_ref: path.to_string_lossy().to_string(),
                     license_hint: "Verify model metadata / model card".into(),
                     endpoint: None,
@@ -1206,6 +1185,9 @@ fn detect_api_providers(configured_in_store: &[String]) -> Vec<ApiProviderStatus
         .collect()
 }
 
+const UNKNOWN_QUANT: &str = "unknown";
+
+/// The quantisation tag written in a name, or "unknown".
 pub fn infer_quant(name: &str) -> String {
     let upper = name.to_uppercase();
     for q in [
@@ -1216,27 +1198,8 @@ pub fn infer_quant(name: &str) -> String {
             return q.to_string();
         }
     }
-    "Q4_K_M".to_string()
+    UNKNOWN_QUANT.to_string()
 }
-
-pub fn parse_params_b(name: &str, size_gb: f64) -> f64 {
-    let lower = name.to_lowercase();
-    for token in lower.split(|c: char| !c.is_alphanumeric() && c != '.') {
-        if let Some(num_str) = token.strip_suffix('b') {
-            if let Ok(v) = num_str.parse::<f64>() {
-                if (0.3..=1000.0).contains(&v) {
-                    return v;
-                }
-            }
-        }
-    }
-    if size_gb > 0.1 {
-        round2(size_gb / 0.61)
-    } else {
-        4.0
-    }
-}
-
 pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -1260,5 +1223,121 @@ mod ollama_tags_tests {
         assert_eq!(elsewhere, 3);
         assert_eq!(elsewhere_note(0), None);
         assert_eq!(elsewhere_note(3).unwrap(), "3 Ollama models run elsewhere and aren't listed as local.");
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_without_a_tag_has_an_unknown_quantisation() {
+        assert_eq!(infer_quant("llama3:8b"), "unknown");
+        assert_eq!(infer_quant("tiny-q8_0.gguf"), "Q8_0");
+    }
+
+    #[test]
+    fn what_ollama_does_not_say_is_unknown() {
+        let tags = serde_json::json!({ "models": [
+            { "name": "a:1b" },
+            { "name": "b:1b", "size": 0, "details": { "quantization_level": "" } },
+        ]});
+        for model in ollama_local_models(&tags).0 {
+            assert_eq!((model.quant.as_str(), model.size_gb), ("unknown", None), "{}", model.name);
+        }
+    }
+
+    #[test]
+    fn memory_that_was_not_read_is_not_made_up() {
+        for unified in [false, true] {
+            assert_eq!(usable_for_models(0.0, 0.0, unified), 0.0);
+            assert!(usable_for_models(16.0, 8.0, unified) > 0.0);
+        }
+    }
+
+    #[test]
+    fn extra_model_folders_are_written_like_path() {
+        let folders = if cfg!(windows) { [r"C:\models", r"D:\more"] } else { ["/srv/models", "/opt/more"] };
+        let joined = std::env::join_paths(folders).unwrap();
+        assert_eq!(extra_model_dirs(&joined), folders.map(PathBuf::from));
+        assert!(extra_model_dirs(std::ffi::OsStr::new("")).is_empty());
+    }
+
+    #[test]
+    fn a_core_count_the_system_does_not_give_is_not_made_up() {
+        assert_eq!(core_counts(None, 0), (0, 0));
+        assert_eq!(core_counts(None, 8), (0, 8));
+        assert_eq!(core_counts(Some(4), 8), (4, 8));
+        // A system that was never asked for its processors lists none.
+        assert_eq!(detect_cpu(&System::new()).value.logical_cores, 0);
+    }
+
+    #[test]
+    fn storage_figures_are_those_of_the_disk_holding_the_folder_or_none() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let here = std::env::current_dir().unwrap();
+        let disk = |mount: PathBuf, free: u64, kind| DiskFigures { mount, free_bytes: free * GB, total_bytes: 100 * GB, kind };
+        // Another disk, nearly full and spinning: nothing of it is said.
+        let other = [disk(here.join("elsewhere"), 1, "HDD")];
+        let none = storage_info(Path::new("./data"), &other);
+        assert_eq!((none.free_gb, none.total_gb, none.disk_kind.as_str()), (0.0, 0.0, "Unknown"));
+        assert_eq!(none.warning, None);
+        // A relative folder is found on its own disk, the closest mount point.
+        let root = here.ancestors().last().unwrap().to_path_buf();
+        let disks = [disk(root, 90, "HDD"), disk(here, 10, "SSD")];
+        let found = storage_info(Path::new("./data"), &disks);
+        assert_eq!((found.free_gb, found.total_gb, found.disk_kind.as_str()), (10.0, 100.0, "SSD"));
+        assert!(found.warning.unwrap().contains("15%"));
+        assert_eq!(found.model_dir, "./data");
+    }
+
+    #[test]
+    fn a_model_file_has_its_own_size_and_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("plain.gguf")).unwrap().set_len(1 << 29).unwrap();
+        let mut found = Vec::new();
+        scan_gguf_dir(dir.path(), "llamacpp_dir", 0, &mut found);
+        assert_eq!((found[0].quant.as_str(), found[0].size_gb), ("unknown", Some(0.5)));
+    }
+}
+
+#[cfg(test)]
+mod stored_report_tests {
+    use super::*;
+
+    /// A report saved while `recommended_channel` existed can still be read.
+    #[test]
+    fn an_old_os_answer_with_a_channel_still_reads() {
+        let old = serde_json::json!({
+            "family": "linux", "name": "l", "version": "1", "kernel": "1", "arch": "x86_64",
+            "is_wsl2": false, "recommended_channel": "WhatsApp", "topology_note": "n"
+        });
+        let info: OsInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.family, "linux");
+        assert!(serde_json::to_value(&info).unwrap().get("recommended_channel").is_none());
+    }
+
+    /// Answers holding the fields that are gone still read.
+    #[test]
+    fn an_older_answer_with_more_fields_still_reads() {
+        let gpu: GpuDevice = serde_json::from_value(serde_json::json!({
+            "vendor": "AMD", "name": "g", "vram_total_gb": 8.0, "vram_free_gb": 6.0, "unified": false,
+            "primary_backend": "Vulkan", "fallback_backend": "ROCm", "driver_version": null,
+            "est_bandwidth_gbps": 384.0
+        }))
+        .unwrap();
+        assert!(gpu.vram_free_known);
+        let model: DetectedLocalModel = serde_json::from_value(serde_json::json!({
+            "id": "i", "name": "n", "source_runtime": "ollama", "format": "GGUF", "quant": "Q4_K_M",
+            "size_gb": 1.0, "est_params_b": 4.0, "path_or_ref": "n", "license_hint": "", "endpoint": null
+        }))
+        .unwrap();
+        assert_eq!(model.size_gb, Some(1.0));
+        let budget: fit::ComputeBudget = serde_json::from_value(serde_json::json!({
+            "default_profile": "Balanced", "selected_backend": "CPU", "usable_compute_gb": 8.0,
+            "est_memory_bandwidth_gbps": 50.0, "picks": [], "profiles": [], "summary_plain_language": ""
+        }))
+        .unwrap();
+        assert_eq!(budget.usable_compute_gb, 8.0);
     }
 }

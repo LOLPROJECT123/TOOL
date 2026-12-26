@@ -39,9 +39,9 @@ interface Suggestion {
 
 const SLOT_HELP: Record<string, string> = {
   draft: 'First try in the verified cascade. Any model; a paid one counts against your caps.',
-  improve: 'Rewrites a prompt when you press Improve. Must be a local model on this computer or your network.',
+  improve: 'Rewrites a prompt when you press Improve. Must be a local model on this computer.',
   decide:
-    'Answers small questions, like which kind of task a prompt is. Must be a local model on this computer or your network. If it is not sure, the app uses its built-in rules instead.',
+    'Answers small questions, like which kind of task a prompt is. Must be a local model on this computer. If it is not sure, the app uses its built-in rules instead.',
 };
 
 const SLOT_TITLE: Record<string, string> = {

@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-const ALLOW_PAID_KEY: &str = "model_picker.allow_paid";
+pub(crate) const ALLOW_PAID_KEY: &str = "model_picker.allow_paid";
 /// The context size the fit sum is worked out for, at least.
 const DEFAULT_CONTEXT: u64 = 8192;
 const REPLY_RESERVE: u64 = 2048;

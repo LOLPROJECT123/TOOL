@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { reviewOf, reviewSentence, stopSentence, type Review } from './openSpecReview';
 
 // OpenSpec change folders (#40). Owner-only screen.
 // The approval code is looked up from the owner's approvals list and sent
@@ -54,6 +55,10 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({ change_id: '', title: '', proposal_md: '', tasks: '' });
+  // The council reviews of one change. `list` is null when they could not be read.
+  const [reviews, setReviews] = useState<{ id: string; list: Review[] | null } | null>(null);
+  // The review the owner is about to go past.
+  const [pastReview, setPastReview] = useState('');
 
   const load = useCallback(async () => {
     const res = await fetch('/api/openspec/changes');
@@ -65,14 +70,30 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     setItems(d.changes ?? []);
   }, []);
 
-  const open = useCallback(async (id: string) => {
-    const res = await fetch(`/api/openspec/changes/${encodeURIComponent(id)}`);
-    if (!res.ok) {
-      setError(await errorText(res));
-      return;
+  const loadReviews = useCallback(async (id: string) => {
+    let list: Review[] | null = null;
+    try {
+      const res = await fetch(`/api/council/sessions?openspec_change_id=${encodeURIComponent(id)}`);
+      if (res.ok) list = (await res.json()).reviews ?? null;
+    } catch {
+      /* said on the screen as not read */
     }
-    setSelected(await res.json());
+    setReviews({ id, list });
   }, []);
+
+  const open = useCallback(
+    async (id: string) => {
+      setPastReview('');
+      const res = await fetch(`/api/openspec/changes/${encodeURIComponent(id)}`);
+      if (!res.ok) {
+        setError(await errorText(res));
+        return;
+      }
+      setSelected(await res.json());
+      await loadReviews(id);
+    },
+    [loadReviews],
+  );
 
   useEffect(() => {
     void load();
@@ -92,16 +113,47 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
         setNotice(done);
         ok = true;
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+    } catch {
+      setError('Could not confirm that it was done. Refresh to see the current state.');
     } finally {
       setBusy(false);
-      await load();
-      if (id && ok) await open(id);
-      else if (id && selected?.change.change_id === id) await open(id);
+      try {
+        await load();
+        if (id && ok) await open(id);
+        else if (id && selected?.change.change_id === id) await open(id);
+      } catch {
+        /* the message above, or Refresh, says what is known */
+      }
     }
     return ok;
   };
+
+  const stopReview = async (id: string, reviewId: string) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await fetch(`/api/council/sessions/${encodeURIComponent(reviewId)}/stop`, { method: 'POST' });
+      if (!res.ok) setError(await errorText(res));
+      else setNotice(stopSentence((await res.json()).state));
+    } catch {
+      setError('Could not confirm that the review was stopped. Refresh to see where it is.');
+    }
+    setBusy(false);
+    await loadReviews(id);
+  };
+
+  const applyAnyway = (id: string, reviewId: string) =>
+    run(
+      () =>
+        fetch(`/api/openspec/changes/${encodeURIComponent(id)}/apply`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apply_despite_review: reviewId }),
+        }),
+      'Marked as applied, past the council review. No tasks were run.',
+      id,
+    );
 
   const create = () => {
     if (!activeSessionId) {
@@ -147,6 +199,9 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     run(() => fetch(`/api/openspec/changes/${encodeURIComponent(id)}/${action}`, { method: 'POST' }), done, id);
 
   const s = selected;
+  const read = s && reviews?.id === s.change.change_id ? reviews : null;
+  const review = s && read?.list ? reviewOf(read.list, s.current_content_sha256) : null;
+  const blocking = review?.blocking ?? null;
   return (
     <div className="card">
       <div className="card-header">
@@ -254,6 +309,45 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
           <pre className="mono" style={{ whiteSpace: 'pre-wrap', maxHeight: 320, overflow: 'auto' }}>{s.proposal_md}</pre>
           <h4>tasks.md</h4>
           <pre className="mono" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflow: 'auto' }}>{s.tasks_md}</pre>
+          {read && read.list === null && (
+            <div className="badge warn" role="alert" style={{ display: 'block', marginBottom: 8 }}>
+              Could not read the council reviews of this change, so their result is unknown.{' '}
+              <button className="btn sm" onClick={() => void loadReviews(s.change.change_id)}>
+                Try again
+              </button>
+            </div>
+          )}
+          {review?.shown && (
+            <div style={{ marginBottom: 8 }}>
+              <h4>Council review</h4>
+              <p style={{ margin: '4px 0' }}>{reviewSentence(review.shown, review.forEarlierText)}</p>
+              {review.refusedBefore && (
+                <p style={{ margin: '4px 0' }}>An earlier review of this same text did not approve it.</p>
+              )}
+              {['not_approved', 'stopped'].includes(review.shown.status) && (
+                <ul>
+                  {(review.shown.blocking_reasons ?? []).map((reason, i) => (
+                    <li key={i}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+              {(review.shown.notes ?? []).map((note, i) => (
+                <p key={i} style={{ margin: '2px 0', opacity: 0.8 }}>
+                  {note}
+                </p>
+              ))}
+              {review.shown.status === 'running' && (
+                <div className="control-group">
+                  <button className="btn" disabled={busy} onClick={() => void stopReview(s.change.change_id, review.shown!.review_id)}>
+                    Stop the review
+                  </button>
+                  <button className="btn" disabled={busy} onClick={() => void loadReviews(s.change.change_id)}>
+                    Check the review again
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <div className="control-group">
             {s.change.state === 'proposed' && s.approval_status === 'waiting' && (
               <>
@@ -275,7 +369,7 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                 </button>
               </>
             )}
-            {s.change.state === 'proposed' && s.approval_status === 'approved' && s.unchanged_since_request && (
+            {s.change.state === 'proposed' && s.approval_status === 'approved' && s.unchanged_since_request && !blocking && (
               <button
                 className="btn primary"
                 disabled={busy}
@@ -283,6 +377,27 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
               >
                 Mark as applied (runs nothing)
               </button>
+            )}
+            {s.change.state === 'proposed' && s.approval_status === 'approved' && s.unchanged_since_request && blocking && (
+              pastReview !== blocking.review_id ? (
+                <button className="btn" disabled={busy} onClick={() => setPastReview(blocking.review_id)}>
+                  Apply anyway…
+                </button>
+              ) : (
+                <div role="group" aria-label="Apply although the council review did not approve">
+                  <p style={{ margin: '4px 0' }}>
+                    {reviewSentence(blocking, false)} If you apply anyway, the change is marked as applied and the audit log
+                    records that you went past this review. No tasks are run.
+                    {blocking.status === 'running' && ' The review goes on and may still cost money.'}
+                  </p>
+                  <button className="btn" disabled={busy} onClick={() => void applyAnyway(s.change.change_id, blocking.review_id)}>
+                    Apply anyway
+                  </button>{' '}
+                  <button className="btn" disabled={busy} onClick={() => setPastReview('')}>
+                    Cancel
+                  </button>
+                </div>
+              )
             )}
             {s.change.state === 'proposed' &&
               (['denied', 'expired', 'none'].includes(s.approval_status) ||

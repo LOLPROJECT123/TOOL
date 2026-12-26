@@ -46,15 +46,11 @@ describe('guards of the chat', () => {
 describe('a failed switch of the lock', () => {
   it('begins with what failed and says what the lock reads afterwards', () => {
     assert.equal(
-      switchFailure('local_only', "Can't reach Harness.", 'off', 'local_only'),
-      "Could not turn on Local Only: Can't reach Harness. The lock on the computer is off.",
+      switchFailure("Can't reach Harness.", 'off'),
+      "Can't reach Harness. The lock on the computer is off.",
     );
-    assert.equal(
-      switchFailure('local_only', 'busy', 'unknown', 'local_only'),
-      'Could not turn on Local Only: busy. It is not known whether the lock on the computer is on.',
-    );
-    assert.match(switchFailure('local_only', 'Lost.', 'on', 'local_only'), /^Could not turn on Local Only: .* is on now\.$/);
-    assert.match(switchFailure('api_ok', 'Lost.', 'on', 'local_only'), /^Could not allow online models: /);
+    assert.equal(switchFailure('busy', 'unknown'), 'busy. It is not known whether the lock on the computer is on.');
+    assert.match(switchFailure('Lost.', 'on'), /^Lost\. .* is on now\.$/);
   });
 
   // The screen is not run by any test.

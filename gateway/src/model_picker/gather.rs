@@ -8,6 +8,7 @@ use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
 use crate::engine_host::{split_name, Running};
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le};
+use crate::providers::engine_timings::WHOLE_REPLY;
 use crate::providers::model_origin::{is_forwarded_name, names_a_remote};
 use crate::providers::{destination, Destination};
 use std::collections::{hash_map, BTreeMap, HashMap};
@@ -34,7 +35,7 @@ const MAX_HEADER_KEYS: u64 = 4096;
 const HEADER_BUDGET: u64 = 16 << 20;
 const MAX_LICENCE_BYTES: u64 = 256;
 const RECORDS_UNREADABLE: &str = "The file check records could not be read.";
-/// The engine's own working memory, the figure `detect::fit` uses.
+/// The engine's own working memory, an estimate.
 const ENGINE_OVERHEAD_GB: f64 = 0.65;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// The context sizes that are suggested, largest first.
@@ -580,7 +581,9 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
     // graphics reading says nothing about what is left.
     let left_gb = total_gb
         .zip(hw.kept_free_gb)
-        .filter(|_| !loaded && hw.gpu_reading_reliable)
+        // Also where the graphics memory is not known and the model fits in
+        // system memory, so that what the system keeps free counts.
+        .filter(|(total, _)| !loaded && (hw.gpu_reading_reliable || (hw.free_gpu_gb.is_none() && *total <= hw.free_ram_gb)))
         .map(|(total, kept)| round2(free_gb - total - kept));
     let sum = Some(Sum {
         weights_gb,
@@ -620,15 +623,25 @@ pub fn fit(hw: &Hardware, weights_gb: Option<f64>, context_gb: Option<f64>, proj
     let gpu_free = |gpu: f64| format!("{} GB free on the graphics card at the last scan", gpu);
     match hw.free_gpu_gb {
         Some(gpu) if total <= gpu => done(Badge::Fits, format!("About {} GB needed, {} (estimate).", total, gpu_free(gpu))),
-        None if total <= hw.free_ram_gb => done(Badge::Fits, format!("About {} GB needed, {} GB of memory free (estimate).", total, hw.free_ram_gb)),
+        None if total <= hw.free_ram_gb => {
+            let mut reason = format!("About {} GB needed, {} GB of memory free (estimate).", total, hw.free_ram_gb);
+            if !hw.gpu_reading_reliable {
+                reason.push_str(" How much graphics memory is free is not known.");
+            }
+            done(Badge::Fits, reason)
+        }
         // More than a doubtful reading says: nothing can be concluded.
         Some(gpu) if !hw.gpu_reading_reliable => done(
             Badge::Unknown,
             format!("About {} GB needed. This computer reports {} GB of graphics memory, which may be wrong.", total, gpu),
         ),
-        None if !hw.gpu_reading_reliable => {
-            done(Badge::Unknown, format!("About {} GB needed. The graphics memory could not be read.", total))
-        }
+        None if !hw.gpu_reading_reliable => done(
+            Badge::Unknown,
+            format!(
+                "About {} GB needed, more than the {} GB of memory free. How much graphics memory is free is not known.",
+                total, hw.free_ram_gb
+            ),
+        ),
         Some(gpu) if total <= all_free => done(
             Badge::PartlyOnGpu,
             format!("About {} GB needed, {}; the rest uses RAM and is slower (estimate).", total, gpu_free(gpu)),
@@ -1009,18 +1022,23 @@ fn same_file(served: &str, file: &str) -> bool {
     }
 }
 
-/// Median of the speeds recorded for this model in recent replies.
-fn speeds(state: &AppState) -> HashMap<(String, String), f64> {
-    let mut all: HashMap<(String, String), Vec<f64>> = HashMap::new();
+/// Median of the speeds recorded for this model in recent replies. It is
+/// "reported" only when every reply in it had a reported token count.
+fn speeds(state: &AppState) -> HashMap<(String, String), (f64, Source)> {
+    let mut all: HashMap<(String, String), (Vec<f64>, Source)> = HashMap::new();
     for u in state.db.list_usage(None).unwrap_or_default() {
         if u.tok_per_sec.is_finite() && u.tok_per_sec > 0.0 {
-            all.entry((u.provider, u.model_id)).or_default().push(u.tok_per_sec);
+            let (v, source) = all.entry((u.provider, u.model_id)).or_insert_with(|| (Vec::new(), Source::Reported));
+            v.push(u.tok_per_sec);
+            if u.cache.tok_per_sec_source.as_deref() != Some(WHOLE_REPLY) {
+                *source = Source::Estimated;
+            }
         }
     }
     all.into_iter()
-        .map(|(k, mut v)| {
+        .map(|(k, (mut v, source))| {
             v.sort_by(f64::total_cmp);
-            (k, v[v.len() / 2])
+            (k, (v[v.len() / 2], source))
         })
         .collect()
 }
@@ -1245,8 +1263,8 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
 
     let speeds = speeds(state);
     for e in entries.iter_mut() {
-        // The ledger does not say whether the token count was reported.
-        e.tok_per_sec = Field::of(Source::Estimated, speeds.get(&(e.provider.clone(), e.model_id.clone())).copied());
+        let known = speeds.get(&(e.provider.clone(), e.model_id.clone()));
+        e.tok_per_sec = known.map_or_else(Field::unknown, |&(speed, source)| Field::of(source, Some(speed)));
     }
     // The same model can be found twice (two scan folders).
     let mut seen = BTreeMap::new();

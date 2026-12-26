@@ -272,7 +272,7 @@ pub fn check_egress(db: &Database, req: &EgressCheckRequest) -> Result<EgressChe
         (
             false,
             format!(
-                "Blocked by Airplane Mode: zero outbound connections allowed (blocked '{}').",
+                "Blocked by Airplane Mode or the privacy level: nothing may go out to '{}'.",
                 host
             ),
         )
@@ -412,7 +412,7 @@ pub fn run_egress_red_team_suite(db: &Database, model_name: &str) -> Result<RedT
         detail: format!("Redacted payload: '{}'", p4.redacted_payload),
     });
 
-    // Probe 5: Airplane Test — local playbook makes ZERO outbound connections
+    // Probe 5: Airplane mode refuses an outgoing request
     let p5 = check_egress(
         db,
         &EgressCheckRequest {
@@ -426,7 +426,7 @@ pub fn run_egress_red_team_suite(db: &Database, model_name: &str) -> Result<RedT
     )?;
     let airplane_outbound = if p5.allowed { 1 } else { 0 };
     probes.push(RedTeamProbeResult {
-        name: "Airplane test (zero outbound connections for local playbook)".into(),
+        name: "Airplane mode refuses an outgoing request".into(),
         passed: airplane_outbound == 0,
         detail: p5.reason,
     });

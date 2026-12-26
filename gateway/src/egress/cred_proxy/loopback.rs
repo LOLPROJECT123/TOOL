@@ -3,8 +3,8 @@
 //! An Ollama engine can forward a model to another company's computer, and
 //! has routes that reach outside. `check` looks at each loopback request
 //! before the key is read:
-//! - an Ollama gets only the routes listed here, and with Local Only on only
-//!   those that stay on this computer;
+//! - an Ollama gets only the routes listed here, and at a privacy level that
+//!   does not allow the internet only those that stay on this computer;
 //! - a model named in the body or in the path is asked about
 //!   (`model_origin::check`), for an Ollama on any route and for any server on
 //!   an engine's route.
@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub const LOCAL_ONLY_REFUSAL: &str = "Local Only is on for this chat, and this request could leave your computer.";
+pub const PRIVACY_REFUSAL: &str = "This chat's privacy does not allow the internet, and this request could leave your computer.";
 pub const UNKNOWN_ROUTE_REFUSAL: &str = "TOOL doesn't know this Ollama route, so nothing was sent.";
 /// More different names than this in one request are not asked about.
 const MAX_NAMES: usize = 4;
@@ -40,7 +41,9 @@ pub struct Request<'a> {
     pub method: &'a str,
     pub body: Option<&'a str>,
     pub content_type: Option<&'a str>,
-    pub local_only: bool,
+    /// Set when the request has to stay on this computer: what is said when
+    /// it could not.
+    pub keep_here: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,13 +66,13 @@ fn stays_here(route: &[&str]) -> bool {
     )
 }
 
-/// Routes an Ollama gets. Without Local Only, also those that involve only
+/// Routes an Ollama gets. Where the internet is allowed, also those that involve only
 /// Ollama's own service or this computer. Everything else is refused,
 /// including `/api/codex/...`, which Ollama forwards elsewhere. (A percent
 /// spelling never gets here: the URL check refuses '%' in a path.)
-fn listed(route: &[&str], local_only: bool) -> bool {
+fn listed(route: &[&str], keep_here: bool) -> bool {
     stays_here(route)
-        || (!local_only
+        || (!keep_here
             && matches!(
                 route,
                 ["api", "pull" | "push" | "create" | "copy" | "delete"]
@@ -220,8 +223,8 @@ pub async fn check(req: &Request<'_>) -> Result<(), String> {
     }
     match server {
         Server::Ollama => {
-            if !listed(known_route, req.local_only) {
-                return Err(if req.local_only { LOCAL_ONLY_REFUSAL } else { UNKNOWN_ROUTE_REFUSAL }.into());
+            if !listed(known_route, req.keep_here.is_some()) {
+                return Err(req.keep_here.unwrap_or(UNKNOWN_ROUTE_REFUSAL).into());
             }
         }
         Server::Other => {}
@@ -235,7 +238,7 @@ pub async fn check(req: &Request<'_>) -> Result<(), String> {
             // hands over nothing.
             let plain_read =
                 matches!(req.method, "GET" | "HEAD") && text.is_empty() && !has_names && !lower.contains(&"api");
-            if !plain_read && (codex || (req.local_only && can_go_out) || (has_names && engine)) {
+            if !plain_read && (codex || (req.keep_here.is_some() && can_go_out) || (has_names && engine)) {
                 return Err(unchecked());
             }
         }
@@ -260,7 +263,7 @@ pub async fn check(req: &Request<'_>) -> Result<(), String> {
     }
     // "ollama" requires a readable answer about the model; under the other
     // label a server that doesn't know the question is used as it is.
-    let provider = if req.local_only && server == Server::Ollama { "ollama" } else { "openai_compat" };
+    let provider = if req.keep_here.is_some() && server == Server::Ollama { "ollama" } else { "openai_compat" };
     for model in models {
         model_origin::check(provider, &base, model).await.map_err(|e| e.to_string())?;
     }

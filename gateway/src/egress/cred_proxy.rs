@@ -17,9 +17,9 @@
 //! - Entries live in the database settings table (no route writes that
 //!   key) and survive restarts.
 //! - Each request: agent must hold `egress.proxy` and be listed in the
-//!   entry; the session must exist; Local Only (gateway lock or the
-//!   session's class) refuses every non-loopback host before any lookup or
-//!   key read; secrets, the canary and e-mail addresses in the URL path,
+//!   entry; the session must exist; a privacy level that does not allow the
+//!   internet (gateway lock or the session's) refuses every non-loopback host
+//!   before any lookup or key read; secrets, the canary and e-mail addresses in the URL path,
 //!   the query (raw and every percent-decoded layer, at most 4; more is
 //!   refused) or the body are refused before anything is logged, and the
 //!   refusal never quotes them; the egress check logs the attempt (host
@@ -439,10 +439,21 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
         return Err(deny(StatusCode::FORBIDDEN, "The URL, query or body contains an e-mail address. Nothing was sent.".into()));
     }
 
-    // Local Only: the gateway lock or this session's class, before any
+    // The privacy level (the gateway lock or this session's), before any
     // lookup or key read. Loopback stays allowed (it is this computer).
-    let local_only = crate::privacy::effective(env.db, &[&session.privacy_class]) == crate::privacy::LOCAL_ONLY;
-    let local_blocked = local_only && !loopback;
+    let class = crate::privacy::effective(env.db, &[&session.privacy_class]);
+    let internet = crate::privacy::may_send(&class, crate::providers::Destination::Internet, false);
+    let (host_refusal, route_refusal) = match class.as_str() {
+        "fleet" | "self_hosted" => (
+            "This chat's privacy does not allow the internet: only loopback hosts can be called.",
+            loopback::PRIVACY_REFUSAL,
+        ),
+        _ => (
+            "Local Only is on for this chat (or the whole gateway): only loopback hosts can be called.",
+            loopback::LOCAL_ONLY_REFUSAL,
+        ),
+    };
+    let blocked = !internet && !loopback;
 
     // The egress check logs every attempt (egress_log: host, size and
     // reason only) and re-checks the canary and the host.
@@ -454,12 +465,12 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
             destination: format!("{}://{}{}", c.url.scheme(), c.host_port, c.path),
             payload_preview: outbound.clone(),
             allowlist: vec![c.host_port.split(':').next().unwrap_or("").to_string()],
-            airplane_mode: local_blocked,
+            airplane_mode: blocked,
         },
     )
     .map_err(internal)?;
-    if local_blocked {
-        return Err(deny(StatusCode::FORBIDDEN, "Local Only is on for this chat (or the whole gateway): only loopback hosts can be called.".into()));
+    if blocked {
+        return Err(deny(StatusCode::FORBIDDEN, host_refusal.into()));
     }
     if check.canary_hit {
         return Err(deny(StatusCode::FORBIDDEN, "The request contains the workspace canary secret. Nothing was sent.".into()));
@@ -485,7 +496,7 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
             method: &req.method,
             body: req.body.as_deref(),
             content_type,
-            local_only,
+            keep_here: (!internet).then_some(route_refusal),
         })
         .await
         .map_err(|msg| deny(StatusCode::FORBIDDEN, msg))?;

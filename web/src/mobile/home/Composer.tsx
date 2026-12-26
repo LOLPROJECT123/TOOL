@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
+import { SIDE_NOTE } from '../../components/autoModel';
 import { BtwPanel } from '../../components/BtwPanel';
 import { UsageMeterStrip } from '../../components/usage-meter/UsageMeterStrip';
 import { useHeight } from '../shell/device';
@@ -51,7 +52,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
     <div className="m-dock m-home-dock" data-short={short || undefined}>
       {chat.error && (
         <div className="m-problem m-error">
-          <span role="alert">{chat.error}</span>
+          <span role="alert">{chat.error}{chat.errorHint && <><br />{chat.errorHint}</>}</span>
           {sending ? null : (chat.streamingText !== null || chat.unsure) && (
             <button type="button" className="m-text-button" onClick={chat.reconnect}>
               Look again
@@ -94,12 +95,13 @@ export function Composer({ chat, chatId, onSettings }: Props) {
             question={btw.question}
             onAsked={() => chat.setBtw((b) => b && { ...b, question: '' })}
             models={chat.options}
-            current={chat.selected}
-            checkCurrent={chat.modelForSend}
+            current={chat.autoOn ? { provider: 'automatic', model_id: '', label: '', residency: '' } : chat.selected}
+            checkCurrent={chat.sideModel}
             privacyClass={chat.privacy}
             onClose={() => chat.setBtw(null)}
             onAddToChat={(t) => chat.changePrompt(prompt ? `${prompt}\n\n${t}` : t)}
           />
+          {chat.autoOn && <p className="m-note">{SIDE_NOTE}</p>}
         </div>
       )}
       {chat.asking && (
@@ -124,8 +126,8 @@ export function Composer({ chat, chatId, onSettings }: Props) {
       )}
       <UsageMeterStrip
         chatId={chatId}
-        selectedModel={chat.selected.model_id}
-        selectedProvider={chat.selected.provider}
+        selectedModel={chat.autoOn ? chat.picked?.model_id : chat.selected.model_id}
+        selectedProvider={chat.autoOn ? chat.picked?.provider : chat.selected.provider}
         sending={sending}
         refreshKey={chat.events.length}
       />

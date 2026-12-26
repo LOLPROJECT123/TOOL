@@ -34,7 +34,7 @@ at most).
 After a refused key (401 or 403) TOOL stops asking that provider, also after a
 restart, until you store the key again or turn the provider off and on.
 
-With Local Only on, for the gateway or for the chat you are in, nothing is sent.
+With Local Only on, for the gateway or for the chat you are in, or with a chat privacy level that does not allow the internet, nothing is sent.
 The last answer is shown with its age. Airplane mode also stops these requests.
 
 ## Old and unknown

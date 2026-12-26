@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
 import { CodexTerminalDrawer } from './CodexTerminalDrawer';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import type { Level } from './privacyLevel';
 
 interface CodexWorkspaceViewProps {
   activeSessionId?: string | null;
+  /** The level of this page, as the lock leaves it. */
+  privacyClass: Level;
 }
 
 interface CascadeResult {
@@ -32,15 +35,16 @@ const STOP_TEXT: Record<string, string> = {
   not_verified: 'The code could not be run here, so it is not verified. No paid model was used.',
   failed_no_strong_model: 'The tests failed and no stronger model was chosen.',
   paid_escalation_not_chosen: 'The tests failed. A paid model was not used because "Allow paid escalation" is off.',
-  local_only_blocks_paid_escalation: 'The tests failed. Local Only is on, so the paid model was not used.',
+  local_only_blocks_paid_escalation: 'The tests failed. The privacy level in use does not allow paid models, so none was used.',
   spend_refused: 'The tests failed. The paid model was not used because of a spending cap.',
   escalation_failed: 'The tests failed and the stronger model returned an error.',
   escalated_verified: 'The stronger model fixed it and the tests passed.',
   escalated_still_failing: 'The stronger model tried, but the tests still fail.',
   escalated_not_verified: 'The stronger model answered, but the code could not be run here.',
+  privacy_blocks_paid_escalation: 'The tests failed. The privacy level in use does not allow paid models, so none was used.',
 };
 
-export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSessionId }) => {
+export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSessionId, privacyClass }) => {
   const [prompt, setPrompt] = useState(
     'Write a Python function `dfs(graph, start)` that returns nodes in depth-first traversal order. Return ONLY a single ```python code block.'
   );
@@ -129,6 +133,7 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
             ? { strong_provider: strongProvider.trim(), strong_model: strongModel.trim() }
             : {}),
           allow_paid_escalation: allowPaid,
+          privacy_class: privacyClass,
         }),
       });
       const data = await res.json();

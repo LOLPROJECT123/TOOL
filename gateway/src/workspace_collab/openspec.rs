@@ -36,7 +36,8 @@
 use crate::db::{Database, GrantOutcome};
 use crate::principal::{json_error, OwnerOnly};
 use axum::{
-    extract::{Path as AxPath, State},
+    body::HttpBody,
+    extract::{FromRequest, Path as AxPath, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -375,7 +376,7 @@ pub fn get_row(db: &Database, id: &str) -> SResult<Option<ChangeRow>> {
     .map_err(internal)
 }
 
-fn require_row(db: &Database, id: &str) -> SResult<ChangeRow> {
+pub(crate) fn require_row(db: &Database, id: &str) -> SResult<ChangeRow> {
     get_row(db, id)?.ok_or_else(|| err(StatusCode::NOT_FOUND, format!("No change named '{}'.", id)))
 }
 
@@ -723,6 +724,20 @@ pub fn current_change_sha256(ws: &Path, id: &str) -> SResult<String> {
 pub struct ApplyReq {
     #[serde(default)]
     pub council_review_id: Option<String>,
+    /// The id of the newest review of this text, to apply although it did not
+    /// approve. The route is the owner's only.
+    #[serde(default)]
+    pub apply_despite_review: Option<String>,
+}
+
+/// What a review that did not approve says when the change is applied.
+fn review_refusal(status: &str) -> &'static str {
+    match status {
+        "running" => "A council review of this text is still running. Wait for it, or stop it.",
+        "not_approved" => "The council review of this text did not approve it.",
+        "stopped" => "The council review of this text was stopped before it finished.",
+        _ => "The council review of this text did not finish, so its result is unknown.",
+    }
 }
 
 fn consume_granted_approval_in_tx(
@@ -784,18 +799,18 @@ pub fn apply_change(
     actor: &str,
     id: &str,
     council_review_id: Option<&str>,
+    despite_review: Option<&str>,
 ) -> SResult<ChangeRow> {
     validate_change_id(id)?;
-    let council_rid = match council_review_id {
-        None => None,
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(bad("council_review_id must not be blank."));
-            }
-            Some(trimmed)
-        }
+    let named = |field: &str, raw: Option<&str>| match raw.map(str::trim) {
+        Some("") => Err(bad(format!("{field} must not be blank."))),
+        other => Ok(other.map(str::to_string)),
     };
+    let council_rid = named("council_review_id", council_review_id)?;
+    let despite = named("apply_despite_review", despite_review)?;
+    if council_rid.is_some() && despite.is_some() {
+        return Err(bad("Give council_review_id or apply_despite_review, not both."));
+    }
     let row = require_row(db, id)?;
     if row.state != "proposed" {
         return Err(err(StatusCode::CONFLICT, format!("This change is already {}.", row.state)));
@@ -809,9 +824,15 @@ pub fn apply_change(
         return Err(err(StatusCode::FORBIDDEN, "This change has no approval request. Ask for one first."));
     };
 
+    /// A review's id and status.
+    type Review = (String, String);
     enum TxOutcome {
-        Applied(String),
+        /// Who approved, the review that counted, and whether another review
+        /// of the same text had said no.
+        Applied(String, Option<Review>, bool),
         GrantFailed(GrantOutcome),
+        ReviewRefuses(Review),
+        ReviewNotNewest(Option<Review>),
         CouncilFailed(crate::ensemble::council_gate::ConsumeError),
         StateConflict,
     }
@@ -824,12 +845,22 @@ pub fn apply_change(
                 GrantOutcome::Consumed { decided_by } => decided_by,
                 other => return Ok(TxOutcome::GrantFailed(other)),
             };
-            if let Some(rid) = council_rid {
+            let newest = crate::ensemble::council_gate::newest_review_in_tx(&tx, id, &sha)?;
+            match (&despite, &newest) {
+                (Some(asked), Some((rid, _))) if asked == rid => {}
+                (Some(_), _) => return Ok(TxOutcome::ReviewNotNewest(newest)),
+                (None, Some((_, status))) if status != "approved" => {
+                    return Ok(TxOutcome::ReviewRefuses(newest.unwrap_or_default()));
+                }
+                (None, _) => {}
+            }
+            if let Some(rid) = council_rid.as_deref() {
                 if let Err(e) = crate::ensemble::council_gate::consume_approved_decision_in_tx(
                     &tx,
                     rid,
                     &sha,
-                    &format!("openspec:{}", id),
+                    Some(id),
+                    actor,
                 ) {
                     return Ok(TxOutcome::CouncilFailed(e));
                 }
@@ -841,8 +872,14 @@ pub fn apply_change(
             if changed != 1 {
                 return Ok(TxOutcome::StateConflict);
             }
+            let refused_before = match &newest {
+                Some((rid, status)) if status == "approved" => {
+                    crate::ensemble::council_gate::refused_besides_in_tx(&tx, id, &sha, rid)?
+                }
+                _ => false,
+            };
             tx.commit()?;
-            Ok(TxOutcome::Applied(decided_by))
+            Ok(TxOutcome::Applied(decided_by, newest, refused_before))
         })
         .map_err(internal)?;
 
@@ -851,8 +888,21 @@ pub fn apply_change(
         Err(err(StatusCode::FORBIDDEN, format!("{} Nothing was changed.", why)))
     };
 
-    let decided_by = match tx_outcome {
-        TxOutcome::Applied(by) => by,
+    let review_refused = |review: Option<Review>, why: &str| {
+        let id_of = review.map(|r| r.0).unwrap_or_default();
+        audit(db, &row.session_id, actor, "openspec.apply", id, Some(&approval_id), None, "blocked", &format!("council review {id_of}: {why}"));
+        Err(err(StatusCode::CONFLICT, format!("{why} Nothing was changed.")))
+    };
+
+    let (decided_by, review, refused_before) = match tx_outcome {
+        TxOutcome::Applied(by, review, refused_before) => (by, review, refused_before),
+        TxOutcome::ReviewRefuses(review) => {
+            let why = review_refusal(&review.1);
+            return review_refused(Some(review), why);
+        }
+        TxOutcome::ReviewNotNewest(review) => {
+            return review_refused(review, "The council review to go past is not the newest one for this text. Reload the change.");
+        }
         TxOutcome::GrantFailed(GrantOutcome::Pending) => {
             return refuse("The owner has not approved this change yet.");
         }
@@ -871,7 +921,10 @@ pub fn apply_change(
         TxOutcome::GrantFailed(GrantOutcome::NotFound) => {
             return refuse("The approval request no longer exists. Ask for a new one.");
         }
-        TxOutcome::GrantFailed(GrantOutcome::Consumed { decided_by }) => decided_by,
+        // A used-up approval is `Applied`; here it was not committed.
+        TxOutcome::GrantFailed(GrantOutcome::Consumed { .. }) => {
+            return Err(internal("The approval could not be used. Nothing was changed."));
+        }
         TxOutcome::CouncilFailed(e) => {
             audit(
                 db,
@@ -893,7 +946,19 @@ pub fn apply_change(
 
     let row = require_row(db, id)?;
     write_status_mirror(&dir, &row)?;
-    audit(db, &row.session_id, actor, "openspec.apply", id, Some(&approval_id), Some(&decided_by), "applied", "marked as applied (no tasks were run)");
+    let said = match &review {
+        None => "no council review".to_string(),
+        Some((rid, status)) if status == "approved" && refused_before => {
+            format!("council review {rid} approved it, after one of the same text that did not")
+        }
+        Some((rid, status)) if status == "approved" => format!("council review {rid} approved it"),
+        Some((rid, status)) => format!("applied despite council review {rid} ({status})"),
+    };
+    let why = format!("marked as applied (no tasks were run); {said}");
+    audit(db, &row.session_id, actor, "openspec.apply", id, Some(&approval_id), Some(&decided_by), "applied", &why);
+    if let Some(rid) = &council_rid {
+        crate::ensemble::council_gate::audit(db, &row.session_id, actor, "council.consume", rid, "consumed", "used to apply a change");
+    }
     Ok(row)
 }
 
@@ -1008,34 +1073,43 @@ async fn decide_handler(
     respond(r, StatusCode::OK)
 }
 
+const BAD_APPLY_BODY: &str = "Invalid apply request body (malformed JSON, or an unknown or repeated field).";
+
+/// Takes a JSON object only; a derived struct alone would also take a list and
+/// read it by position.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OnlyMap<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OnlyMap<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(OnlyMap(std::marker::PhantomData)).map(ObjectOnly)
+    }
+}
+
 async fn apply_handler(
     OwnerOnly(p): OwnerOnly,
     State(state): State<crate::api::AppState>,
     AxPath(id): AxPath<String>,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Response {
-    let council_review_id = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        None
+    // No body at all is a plain apply. Any body is read by axum's `Json`, which
+    // needs `Content-Type: application/json`.
+    let req = if request.body().size_hint().exact() == Some(0) {
+        Ok(ApplyReq::default())
     } else {
-        let Ok(text) = std::str::from_utf8(&body) else {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid UTF-8 in request body.");
-        };
-        let val = match crate::tools::json::parse_strict(text) {
-            Ok(v) => v,
-            Err(_) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid JSON body (malformed JSON or duplicate keys).",
-                );
-            }
-        };
-        let req: ApplyReq = match serde_json::from_value(val) {
-            Ok(r) => r,
-            Err(_) => {
-                return json_error(StatusCode::BAD_REQUEST, "Invalid apply request body.");
-            }
-        };
-        req.council_review_id
+        Json::<ObjectOnly<ApplyReq>>::from_request(request, &state).await.map(|Json(ObjectOnly(req))| req)
+    };
+    let Ok(ApplyReq { council_review_id, apply_despite_review }) = req else {
+        return json_error(StatusCode::BAD_REQUEST, BAD_APPLY_BODY);
     };
     let r = apply_change(
         &state.db,
@@ -1043,6 +1117,7 @@ async fn apply_handler(
         &p.label(),
         &id,
         council_review_id.as_deref(),
+        apply_despite_review.as_deref(),
     )
     .map(|row| with_status(&state.db, row));
     respond(r, StatusCode::OK)

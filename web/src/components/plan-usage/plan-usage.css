@@ -1,0 +1,139 @@
+.pu-card {
+  margin-top: 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+}
+
+.pu-card p {
+  margin: 8px 0 0;
+}
+
+.pu-card p:empty {
+  margin: 0;
+}
+
+.pu-header {
+  flex-wrap: wrap;
+}
+
+.pu-card .card-title {
+  font-size: 0.875rem;
+}
+
+.pu-card a {
+  color: var(--accent-text);
+}
+
+.pu-quiet {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.pu-problem {
+  color: var(--danger-text);
+}
+
+.pu-switch,
+.pu-question label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+
+.pu-switch input,
+.pu-question input {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.pu-windows,
+.pu-terms {
+  margin: 8px 0 0;
+  padding-left: 1.2em;
+}
+
+.pu-windows li {
+  margin-top: 4px;
+}
+
+/* Greyed, and said in words beside it. */
+.pu-old {
+  color: var(--text-muted);
+}
+
+.pu-age {
+  display: block;
+  font-size: 0.75rem;
+}
+
+.pu-setup {
+  margin-top: 10px;
+}
+
+.pu-setup summary {
+  min-height: 32px;
+  display: list-item;
+  align-content: center;
+  font-weight: 600;
+}
+
+.pu-question {
+  min-width: 0;
+  margin: 8px 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.pu-copy {
+  margin-top: 8px;
+}
+
+.pu-copy textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 4px 0 6px;
+  padding: 8px;
+  resize: vertical;
+  /* As tall as its wrapped text, where the browser can; else `rows`. */
+  field-sizing: content;
+  max-height: 20em;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--text-primary);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.pu-card .btn {
+  max-width: 100%;
+  white-space: normal;
+  font-size: 0.8125rem;
+}
+
+.pu-card [aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pu-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 700px) {
+  .pu-card .btn,
+  .pu-switch,
+  .pu-question label,
+  .pu-setup summary {
+    min-height: 44px;
+  }
+}

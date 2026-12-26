@@ -139,6 +139,11 @@ export function AgentWorktreesPanel() {
         Give an agent its own copy (a git worktree) so agents working at the same time do not overwrite each other. The
         workspace must be a git repository. A copy keeps agents' files apart; it does not make an agent safer on its own.
       </p>
+      <p style={{ marginTop: 0 }}>
+        TOOL's file tools refuse an agent's write if the file changed since that agent read it. Commands in the sandbox,
+        you and other programs can still change any file. TOOL does not stop that, but it notices before an agent writes
+        over it.
+      </p>
       {error && <div style={{ color: 'var(--danger, #b42318)' }}>{error}</div>}
       {notice && <div>{notice}</div>}
 

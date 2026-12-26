@@ -1,9 +1,10 @@
 // The model a chat starts with and the privacy level it is sent with.
 
 import type { ChatOption, Selected } from '../../components/ModelPicker';
+import { UNKNOWN_LEVEL, isLevel, levelName, stricter, type Level } from '../../components/privacyLevel.ts';
 import type { SystemDiscoveryReport } from '../../types';
 
-export type Privacy = 'local_only' | 'api_ok';
+export type Privacy = Level;
 
 /** The provider name the chat uses for a model found on this computer. */
 export const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
@@ -17,7 +18,7 @@ export const detectedModels = (discovery: SystemDiscoveryReport | null): ChatOpt
   (discovery?.local_models ?? []).map((m) => ({
     provider: chatProvider(m.source_runtime),
     model_id: m.path_or_ref || m.name,
-    label: `${m.name} (${m.source_runtime}, ${m.quant})`,
+    label: `${m.name} (${m.source_runtime}${m.quant === 'unknown' ? '' : `, ${m.quant}`})`,
     residency: 'Local',
     endpoint: m.endpoint ?? undefined,
   }));
@@ -58,17 +59,13 @@ export function builtInReason(gateway: GatewayStart | 'absent' | 'failed'): stri
   return "Using the built-in model: the models found can't be used here as the starting model.";
 }
 
-/** Stricter first; the same order as the gateway's. */
-const CLASSES = ['local_only', 'fleet', 'self_hosted', 'api_ok'];
-const NAMES: Record<string, string> = { local_only: 'Local Only', fleet: 'Fleet only', self_hosted: 'Self-hosted only', api_ok: 'API allowed' };
-
 /** The level a message of this chat is really sent with: the stricter one. */
 export function effectivePrivacy(chosen: string, chat: string | null | undefined): { level: string; name: string } {
-  const rank = (c: string) => Math.max(CLASSES.indexOf(c), 0);
-  const level = CLASSES[chat == null ? rank(chosen) : Math.min(rank(chosen), rank(chat))];
-  return { level, name: NAMES[level] };
+  const level = stricter(chosen, chat ?? chosen);
+  // A chat with a level this page does not know is not named as one it knows.
+  const unknown = chat !== null && chat !== undefined && !isLevel(chat);
+  return { level, name: unknown ? UNKNOWN_LEVEL : levelName(level) };
 }
-
 export async function askStartingModel(): Promise<GatewayStart | 'absent' | 'failed'> {
   try {
     const res = await fetch('/api/model-picker/starting-model', { signal: AbortSignal.timeout(10000) });

@@ -37,6 +37,7 @@ function gateway() {
     }
     if (path === '/api/discovery') return json({ local_models: [] });
     if (path === '/api/model-picker/pin') return json(g.pin);
+    if (path === '/api/model-picker/chat') return json({ mode: 'fixed', effort: 'auto' });
     if (path === '/api/model-picker/use') return json({ provider: body.provider, model_id: body.model_id });
     if (path.endsWith('/events')) return json([]);
     return json({});
@@ -61,8 +62,16 @@ async function open({ chatId = 's1', chatPrivacy = null } = {}) {
   assert.equal(chat.ready, true);
   return chat;
 }
+/** The owner's choice of a level for this page. */
+const pick = async (level) => {
+  view.now.chooseLevel(level);
+  return view.settle();
+};
+/** The lock's own switch, and for "API allowed" the choice after it. */
 const change = async (level) => {
-  await view.now.changePrivacy(level);
+  await view.now.setLock(level === 'local_only');
+  await view.settle();
+  if (level === 'api_ok') view.now.chooseLevel(level);
   return view.settle();
 };
 const read = async () => {
@@ -72,7 +81,7 @@ const read = async () => {
 /** A page on "API allowed". */
 async function openApi(g) {
   await open(g);
-  const chat = await change('api_ok');
+  const chat = await pick('api_ok');
   assert.equal(chat.privacy, 'api_ok');
   return chat;
 }
@@ -93,7 +102,7 @@ describe('the lock in the chat', () => {
     const chat = await change('local_only');
     assert.equal(chat.privacy, 'local_only');
     assert.equal(chat.lockWarn, true);
-    assert.equal(chat.error, 'Could not turn on Local Only: Busy. The lock on the computer is off.');
+    assert.equal(chat.error, 'The lock was not turned on. Busy. The lock on the computer is off.');
   });
 
   it('does not take an answer that does not say on or off', async () => {
@@ -103,7 +112,7 @@ describe('the lock in the chat', () => {
     g.answers['PUT /api/settings/local-only'] = () => json({});
     const chat = await change('api_ok');
     assert.equal(chat.privacy, 'local_only');
-    assert.match(chat.error, /^Could not allow online models: Could not confirm/);
+    assert.match(chat.error, /^Could not confirm whether the lock was turned off\./);
   });
 
   it('says so when "API allowed" is answered with the lock still on', async () => {
@@ -113,7 +122,7 @@ describe('the lock in the chat', () => {
     const chat = await change('api_ok');
     assert.equal(chat.privacy, 'local_only');
     assert.equal(chat.gatewayLock, 'on');
-    assert.match(chat.error, /^Could not allow online models: .* the lock is still on/);
+    assert.match(chat.error, /^The lock was not turned off\./);
   });
 
   it('takes a refusal as locked by the computer', async () => {
@@ -135,15 +144,16 @@ describe('the lock in the chat', () => {
     assert.match(chat.error, /The lock on the computer is on now\.$/);
   });
 
-  it('stays on "API allowed" when choosing it again is answered with an error', async () => {
+  it('stays on "API allowed" when turning the lock off is answered with an error', async () => {
     const g = gateway();
     await openApi(g);
     g.answers['PUT /api/settings/local-only'] = () => json({ error: 'Busy.' }, 500);
-    const chat = await change('api_ok');
+    await view.now.setLock(false);
+    const chat = await view.settle();
     assert.equal(chat.privacy, 'api_ok');
     assert.equal(chat.gatewayLock, 'off');
     assert.equal(chat.lockWarn, false);
-    assert.equal(chat.error, 'Could not allow online models: Busy. The lock on the computer is off.');
+    assert.equal(chat.error, 'The lock was not turned off. Busy. The lock on the computer is off.');
   });
 
   it('warns no more once "API allowed" turned the lock off', async () => {
@@ -179,7 +189,7 @@ describe('the lock in the chat', () => {
     assert.deepEqual(caches, ['no-store']);
   });
 
-  it('asks to choose again when a lost answer turned the lock off', async () => {
+  it('stays Local Only when a lost answer turned the lock off', async () => {
     const g = gateway();
     g.lock = true;
     await open(g);
@@ -187,9 +197,10 @@ describe('the lock in the chat', () => {
       g.lock = false;
       return gone();
     };
-    const chat = await change('api_ok');
+    await view.now.setLock(false);
+    const chat = await view.settle();
     assert.equal(chat.privacy, 'local_only');
-    assert.match(chat.error, /The lock on the computer is off\. Choose API allowed again to use them here\.$/);
+    assert.match(chat.error, /^Could not confirm whether the lock was turned off\. The lock on the computer is off\.$/);
     assert.equal(chat.lockWarn, true);
   });
 
@@ -324,7 +335,7 @@ describe('the level a message goes with', () => {
       else await open(g);
       g.sent.length = 0;
       g.answers[PUT] = () => new Promise(() => {});
-      void view.now.changePrivacy(next);
+      void view.now.setLock(next === 'local_only');
       await view.settle();
       await press();
       await until(() => levels(g).length >= 2);
@@ -344,7 +355,7 @@ describe('the level a message goes with', () => {
   it("is never wider than the chat's own", async () => {
     const g = sending();
     await open({ chatPrivacy: 'local_only' });
-    await change('api_ok');
+    await pick('api_ok');
     g.sent.length = 0;
     await press();
     await until(() => levels(g).length >= 2);
@@ -382,7 +393,7 @@ describe('the level a message goes with', () => {
       const done = press(how);
       // Only now was Send certainly pressed, and the message is being checked.
       await held.asked;
-      assert.equal((await change('api_ok')).privacy, 'api_ok');
+      assert.equal((await pick('api_ok')).privacy, 'api_ok');
       held.give();
       await done;
       await until(() => levels(g).length >= expected.length);
@@ -394,7 +405,7 @@ describe('the level a message goes with', () => {
   it('starts a new chat as Local Only when the lock stops being readable on the way', async () => {
     const g = sending();
     await open({ chatId: null });
-    await change('api_ok');
+    await pick('api_ok');
     g.sent.length = 0;
     g.answers[LOCK] = () => json({}, 500);
     await press();
@@ -424,7 +435,7 @@ describe('the level a message goes with', () => {
         await open({ chatId });
         let held;
         if (why === 'unreadable') {
-          await change('api_ok');
+          await pick('api_ok');
           g.answers[LOCK] = () => json({}, 500);
           await read();
           delete g.answers[LOCK];
@@ -435,7 +446,7 @@ describe('the level a message goes with', () => {
           held = hold(g, LOCK, { enabled: false });
           const done = press();
           await held.asked;
-          await change('api_ok');
+          await pick('api_ok');
           held.give();
           await done;
         }
@@ -473,7 +484,7 @@ describe('the level a message goes with', () => {
       view.now.changePrompt('//hello');
       await view.settle();
       const done = view.now.slash.submit();
-      await change('api_ok');
+      await pick('api_ok');
       parsed();
       await done;
       await until(() => levels(g).length >= 2);
@@ -491,13 +502,13 @@ describe('the level a message goes with', () => {
     g.sent.length = 0;
     await press();
     await until(() => answer);
-    await change('api_ok');
+    await pick('api_ok');
     answer();
     await until(() => globalThis.standInQueued.length > 0);
     assert.equal(globalThis.standInQueued[0][3].privacy_class, 'local_only');
   });
 
-  it('reads the lock again once "API allowed" worked', async () => {
+  it('reads the lock again once turning it off worked', async () => {
     const g = gateway();
     g.lock = true;
     await open(g);
@@ -539,22 +550,128 @@ describe('the words and the decision', () => {
     }
   });
 
-  it('never gives a wider level than was had or chosen', () => {
-    const failures = [[0, {}], [500, {}], [200, {}], [409, {}]];
-    for (const [status, data] of failures) {
-      assert.equal(switchResult('local_only', 'api_ok', status, data).level, 'local_only');
-      assert.equal(switchResult('api_ok', 'local_only', status, data).level, 'local_only');
+  it('says what the answer to the switch means, and names no level for the page', () => {
+    for (const on of [true, false]) {
+      for (const [status, data] of [[0, {}], [500, {}], [200, {}]]) {
+        const result = switchResult(on, status, data);
+        assert.deepEqual([result.lock, result.unsure, 'level' in result], ['unknown', true, false]);
+      }
+      assert.equal(switchResult(on, 409, {}).lock, 'on');
     }
-    assert.equal(switchResult('local_only', 'api_ok', 200, { enabled: false }).level, 'local_only');
-    assert.equal(switchResult('api_ok', 'local_only', 200, { enabled: true }).level, 'local_only');
-    assert.deepEqual(switchResult('api_ok', 'local_only', 200, { enabled: false }), {
-      level: 'api_ok', lock: 'off', source: null, error: null, unsure: false,
-    });
+    assert.equal(switchResult(true, 200, { enabled: false }).unsure, true);
+    assert.deepEqual(switchResult(false, 200, { enabled: false }), { lock: 'off', source: null, error: null, unsure: false });
   });
 
-  it('adds "choose again" only where it helps', () => {
-    assert.doesNotMatch(switchFailure('api_ok', 'x', 'off', 'api_ok'), /again/);
-    assert.doesNotMatch(switchFailure('local_only', 'x', 'off', 'local_only'), /again/);
-    assert.doesNotMatch(switchFailure('api_ok', 'x', 'on', 'local_only'), /again/);
+  it('says whether the lock is on after a failed turn', () => {
+    assert.equal(switchFailure('x', 'on'), 'x. The lock on the computer is on now.');
+    assert.equal(switchFailure('x.', 'off'), 'x. The lock on the computer is off.');
+  });
+});
+
+describe('choosing a level and the lock', () => {
+  const writes = (g) => g.sent.filter((r) => r.method === 'PUT' && r.path === '/api/settings/local-only');
+
+  it('never turns a lock that is on off, and offers no laxer level under it', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    for (const level of ['api_ok', 'self_hosted', 'local_only']) {
+      assert.equal((await pick(level)).privacy, 'local_only', level);
+    }
+    await read();
+    view.now.newChat();
+    await view.settle();
+    assert.deepEqual(writes(g), []);
+    assert.equal(g.lock, true);
+  });
+
+  it('writes nothing to the lock when it is off', async () => {
+    const g = gateway();
+    await open(g);
+    for (const level of ['self_hosted', 'api_ok', 'local_only']) {
+      assert.equal((await pick(level)).privacy, level);
+    }
+    assert.deepEqual(writes(g), []);
+  });
+
+  it('turning the lock off leaves what this page sends as it was', async () => {
+    const g = gateway();
+    g.lock = true;
+    await open(g);
+    await view.now.setLock(false);
+    const chat = await view.settle();
+    assert.deepEqual([chat.privacy, chat.gatewayLock], ['local_only', 'off']);
+  });
+
+  it('sends "My own computers" as itself, and drops it when the lock is seen on', async () => {
+    const g = gateway();
+    g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+    await open(g);
+    await pick('self_hosted');
+    await view.now.modelForSend('s1');
+    assert.equal(g.sent.find((r) => r.path === '/api/model-picker/use').body.privacy_class, 'self_hosted');
+    g.lock = true;
+    const chat = await read();
+    assert.equal(chat.privacy, 'local_only');
+    assert.match(chat.lockNote, /turned on elsewhere/);
+  });
+
+  for (const [lock, line] of [
+    [false, 'Choose My own computers, then start a new chat.'],
+    [true, 'Local Only is locked for the whole gateway; turn the lock off first.'],
+  ]) {
+    it(`names the way on under a refusal for the home network, lock ${lock ? 'on' : 'off'}`, async () => {
+      const g = gateway();
+      g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+      g.answers['POST /api/sessions/s1/messages/stream'] = () => {
+        // Turned on elsewhere while the message was on its way.
+        g.lock = lock;
+        return json({ error: 'Refused.', privacy_refused: { class: 'local_only', destination: 'your_network' } }, 400);
+      };
+      await open(g);
+      view.now.changePrompt('hello');
+      await view.settle();
+      await view.now.slash.submit();
+      const chat = await view.settle();
+      assert.equal(chat.error, 'Refused.');
+      assert.equal(chat.errorHint, line);
+      // Refused before it was stored: no message in the chat, the words back once.
+      assert.equal(chat.prompt, 'hello');
+      assert.deepEqual(chat.events, []);
+    });
+  }
+
+  for (const [name, level, unread, line] of [
+    ['says nothing while the lock cannot be read', 'local_only', true, null],
+    ['only says to send again where the level is already chosen', 'self_hosted', false, 'Send it again.'],
+  ]) {
+    it(name, async () => {
+      const g = gateway();
+      g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+      g.answers['POST /api/sessions/s1/messages/stream'] = () => {
+        if (unread) g.answers['GET /api/settings/local-only'] = () => json({ error: 'x' }, 500);
+        return json({ error: 'Refused.', privacy_refused: { class: 'local_only', destination: 'your_network' } }, 400);
+      };
+      await open({ chatPrivacy: 'api_ok' });
+      await pick(level);
+      view.now.changePrompt('hello');
+      await view.settle();
+      await view.now.slash.submit();
+      const chat = await view.settle();
+      assert.equal(chat.error, 'Refused.');
+      assert.equal(chat.errorHint, line);
+    });
+  }
+  it('says choosing the level is enough where the open chat allows it', async () => {
+    const g = gateway();
+    g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+    g.answers['POST /api/sessions/s1/messages/stream'] = () =>
+      json({ error: 'Refused.', privacy_refused: { class: 'local_only', destination: 'your_network' } }, 400);
+    await open({ chatPrivacy: 'api_ok' });
+    view.now.changePrompt('hello');
+    await view.settle();
+    await view.now.slash.submit();
+    const chat = await view.settle();
+    assert.equal(chat.errorHint, 'Choosing My own computers is enough: this chat allows it.');
   });
 });

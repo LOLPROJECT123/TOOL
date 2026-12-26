@@ -74,10 +74,12 @@ struct Refusal {
     kind: &'static str,
     error: String,
     sent: bool,
+    /// Set when the privacy level is the reason.
+    privacy: Option<crate::privacy::Refused>,
 }
 
 fn refuse(status: StatusCode, kind: &'static str, error: impl Into<String>) -> Refusal {
-    Refusal { status, kind, error: error.into(), sent: false }
+    Refusal { status, kind, error: error.into(), sent: false, privacy: None }
 }
 
 fn bad(kind: &'static str, error: impl Into<String>) -> Refusal {
@@ -94,7 +96,12 @@ fn too_large() -> Refusal {
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.error, "type": self.kind, "sent": self.sent }))).into_response()
+        let mut body = json!({ "error": self.error, "type": self.kind, "sent": self.sent });
+        if let Some(p) = &self.privacy {
+            // The same shape as in the chat routes.
+            body["privacy_refused"] = json!({ "class": p.class, "destination": p.destination_word() });
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -144,12 +151,14 @@ fn build(state: &AppState, req: ReplyReq) -> Result<(GenerationRequest, bool, bo
         return Err(bad("no_model", "TOOL does not know this kind of model. Nothing was sent."));
     }
     let paid = third_party || crate::spend::is_paid(&req.provider, endpoint.as_deref());
-    if paid && class != crate::privacy::API_OK {
-        return Err(refuse(
+    let refused = crate::providers::privacy_refusal_for(&class, &req.provider, endpoint.as_deref());
+    if let Some(p) = refused.filter(|_| paid) {
+        let refusal = refuse(
             StatusCode::CONFLICT,
             "local_only",
             "This chat or the gateway is set to keep data local, so a paid or third-party model cannot be used. Nothing was sent.",
-        ));
+        );
+        return Err(Refusal { privacy: Some(p), ..refusal });
     }
     let mut messages = vec![ChatMessage { role: "system".into(), content: SYSTEM_PROMPT.into() }];
     messages.extend(req.messages.into_iter().map(|m| ChatMessage { role: m.role, content: m.content }));
@@ -209,7 +218,7 @@ fn declined(state: &AppState, model_id: &str, d: &Declined) -> Refusal {
     if let Some(category) = &d.category {
         error.push_str(&format!(" Category: {category}."));
     }
-    Refusal { status: StatusCode::UNPROCESSABLE_ENTITY, kind: "provider_declined", error, sent: true }
+    Refusal { status: StatusCode::UNPROCESSABLE_ENTITY, kind: "provider_declined", error, sent: true, privacy: None }
 }
 
 /// What to say when the request went out and no answer came of it.
@@ -282,7 +291,8 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
         // Not sent: a refusal by this gateway, in its own words.
         let error = if sent { no_answer(&e) } else { e.to_string() };
         let kind = if sent { "model_error" } else { "model_refused" };
-        Refusal { status: StatusCode::BAD_GATEWAY, kind, error, sent }
+        let privacy = e.downcast_ref::<crate::privacy::Refused>().filter(|_| !sent).cloned();
+        Refusal { status: StatusCode::BAD_GATEWAY, kind, error, sent, privacy }
     })?;
     permit.settle(&mut resp.metrics);
 

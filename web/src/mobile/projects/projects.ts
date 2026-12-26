@@ -1,4 +1,5 @@
 import type { SessionRecord } from '../../types';
+import { levelName } from '../../components/privacyLevel.ts';
 
 export type ProjectFilter = 'all' | 'waiting' | 'pinned';
 
@@ -59,13 +60,6 @@ export const PINNED_KEY = 'harness.mobile.projects.pinned.v1';
 
 const SAFE_PROJECT_ID = /^[a-zA-Z0-9._:@/-]{1,128}$/;
 
-/** Same privacy class names used by Home (`web/src/mobile/home/models.ts`). */
-const PRIVACY_NAMES: Record<string, string> = {
-  local_only: 'Local Only',
-  fleet: 'Fleet only',
-  self_hosted: 'Self-hosted only',
-  api_ok: 'API allowed',
-};
 
 function browserStorage(): PinnedStorage | null {
   try {
@@ -268,8 +262,7 @@ export function cardKindLabel(kind: InboxCard['kind']): string {
 }
 
 export function privacyLabel(privacyClass: string): string {
-  if (typeof privacyClass !== 'string') return 'Unknown';
-  return PRIVACY_NAMES[privacyClass] ?? (privacyClass || 'Unknown');
+  return typeof privacyClass === 'string' && privacyClass ? levelName(privacyClass) : 'Unknown';
 }
 
 export function modelLabel(modelId: string | null | undefined): string {

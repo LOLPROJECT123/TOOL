@@ -2,7 +2,7 @@
 //! may stand for, what a redirect becomes, and how much of an answer is read.
 
 use super::model_origin::Unreachable;
-use super::{build_endpoint_client, classify_host, endpoint_client_builder, classify_ip, endpoint_for_display, parse_endpoint, HostClass};
+use super::{build_endpoint_client, classify_host, endpoint_client_builder, classify_ip, endpoint_for_display, host_destination, parse_endpoint, Destination, HostClass};
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENTS: usize = 32;
 /// A bill for one request above this (in USD) is not a bill.
 pub const MAX_BILLED_USD: f64 = 1_000_000.0;
-/// Name look-ups running at once, for `localhost` names and for the others each.
+/// Name look-ups running at once, in each of the two sets of `Places`.
 /// One that hangs keeps a blocking thread until the system gives up, so there
 /// can only be this many.
 const MAX_LOOK_UPS: usize = 4;
@@ -371,21 +371,19 @@ pub fn limit_stream(response: reqwest::Response, line_max: usize, total_max: usi
     out.into()
 }
 
-/// Where one request goes. For a `localhost` or `.local` name the addresses
-/// were looked up and checked, and the connection goes to exactly those.
+/// Where one request goes. A `localhost` name is pinned to the loopback
+/// addresses; for a `.local` name the addresses were looked up and checked.
+/// The connection goes to exactly those.
 #[derive(Debug, Clone)]
 pub struct Route {
     https: bool,
     pin: Option<(String, Vec<SocketAddr>)>,
+    reach: Destination,
 }
 
 /// Which addresses a local name may stand for.
-fn allowed(name: &str, ip: IpAddr) -> bool {
-    let class = classify_ip(ip);
-    if is_localhost(name) {
-        return class == HostClass::Loopback;
-    }
-    matches!(class, HostClass::Loopback | HostClass::PrivateLan | HostClass::Mesh)
+fn allowed(ip: IpAddr) -> bool {
+    matches!(classify_ip(ip), HostClass::Loopback | HostClass::PrivateLan | HostClass::Mesh)
 }
 
 fn resolve(host: &str) -> std::io::Result<Vec<IpAddr>> {
@@ -419,13 +417,13 @@ pub(crate) async fn bounded_look_up<T: Send + 'static>(
 }
 
 /// `localhost` and `*.localhost`, which stand for this computer only.
-fn is_localhost(host: &str) -> bool {
-    let name = host.trim_end_matches('.');
+pub(super) fn is_localhost(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
     name == "localhost" || name.ends_with(".localhost")
 }
 
-/// The places look-ups wait for. `localhost` names have their own, so that
-/// other names that hang cannot hold up an engine on this computer.
+/// The places look-ups wait for. `localhost` names have their own; `route`
+/// pins them without asking for one.
 pub(crate) struct Places {
     localhost: Arc<Semaphore>,
     others: Arc<Semaphore>,
@@ -453,6 +451,16 @@ pub async fn route(endpoint: &str) -> Result<Route> {
     let url = parse_endpoint(endpoint)?;
     let https = url.scheme() == "https";
     let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(0);
+    let reach = host_destination(host);
+    // Never looked up: a resolver could send the question off this computer.
+    if is_localhost(host) {
+        let addresses = vec![
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+            SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+        ];
+        return Ok(Route { https, pin: Some((host.to_string(), addresses)), reach });
+    }
     let local_name = classify_host(host) == HostClass::LocalName;
     // Lets a test reach a stand-in under a name that counts as the internet.
     #[cfg(test)]
@@ -461,25 +469,23 @@ pub async fn route(endpoint: &str) -> Result<Route> {
     let stand_in = false;
     // An address, or a name that counts as the internet, is sent to as written.
     if !local_name && !stand_in {
-        return Ok(Route { https, pin: None });
+        return Ok(Route { https, pin: None, reach });
     }
     let found = look_up(host).await?;
     if found.is_empty() {
         return Err(Unreachable.into());
     }
-    let name = host.trim_end_matches('.');
-    let port = url.port_or_known_default().unwrap_or(0);
     // Other addresses are dropped: computers often list public IPv6 addresses
     // beside the private one.
     let addresses: Vec<SocketAddr> =
-        found.into_iter().filter(|ip| stand_in || allowed(name, *ip)).map(|ip| SocketAddr::new(ip, port)).collect();
+        found.into_iter().filter(|ip| stand_in || allowed(*ip)).map(|ip| SocketAddr::new(ip, port)).collect();
     if addresses.is_empty() {
         return Err(anyhow!(
             "{} has no address on this computer or your local network, so nothing was sent.",
             endpoint_for_display(endpoint)
         ));
     }
-    Ok(Route { https, pin: Some((host.to_string(), addresses)) })
+    Ok(Route { https, pin: Some((host.to_string(), addresses)), reach })
 }
 
 /// The host and the exact addresses it was pinned to (`None`: not pinned), so
@@ -488,6 +494,12 @@ pub async fn route(endpoint: &str) -> Result<Route> {
 pub(crate) type ClientKey = (Duration, Option<(String, Vec<SocketAddr>)>);
 
 impl Route {
+    /// Where the address leads, judged as written: a `.local` name is the local
+    /// network also when every answer is this computer.
+    pub fn reach(&self) -> Destination {
+        self.reach
+    }
+
     /// The addresses a local name was pinned to.
     #[cfg(test)]
     pub(crate) fn pinned(&self) -> Vec<IpAddr> {

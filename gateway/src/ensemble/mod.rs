@@ -100,14 +100,19 @@ pub fn check_team_admission(
         return Err(anyhow!("At least one unmuted participant is required."));
     }
 
-    if req.privacy_class == "local_only" {
-        if let Some(paid) = active.iter().find(|p| is_third_party_api(&p.provider)) {
-            return Err(anyhow!(
-                "Blocked by privacy policy: local_only workspace refuses paid/external participant '{}' ({}). Remove paid participants or switch workspace privacy class to api_ok.",
-                paid.display_name,
-                paid.provider
-            ));
+    // An address nothing is ever sent to is refused with words about the address.
+    for p in &active {
+        let sends = is_third_party_api(&p.provider) || crate::providers::is_local_engine(&p.provider);
+        if let Some(address) = p.endpoint.as_deref().filter(|e| sends && !e.trim().is_empty()) {
+            crate::providers::validate_endpoint(&p.provider, address, false)
+                .map_err(|e| anyhow!("'{}' cannot take part in this team. {}", p.display_name, e))?;
         }
+    }
+    let refused = active.iter().find_map(|p| {
+        crate::providers::privacy_refusal_for(&req.privacy_class, &p.provider, p.endpoint.as_deref()).map(|r| (p, r))
+    });
+    if let Some((p, refusal)) = refused {
+        return Err(anyhow!("'{}' cannot take part in this team. {}", p.display_name, refusal));
     }
 
     let local_count = active
@@ -119,13 +124,16 @@ pub fn check_team_admission(
     let mult = ((active.len() as f64) * (rounds as f64) * 0.85).max(1.0);
 
     let (action, note) = if est_mem > usable_local_gb && local_count > 1 {
-        (
-            "queue_sequential".to_string(),
+        // 0: not known. It is not said as a size.
+        let why = if usable_local_gb <= 0.0 {
+            "The memory for models is not known, so turns run one after another.".to_string()
+        } else {
             format!(
                 "Estimated {:.1} GB for {} local participants exceeds {:.1} GB usable compute — serializing turns instead of failing.",
                 est_mem, local_count, usable_local_gb
-            ),
-        )
+            )
+        };
+        ("queue_sequential".to_string(), why)
     } else {
         (
             "admit_parallel".to_string(),
@@ -172,7 +180,7 @@ async fn run_participant_turn(
     };
 
     // If a paid provider has no key configured yet, return a transparent dry-run structured response
-    // (still blocked if privacy_class == local_only, which check_team_admission already enforced!)
+    // (a level that does not allow the provider was refused by check_team_admission)
     if is_third_party_api(&p.provider) && vault.get_key(&p.provider).is_none() {
         let sim_text = format!(
             "[{} · role={} · dry-run (add {} BYOK key for live call)]\nClaim: Structured {} perspective on task '{}'.\nEvidence: Verified constraints, edge cases, and budget guardrails.",
@@ -423,6 +431,32 @@ pub fn majority_vote(samples: &[String]) -> (String, f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn memory_that_was_not_read_queues_turns_without_naming_a_size() {
+        let local = |id: &str| TeamParticipant {
+            id: id.into(),
+            display_name: id.into(),
+            provider: "local_builtin".into(),
+            model_id: "qwen3-4b-local".into(),
+            endpoint: None,
+            role: "implementer".into(),
+            muted: false,
+            max_cost_usd: None,
+        };
+        let req = TeamProjectRequest {
+            task: "t".into(),
+            strategy: "solo".into(),
+            privacy_class: "local_only".into(),
+            max_budget_usd: None,
+            max_rounds: None,
+            participants: vec![local("a"), local("b")],
+            human_steering: None,
+        };
+        let admission = check_team_admission(&req, 0.0).unwrap();
+        assert_eq!(admission.action, "queue_sequential");
+        assert_eq!(admission.note, "The memory for models is not known, so turns run one after another.");
+    }
+
     /// Phase 2 Acceptance Test: Mixed team (local + paid) completes a project task with roles,
     /// challenge round, and decision log; and a local_only workspace refuses a paid participant.
     #[tokio::test]
@@ -474,7 +508,21 @@ mod tests {
         )
         .await;
         assert!(blocked.is_err());
-        assert!(blocked.unwrap_err().to_string().contains("local_only"));
+        assert!(blocked.unwrap_err().to_string().contains("messages only go to"));
+
+        let mut unusable = TeamProjectRequest {
+            task: "t".into(),
+            strategy: "solo".into(),
+            privacy_class: "local_only".into(),
+            max_budget_usd: None,
+            max_rounds: None,
+            participants: participants.clone(),
+            human_steering: None,
+        };
+        unusable.participants[0].provider = "ollama".into();
+        unusable.participants[0].endpoint = Some("http://0.0.0.0:9/v1".into());
+        let why = check_team_admission(&unusable, 16.0).unwrap_err().to_string();
+        assert!(why.contains("Use 127.0.0.1 instead."), "{why}");
 
         // 2. api_ok workspace runs blind proposal + challenge round + decision log
         let res = run_team_project(

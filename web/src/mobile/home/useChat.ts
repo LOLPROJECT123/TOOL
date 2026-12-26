@@ -4,6 +4,8 @@ import type { ChatOption, Key, PickedModel, Selected } from '../../components/Mo
 import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
+import { NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
+import { levelName, refusalHint } from '../../components/privacyLevel';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { GatewayProblem, getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
@@ -63,6 +65,19 @@ async function readPin(sessionId: string): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal: AbortSignal.timeout(READ_MS) });
   if (!res.ok) throw new Error('pin');
   return parsePin(await res.json());
+}
+
+const NOTHING_SENT = 'Nothing was sent.';
+/** For a side question while the chat is Automatic: the gateway takes a local model. */
+const NO_MODEL_NAMED = { provider: 'automatic', model_id: '', label: '', residency: '' };
+
+/** The model for one message, why there is none, or that Automatic picks it. */
+type Target = { model: ChatOption; line?: string } | { error: string } | { automatic: true };
+
+/** What the screen showed when a message was sent off. */
+interface Seen {
+  wasAuto: boolean;
+  wasPinned: boolean;
 }
 
 export interface ChatOptions {
@@ -137,6 +152,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The line under a refusal, kept with the error it belongs to. */
+  const [hint, setHint] = useState<{ error: string; line: string } | null>(null);
   const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   /** Held by the call that is sending or queueing the draft, until it is taken. */
@@ -204,7 +221,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       heard(lockWord(lock.enabled));
       setLockSource(lock.source);
       if (!lock.enabled) setLockNote(null);
-      else if (privacyRef.current === 'api_ok') {
+      else if (privacyRef.current !== 'local_only') {
         choose('local_only');
         elsewhere.current = !own;
         if (!own) setLockNote(LOCKED_ELSEWHERE);
@@ -221,7 +238,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const was = privacyRef.current;
     elsewhere.current = true;
     await readLock();
-    const locked = was === 'api_ok' && privacyRef.current === 'local_only';
+    const locked = was !== 'local_only' && privacyRef.current === 'local_only';
     setLockNote(!locked ? null : elsewhere.current ? LOCK_STOPPED : LOCK_STOPPED_OWN);
     return locked;
   };
@@ -263,50 +280,58 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     };
   }, [reachable, ready, setupTry, heard]);
 
-  const changePrivacy = async (next: Privacy) => {
+  /** The level of this page's messages. It never touches the computer's lock. */
+  const chooseLevel = (next: Privacy) => {
+    // A lock that is on rules.
+    if (next !== 'local_only' && gatewayLockRef.current === 'on') return;
+    setError(null);
+    setLockNote(null);
+    if (next !== 'local_only') setLockWarn(false);
+    choose(next);
+  };
+
+  /** The computer's lock, by its own switch only. */
+  const setLock = async (on: boolean) => {
     setError(null);
     setLockNote(null);
     const mine = ++lockChanges.current;
-    const was = privacyRef.current;
     // Stricter counts at once, also for a send made while the gateway answers.
-    if (next === 'local_only') choose(next);
-    setLockWarn(next === 'local_only');
-    askedLocal.current = next === 'local_only';
+    if (on) choose('local_only');
+    setLockWarn(on);
+    askedLocal.current = on;
     putting.current = true;
     let status = 0;
     let data: unknown = {};
     try {
-      const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
+      const res = await fetch('/api/settings/local-only', postJson({ enabled: on }, 'PUT'));
       status = res.status;
       data = await res.json().catch(() => ({}));
     } catch {
       status = 0;
     }
-    if (mine === lockChanges.current) await take(next, mine, switchResult(next, was, status, data));
+    if (mine === lockChanges.current) await take(on, mine, switchResult(on, status, data));
   };
 
-  /** Shows what the answer to a change of the lock means. */
-  const take = async (next: Privacy, mine: number, result: SwitchResult) => {
+  /** Shows what the answer to a turn of the switch means. */
+  const take = async (on: boolean, mine: number, result: SwitchResult) => {
     putting.current = askedLocal.current = false;
-    // Reads begun meanwhile may hold the level from before.
+    // Reads begun meanwhile may hold the lock from before.
     if (!result.unsure) lockChanges.current += 1;
-    choose(result.level);
+    if (result.lock === 'on') choose('local_only');
     heard(result.lock);
     if (result.source !== undefined) setLockSource(result.source);
     if (!result.unsure) {
-      // Online models were allowed: there is nothing left to warn about.
-      if (next === 'api_ok' && result.level === 'api_ok') setLockWarn(false);
+      if (!on && result.lock === 'off') setLockWarn(false);
       setError(result.error);
-      if (result.level === 'api_ok') void readLock();
+      if (result.lock === 'off') void readLock();
       return;
     }
     await readLock();
     // Worded after the read: the lock may be on if only the answer was lost.
     if (mine === lockChanges.current && result.error) {
-      setError(switchFailure(next, result.error, gatewayLockRef.current, privacyRef.current));
+      setError(switchFailure(result.error, gatewayLockRef.current));
     }
   };
-
   const hosted = useHostedModel();
   const pinModel = pinned && pinned.sessionId === chatId ? pinned.model : null;
   const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
@@ -332,46 +357,98 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     };
   }, [chatId, pinVersion]);
 
+  // Automatic, per chat. `autos` keeps what was chosen and what the gateway has.
+  const [, setAutoSeen] = useState(0);
+  const [autos] = useState(() => autoChats((input, init) => fetch(input, init), () => setAutoSeen((n) => n + 1)));
+  /** The model picked for the last message, and why. */
+  const [autoPick, setAutoPick] = useState<{ sid: string; line: string; provider: string; model_id: string } | null>(null);
+  /** Counts presses of Stop, for a message that is being queued. */
+  const stops = useRef(0);
+  /** What the screen showed at `submit`, while the box's words are read as a command. */
+  const shownAtPress = useRef<Seen | null>(null);
+  // What was chosen for a chat not made yet belongs to no other chat.
+  useEffect(() => {
+    if (!chatId) return;
+    autos.dropDraft();
+    void autos.load(chatId);
+  }, [autos, chatId]);
+  const auto = autos.shown(chatId);
+  // A pinned model beats Automatic.
+  const autoOn = auto.mode === 'auto' && !pinModel;
+  const pickHere = autoOn && autoPick?.sid === chatId ? autoPick : null;
+  const onScreen = (): Seen => ({ wasAuto: autoOn, wasPinned: Boolean(pinModel) });
+  const chooseAuto = (change: AutoChange) => {
+    setAutoPick(null);
+    // A failed save is said by the chat's own line, until a save works.
+    void autos.choose(chatId, change);
+  };
+
   /** Returns why the choice was not taken, if it was not. */
   const chooseModel = (m: PickedModel): string | null => {
     if (pinModel) return 'This chat has a pinned model. Remove the pin to use another one here.';
     setRefused(null);
     setChosen({ provider: m.provider, model_id: m.model_id, hosted: m.hosted, endpoint: m.endpoint ?? undefined, name: m.name, fromPicker: true });
+    // A model chosen by hand ends Automatic. It is always saved: what the screen
+    // shows may be behind what the gateway has.
+    chooseAuto({ mode: 'fixed' });
     return null;
   };
 
   /**
-   * The model to send to, checked for this chat. Its pin is read now. `null` is
-   * a chat that has not been created yet: it has no pin.
+   * The model to send to, checked for this chat. Its pin and whether it is
+   * Automatic are read now. `null` is a chat that has not been created yet: it
+   * has no pin. `signal` ends the waits, for a send that Stop can still end.
    */
-  const modelForSend = async (sid: string | null, atPress = 'api_ok'): Promise<{ model: ChatOption } | { error: string }> => {
+  const modelForSend = async (
+    sid: string | null,
+    atPress = 'api_ok',
+    { signal, wasAuto = false, wasPinned = false }: Partial<Seen> & { signal?: AbortSignal } = {},
+  ): Promise<Target> => {
+    if (!sid && autos.drafted()) return { automatic: true };
+    // The pin and the setting are read side by side.
+    const setting = sid ? autos.forSend(sid, signal) : null;
     let pin: Key | null;
     try {
-      pin = sid ? await readPin(sid) : null;
+      pin = sid ? await until(readPin(sid), signal) : null;
     } catch {
       return { error: "Could not check this chat's pinned model, so nothing was sent." };
     }
+    // A read that was ended says nothing about the pin.
+    if (signal?.aborted) return { error: NOTHING_SENT };
     const shown = () => (activeRef.current ?? sid) === sid;
     if (shown()) setPinned(sid && pin ? { sessionId: sid, model: pin } : null);
+    if (!pin) {
+      const read = setting && (await setting);
+      if (read && 'error' in read) return read;
+      if (read && read.setting.mode === 'auto') return { automatic: true };
+      // The model that would be used now was not the one on screen.
+      if (wasAuto) return { error: NO_LONGER_AUTOMATIC };
+      if (wasPinned) return { error: PIN_REMOVED };
+    }
     const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
     const found = resolveSelection([...options, ...hostedModelEntries(hosted, modelKey(want))], want, null);
     if (found.problem === 'stopped') return { error: HOSTED_STOPPED_MESSAGE };
     if (found.problem) return { error: UNAVAILABLE_MESSAGE };
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
     const level = levelSince(atPress);
-    const res = await fetch(
-      '/api/model-picker/use',
-      postJson({ session_id: sid ?? undefined, privacy_class: level, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
+    const res = await until(
+      fetch('/api/model-picker/use', {
+        ...postJson({ session_id: sid ?? undefined, privacy_class: level, provider: want.provider, model_id: want.model_id, hosted: want.hosted }),
+        signal,
+      }),
+      signal,
     );
-    const data = await res.json().catch(() => ({}));
+    if (!res) return { error: NOTHING_SENT };
+    const data = await until(res.json().catch(() => ({})), signal);
+    if (signal?.aborted) return { error: NOTHING_SENT };
     if (!res.ok) {
       // Not a refusal of the model while the lock cannot be read, or when it
       // was asked for at a stricter level than the page has now.
       if (shown() && !lockUnknownRef.current && level === sendLevel()) setRefused(modelKey(want));
       let why = problemText(res.status, data, UNAVAILABLE_MESSAGE);
       if (pin) why = `${why} This chat's pinned model was not replaced.`;
-      if (atPress === 'local_only' && sendLevel() !== 'local_only') {
-        why = `${why}${/[.!?]$/.test(why) ? '' : '.'} Checked as Local Only, as shown when you pressed Send. Press Send again.`;
+      if (level !== sendLevel()) {
+        why = `${why}${/[.!?]$/.test(why) ? '' : '.'} Checked as ${levelName(level)}, as shown when you pressed Send. Press Send again.`;
       }
       return { error: why };
     }
@@ -383,7 +460,27 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     return { model: { ...found.model, provider: picked.provider, model_id: picked.model_id, endpoint: typeof picked.endpoint === 'string' ? picked.endpoint : undefined } };
   };
 
-  const createChat = async (title: string, atPress: string): Promise<SessionRecord> => {
+  /** Automatic's model for one message. Never another one in its place. */
+  const pickFor = async (sid: string, atPress: string, text: string, signal?: AbortSignal): Promise<Target> => {
+    const answer = await until(pickAutomatic(sid, levelSince(atPress), text, (input, init) => fetch(input, init), signal), signal);
+    if (!answer) return { error: NOTHING_SENT };
+    if ('error' in answer) return answer;
+    const { provider, model_id, endpoint, name } = answer.picked;
+    return { model: { provider, model_id, endpoint: endpoint ?? undefined, label: name, residency: '' }, line: answer.line };
+  };
+
+  /** A side question does not use Automatic: no model is named for it. */
+  const sideModel = async (sid: string): Promise<{ model: ChatOption } | { error: string }> => {
+    const target = await modelForSend(sid);
+    return 'automatic' in target ? { model: NO_MODEL_NAMED } : target;
+  };
+
+  /** Why nothing may go as the press had it: the choice or the lock is stricter now. */
+  const tightened = (level: string) => (effectivePrivacy(level, sendLevel()).level === level ? null : TIGHTENED);
+  /** The level a message is prepared for: that of the press, or Local Only when the lock just read is unreadable. */
+  const preparedFor = (atPress: string) => (lockUnknownRef.current ? levelSince(atPress) : atPress);
+
+  const createChat = async(title: string, atPress: string): Promise<SessionRecord> => {
     const created = await getJson<SessionRecord>(
       '/api/sessions',
       'Could not start a chat.',
@@ -417,10 +514,14 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
 
   const newChat = () => {
     // A first message still on its way: there is no chat to leave yet.
-    if (!chatId && controllerRef.current && !runSessionRef.current) {
+    const making = !chatId && controllerRef.current && !runSessionRef.current;
+    if (making) {
       letGo();
       clearLive();
     }
+    // What was chosen for that message stays with the words.
+    if (!making) autos.dropDraft();
+    setAutoPick(null);
     visits.current += 1;
     setVisit(visits.current);
     setChatId(null);
@@ -604,6 +705,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   };
 
   const stop = async () => {
+    stops.current += 1;
     const controller = controllerRef.current;
     const sid = runSessionRef.current;
     // Nothing of this page is on the gateway yet: only the waiting ends, at
@@ -690,6 +792,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   // `typed` is what the composer held, when the words came from it.
   const send = async (override?: string, typed: string | undefined = override === undefined ? prompt : undefined, noted = 'api_ok') => {
     const atPress = levelSince(noted);
+    // Words handed over by the command reader go with the screen of their press.
+    const seen = override === undefined ? onScreen() : (shownAtPress.current ?? onScreen());
     const text = (override ?? prompt).trim();
     if (!text) return;
     const putBack = (words: string) => setPrompt((draft) => giveBack(draft, words));
@@ -707,7 +811,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     }
     const blocked = !ready
       ? (setupProblem ?? 'Still getting ready, so nothing was sent.')
-      : !chatId && selection.problem
+      : !chatId && selection.problem && !autos.drafted()
         ? selection.problem === 'stopped'
           ? HOSTED_STOPPED_MESSAGE
           : UNAVAILABLE_MESSAGE
@@ -738,6 +842,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     }
     setAsking(null);
     setError(null);
+    setAutoPick(null);
     lost.current = false;
     setStreamingText('');
     setMetrics(null);
@@ -780,31 +885,45 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       let sid = chatId;
       if (!sid) before = 0;
       else {
-        const known = loadedEvents?.sid === sid ? loadedEvents.list : await loadEvents(sid);
+        const known = loadedEvents?.sid === sid ? loadedEvents.list : await until(loadEvents(sid), controller.signal);
         before = known ? (known.at(-1)?.seq ?? 0) : null;
       }
-      if (await lockedMeanwhile()) {
+      if (await until(lockedMeanwhile(), controller.signal)) {
         // Cleared words go back below.
         if (controllerRef.current === controller) setStreamingText(null);
         return;
       }
       if (dropped()) return;
+      const level = preparedFor(atPress);
       // Checked before a new chat is created, so that a check that fails or is
       // stopped leaves no empty chat behind.
-      const target = await modelForSend(sid, atPress);
-      if (dropped()) return;
-      if ('error' in target) {
-        setError(target.error);
+      /** True when this answer ends the send, with its reason shown. */
+      const refused = (why: string | null) => {
+        if (!why) return false;
+        setError(why);
         setStreamingText(null);
-        return;
-      }
+        return true;
+      };
+      const from = { signal: controller.signal, ...seen };
+      let target = await modelForSend(sid, level, from);
+      if (dropped()) return;
+      if (refused('error' in target ? target.error : tightened(level))) return;
       if (!sid) {
-        sid = (await createChat(text.slice(0, 42), atPress)).id;
+        sid = (await createChat(text.slice(0, 42), level)).id;
         if (dropped()) return;
+        // Only a chat this send goes on with gets the held choice; the send waits for its save.
+        void autos.bind(sid);
         activeRef.current = sid;
         runSessionRef.current = sid;
         setChatId(sid);
+        // The new chat's choice is saved now; read it as for any chat.
+        if ('automatic' in target) target = await modelForSend(sid, level, from);
       }
+      if ('automatic' in target) target = await pickFor(sid, level, text, controller.signal);
+      if (dropped()) return;
+      // Just before the words leave.
+      if (refused('error' in target ? target.error : tightened(level))) return;
+      if (!('model' in target)) return;
       if (override === undefined && typed !== undefined) {
         // Only what was sent: more may have been typed meanwhile.
         setPrompt((draft) => cutTaken(draft, typed));
@@ -823,7 +942,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           provider: target.model.provider,
           model_id: target.model.model_id,
           endpoint: target.model.endpoint,
-          privacy_class: levelSince(atPress),
+          privacy_class: levelSince(level),
           explanation_level: LEVEL,
         }),
       });
@@ -850,17 +969,25 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
             setKept({ sid, message: "Harness can't tell yet whether this message arrived, so it was not queued." });
             return;
           }
-          const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, atPress));
+          const problem = tightened(level) ?? (await chatQueue.add(sid, 'queue', text, queuedModel(target.model, level)));
           if (problem) {
             if (typed !== undefined) putBack(typed);
             setError(problem);
           }
           return;
         }
-        setError(problemText(res.status, data, 'Failed to send the message'));
+        const why = problemText(res.status, data, 'Failed to send the message');
+        // The lock is read again: it decides which way on is named.
+        if (data.privacy_refused) await readLock();
+        const line = data.privacy_refused
+          ? refusalHint(data.privacy_refused, gatewayLockRef.current === 'unknown' ? 'unreadable' : gatewayLockRef.current, privacyRef.current, chatPrivacy)
+          : null;
+        setHint(line ? { error: why, line } : null);
+        setError(why);
         await putBackUnlessStored(sid);
         return;
       }
+      if (target.line) setAutoPick({ sid, line: target.line, provider: target.model.provider, model_id: target.model.model_id });
       await finishRun(sid, await consume(res, started, false), controller);
     } catch (err) {
       // A send that was dropped says nothing in the chat that is open now.
@@ -891,8 +1018,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const chatQueue = useChatQueue({
     sessionId: chatId,
     watching: sending,
-    currentModel: selected.model_id,
+    // With Automatic every waiting message names the model it was given.
+    currentModel: autoOn ? '' : selected.model_id,
     onSent: (sid) => {
+      // The line was about an earlier message.
+      setAutoPick(null);
       void loadEvents(sid).then(() => attach(sid));
     },
   });
@@ -904,6 +1034,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
    */
   const queueDraft = async (mode: SendMode, parsed?: string, noted = 'api_ok'): Promise<string | null> => {
     const atPress = levelSince(noted);
+    const seen = parsed === undefined ? onScreen() : (shownAtPress.current ?? onScreen());
     const typed = prompt;
     const text = parsed ?? typed.trim();
     // The chat that was open at Enter, even if another one is open by now.
@@ -929,11 +1060,20 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     taken.current = typed;
     try {
       // In both cases the screen already says why nothing was queued.
+      const before = stops.current;
       if (await lockedMeanwhile()) return null;
       if (await heldBack(text, typed)) return null;
-      const target = await modelForSend(sid, atPress);
+      const level = preparedFor(atPress);
+      let target = await modelForSend(sid, level, seen);
+      if ('automatic' in target) {
+        // Picked now, for the queued words; the queue keeps it.
+        if (stops.current === before) target = await pickFor(sid, level, text);
+        if (stops.current !== before || 'automatic' in target) return notQueued('You pressed Stop, so nothing was sent.');
+      }
       if ('error' in target) return notQueued(target.error);
-      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model, atPress));
+      const late = tightened(level);
+      if (late) return notQueued(late);
+      const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model, level));
       if (problem) return notQueued(problem);
       setPrompt((draft) => cutTaken(draft, typed));
       return null;
@@ -1024,7 +1164,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setPrompt(value);
     setKept(null);
     if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
-    if (typingLoads && value.trim().length > 8) {
+    if (typingLoads && value.trim().length > 8 && !autoOn) {
       preloadTimer.current = window.setTimeout(() => {
         fetch('/api/warm-pool/preload', postJson({ provider: selected.provider, model_id: selected.model_id })).catch(() => {});
       }, 450);
@@ -1082,11 +1222,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     ...commands,
     submit: async (mode?: SendMode) => {
       pressed.current = parsing.current ? levelSince(pressed.current) : sendLevel();
+      if (!parsing.current) shownAtPress.current = onScreen();
       parsing.current += 1;
       try {
         await commands.submit(mode);
       } finally {
-        if (--parsing.current === 0) pressed.current = 'api_ok';
+        if (--parsing.current === 0) {
+          pressed.current = 'api_ok';
+          shownAtPress.current = null;
+        }
       }
     },
   };
@@ -1104,7 +1248,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     lockNote,
     closeLockNote: () => setLockNote(null),
     readLock,
-    changePrivacy,
+    chooseLevel,
+    setLock,
     ready,
     setupProblem,
     retrySetup: () => setSetupTry((n) => n + 1),
@@ -1115,11 +1260,19 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     pinModel,
     chooseModel,
     modelForSend,
+    sideModel,
+    /** Automatic for the open chat, or for the one not made yet. */
+    auto,
+    autoOn,
+    /** "Picked …" for the last message, once it was sent. */
+    picked: pickHere,
+    chooseAuto,
     pinChanged: () => setPinVersion((v) => v + 1),
     sending,
     streamingText,
     metrics,
     error,
+    errorHint: hint && hint.error === error ? hint.line : null,
     closeError: () => setError(null),
     holding,
     stop,

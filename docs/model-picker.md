@@ -12,9 +12,13 @@ or **unknown**. Nothing is filled in when it is not known.
 The fit badge shows its sum: model file + context memory + extra (vision
 add-on file and about 0.65 GB of engine working memory), against free memory.
 It is an estimate. Context memory assumes 16-bit, the engines' default. The
-graphics reading is the one from the last hardware scan; if it cannot be read
-or may be wrong, a model larger than it shows as unknown. Where there is more
-than one graphics card, only one is counted. Speed is shown as estimated.
+graphics reading is the one from the last hardware scan. If the free graphics
+memory is not known, a model that fits in the free system memory shows as
+fitting and says so, and a larger one shows as unknown. A reading that may be
+wrong never makes a model too large. Where there is more
+than one graphics card, only one is counted. Speed is shown as reported when
+every reply in it had a token count from the provider or engine, otherwise as
+estimated.
 
 An Ollama model that Ollama says runs on another computer is listed with the
 API models: it counts as paid with no known price, and Local Only does not
@@ -34,7 +38,9 @@ Ollama), context memory (estimated), extra files and engine working memory
 estimated) and what is left or short (estimated), against the memory free now.
 Where the scan says the system and the graphics processor share one memory, it
 is one pool and counted once. What is left is not shown for a model that is
-already loaded, or when the graphics reading may be wrong.
+already loaded, or when the graphics reading may be wrong. Where the free
+graphics memory is not known and the model fits in system memory, what is left
+of the system memory is shown.
 
 ## Context size
 
@@ -90,8 +96,27 @@ until you remove it.
 ## Automatic per chat
 
 The gateway can keep, per chat, a choice between **Automatic** and a fixed
-model, with an effort level. A chat with nothing stored is fixed. No page uses
-this yet. All three routes are for the owner only.
+model, with an effort level. A chat with nothing stored is fixed. All three
+routes are for the owner only.
+
+The desktop page offers **Automatic** in the model list beside the message box
+and in the model picker, off until you turn it on for a chat. Effort (Low,
+Medium, High, Max) shows only then. Before each message, also a queued one, the
+page asks for a model and checks it like one you picked; a queued message keeps
+it. If that does not work, nothing is sent, your words stay in the box and the
+reason is shown. After a reply the page says which model was picked and why. A
+pinned model goes first, and side questions do not use Automatic. Choosing a
+model yourself turns Automatic off for the chat; that is saved first, and until
+it is, nothing is sent. The line about the picked model is shown for a message
+sent at once, not for a queued one, and is gone after a reload. If you make the
+privacy level stricter while a message is being prepared, it is not sent. The
+phone layout offers Automatic in the same way: the Model button reads "Model:
+Automatic" with the effort, and the model list has Automatic and Effort.
+
+A waiting message keeps the model and the privacy level it was queued with.
+Choosing a stricter level or no longer allowing paid models does not change it;
+remove it from the list to stop it. The gateway still applies the chat's own
+level, the Local Only lock and the spend limits when it sends.
 
 - `GET /model-picker/chat?session=…` returns `mode`, `effort` and
   `last_model`. Before anything is stored, `effort` is the chat's efficiency

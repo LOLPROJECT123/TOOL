@@ -457,7 +457,8 @@ impl Drop for PrivateRun {
                 first.wait_end(Duration::from_millis(500)).is_ok()
             }
         };
-        if over {
+        // A begun take-over is left for the next start of a gateway.
+        if over && !git_takeover::may_have_begun(&self.folder()) {
             if let Err(e) = git_private::keep(&self.root, &self.name) {
                 tracing::warn!(error = %e, "A private git folder could not be marked as kept");
             }
@@ -500,7 +501,13 @@ pub(crate) fn end_unfinished_runs(root: &Path, folders: Vec<PathBuf>) -> Vec<Str
         }
         let done = match git_private::read_record(&folder) {
             Ok(record) => {
-                lines.extend(outcome_line(&git_takeover::recover(&folder, &record.git_dir)));
+                let line = outcome_line(&git_takeover::recover(&folder, &record.git_dir));
+                lines.extend(line.map(|line| naming(&line, &folder, record.git_dir.parent())));
+                Ok(())
+            }
+            // Begun and not to be opened: left as it is for a later start.
+            Err(_) if git_takeover::may_have_begun(&folder) => {
+                lines.extend(outcome_line(&git_takeover::unopened()).map(|line| naming(&line, &folder, None)));
                 Ok(())
             }
             // Without a record the command was never started.
@@ -513,6 +520,23 @@ pub(crate) fn end_unfinished_runs(root: &Path, folders: Vec<PathBuf>) -> Vec<Str
     }
     git_private::sweep(root, SystemTime::now(), KEPT_FOR, KEPT_CAP);
     lines
+}
+
+/// A line of `end_unfinished_runs` with the run's folder, and the repository
+/// where the record told it.
+fn naming(line: &str, folder: &Path, repository: Option<&Path>) -> String {
+    let repository = repository.map(|at| format!(" Repository: {}.", at.display())).unwrap_or_default();
+    one_line(&format!("{line} Run folder: {}.{repository}", folder.display()))
+}
+
+/// Write a line of `end_unfinished_runs` to the log: as a warning where the
+/// run was not ended.
+pub(crate) fn log_start_line(line: &str) {
+    if line.starts_with("Git: an unfinished change") || line.starts_with("Git: a run of an earlier gateway was left") {
+        tracing::warn!(detail = %line, "Sandbox: a run of an earlier gateway is not ended");
+    } else {
+        tracing::info!(detail = %line, "Sandbox: ended a run of an earlier gateway");
+    }
 }
 
 #[cfg(test)]
@@ -589,6 +613,9 @@ fn reason(why: Why) -> &'static str {
 /// was nothing to take over.
 pub(crate) fn outcome_line(out: &Outcome) -> Option<String> {
     let kept_in = out.folder_kept.as_ref().map(|f| format!(" Kept in {}.", f.display())).unwrap_or_default();
+    if let Some(said) = out.unfinished {
+        return Some(format!("Git: {said}."));
+    }
     if let Some(why) = &out.nothing_taken {
         return Some(one_line(&format!("Git: nothing was taken over: {}.{kept_in}", short(why))));
     }

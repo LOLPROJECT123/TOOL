@@ -3,6 +3,8 @@ export interface CapabilityField<T> {
   source: string;
   confidence: 'high' | 'medium' | 'low' | 'unknown';
   timestamp: string;
+  /** The checks behind this value that gave no answer, by name. */
+  unanswered?: string[];
 }
 
 export interface OsInfo {
@@ -12,17 +14,15 @@ export interface OsInfo {
   kernel: string;
   arch: string;
   is_wsl2: boolean;
-  recommended_channel: string;
   topology_note: string;
 }
 
 export interface CpuInfo {
   brand: string;
+  /** Both counts are 0 when the system does not say. */
   physical_cores: number;
   logical_cores: number;
   simd_features: string[];
-  recommended_decode_threads: number;
-  recommended_prefill_threads: number;
 }
 
 export interface MemoryInfo {
@@ -39,11 +39,10 @@ export interface GpuDevice {
   name: string;
   vram_total_gb: number;
   vram_free_gb: number;
+  /** False: the free memory was not read, and `vram_free_gb` means nothing. */
+  vram_free_known?: boolean;
   unified: boolean;
-  primary_backend: string;
-  fallback_backend: string;
   driver_version: string | null;
-  est_bandwidth_gbps: number;
 }
 
 export interface StorageInfo {
@@ -51,14 +50,12 @@ export interface StorageInfo {
   free_gb: number;
   total_gb: number;
   disk_kind: string;
-  est_read_gbps: number;
   warning: string | null;
 }
 
 export interface DetectedRuntime {
   id: string;
   name: string;
-  license: string;
   status: 'running' | 'installed' | 'not_found';
   endpoint: string | null;
   version: string | null;
@@ -70,9 +67,9 @@ export interface DetectedLocalModel {
   name: string;
   source_runtime: string;
   format: string;
+  /** "unknown" when nothing says. */
   quant: string;
-  size_gb: number;
-  est_params_b: number;
+  size_gb: number | null;
   path_or_ref: string;
   license_hint: string;
   endpoint: string | null;
@@ -84,38 +81,6 @@ export interface ApiProviderStatus {
   configured: boolean;
   auth_source: string;
   residency_label: string;
-}
-
-export interface FitRecommendation {
-  label: string;
-  model_id: string;
-  display_name: string;
-  license_spdx: string;
-  quant: string;
-  kv_cache_type: string;
-  context_tokens: number;
-  placement: string;
-  backend: string;
-  weights_gb: number;
-  kv_gb: number;
-  total_memory_gb: number;
-  est_decode_tok_s: number;
-  already_installed: boolean;
-  plain_language_why: string;
-}
-
-export interface PerformanceProfile {
-  name: string;
-  quant_preference: string;
-  kv_cache_type: string;
-  flash_attention: boolean;
-  mmap: boolean;
-  ram_prefix_cache_mb: number;
-  nvme_kv_cache_policy: string;
-  wear_budget_gb_per_day: number;
-  warm_pool_size: number;
-  speculative_mode: string;
-  description: string;
 }
 
 export interface SystemDiscoveryReport {
@@ -130,13 +95,7 @@ export interface SystemDiscoveryReport {
   local_models: DetectedLocalModel[];
   api_providers: ApiProviderStatus[];
   recommendations: {
-    default_profile: string;
-    selected_backend: string;
     usable_compute_gb: number;
-    est_memory_bandwidth_gbps: number;
-    picks: FitRecommendation[];
-    profiles: PerformanceProfile[];
-    summary_plain_language: string;
   };
   never_auto_changed: string[];
 }
@@ -243,6 +202,7 @@ export interface UsageRecord {
   prefix_stable_messages?: number | null;
   prefix_divergence_index?: number | null;
   prefix_divergence_reason?: PrefixReport['reason'];
+  tok_per_sec_source?: string | null;
 }
 
 export interface RuntimeAdapterInfo {

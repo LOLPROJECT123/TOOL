@@ -11,7 +11,7 @@ use crate::egress::{check_egress, run_egress_red_team_suite, EgressCheckRequest}
 use crate::ensemble::{run_team_project, TeamProjectRequest};
 use crate::fleet::FleetState;
 use crate::messaging::{
-    channel_wizard_options, handle_inbound_message, InboundTextRequest, MessagingState,
+    channel_list, handle_inbound_message, InboundTextRequest, MessagingState,
 };
 use crate::offline::OfflineState;
 use crate::packages::run_security_audit;
@@ -194,6 +194,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::balances::routes())
         // Strategist step (#44): owner only.
         .merge(crate::router::strategist::routes())
+        .merge(crate::model_downloads::routes())
+        // Usage by actor and by chat (#48): owner only, read only.
+        .merge(crate::usage_report::routes())
+        .merge(crate::notices::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -217,7 +221,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/policy/high-stakes/check", post(high_stakes_check))
         // Other computers: none can be linked yet, owner only.
         .nest("/fleet", crate::fleet::routes())
-        // Phase 6: Messaging Mode 2 & Group Chats
+        // Text commands for approvals, owner only. No messaging app is connected.
         .route("/messaging/channels", get(messaging_channels))
         .route("/messaging/inbound", post(messaging_inbound))
         // Phase 7: Blackboard & Shared Workspace Invites
@@ -284,9 +288,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/channels/{id}/control", post(control_channel_handler))
         .route("/themes", get(list_themes_handler))
         .route("/host/state", get(host_state_handler))
-        // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
+        // Local engine list, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
-        .route("/inference/route-model", post(route_local_model_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -513,7 +516,7 @@ fn local_only_lock_status(state: &AppState) -> serde_json::Value {
         "enabled": source.is_some(),
         "source": source,
         "env_var": crate::privacy::LOCK_ENV_VAR,
-        "note": "When on, nothing is sent to paid/third-party APIs from any path: chat, bots, delegation, channel @mentions, cascade solve, router, teams, benchmark and the /v1 proxy."
+        "note": "When on, messages only go to models on this computer, from every path: chat, bots, delegation, channel @mentions, cascade solve, router, teams, benchmark and the /v1 proxy."
     })
 }
 
@@ -1055,6 +1058,11 @@ async fn answer_message(
             req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
         ],
     );
+    // The privacy level, before the message is stored, anything reserved or
+    // an engine asked. The provider layer asks again where it sends.
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, req.endpoint.as_deref()) {
+        return refused;
+    }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
@@ -1302,6 +1310,27 @@ fn start_run(
 ) -> Result<crate::spend::Run, axum::response::Response> {
     let limits = crate::spend::RunLimits::from_env().map_err(|e| spend_refusal(&e))?;
     Ok(crate::spend::Run::start(principal_label, limits.lowered(req_usd, req_steps)))
+}
+
+/// The reply to a chat message its privacy level does not let go: the
+/// sentence, and what the page needs to offer a way on. Nothing was stored.
+fn refused_by_privacy(
+    state: &AppState,
+    session_id: &str,
+    provider: &str,
+    model_id: &str,
+    privacy_class: &str,
+    endpoint: Option<&str>,
+) -> Option<axum::response::Response> {
+    let refusal = crate::providers::privacy_refusal_at(privacy_class, provider, endpoint)?;
+    // Trace (#48): metadata only.
+    crate::trace_log::Turn::start(&state.db, session_id, provider, model_id, privacy_class)
+        .stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::RefusedBeforeSending);
+    let body = serde_json::json!({
+        "error": refusal.to_string(),
+        "privacy_refused": { "class": refusal.class, "destination": refusal.destination_word() }
+    });
+    Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
 }
 
 /// One-call run (a chat reply, a /v1 call, a bot reply): start a run and
@@ -1641,6 +1670,10 @@ pub(crate) async fn stream_message(
             req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
         ],
     );
+    // The privacy level, before the message is stored (also for a queued one).
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, req.endpoint.as_deref()) {
+        return refused;
+    }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
     // Enforce GGUF integrity gate (#25) on streaming path too.
@@ -1772,6 +1805,7 @@ pub(crate) async fn stream_message(
         max_tokens: 4096,
         context_limit,
     };
+
     // Spend gate (#71), before anything is sent. The local streaming path
     // below is free but still counts as the run's step.
     let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
@@ -1845,15 +1879,6 @@ pub(crate) async fn stream_message(
             return RunOutcome::Cancelled;
         }
 
-        if gen_req.privacy_class == "local_only"
-            && crate::providers::is_third_party_api(&gen_req.provider)
-        {
-            return RunOutcome::Blocked(format!(
-                "Blocked by Local Only policy: provider '{}' is a third-party API.",
-                gen_req.provider
-            ));
-        }
-
         // Egress canary check: never allow workspace canary token in outbound payloads
         if gen_req
             .messages
@@ -1866,13 +1891,9 @@ pub(crate) async fn stream_message(
             ));
         }
 
-        // Validate custom endpoint (SSRF/metadata/Local Only check) before any upstream request
+        // Validate custom endpoint (SSRF/metadata check) before any upstream request
         if let Some(ep) = gen_req.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
-            if let Err(e) = crate::providers::validate_endpoint(
-                &gen_req.provider,
-                ep,
-                gen_req.privacy_class == "local_only",
-            ) {
+            if let Err(e) = crate::providers::validate_endpoint(&gen_req.provider, ep, false) {
                 return RunOutcome::Blocked(e.to_string());
             }
         }
@@ -2397,7 +2418,8 @@ async fn teams_run(
         .unwrap()
         .as_ref()
         .map(|d| d.recommendations.usable_compute_gb)
-        .unwrap_or(12.0);
+        // 0: not known, also before the first scan.
+        .unwrap_or(0.0);
 
     // One spend run for the whole team (#71); max_budget_usd may only lower it.
     let run = match start_run(&principal.label(), req.max_budget_usd, None) {
@@ -2739,15 +2761,18 @@ async fn high_stakes_check(Json(req): Json<HighStakesCheckRequest>) -> impl Into
     (status, Json(res)).into_response()
 }
 
-async fn messaging_channels() -> impl IntoResponse {
-    Json(channel_wizard_options())
+async fn messaging_channels(_: crate::principal::OwnerOnly) -> impl IntoResponse {
+    Json(channel_list())
 }
 
+// A future messaging bridge checks its senders itself before it calls this.
 async fn messaging_inbound(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Json(req): Json<InboundTextRequest>,
 ) -> impl IntoResponse {
-    match handle_inbound_message(&state.db, &state.messaging, &req) {
+    // Server-derived, as in `decide_approval`: a sender in the body is ignored.
+    match handle_inbound_message(&state.db, &state.messaging, &owner.label(), &req) {
         Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -4648,32 +4673,13 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
         .into_response()
 }
 
-// ---------- Basalt / Magnitude / Mika / Coder / OpenUU Handlers ----------
+// ---------- Engines / Mika / Coder / OpenUU Handlers ----------
 
 async fn list_inference_engines_handler() -> impl IntoResponse {
     match tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await {
         Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct RouteLocalModelReq {
-    model_name: String,
-    is_blackwell_gpu: Option<bool>,
-    exceeds_vram: Option<bool>,
-}
-
-async fn route_local_model_handler(Json(req): Json<RouteLocalModelReq>) -> impl IntoResponse {
-    let Ok(profile) = tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let decision = crate::local_engines::route_local_model_to_engine(
-        &req.model_name,
-        req.is_blackwell_gpu.unwrap_or(profile.is_nvidia_blackwell),
-        req.exceeds_vram.unwrap_or(false),
-    );
-    (StatusCode::OK, Json(decision)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -5094,6 +5100,22 @@ mod security_tests {
         }
     }
 
+    /// Before a scan has answered, no memory figure is assumed for a team.
+    #[tokio::test]
+    async fn a_team_run_before_any_scan_queues_local_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        let local = |id: &str| {
+            serde_json::json!({ "id": id, "display_name": id, "provider": "local_builtin",
+                "model_id": "qwen3-4b-local", "role": "implementer", "muted": false })
+        };
+        let body = serde_json::json!({ "task": "t", "strategy": "solo", "privacy_class": "local_only",
+            "participants": [local("a"), local("b")] });
+        let (st, v) = send(&app, authed_json("POST", "/api/teams/run", body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["admission"]["action"], "queue_sequential", "{v}");
+        assert_eq!(v["admission"]["note"], "The memory for models is not known, so turns run one after another.");
+    }
     /// A store that cannot keep a key, so that saving one logs a line.
     struct Refusing;
 
@@ -5334,6 +5356,55 @@ mod security_tests {
 
     // ---------- Issue #13: approval code hardening ----------
 
+    /// A decision by text records the signed-in owner. A `sender_id` in the
+    /// body, whatever it says, changes neither who decides nor the outcome.
+    async fn decide_by_text(word: &str, status: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let senders = [None, Some("owner_phone"), Some("someone_else"), Some("")];
+        for (n, sender) in senders.into_iter().enumerate() {
+            let code = format!("C0DE000{n}");
+            let id = db.create_approval("s1", "shell_exec: mkdir x", "medium", &code, &exp).unwrap()["id"].clone();
+            let mut body = serde_json::json!({
+                "channel": "imessage",
+                "message_id": format!("m{n}"),
+                "is_group": false,
+                "text": format!("{word} {code}"),
+            });
+            if let Some(s) = sender {
+                body["sender_id"] = s.into();
+            }
+            let (st, res) = send(&app, authed_json("POST", "/api/messaging/inbound", body)).await;
+            assert_eq!(st, StatusCode::OK, "{sender:?} {res}");
+            assert_eq!(res["approval_result"]["id"], id, "{sender:?} {res}");
+            assert_eq!(res["approval_result"]["status"], status, "{sender:?} {res}");
+            assert_eq!(res["approval_result"]["decided_by"], "owner", "{sender:?} {res}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sender_in_the_body_changes_nothing_when_approving_by_text() {
+        decide_by_text("approve", "approved").await;
+    }
+
+    #[tokio::test]
+    async fn a_sender_in_the_body_changes_nothing_when_denying_by_text() {
+        decide_by_text("deny", "denied").await;
+    }
+
+    #[tokio::test]
+    async fn no_messaging_app_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        let (st, v) = send(&app, authed_json("GET", "/api/messaging/channels", serde_json::Value::Null)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["channels"], serde_json::json!([]));
+        assert!(v["note"].as_str().unwrap().contains("No messaging app is connected"), "{v}");
+    }
+
     /// The playbook, screen and agents overview addresses are gone. The outer
     /// fallback stands in for the static file service, so a POST that fell
     /// through to it would answer 405.
@@ -5511,7 +5582,7 @@ mod security_tests {
     }
 
     fn is_local_only_block(v: &serde_json::Value) -> bool {
-        v.to_string().contains("Blocked by privacy policy")
+        v.to_string().contains("messages only go to")
     }
 
     #[tokio::test]
@@ -5893,10 +5964,12 @@ mod security_tests {
             ))
             .await
             .unwrap();
+        assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
         let blocked_bytes = blocked.into_body().collect().await.unwrap().to_bytes();
         let blocked_str = String::from_utf8_lossy(&blocked_bytes);
-        assert!(blocked_str.contains("event: error"), "expected error event: {}", blocked_str);
+        assert!(blocked_str.contains("privacy_refused"), "expected a privacy refusal: {}", blocked_str);
         assert!(blocked_str.contains("Local Only"), "expected Local Only block: {}", blocked_str);
+        assert!(!blocked_str.contains("event: delta"), "{}", blocked_str);
 
         // Metadata / SSRF endpoint is blocked on streaming endpoint too
         let ssrf = app
@@ -6370,9 +6443,9 @@ mod security_tests {
         let app = build_router(state);
         let sid = new_ollama_session(&app).await;
 
-        let mut body = app
-            .clone()
-            .oneshot(authed_json(
+        let (code, v) = send(
+            &app,
+            authed_json(
                 "POST",
                 &format!("/api/sessions/{}/messages/stream", sid),
                 serde_json::json!({
@@ -6381,18 +6454,18 @@ mod security_tests {
                     "model_id": "gemini-3.5-flash-lite",
                     "privacy_class": "api_ok"
                 }),
-            ))
-            .await
-            .unwrap()
-            .into_body();
-        let evs = read_sse_to_end(&mut body).await;
-        let err = evs.iter().find(|e| e.event == "error").expect("blocked");
-        assert!(err.data["error"].as_str().unwrap().contains("Local Only"), "{:?}", err);
-        assert_eq!(deltas(&evs), "");
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{}", v);
+        assert!(v["error"].as_str().unwrap().contains("Local Only"), "{}", v);
+        assert_eq!(v["privacy_refused"], serde_json::json!({ "class": "local_only", "destination": "internet" }));
 
+        // Nothing was stored and no run was started.
+        assert!(db.list_events_since(&sid, 0).unwrap().is_empty());
         let st = run_status(&app, &sid).await;
-        assert_eq!(st["status"], "failed", "{}", st);
-        // Re-attaching replays the refusal; it never turns into a reply.
+        assert!(st["run"].is_null(), "{}", st);
+        // Re-attaching finds no error and no reply.
         let mut body = app
             .clone()
             .oneshot(authed_get(&format!("/api/sessions/{}/attach", sid)))
@@ -6400,7 +6473,8 @@ mod security_tests {
             .unwrap()
             .into_body();
         let evs = read_sse_to_end(&mut body).await;
-        assert_eq!(count(&evs, "error"), 1);
+        assert_eq!(count(&evs, "error"), 0, "{:?}", evs);
+        assert_eq!(deltas(&evs), "");
         assert!(assistant_texts(&db, &sid).is_empty());
     }
 }

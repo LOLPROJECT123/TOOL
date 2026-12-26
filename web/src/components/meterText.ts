@@ -33,22 +33,16 @@ export function replyCost(record: CostRecord): string {
 export interface GpuFigures {
   vram_total_gb?: number;
   vram_free_gb?: number;
-  est_bandwidth_gbps?: number;
 }
 
 // The gateway writes 0 for a size it could not read.
 const above = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
 
-/** "free / total". Windows' own device list gives no free memory: that one is a guess. */
-export function gpuMemory(gpu: GpuFigures, source: string): string {
+/** "free / total". */
+export function gpuMemory(gpu: GpuFigures): string {
   const { vram_total_gb: total, vram_free_gb: free } = gpu;
   if (!above(total)) return 'Unknown';
   // With the size known, nothing free is a real reading.
   const freeKnown = above(free) || free === 0;
-  const guess = source.includes('windows-cim') ? 'est. ' : '';
-  return `${freeKnown ? `${guess}${free}` : 'Unknown'} / ${total} GB`;
-}
-
-export function gpuBandwidth(gpu: GpuFigures): string {
-  return above(gpu.est_bandwidth_gbps) ? `${gpu.est_bandwidth_gbps} GB/s` : 'Unknown';
+  return `${freeKnown ? free : 'Unknown'} / ${total} GB`;
 }

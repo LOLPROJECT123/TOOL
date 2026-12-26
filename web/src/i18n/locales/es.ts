@@ -43,7 +43,7 @@ export const es: MessageCatalog = {
   'privacy.localOnly': 'Solo local',
   'privacy.localOnlyTitle': 'Solo local',
   'privacy.localOnlyDescription':
-    'No se envía nada a proveedores de IA de pago ni externos. Se pueden usar modelos en tu propio equipo o en tu propia red.',
+    'No se envía nada a proveedores de IA de pago ni externos. Solo se pueden usar modelos en este equipo.',
   'privacy.toggleLabel': 'Bloquear proveedores de IA pagos o externos',
   'privacy.leavesComputer': 'Esto sale de tu equipo.',
   'privacy.mayCostMoney': 'Esto puede costar dinero.',

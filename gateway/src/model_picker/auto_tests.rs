@@ -94,7 +94,7 @@ fn low_effort_puts_the_fastest_known_speed_first() {
     let c = ranked(&list, TaskType::General, Effort::Low, &[], None);
     assert_eq!(order(&c), ["c-fast", "b-slow", "a-unmeasured"]);
     assert!(c.reasons[0].contains("known speed is compared first"), "{:?}", c.reasons);
-    assert!(c.reasons.iter().any(|r| r.contains("(estimate)")), "{:?}", c.reasons);
+    assert!(c.reasons.iter().any(|r| r.contains("(estimated)")), "{:?}", c.reasons);
 }
 
 #[test]
