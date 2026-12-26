@@ -9,7 +9,9 @@
 //!
 //! * `program.rs`: finding the program, its help, the argument list.
 //! * `process.rs`: the process tree and its end.
-//! * `server_log.rs`: the server's JSON log, and the port it names.
+//! * `server_log.rs`: the server's JSON log, the port it names, and the
+//!   layers it put on the graphics card.
+//! * `settings.rs`: load settings saved per model file.
 //!
 //! A program that can log as JSON picks its own port. Nothing is sent to it
 //! before it has named the port.
@@ -19,6 +21,7 @@
 mod process;
 mod program;
 mod server_log;
+pub(crate) mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +30,8 @@ use crate::db::Database;
 use crate::model_integrity;
 use crate::principal::{json_error, sha256_hex, OwnerOnly, Principal};
 use axum::{
-    extract::State,
+    body::HttpBody,
+    extract::{rejection::JsonRejection, FromRequest, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -97,6 +101,8 @@ pub struct RunInfo {
     /// File name, also the model id chats use.
     pub model_name: String,
     pub settings: StartRequest,
+    /// Prompt cache in RAM the server was told to use, MiB.
+    pub cache_ram_mib: Option<u32>,
 }
 
 struct Live {
@@ -382,6 +388,12 @@ pub struct Metrics {
     pub context_per_slot: Option<u64>,
     pub slots: Option<u64>,
     pub tokens_per_second: Option<f64>,
+    /// Requests waiting for a free slot.
+    pub waiting_requests: Option<u64>,
+    pub prompt_tokens_per_second: Option<f64>,
+    /// Layers on the graphics card and in the model, as the server's log said.
+    pub layers_on_gpu: Option<u32>,
+    pub layers_total: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -403,6 +415,8 @@ pub struct ProgramOption {
     pub path: String,
     /// What the program says; not verified.
     pub version: Option<String>,
+    /// Its help lists `--cache-ram`; `None`: it did not answer.
+    pub cache_ram: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -489,7 +503,17 @@ impl Host {
             .into_iter()
             .map(|p| ProgramOption {
                 version: program::version(&p, &config_home, self.shared.config.probe_timeout),
+                cache_ram: None,
                 path: p.to_string_lossy().into_owned(),
+            })
+            .map(|mut option| {
+                // A program that did not say its version is not asked again.
+                if option.version.is_some() {
+                    let program = Path::new(&option.path);
+                    option.cache_ram = program::Help::read(program, &config_home, self.shared.config.probe_timeout)
+                        .map(|h| h.has_cache_ram());
+                }
+                option
             })
             .collect();
         let models = db
@@ -604,6 +628,14 @@ impl Host {
         // Last, so as little time as possible passes before the start.
         let path = Path::new(&record.path);
         self.check_model(db, path, &mut attempt.checked)?;
+        if let Some(seen) = &req.sha256 {
+            let now = db
+                .get_model_file(&record.path)
+                .map_err(|_| refuse(failed, "Could not read the model file records."))?;
+            if !now.is_some_and(|r| r.sha256 == *seen) {
+                return Err(refuse(StatusCode::CONFLICT, settings::FILE_CHANGED));
+            }
+        }
         match program::split_count(path) {
             Ok(Some(n)) if n > 1 => return Err(refuse(bad, SPLIT)),
             Ok(_) => {}
@@ -656,6 +688,7 @@ impl Host {
             version,
             model_name: record.file_name,
             settings: req.clone(),
+            cache_ram_mib: arguments.cache_ram_mib,
         });
         Ok(())
     }
@@ -796,6 +829,25 @@ impl Host {
         }
     }
 
+    /// Refused if the recorded model file is blocked, or is no longer the one
+    /// the last start, or the caller, saw. Asked before a restart stops
+    /// anything.
+    fn same_file_as_last(&self, db: &Database, seen: Option<&str>) -> Result<(), Refusal> {
+        let Some(last) = self.shared.inner.lock().unwrap().last.clone() else { return Ok(()) };
+        let records = db
+            .list_model_files()
+            .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the model file records."))?;
+        // A file TOOL no longer knows is refused by the start itself.
+        let Some(record) = records.into_iter().find(|r| model_id_of(&r.path) == last.model_id) else { return Ok(()) };
+        if model_integrity::is_blocking(&record.status) {
+            return Err(blocked(&record.status, &record.detail));
+        }
+        if [seen, last.sha256.as_deref()].into_iter().flatten().any(|hash| hash != record.sha256) {
+            return Err(refuse(StatusCode::CONFLICT, CHANGED_SINCE_START));
+        }
+        Ok(())
+    }
+
     /// Stop, then start again with the last choices. Every check runs again.
     pub async fn restart(&self, db: Database, data_dir: PathBuf, actor: String) -> Result<(), Refusal> {
         let last = self.shared.inner.lock().unwrap().last.clone();
@@ -817,13 +869,13 @@ impl Host {
                 inner.reason = None;
             }
             let ready = inner.live.as_ref().filter(|_| inner.phase == Phase::Ready);
-            let ready = ready.and_then(|l| Some((*l.port.get()?, l.metrics)));
+            let ready = ready.and_then(|l| Some((*l.port.get()?, l.metrics, l.tail.layers())));
             let status = Status {
                 state: inner.phase,
                 reason: inner.reason.clone(),
                 output: inner.output.clone(),
                 run: inner.info.clone(),
-                endpoint: ready.map(|(port, _)| format!("http://{HOST}:{port}/v1")),
+                endpoint: ready.map(|(port, ..)| format!("http://{HOST}:{port}/v1")),
                 metrics: Metrics::default(),
                 sandboxed: false,
                 can_stop: matches!(inner.phase, Phase::Starting | Phase::Ready) || inner.stuck.is_some(),
@@ -831,8 +883,10 @@ impl Host {
             };
             (status, ready)
         };
-        if let Some((port, metrics)) = ask {
+        if let Some((port, metrics, layers)) = ask {
             status.metrics = read_metrics(port, metrics).await;
+            status.metrics.layers_on_gpu = layers.map(|l| l.0);
+            status.metrics.layers_total = layers.map(|l| l.1);
         }
         status
     }
@@ -895,11 +949,16 @@ async fn read_metrics(port: u16, has_metrics: bool) -> Metrics {
     if let Some(send) = get("metrics").filter(|_| has_metrics) {
         if let Ok(r) = send.await {
             if let Ok(text) = r.text().await {
-                m.tokens_per_second = text
-                    .lines()
-                    .find_map(|l| l.strip_prefix("llamacpp:predicted_tokens_seconds "))
-                    .and_then(|v| v.trim().parse::<f64>().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0);
+                let number = |name: &str| {
+                    text.lines()
+                        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                };
+                // A speed of 0 means nothing was written or read since the last look.
+                m.tokens_per_second = number("llamacpp:predicted_tokens_seconds").filter(|v| *v > 0.0);
+                m.prompt_tokens_per_second = number("llamacpp:prompt_tokens_seconds").filter(|v| *v > 0.0);
+                m.waiting_requests = number("llamacpp:requests_deferred").filter(|v| v.fract() == 0.0).map(|v| v as u64);
             }
         }
     }
@@ -1094,12 +1153,18 @@ async fn options_handler(_: OwnerOnly, State(state): State<AppState>, Extension(
     }
 }
 
+const UNREADABLE_START: &str = "TOOL could not read this start. Use only the listed fields and values.";
+/// The page looks for "pick the file again" in it.
+const CHANGED_SINCE_START: &str =
+    "The model file is not the one this server was started with. Stop the server, pick the file again and press Start.";
+
 async fn start_handler(
     OwnerOnly(p): OwnerOnly,
     State(state): State<AppState>,
     Extension(host): Extension<Host>,
-    Json(req): Json<StartRequest>,
+    body: Result<Json<StartRequest>, JsonRejection>,
 ) -> Response {
+    let Ok(Json(req)) = body else { return error(refuse(StatusCode::BAD_REQUEST, UNREADABLE_START)) };
     let actor = Principal::label(&p);
     match host.start(state.db.clone(), state.config.data_dir.clone(), actor, req).await {
         Ok(()) => Json(host.status().await).into_response(),
@@ -1107,7 +1172,54 @@ async fn start_handler(
     }
 }
 
-async fn restart_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>, Extension(host): Extension<Host>) -> Response {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartRequest {
+    /// SHA-256 of the model file as the page saw it.
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+/// Takes a JSON object only; a derived struct alone would also take a list and
+/// read it by position.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OnlyMap<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for OnlyMap<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(OnlyMap(std::marker::PhantomData)).map(ObjectOnly)
+    }
+}
+
+async fn restart_handler(
+    OwnerOnly(p): OwnerOnly,
+    State(state): State<AppState>,
+    Extension(host): Extension<Host>,
+    request: axum::extract::Request,
+) -> Response {
+    // An empty body is fine, also one announced as JSON: older pages send that.
+    // Any other body is read by axum's `Json`, which needs
+    // `Content-Type: application/json`, so none passes as "no hash".
+    let seen = if request.body().size_hint().exact() == Some(0) {
+        None
+    } else {
+        match Json::<ObjectOnly<RestartRequest>>::from_request(request, &state).await {
+            Ok(Json(ObjectOnly(req))) => req.sha256,
+            Err(_) => return error(refuse(StatusCode::BAD_REQUEST, UNREADABLE_START)),
+        }
+    };
+    if let Err(r) = host.same_file_as_last(&state.db, seen.as_deref()) {
+        return error(r);
+    }
     match host.restart(state.db.clone(), state.config.data_dir.clone(), p.label()).await {
         Ok(()) => Json(host.status().await).into_response(),
         Err(r) => error(r),
@@ -1126,6 +1238,10 @@ fn routes_with(host: Host) -> Router<AppState> {
         .route("/engine-host/start", post(start_handler))
         .route("/engine-host/restart", post(restart_handler))
         .route("/engine-host/stop", post(stop_handler))
+        .route(
+            "/engine-host/settings/{model}",
+            get(settings::get_handler).put(settings::put_handler).delete(settings::delete_handler),
+        )
         .layer(Extension(host))
 }
 

@@ -1,7 +1,24 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  CACHE_NOT_COUNTED,
+  changes,
+  EMPTY_SETTINGS,
+  errorText,
+  isReady,
+  layersText,
+  focusIfUntouched,
+  modelSettingsStore,
+  READ_FAILED,
+  processorWarning,
+  settingTexts,
+  sizeText,
+  toSettings,
+  valueLine,
+  type SettingsForm,
+} from './engineSettings';
 
 // Start and stop an installed llama.cpp server (#118). Owner-only screen.
-// TOOL installs and downloads nothing.
+// This panel installs and downloads nothing.
 
 type State = 'stopped' | 'starting' | 'ready' | 'failed' | 'exited';
 
@@ -10,14 +27,28 @@ interface Status {
   reason: string | null;
   output: string | null;
   endpoint: string | null;
-  run: { program: string; version: string | null; model_name: string } | null;
-  metrics: { context_per_slot: number | null; slots: number | null; tokens_per_second: number | null };
+  run: {
+    program: string;
+    version: string | null;
+    model_name: string;
+    cache_ram_mib: number | null;
+    settings: { model_id: string };
+  } | null;
+  metrics: {
+    context_per_slot: number | null;
+    slots: number | null;
+    tokens_per_second: number | null;
+    waiting_requests: number | null;
+    prompt_tokens_per_second: number | null;
+    layers_on_gpu: number | null;
+    layers_total: number | null;
+  };
   can_stop: boolean;
   can_restart: boolean;
 }
 
 interface Options {
-  programs: { path: string; version: string | null }[];
+  programs: { path: string; version: string | null; cache_ram: boolean | null }[];
   models: { id: string; name: string; status: string; usable: boolean; note: string | null }[];
   hidden_programs: number;
 }
@@ -136,52 +167,56 @@ export function hostedModelEntries(live: HostedModel | null, selectedKey: string
   return entries;
 }
 
-async function errorText(res: Response): Promise<string> {
-  try {
-    const d = await res.json();
-    if (d && typeof d.error === 'string') return d.error;
-  } catch {
-    /* not JSON */
-  }
-  return `Request failed (HTTP ${res.status}).`;
-}
 
 const danger = { color: 'var(--danger, #b42318)' };
 const small = { fontSize: 12, opacity: 0.8, wordBreak: 'break-all' as const };
 const column = { display: 'flex', flexDirection: 'column' as const, gap: 6, margin: '8px 0' };
 const select = { display: 'block', width: '100%' };
 
-const EMPTY = { program: '', model_id: '', context: '', gpu_layers: '', parallel: '1', kv_type: '' };
 
 const reported = (v: number | null | undefined, unit = '') => (v == null ? 'not reported' : `${v}${unit}`);
+const known = (v: number | null | undefined, unit = '') => (v == null ? 'unknown' : `${v}${unit}`);
+
 
 export function EngineHostPanel() {
   const { status, unknown } = useEngineStatus();
   const [options, setOptions] = useState<Options>({ programs: [], models: [], hidden_programs: 0 });
-  const [form, setForm] = useState(EMPTY);
-  const [error, setError] = useState('');
+  const [program, setProgram] = useState('');
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [store] = useState(() => modelSettingsStore());
+  const view = useSyncExternalStore(store.subscribe, store.get);
+  const { model, typed, stored, error } = view;
+  const valueList = useRef<HTMLUListElement>(null);
+  const page = useRef(new AbortController());
+  useEffect(() => {
+    const open = new AbortController();
+    page.current = open;
+    return () => open.abort();
+  }, []);
 
+  // The pressed button turns off or goes away, and focus would be lost with it.
+  const change = (how: 'save' | 'remove') =>
+    focusIfUntouched(document, store[how], () => valueList.current, page.current.signal);
   const loadOptions = useCallback(async () => {
     try {
       const res = await fetch('/api/engine-host/options');
-      if (!res.ok) setError(await errorText(res));
+      if (!res.ok) store.report(await errorText(res));
       else setOptions(await res.json());
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      store.report(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [store]);
 
   useEffect(() => {
     void loadOptions();
   }, [loadOptions]);
 
   // `start` and `restart` answer only after the model check, so Stop stays usable meanwhile.
-  const post = async (path: string, body?: unknown) => {
+  const post = async (path: string, body?: unknown, about: string | null = null) => {
     const setBusy = path === 'stop' ? setStopping : setStarting;
     setBusy(true);
-    setError('');
+    store.report('');
     // The new state shows without waiting for the next poll.
     window.setTimeout(() => void refresh(), 300);
     try {
@@ -190,42 +225,72 @@ export function EngineHostPanel() {
         headers: { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
-      if (!res.ok) setError(await errorText(res));
+      if (!res.ok) store.refused(about, await errorText(res));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      store.report(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
       await refresh();
     }
   };
 
-  const number = (v: string) => (v.trim() === '' ? null : Number(v));
+  const ready = isReady(view);
+  const saving = view.saving.includes(model);
   const start = () =>
-    void post('start', {
-      program: form.program,
-      model_id: form.model_id,
-      context: number(form.context),
-      gpu_layers: number(form.gpu_layers),
-      parallel: number(form.parallel),
-      kv_type: form.kv_type || null,
-    });
+    void post('start', { program, model_id: model, ...toSettings(typed), sha256: stored?.sha256 ?? null }, model);
+  const restart = () => {
+    const running = status?.run?.settings.model_id ?? null;
+    void post('restart', { sha256: stored && running === stored.model ? stored.sha256 : null }, running);
+  };
 
-  const field = (key: 'context' | 'gpu_layers' | 'parallel', label: string, min: number, max: number) => (
+  const field = (key: keyof SettingsForm, label: string, min: number, max: number) => (
     <label>
       {label}
       <input
         type="number"
+        disabled={!ready}
         min={min}
         max={max}
         style={select}
-        value={form[key]}
-        onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+        value={typed[key]}
+        onChange={(e) => store.type(key, e.target.value)}
       />
+    </label>
+  );
+
+  const choice = (key: keyof SettingsForm, label: string, unset: string, values: string[]) => (
+    <label>
+      {label}
+      <select
+        style={select}
+        disabled={!ready}
+        value={typed[key]}
+        onChange={(e) => store.type(key, e.target.value)}
+      >
+        <option value="">{unset}</option>
+        {values.map((v) => (
+          <option key={v} value={v}>
+            {v}
+          </option>
+        ))}
+      </select>
     </label>
   );
 
   const busy = starting || stopping;
   const running = status?.state === 'starting' || status?.state === 'ready';
+
+  const defaults = {
+    file_context: stored?.file_context ?? null,
+    default_cache_ram_mib: stored?.default_cache_ram_mib ?? null,
+    no_cache_ram: options.programs.find((p) => p.path === program)?.cache_ram === false,
+  };
+  const next = toSettings(typed);
+  const changed = stored ? changes(stored.saved ?? toSettings(EMPTY_SETTINGS), next, defaults) : [];
+  const metrics = status?.metrics;
+  const spill = processorWarning(metrics?.layers_on_gpu, metrics?.layers_total);
+  const total =
+    metrics?.context_per_slot != null && metrics.slots != null ? metrics.context_per_slot * metrics.slots : null;
 
   return (
     <div className="card">
@@ -236,7 +301,7 @@ export function EngineHostPanel() {
         </button>
       </div>
       <p style={{ marginTop: 0 }}>
-        Start a llama-server that is already installed on this computer. TOOL installs and downloads nothing. It listens on
+        Start a llama-server that is already installed on this computer. This panel installs and downloads nothing. It listens on
         this computer only and requires a new key on every start.
       </p>
       <p style={danger}>
@@ -273,6 +338,15 @@ export function EngineHostPanel() {
             {reported(status.metrics.slots)} · Speed since the last check:{' '}
             {reported(status.metrics.tokens_per_second, ' tokens/s')}
             <br />
+            Context in all: {total == null ? 'unknown' : `${sizeText(total)} tokens`} · Prompt speed:{' '}
+            {known(status.metrics.prompt_tokens_per_second, ' tokens/s')} · Waiting requests:{' '}
+            {known(status.metrics.waiting_requests)} · Layers on the graphics card:{' '}
+            {layersText(status.metrics.layers_on_gpu, status.metrics.layers_total)} · Prompt cache in RAM:{' '}
+            {status.run?.cache_ram_mib == null ? 'unknown' : `up to ${status.run.cache_ram_mib} MiB`}
+            <br />
+            {CACHE_NOT_COUNTED}
+            {spill && <div style={danger}>{spill}</div>}
+            <br />
             Pick it in the chat's model list. Whether a chat kept a stable prompt prefix is shown with each reply.
           </div>
         )}
@@ -282,10 +356,11 @@ export function EngineHostPanel() {
         <button className="btn sm" disabled={stopping || !(starting || status?.can_stop)} onClick={() => void post('stop')}>
           Stop
         </button>
-        <button className="btn sm" disabled={busy || !status?.can_restart} onClick={() => void post('restart')}>
+        <button className="btn sm" disabled={busy || !status?.can_restart} onClick={restart}>
           Restart
         </button>
       </div>
+      <div style={small}>Restart uses the choices of the last start, not settings saved since.</div>
 
       <div style={column}>
         {options.hidden_programs > 0 && (
@@ -296,7 +371,7 @@ export function EngineHostPanel() {
         )}
         <label>
           Program
-          <select style={select} value={form.program} onChange={(e) => setForm({ ...form, program: e.target.value })}>
+          <select style={select} value={program} onChange={(e) => setProgram(e.target.value)}>
             <option value="">
               {options.programs.length === 0 ? 'No llama-server found on this computer' : 'Pick llama-server'}
             </option>
@@ -309,7 +384,7 @@ export function EngineHostPanel() {
         </label>
         <label>
           Model file
-          <select style={select} value={form.model_id} onChange={(e) => setForm({ ...form, model_id: e.target.value })}>
+          <select style={select} value={model} onChange={(e) => void store.pick(e.target.value)}>
             <option value="">Pick a model file TOOL has checked</option>
             {options.models.map((m) => (
               <option key={m.id} value={m.id} disabled={!m.usable}>
@@ -318,20 +393,71 @@ export function EngineHostPanel() {
             ))}
           </select>
         </label>
-        {field('context', 'Context size (empty: from the model)', 256, 1048576)}
+        {field('context', 'Context size in all, shared by the slots (empty: from the model)', 256, 1048576)}
+        {field('parallel', 'Parallel slots (empty: 1)', 1, 16)}
         {field('gpu_layers', 'GPU layers (empty: automatic)', 0, 999)}
-        {field('parallel', 'Parallel slots', 1, 16)}
-        <label>
-          KV cache type
-          <select style={select} value={form.kv_type} onChange={(e) => setForm({ ...form, kv_type: e.target.value })}>
-            <option value="">Engine default</option>
-            <option value="f16">f16</option>
-            <option value="q8_0">q8_0</option>
-            <option value="q4_0">q4_0</option>
-          </select>
-        </label>
+        {choice('flash_attention', 'Flash attention (auto is off on older builds)', 'Engine default', [
+          'auto',
+          'on',
+          'off',
+        ])}
+        {choice('kv_type_k', 'KV cache type K', 'Engine default', ['f16', 'q8_0', 'q4_0'])}
+        {choice('kv_type_v', 'KV cache type V (q8_0 and q4_0 need flash attention)', 'Engine default', [
+          'f16',
+          'q8_0',
+          'q4_0',
+        ])}
+        {field(
+          'cache_ram_mib',
+          `Prompt cache in RAM, MiB (empty: TOOL's default${
+            defaults.default_cache_ram_mib == null ? '' : `, ${defaults.default_cache_ram_mib}`
+          })`,
+          0,
+          32768,
+        )}
+        <div style={small}>{CACHE_NOT_COUNTED}</div>
+        <ul ref={valueList} tabIndex={-1} style={{ ...small, margin: 0, paddingLeft: 18 }} aria-label="What a start would use">
+          {settingTexts(next, defaults).map(([label, text]) => (
+            <li key={label}>{valueLine(label, text, next, defaults)}</li>
+          ))}
+        </ul>
+        {view.readFailed && (
+          <div role="alert" style={danger}>
+            {READ_FAILED}{' '}
+            <button className="btn sm" onClick={() => void store.retry()}>
+              Try again
+            </button>
+          </div>
+        )}
+        {view.unusable && (
+          <div>
+            <button className="btn sm" disabled={saving} onClick={() => void change('remove')}>
+              Remove saved settings
+            </button>
+          </div>
+        )}
+        {stored && (
+          <div>
+            {changed.length > 0 && (
+              <div style={small}>
+                Saving would change:
+                {changed.map((line) => (
+                  <div key={line}>{line}</div>
+                ))}
+              </div>
+            )}
+            <div className="control-group">
+              <button className="btn sm" disabled={!ready || changed.length === 0} onClick={() => void change('save')}>
+                Save for this model
+              </button>
+              <button className="btn sm" disabled={!ready || !stored.saved} onClick={() => void change('remove')}>
+                Remove saved settings
+              </button>
+            </div>
+          </div>
+        )}
         <div>
-          <button className="btn sm" disabled={busy || running || !form.program || !form.model_id} onClick={start}>
+          <button className="btn sm" disabled={busy || running || !ready || !program} onClick={start}>
             Start
           </button>
         </div>

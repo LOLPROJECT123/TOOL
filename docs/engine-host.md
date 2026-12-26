@@ -1,7 +1,7 @@
 # Starting llama.cpp from TOOL
 
 TOOL can start, stop and restart a `llama-server` that is **already installed**.
-It installs, downloads and bundles nothing. The panel is on the Hardware &
+This panel installs, downloads and bundles nothing. It is on the Hardware &
 Models screen, for the owner only.
 
 ## What you choose
@@ -12,9 +12,53 @@ Models screen, for the owner only.
 * **Model file:** a `.gguf` file TOOL has recorded. It is hashed and scanned again
   right before the start. A changed or quarantined file is refused. Models
   split over several files are not supported yet.
-* **Settings:** context size (256 to 1,048,576), GPU layers (0 to 999), parallel
-  slots (1 to 16), KV cache type (f16, q8_0, q4_0). There is no free-text field
-  for arguments.
+* **Settings:** see the table. There is no free-text field for arguments.
+
+| Setting | Values | When not set | llama.cpp flag |
+|---|---|---|---|
+| Context in all, shared by the slots | 256 to 1,048,576 | from the model file | `--ctx-size` |
+| Parallel slots | 1 to 16 | 1 | `--parallel` |
+| GPU layers | 0 to 999 | automatic | `--n-gpu-layers` |
+| Flash attention | auto, on, off | the engine's default | `--flash-attn` |
+| KV cache type, K and V separately | f16, q8_0, q4_0 | the engine's default | `--cache-type-k`, `--cache-type-v` |
+| Prompt cache in RAM | 0 to 32,768 MiB | 1024 MiB | `--cache-ram` |
+
+The context per slot is the total divided by the slots, so 64K with 4 slots is
+16K for each chat. The page shows both. The engine may shrink values that were
+left unset, such as the context, to fit the memory, so the page says "up to".
+
+A flag is used only when the program's `--help` names it:
+
+* A value you chose that the program cannot take means no start, with the flag
+  named. For flash attention, `on` and `off` need a build whose help lists
+  `--flash-attn [on|off|auto]`. Older builds have a switch only: `auto` and
+  "not set" start them too, and there both mean off.
+* A flag counts only where the help lists it as an option, not where a
+  description mentions it.
+* The 1024 MiB default for the prompt cache is left out if the program has no
+  `--cache-ram`, so that such a build still starts.
+* A quantized V cache (q8_0 or q4_0) is refused with flash attention off, and
+  on a build where `--flash-attn` is only a switch.
+
+llama.cpp's own default for the prompt cache is 8192 MiB. The cache is RAM used
+besides the model and its context. The model picker's memory figures do not
+include it yet.
+
+## Saved settings
+
+"Save for this model" keeps the settings for one model file, by the file's
+SHA-256. A file with other contents, under the same name or not, does not get
+them. The page lists what saving would change, and each value says whether you
+set it, it is TOOL's default or it comes from the model file. The panel fills
+its fields from the saved settings. Save, Remove, Start and Restart are refused
+if the file is no longer the one that was opened; settings that cannot be used
+can always be removed. Restart uses the choices of the last
+start, not settings saved since. The model picker does not use them yet.
+`/api/engine-host/restart` takes an empty body, or a JSON object sent with
+`Content-Type: application/json`; any other body is refused.
+
+Routes, for the owner only: `GET`, `PUT` and `DELETE
+/api/engine-host/settings/{model}`.
 
 ## What TOOL always does
 
@@ -46,8 +90,14 @@ uses what you type, or the model's own setting.
   the server runs with your user account's access.
 * Context, slots and speed are shown only as the server reports them; otherwise
   "not reported". Speed is the average since the last check.
+* Prompt speed, waiting requests and the layers on the graphics card are
+  "unknown" unless the server reports them. The layers come from its log line
+  `load_tensors: offloaded N/M layers to GPU`; if some are not on the card, the
+  page says that replies are slower.
+* The settings were tested with a stand-in program, not with a real
+  llama-server.
 * The residency check, the live engine probe and the timing run
   (`POST /api/autotune/bench`) do not have the key, so they report nothing for
   this server.
-* No downloads, presets, automatic tuning, several models at once, embeddings,
+* No downloads here, no presets, automatic tuning, several models at once, embeddings,
   vision, or control of Ollama or LM Studio. LM Studio is never bundled.

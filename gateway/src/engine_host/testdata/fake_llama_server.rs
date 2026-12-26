@@ -15,6 +15,8 @@ const HELP: &str = "
 -ctk, --cache-type-k TYPE
 -ctv, --cache-type-v TYPE
 -a, --alias STRING
+-fa, --flash-attn [on|off|auto]  set Flash Attention use
+-cram, --cache-ram N
 --ui, --webui, --no-ui, --no-webui
 -ag, --agent, -no-ag, --no-agent
 --no-ui-mcp-proxy
@@ -54,6 +56,21 @@ fn main() {
             if mode == "nokeyenv" {
                 help = help.replace("(env: LLAMA_API_KEY)", "");
             }
+            if mode == "nocacheram" {
+                help = help.replace("-cram, --cache-ram N", "");
+            }
+            // As builds wrote it when it was only a switch.
+            if mode == "oldflash" {
+                help = help.replace("[on|off|auto]  set", " enable");
+            }
+            // Flags TOOL must not use, listed by the program all the same.
+            if mode == "allflags" {
+                help.push_str(
+                    "--tools LIST\n--agent\n--ui-mcp-proxy, --webui-mcp-proxy\n--mcp-config FILE\n--rpc SERVERS\n\
+                     --props\n--slot-save-path PATH\n--cache-disk PATH\n--media-path PATH\n\
+                     --chat-template NAME\n--chat-template-file FILE\n--mmproj FILE\n--jinja\n",
+                );
+            }
             if mode.starts_with("jsonl") {
                 help.push_str("--log-jsonl, --no-log-jsonl\n");
             }
@@ -86,6 +103,14 @@ fn main() {
     }
     if mode == "children" {
         std::process::Command::new(std::env::current_exe().unwrap()).arg("--sleeper").spawn().unwrap();
+    }
+    // Said on stderr as llama.cpp says it, then far more than TOOL keeps.
+    if mode == "layers" {
+        eprintln!("load_tensors: offloaded 28/40 layers to GPU");
+        eprint!("{}", "loading a tensor of the model\n".repeat(1000));
+    }
+    if mode == "jsonl-layers" {
+        println!("{}", entry("info", "load_tensors: offloaded 40/40 layers to GPU\n"));
     }
     let value = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone()).unwrap();
     let listener = TcpListener::bind(format!("{}:{}", value("--host"), value("--port"))).unwrap();
@@ -236,7 +261,13 @@ fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str) {
             String::new(),
             r#"{"default_generation_settings":{"n_ctx":4096},"total_slots":2}"#.to_string(),
         ),
-        "/metrics" if keyed => ("200 OK", String::new(), "llamacpp:predicted_tokens_seconds 12.5\n".to_string()),
+        "/metrics" if keyed => {
+            let mut text = "llamacpp:predicted_tokens_seconds 12.5\n".to_string();
+            if mode == "layers" {
+                text.push_str("llamacpp:prompt_tokens_seconds 250.5\nllamacpp:requests_deferred 0\n");
+            }
+            ("200 OK", String::new(), text)
+        }
         "/v1/chat/completions" => {
             let seen = if auth.is_empty() { "none".to_string() } else { auth.clone() };
             publish(&dir.join("chat-auth"), &seen);
