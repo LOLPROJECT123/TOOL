@@ -8,6 +8,12 @@
 //! judged again, and named when it does not pass and was changed. What a new
 //! `.git` file or a new folder's `commondir` leads to is always judged.
 //!
+//! Project folders can lie inside one another, each with runs of its own. A run
+//! in a folder around this one could change what this run's own rules keep, so
+//! a known folder is then judged when it was changed. While a run is going
+//! around or inside, a look is not complete, and a later one compares with the
+//! same listing.
+//!
 //! When what a later look would compare with is lost, the project's next
 //! result says so. A marker in the data folder keeps that across a restart.
 //!
@@ -127,8 +133,8 @@ enum Kind {
 struct Seen {
     /// It is one that stays read-only for the run, so the run cannot change it.
     kept: bool,
-    /// Its settings, hooks and pointers; `None` when they could not be read
-    /// or are not known.
+    /// Its settings, hooks and pointers, kept or not; `None` when they could
+    /// not be read or are not known.
     settings: Option<[u8; 32]>,
 }
 
@@ -180,9 +186,7 @@ impl Listing {
     }
 
     fn take_capped(workspace: &Path, max: usize) -> Listing {
-        let workspace = std::fs::canonicalize(workspace)
-            .map(|c| super::strip_verbatim_prefix(&c))
-            .unwrap_or_else(|_| workspace.to_path_buf());
+        let workspace = as_listed(workspace);
         let mut out = Listing { workspace: workspace.clone(), ..Default::default() };
         let own = own_folders_below(&workspace);
         let reads = Reads::of(&workspace);
@@ -247,7 +251,7 @@ impl Listing {
             } else {
                 !inside_one(&dir) && (stops.contains(&dir) || id.is_some_and(|id| pointed.contains(&id)))
             };
-            let seen = Seen { kept, settings: if kept { None } else { fingerprint_in(&reads, &dir) } };
+            let seen = Seen { kept, settings: fingerprint_in(&reads, &dir) };
             if let Some(id) = id {
                 out.known.insert(id, seen);
             }
@@ -284,6 +288,11 @@ impl Listing {
     fn size(&self) -> usize {
         self.found.len() + self.unread.len()
     }
+}
+
+/// The workspace as a listing names it.
+fn as_listed(workspace: &Path) -> PathBuf {
+    std::fs::canonicalize(workspace).map(|c| super::strip_verbatim_prefix(&c)).unwrap_or_else(|_| workspace.to_path_buf())
 }
 
 /// `fingerprint_in` for a folder by itself.
@@ -370,10 +379,18 @@ pub(crate) struct Report {
     workspace: PathBuf,
 }
 
+/// `compare_beside` of a run with no run around it.
+#[cfg(test)]
+pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report {
+    compare_beside(before, after, keeps, false)
+}
+
 /// What `after` holds and `before` did not, each item judged, and what the run
 /// could change and did. `keeps`: the run had git folders read-only; without
-/// a sandbox it had none, and what was there before is not judged.
-pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report {
+/// a sandbox it had none, and what was there before is not judged. `around`: a
+/// run in a folder around the workspace was going while this one was, so what
+/// was read-only for this run can have been changed all the same.
+fn compare_beside(before: &Listing, after: &Listing, keeps: bool, around: bool) -> Report {
     let mut report = Report { capped: before.capped || after.capped, workspace: after.workspace.clone(), ..Default::default() };
     // Without both listings in full, nothing can be called new.
     if report.capped {
@@ -412,7 +429,7 @@ pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report 
         let mut new = true;
         let (git_folder, verdict) = match kind {
             Kind::Folder => match before.seen(path, *id) {
-                Some(seen) if !keeps || seen.kept => continue,
+                Some(seen) if !keeps || (seen.kept && !around) => continue,
                 Some(seen) => {
                     let verdict = judge(path);
                     if verdict == Verdict::Ordinary || (seen.settings.is_some() && seen.settings == fingerprint_in(&reads, path)) {
@@ -886,6 +903,8 @@ struct Base {
     used: u64,
     /// An older listing was lost and no result has said so yet.
     lost: bool,
+    /// A run around this folder was going during a run whose look was missed.
+    around: bool,
 }
 
 static BASES: Mutex<BTreeMap<PathBuf, Base>> = Mutex::new(BTreeMap::new());
@@ -961,17 +980,86 @@ enum Looked {
     NotRun,
 }
 
+/// A run that is going, from before its workspace is listed until its look is
+/// done.
+struct Going {
+    id: u64,
+    workspace: PathBuf,
+    /// A run in a folder around this one was going at some time since this one
+    /// began.
+    around: bool,
+    /// The runs begun in folders around or inside this one since it began.
+    beside_begun: u64,
+}
+
+static GOING: Mutex<Vec<Going>> = Mutex::new(Vec::new());
+
+fn going() -> MutexGuard<'static, Vec<Going>> {
+    GOING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The entry of a run in `GOING`, for as long as it lives.
+struct Entered(u64);
+
+impl Entered {
+    fn new(workspace: &Path) -> Entered {
+        let workspace = as_listed(workspace);
+        let id = USES.fetch_add(1, Ordering::Relaxed);
+        let mut all = going();
+        let mut around = false;
+        for other in all.iter_mut() {
+            if below(&workspace, &other.workspace) {
+                around = true;
+                other.beside_begun += 1;
+            }
+            if below(&other.workspace, &workspace) {
+                other.around = true;
+                other.beside_begun += 1;
+            }
+        }
+        all.push(Going { id, workspace, around, beside_begun: 0 });
+        Entered(id)
+    }
+
+    /// Whether a run around this one was going at any time since it began.
+    fn around(id: u64) -> bool {
+        going().iter().any(|g| g.id == id && g.around)
+    }
+
+    /// Whether a run around or inside this one is going, and how many have
+    /// begun.
+    fn beside(id: u64) -> (bool, u64) {
+        let all = going();
+        let Some(own) = all.iter().find(|g| g.id == id) else { return (false, 0) };
+        let is = |g: &Going| below(&g.workspace, &own.workspace) || below(&own.workspace, &g.workspace);
+        (all.iter().any(is), own.beside_begun)
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        going().retain(|g| g.id != self.0);
+    }
+}
+
 /// One run in a workspace. Dropped with `Missed`: that is what a run that is
 /// stopped half way leaves.
 struct Run {
     workspace: PathBuf,
     missed_before: u64,
     looked: Looked,
+    going: Entered,
 }
 
 /// Start a run whose workspace is now `fresh`, and give the listing to compare
 /// with.
+#[cfg(test)]
 fn begin(fresh: Listing) -> (Arc<Listing>, Run) {
+    begin_entered(Entered::new(&fresh.workspace), fresh)
+}
+
+/// `going` is from before `fresh` was listed.
+fn begin_entered(going: Entered, fresh: Listing) -> (Arc<Listing>, Run) {
     let workspace = fresh.workspace.clone();
     let mut bases = bases();
     // Without an older listing, a marker or a note says that one was lost.
@@ -984,11 +1072,11 @@ fn begin(fresh: Listing) -> (Arc<Listing>, Run) {
     };
     let base = bases
         .entry(workspace.clone())
-        .or_insert_with(|| Base { listing: listing.clone(), running: 0, missed: 0, covered: 0, used: 0, lost });
+        .or_insert_with(|| Base { listing: listing.clone(), running: 0, missed: 0, covered: 0, used: 0, lost, around: false });
     base.listing = listing.clone();
     base.running += 1;
     base.used = USES.fetch_add(1, Ordering::Relaxed);
-    let run = Run { workspace, missed_before: base.missed, looked: Looked::Missed };
+    let run = Run { workspace, missed_before: base.missed, looked: Looked::Missed, going };
     (listing, run)
 }
 
@@ -999,11 +1087,16 @@ impl Drop for Run {
         base.running -= 1;
         match self.looked {
             Looked::Complete => base.covered = base.covered.max(self.missed_before),
-            Looked::Missed => base.missed += 1,
+            Looked::Missed => {
+                base.missed += 1;
+                // The later look that covers this one has to know it too.
+                base.around |= Entered::around(self.going.0);
+            }
             Looked::NotRun => {}
         }
         // A listing that is not complete is no use to a later look.
         let covered = base.missed == base.covered;
+        base.around &= !covered;
         if base.running == 0 && (covered || base.listing.capped) {
             if covered && !base.lost {
                 clear_marker(&self.workspace);
@@ -1044,18 +1137,31 @@ pub(crate) async fn watch(
     watch_every(EVERY, *tier != SandboxTier::PolicyOnlyFallback, workspace, tail, run).await
 }
 
-/// Every line of one look, and whether it looked at everything.
-async fn look(before: Arc<Listing>, keeps: bool) -> (Vec<String>, bool) {
+/// Every line of one look of the run `run`, and whether it looked at
+/// everything at a time when no run around or inside could add to it.
+async fn look(before: Arc<Listing>, keeps: bool, run: u64) -> (Vec<String>, bool) {
     // Nothing can be called new without it, so the project is not listed again.
     if before.capped {
         return (vec![TOO_LARGE.into()], false);
     }
-    tokio::task::spawn_blocking(move || {
-        let report = compare(&before, &Listing::take(&before.workspace), keeps);
-        (report.all_lines(), report.complete())
-    })
-    .await
-    .unwrap_or_else(|_| (vec!["TOOL: could not look for new repositories after the command.".into()], false))
+    tokio::task::spawn_blocking(move || look_now(&before, keeps, run))
+        .await
+        .unwrap_or_else(|_| (vec!["TOOL: could not look for new repositories after the command.".into()], false))
+}
+
+fn look_now(before: &Listing, keeps: bool, run: u64) -> (Vec<String>, bool) {
+    let (beside, begun) = Entered::beside(run);
+    // Of a look that was missed and that this one covers.
+    let earlier = bases().get(&before.workspace).is_some_and(|b| b.around);
+    let after = Listing::take(&before.workspace);
+    let around = earlier || Entered::around(run);
+    let mut report = compare_beside(before, &after, keeps, around);
+    // A run that began around this one during the comparison counts as well.
+    if !around && Entered::around(run) {
+        report = compare_beside(before, &after, keeps, true);
+    }
+    let undisturbed = !beside && Entered::beside(run).1 == begun;
+    (report.all_lines(), report.complete() && undisturbed)
 }
 
 async fn watch_every(
@@ -1066,13 +1172,15 @@ async fn watch_every(
     run: impl Future<Output = Result<LaunchOutput, String>>,
 ) -> Result<LaunchOutput, String> {
     let ws = workspace.to_path_buf();
-    let before = tokio::task::spawn_blocking(move || Listing::take(&ws)).await.map_err(|e| format!("Not run: {e}"))?;
-    let (before, mut this) = begin(before);
+    let taken = tokio::task::spawn_blocking(move || (Entered::new(&ws), Listing::take(&ws)));
+    let (going, before) = taken.await.map_err(|e| format!("Not run: {e}"))?;
+    let (before, mut this) = begin_entered(going, before);
+    let id = this.going.0;
     let meanwhile = async {
         let mut told = HashSet::new();
         loop {
             tokio::time::sleep(every).await;
-            for line in shortened(&look(before.clone(), keeps).await.0) {
+            for line in shortened(&look(before.clone(), keeps, id).await.0) {
                 if told.insert(line.clone()) {
                     tracing::warn!("{line}");
                     if let Some(tail) = tail {
@@ -1093,7 +1201,7 @@ async fn watch_every(
             return Err(e);
         }
     };
-    let (mut all, complete) = look(before.clone(), keeps).await;
+    let (mut all, complete) = look(before.clone(), keeps, id).await;
     // A project too large to list has been told so.
     if complete || before.capped {
         this.looked = Looked::Complete;
