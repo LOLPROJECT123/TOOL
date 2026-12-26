@@ -203,6 +203,8 @@ export interface UsageRecord {
   prefix_divergence_index?: number | null;
   prefix_divergence_reason?: PrefixReport['reason'];
   tok_per_sec_source?: string | null;
+  /** How ttft_ms was timed. Null: not recorded. */
+  ttft_source?: string | null;
 }
 
 export interface RuntimeAdapterInfo {

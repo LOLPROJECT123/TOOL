@@ -202,6 +202,10 @@ pub struct UsageCacheFields {
     /// estimated. None: not saved, as in rows from older versions.
     #[serde(default)]
     pub tok_per_sec_source: Option<String>,
+    /// How `ttft_ms` was timed: measured | upper_bound_full_response |
+    /// estimated. None: not recorded, as in rows from older versions.
+    #[serde(default)]
+    pub ttft_source: Option<String>,
 }
 
 /// Length of a single-use approval code, in hex characters (32 bits).
@@ -682,6 +686,8 @@ impl Database {
             ("prefix_divergence_index", "INTEGER"),
             ("prefix_divergence_reason", "TEXT"),
             ("tok_per_sec_source", "TEXT"),
+            // NULL in old rows means not recorded.
+            ("ttft_source", "TEXT"),
         ] {
             let exists: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('usage_ledger') WHERE name = ?1")?
@@ -1074,8 +1080,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO usage_ledger (id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
-                cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source, ttft_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 rec.id,
                 rec.session_id,
@@ -1100,7 +1106,8 @@ impl Database {
                 rec.cache.prefix_stable_messages,
                 rec.cache.prefix_divergence_index,
                 rec.cache.prefix_divergence_reason,
-                rec.cache.tok_per_sec_source
+                rec.cache.tok_per_sec_source,
+                rec.cache.ttft_source
             ],
         )?;
         Ok(())
@@ -1111,13 +1118,13 @@ impl Database {
         let (sql, param_val): (&str, Option<&str>) = match session_id {
             Some(sid) => (
                 "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
-                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source, ttft_source
                  FROM usage_ledger WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200",
                 Some(sid),
             ),
             None => (
                 "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
-                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source, ttft_source
                  FROM usage_ledger ORDER BY created_at DESC LIMIT 200",
                 None,
             ),
@@ -1150,6 +1157,7 @@ impl Database {
                     prefix_divergence_index: row.get(21)?,
                     prefix_divergence_reason: row.get(22)?,
                     tok_per_sec_source: row.get(23)?,
+                    ttft_source: row.get(24)?,
                 },
             })
         };
@@ -2310,8 +2318,51 @@ mod tests {
         ("usage_ledger", "cache_write_tokens"),
         ("usage_ledger", "prefix_divergence_reason"),
         ("usage_ledger", "tok_per_sec_source"),
+        ("usage_ledger", "ttft_source"),
         ("usage_meter_balances", "ledger_rowid"),
     ];
+
+    /// A database without the column opens. Its rows stay "not recorded",
+    /// and each source written afterwards is returned as written.
+    #[test]
+    fn a_usage_row_keeps_how_its_first_words_were_timed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("harness.db");
+        older_database(&path);
+        let db = Database::open(&path).unwrap();
+        let old = db.list_usage(Some("s")).unwrap();
+        assert_eq!((old.len(), old[0].cache.ttft_source.as_deref()), (1, None));
+
+        for (session, source) in [
+            ("measured", "measured"),
+            ("whole", "upper_bound_full_response"),
+            ("guessed", "estimated"),
+            ("unnamed", ""),
+        ] {
+            let metrics = crate::providers::GenerationMetrics {
+                ttft_ms: 12.5,
+                ttft_source: source.into(),
+                ..Default::default()
+            };
+            db.record_usage(&UsageRecord {
+                id: session.into(),
+                session_id: session.into(),
+                cache: UsageCacheFields::from_metrics(&metrics),
+                ttft_ms: metrics.ttft_ms,
+                ..old[0].clone()
+            })
+            .unwrap();
+            let want = Some(source).filter(|s| !s.is_empty());
+            let row = &db.list_usage(Some(session)).unwrap()[0];
+            assert_eq!((row.ttft_ms, row.cache.ttft_source.as_deref()), (12.5, want));
+            assert_eq!(serde_json::to_value(row).unwrap()["ttft_source"], serde_json::json!(want));
+        }
+        // The query without a chat filter returns them too, and the old row is untouched.
+        let all = db.list_usage(None).unwrap();
+        let of = |id: &str| all.iter().find(|r| r.id == id).unwrap().cache.ttft_source.clone();
+        assert_eq!(of("measured").as_deref(), Some("measured"));
+        assert_eq!(of("u1"), None);
+    }
 
     fn assert_fully_upgraded(path: &Path) {
         assert_upgraded(path);
