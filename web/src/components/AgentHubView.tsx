@@ -1042,7 +1042,7 @@ export const AgentHubView: React.FC = () => {
                     <div key={rt.id} style={{ padding: 10, borderRadius: 10, background: 'var(--bg-surface-subtle)', border: '1px solid var(--border)', fontSize: 12.5 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                         <strong>{rt.name}</strong>
-                        <button type="button" onClick={() => handleDeleteRoutine(rt.id)} style={{ border: 'none', background: 'none', color: '#d93025', cursor: 'pointer', fontSize: 11.5 }}>
+                        <button type="button" onClick={() => handleDeleteRoutine(rt.id)} style={{ border: 'none', background: 'none', color: 'var(--danger-text)', cursor: 'pointer', fontSize: 11.5 }}>
                           Remove
                         </button>
                       </div>
