@@ -49,10 +49,6 @@ use std::collections::{HashMap, HashSet};
 /// Longest summary shown on a phone card.
 pub const PHONE_SUMMARY_MAX_CHARS: usize = 300;
 
-/// Plain-language note shown when an approval is bound to the current git
-/// commit (`HEAD`) only and does not cover uncommitted file edits.
-pub const HEAD_BINDING_NOTE: &str = "Approving binds this request to the current git commit (HEAD) only. Uncommitted file edits made after approval will not stop it.";
-
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/phone/approvals", get(list_handler))
@@ -83,8 +79,8 @@ pub struct PhoneApprovalCard {
     /// this computer; deny works here.
     pub can_approve_here: bool,
     pub note: Option<&'static str>,
-    /// Plain-language note when the approval binds the current git commit
-    /// (`HEAD`) only. Omitted for non-git approvals.
+    /// See `crate::sandbox::binding_note`. Omitted when no git state is
+    /// recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding_note: Option<&'static str>,
 }
@@ -197,18 +193,6 @@ fn approve_block(a: &PendingApproval) -> Option<&'static str> {
     }
 }
 
-/// True when a stored approval summary ends with the exact ` @ HEAD ...`
-/// suffix emitted by `expected_action_summary` (accepting pre-change pending
-/// rows without the trailing parenthetical).
-fn has_head_binding_suffix(summary: &str) -> bool {
-    let s = summary.strip_suffix(" (commit only; uncommitted edits not bound)").unwrap_or(summary);
-    match s.rsplit_once(" @ HEAD ") {
-        Some((_, "(no commits yet)")) => true,
-        Some((_, tail)) => tail.len() == 12 && tail.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        None => false,
-    }
-}
-
 /// Phone cards for pending approvals. Expired ones are left out.
 pub fn phone_cards(state: &AppState, pending: &[PendingApproval], now: DateTime<Utc>) -> Vec<PhoneApprovalCard> {
     let mut seen = HashSet::new();
@@ -234,7 +218,7 @@ pub fn phone_cards(state: &AppState, pending: &[PendingApproval], now: DateTime<
                 requested_by: a.requested_by.as_deref().map(label),
                 can_approve_here: block.is_none(),
                 note: block,
-                binding_note: (a.workspace.is_some() && has_head_binding_suffix(&a.action_summary)).then_some(HEAD_BINDING_NOTE),
+                binding_note: card.binding_note,
             }
         })
         .collect()

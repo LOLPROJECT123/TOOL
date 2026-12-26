@@ -1,5 +1,4 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { HEAD_BINDING_NOTE, hasHeadBinding } from './approvalWording';
 
 interface TerminalEntry {
   id: string;
@@ -9,7 +8,7 @@ interface TerminalEntry {
   stderr?: string;
   approvalCode?: string;
   approvalId?: string;
-  approvalSummary?: string;
+  bindingNote?: string;
   summary: string;
   ts: string;
 }
@@ -26,6 +25,41 @@ const QUICK_CMDS = [
   { label: 'System info', cmd: 'uname -a' },
   { label: 'Disk free', cmd: 'df -h .' },
 ];
+
+/// The labelled approval code field of one waiting command, with the
+/// gateway's note about what the approval is tied to, when it sent one.
+export const TerminalApprovalRow: React.FC<{
+  entryId: string;
+  note?: string;
+  code: string;
+  onCode: (code: string) => void;
+  onApprove: () => void;
+}> = ({ entryId, note, code, onCode, onApprove }) => {
+  const inputId = `term-code-${entryId}`;
+  const noteId = note ? `term-note-${entryId}` : undefined;
+  return (
+    <div className="term-approval-row">
+      <label htmlFor={inputId}>Enter the single-use code from your approvals inbox / daemon log:</label>
+      {note ? (
+        <span id={noteId} style={{ flexBasis: '100%', color: '#94a3b8' }}>
+          {note}
+        </span>
+      ) : null}
+      <input
+        id={inputId}
+        type="text"
+        className="term-approval-input"
+        placeholder="approval code"
+        aria-describedby={noteId}
+        value={code}
+        onChange={(e) => onCode(e.target.value)}
+      />
+      <button type="button" className="btn-primary-sm" onClick={onApprove}>
+        Approve
+      </button>
+    </div>
+  );
+};
 
 export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
   open,
@@ -89,7 +123,7 @@ export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
             status: 'approval_required',
             stdout: data.reason || 'This command needs your one-time 4-character approval code before running.',
             approvalId: data.approval?.id,
-            approvalSummary: typeof data.approval?.action_summary === 'string' ? data.approval.action_summary : undefined,
+            bindingNote: typeof data.approval?.binding_note === 'string' ? data.approval.binding_note : undefined,
             summary: 'Waiting for owner approval code (see approvals inbox / daemon log)', 
             ts: new Date().toLocaleTimeString(),
           },
@@ -251,28 +285,13 @@ export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
             <pre className="term-out">{entry.stdout}</pre>
             {entry.stderr ? <pre className="term-err">{entry.stderr}</pre> : null}
             {entry.status === 'approval_required' ? (
-              <div className="term-approval-row">
-                <span>Enter the single-use code from your approvals inbox / daemon log:</span>
-                {entry.approvalSummary && hasHeadBinding(entry.approvalSummary) ? (
-                  <span style={{ flexBasis: '100%', color: '#94a3b8' }}>{HEAD_BINDING_NOTE}</span>
-                ) : null}
-                <input
-                  type="text"
-                  className="term-approval-input"
-                  placeholder="approval code"
-                  value={approvalInput[entry.id] || ''}
-                  onChange={(e) =>
-                    setApprovalInput((prev) => ({ ...prev, [entry.id]: e.target.value }))
-                  }
-                />
-                <button
-                  type="button"
-                  className="btn-primary-sm"
-                  onClick={() => submitApproval(entry)}
-                >
-                  Approve
-                </button>
-              </div>
+              <TerminalApprovalRow
+                entryId={entry.id}
+                note={entry.bindingNote}
+                code={approvalInput[entry.id] || ''}
+                onCode={(code) => setApprovalInput((prev) => ({ ...prev, [entry.id]: code }))}
+                onApprove={() => submitApproval(entry)}
+              />
             ) : null}
           </div>
         ))}

@@ -333,17 +333,26 @@ pub struct ToolExecResult {
     pub sandbox_tier: SandboxTierInfo,
 }
 
-/// Approval summary. In a git workspace it ends with
-/// ` @ HEAD <12 hex> (commit only; uncommitted edits not bound)` (or
-/// ` @ HEAD (no commits yet) (commit only; uncommitted edits not bound)`),
-/// the commit the approval is bound to. Uncommitted edits after approval are
-/// not bound.
+/// Approval summary. In a git workspace it ends with ` @ HEAD <12 hex>`
+/// (or ` @ HEAD (no commits yet)`), the commit the approval is bound to.
 fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str, head: &crate::worktrees::HeadState) -> String {
     let base = format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, audit_cmd);
     match head.display() {
-        Some(h) => format!("{} @ {} (commit only; uncommitted edits not bound)", base, h),
+        Some(h) => format!("{} @ {}", base, h),
         None => base,
     }
+}
+
+/// Shown beside an approval that is tied to a git state.
+pub const HEAD_BINDING_NOTE: &str = "This approval is for the git state the folder was in when this was asked. File changes that aren't committed, before or after you approve, don't cancel it.";
+
+/// The note for an approval, from the workspace HEAD marker recorded with it
+/// (`HeadState::hash_marker`, kept by `set_approval_head`). `None` when no git
+/// state is recorded.
+pub fn binding_note(recorded_head: Option<&str>) -> Option<&'static str> {
+    recorded_head
+        .filter(|h| h.starts_with("git:") || h.starts_with("git-unborn:"))
+        .map(|_| HEAD_BINDING_NOTE)
 }
 
 fn sha256_hex(parts: &[&[u8]]) -> String {
@@ -3962,6 +3971,9 @@ pub(crate) fn authorize(
             let mut approval_public = approval.clone();
             if let Some(obj) = approval_public.as_object_mut() {
                 obj.remove("code");
+                if let Some(note) = binding_note(Some(&head.hash_marker())) {
+                    obj.insert("binding_note".into(), note.into());
+                }
             }
             return Ok(Authz::Refused(ToolExecResult {
                 status: "approval_required".into(),

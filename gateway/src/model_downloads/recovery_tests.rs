@@ -303,7 +303,7 @@ async fn airplane_mode_turned_on_during_the_transfer_stops_it() {
     e.stand_in.answer(BLOB, reply(200, Sends::Stall(e.content[..30_000].to_vec())));
     let (_, v) = e.start().await;
     e.until(|| std::fs::metadata(e.part()).is_ok_and(|m| m.len() == 30_000)).await;
-    *e.state.offline.airplane_mode.write().unwrap() = true;
+    e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &serde_json::json!({ "enabled": true }), true).unwrap();
     let row = e.finished(id(&v)).await;
     assert_eq!((row["state"].as_str(), row["reason"].as_str()), (Some("paused"), Some(AIRPLANE_ON)), "{row}");
 }

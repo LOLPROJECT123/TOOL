@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { NoticesSection } from './notices/NoticesSection';
-import { HEAD_BINDING_NOTE, hasHeadBinding } from './approvalWording';
 
 interface InboxCard {
   id: string;
@@ -14,6 +13,7 @@ interface InboxCard {
   expires_at: string;
   status: string;
   created_at: string;
+  binding_note?: string;
 }
 
 interface InboxCounts {
@@ -209,6 +209,44 @@ const PhonesSection: React.FC = () => {
         </ul>
       )}
     </div>
+  );
+};
+
+/// The code field and buttons of one approval, with the gateway's note about
+/// what the approval is tied to, when it sent one.
+export const InboxApprovalControls: React.FC<{
+  card: { id: string; binding_note?: string };
+  code: string;
+  onCode: (code: string) => void;
+  onDecide: (decision: 'approved' | 'denied') => void;
+}> = ({ card, code, onCode, onDecide }) => {
+  const noteId = card.binding_note ? `binding-note-${card.id}` : undefined;
+  return (
+    <>
+      {card.binding_note && (
+        <div id={noteId} className="muted" style={{ fontSize: 12 }}>
+          {card.binding_note}
+        </div>
+      )}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        <input
+          type="text"
+          className="input"
+          placeholder="Single-use approval code"
+          aria-label="Single-use approval code"
+          aria-describedby={noteId}
+          value={code}
+          onChange={(e) => onCode(e.target.value)}
+          style={{ flex: '1 1 140px', minHeight: 36 }}
+        />
+        <button className="btn sm primary" style={{ minHeight: 36 }} onClick={() => onDecide('approved')}>
+          Approve
+        </button>
+        <button className="btn sm danger" style={{ minHeight: 36 }} onClick={() => onDecide('denied')}>
+          Deny
+        </button>
+      </div>
+    </>
   );
 };
 
@@ -422,38 +460,12 @@ export const NeedsYouInboxPanel: React.FC = () => {
               </div>
 
               {bucket === 'needs_you' && card.kind === 'approval' && (
-                <>
-                  {hasHeadBinding(card.summary) && (
-                    <div id={`head-note-${card.id}`} className="muted" style={{ fontSize: 12 }}>
-                      {HEAD_BINDING_NOTE}
-                    </div>
-                  )}
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    <input
-                      type="text"
-                      className="input"
-                      placeholder="Single-use approval code"
-                      aria-describedby={hasHeadBinding(card.summary) ? `head-note-${card.id}` : undefined}
-                      value={inputs[card.id] ?? ''}
-                      onChange={(e) => setInputs((p) => ({ ...p, [card.id]: e.target.value }))}
-                      style={{ flex: '1 1 140px', minHeight: 36 }}
-                    />
-                    <button
-                      className="btn sm primary"
-                      style={{ minHeight: 36 }}
-                      onClick={() => handleApprovalDecision(card, inputs[card.id] ?? '', 'approved')}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      className="btn sm danger"
-                      style={{ minHeight: 36 }}
-                      onClick={() => handleApprovalDecision(card, inputs[card.id] ?? '', 'denied')}
-                    >
-                      Deny
-                    </button>
-                  </div>
-                </>
+                <InboxApprovalControls
+                  card={card}
+                  code={inputs[card.id] ?? ''}
+                  onCode={(code) => setInputs((p) => ({ ...p, [card.id]: code }))}
+                  onDecide={(decision) => handleApprovalDecision(card, inputs[card.id] ?? '', decision)}
+                />
               )}
 
               {bucket === 'needs_you' && card.kind === 'secret_request' && (
