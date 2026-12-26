@@ -5,6 +5,9 @@ on this computer keep working.
 
 ## Turning it on and off
 
+There is no switch for it on the pages yet. Until there is one, use Local Only if
+nothing should leave your computer.
+
 `PUT /api/settings/airplane-mode` with `{ "enabled": true }` or
 `{ "enabled": false }`. `GET` on the same address says how it stands. Only the
 owner can read or change it.
