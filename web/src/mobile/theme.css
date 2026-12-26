@@ -304,6 +304,11 @@
 .m-error { max-height: 20dvh; }
 /* The lasting line about the computer's lock: it scrolls rather than push the box out. */
 .m-root .m-lockline { flex: 0 1 auto; min-height: 1.5rem; max-height: 20dvh; overflow-y: auto; margin: 0; padding: 0 0.75rem; overflow-wrap: anywhere; }
+/* A failed read or save of Automatic: empty when all is well. It scrolls when long. */
+.m-root .m-autoline { flex: 0 100 auto; min-height: 0; max-height: 20dvh; overflow-y: auto; padding: 0 0.75rem; overflow-wrap: anywhere; color: var(--text-secondary); }
+.m-root .m-autoline p { margin: 0.25rem 0; }
+/* What Automatic picked: under the last reply, scrolling with the chat. */
+.m-root .m-picked p { margin: 1rem 0 0; overflow-wrap: anywhere; color: var(--text-secondary); }
 .m-extra { max-height: 30dvh; }
 .m-choices { max-height: 20dvh; margin-bottom: 0.25rem; }
 /* Hardly any height (a phone on its side): the chat and the box come first.

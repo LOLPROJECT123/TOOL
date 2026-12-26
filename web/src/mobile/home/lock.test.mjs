@@ -37,6 +37,7 @@ function gateway() {
     }
     if (path === '/api/discovery') return json({ local_models: [] });
     if (path === '/api/model-picker/pin') return json(g.pin);
+    if (path === '/api/model-picker/chat') return json({ mode: 'fixed', effort: 'auto' });
     if (path === '/api/model-picker/use') return json({ provider: body.provider, model_id: body.model_id });
     if (path.endsWith('/events')) return json([]);
     return json({});
