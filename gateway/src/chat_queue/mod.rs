@@ -358,7 +358,8 @@ async fn send(state: &AppState, principal: &Principal, session_id: &str, item: &
         provider: Some(item.provider.clone()),
         model_id: Some(item.model_id.clone()),
         endpoint: item.endpoint.clone(),
-        privacy_class: Some(send_class(db, &item.privacy_class, &session.privacy_class)),
+        // The send applies the lock itself; what is asked for stays as chosen.
+        privacy_class: Some(crate::privacy::to_save(db, &[&item.privacy_class, &session.privacy_class])),
         explanation_level: Some(item.explanation_level.clone()),
         pinned: None,
         context_limit: None,
@@ -545,7 +546,13 @@ fn view_after(state: &AppState, session_id: &str, saved: bool) -> Reply {
         .into_iter()
         .map(|i| {
             let now = send_class(db, &i.privacy_class, &chat);
+            // Not where the message or its chat is Local Only by itself.
+            let airplane = crate::privacy::lock_source(db) == Some(crate::privacy::AIRPLANE)
+                && crate::privacy::to_save(db, &[&i.privacy_class, &chat]) != crate::privacy::LOCAL_ONLY;
             let changed = (now != i.privacy_class).then(|| {
+                if airplane {
+                    return "Airplane Mode is on: only a model on this computer can answer this.".to_string();
+                }
                 format!("Privacy is stricter than when you queued this: it will be sent as {}.", now.replace('_', " "))
             });
             let mut v = serde_json::to_value(&i).unwrap_or_default();
@@ -618,7 +625,8 @@ async fn add_handler(
     let session = db.get_session(&sid).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "Session not found"))?;
     let provider = req.provider.unwrap_or(session.provider.clone());
     let model_id = req.model_id.unwrap_or(session.model_id.clone());
-    let class = send_class(db, req.privacy_class.as_deref().unwrap_or(&session.privacy_class), &session.privacy_class);
+    let asked = req.privacy_class.as_deref().unwrap_or(&session.privacy_class);
+    let class = crate::privacy::to_save(db, &[asked, &session.privacy_class]);
     let level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     store::insert(
         db,

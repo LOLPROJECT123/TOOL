@@ -6,6 +6,8 @@ pub mod net;
 pub mod prefix;
 pub mod replay;
 #[cfg(test)]
+mod airplane_tests;
+#[cfg(test)]
 mod known_value_tests;
 #[cfg(test)]
 mod saved_key_tests;
@@ -19,6 +21,7 @@ mod privacy_gate_tests;
 use anyhow::{anyhow, Result};
 use keychain::{default_keychain_backend, KeychainBackend, KEYCHAIN_SERVICE_NAME};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -1041,6 +1044,60 @@ fn route_refusal(req: &GenerationRequest, route: &net::Route, address: &str) -> 
     Some(crate::privacy::refused(&req.privacy_class, to, &req.provider, Some(address)))
 }
 
+/// `req` held to this computer while the gateway-wide lock (Local Only or
+/// Airplane Mode) is on, whatever level its caller read earlier.
+fn held<'a>(req: &'a GenerationRequest, permit: &crate::spend::Permit) -> Cow<'a, GenerationRequest> {
+    if permit.lock_source().is_none() || crate::privacy::normalize(&req.privacy_class) == crate::privacy::LOCAL_ONLY {
+        return Cow::Borrowed(req);
+    }
+    let mut strict = req.clone();
+    strict.privacy_class = crate::privacy::LOCAL_ONLY.into();
+    Cow::Owned(strict)
+}
+
+/// The second look, just before something is sent: was the lock turned on
+/// since `held`? Then the request must pass every check again as one for this
+/// computer only.
+async fn last_look(
+    req: &GenerationRequest,
+    permit: &crate::spend::Permit,
+    route: Option<(&net::Route, &str)>,
+) -> Result<()> {
+    #[cfg(test)]
+    BEFORE_SEND.with_borrow(|hook| {
+        if let Some(hook) = hook {
+            hook()
+        }
+    });
+    let Cow::Owned(strict) = held(req, permit) else {
+        return Ok(());
+    };
+    if let Some(refusal) = privacy_refusal(&strict) {
+        return Err(permit.named(refusal).into());
+    }
+    // Both repeat what was already asked of the same address: the route leads
+    // where the address as written says, and where a model runs does not depend
+    // on the level. They stay so that this look is complete on its own.
+    if let Some((route, address)) = route {
+        if let Some(refusal) = route_refusal(&strict, route, address) {
+            return Err(permit.named(refusal).into());
+        }
+        model_origin::check_request_via(&strict, route).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_SEND: std::cell::RefCell<Option<Box<dyn Fn()>>> = Default::default();
+}
+
+/// Test seam: run `hook` at the second look of calls made on this thread.
+#[cfg(test)]
+pub(crate) fn set_test_before_send(hook: Option<Box<dyn Fn()>>) {
+    BEFORE_SEND.set(hook);
+}
+
 /// Set `residency` from the destination, and for a free destination the
 /// cost to $0 (`cost_source: "free_destination"`), so the reply, the usage
 /// ledger and the UI agree with the spend gate.
@@ -1199,6 +1256,14 @@ async fn dispatch_untraced(
     // Spend gate (#71): claim the permit (one call per permit) and check it
     // was reserved for exactly this provider, model, endpoint and output limit.
     permit.claim(req)?;
+    // A level that refuses by itself says so, not Airplane Mode.
+    if crate::privacy::normalize(&req.privacy_class) != crate::privacy::LOCAL_ONLY {
+        if let Some(refusal) = privacy_refusal(req) {
+            return Err(refusal.into());
+        }
+    }
+    let held = held(req, permit);
+    let req = held.as_ref();
 
     // In-process labels send nothing, whatever address they carry.
     let sends = is_local_engine(&req.provider) || is_third_party_api(&req.provider);
@@ -1211,7 +1276,7 @@ async fn dispatch_untraced(
     // The privacy level, before the key is read, a name looked up or the
     // engine asked anything.
     if let Some(refusal) = privacy_refusal(req) {
-        return Err(refusal.into());
+        return Err(permit.named(refusal).into());
     }
     // The key is read before the gate, so that the gate knows it already in the
     // first message after a start.
@@ -1230,25 +1295,27 @@ async fn dispatch_untraced(
     // Where a request to an address the user or an engine gives will go: looked
     // up once, so the checks below and the call use the same addresses.
     let route = match &address {
-        Some(address) => {
-            let route = net::route(address).await?;
-            if let Some(refusal) = route_refusal(req, &route, address) {
-                return Err(refusal.into());
-            }
-            Some(route)
-        }
+        Some(address) => Some(net::route(address).await?),
         None => None,
     };
-    // A model the engine would run on another computer is refused here.
-    if let Some(route) = &route {
+    // Asked again: the look-up takes time, and the engine is asked next.
+    let again = self::held(req, permit);
+    let req = again.as_ref();
+    if let (Some(route), Some(address)) = (&route, &address) {
+        if let Some(refusal) = route_refusal(req, route, address) {
+            return Err(permit.named(refusal).into());
+        }
+        // A model the engine would run on another computer is refused here.
         model_origin::check_request_via(req, route).await?;
     }
     // The reservation must cover the body actually sent (#101 review).
     permit.check_input_bound(body_token_bound(req, history))?;
+    // A refusal here leaves the permit unsent, so its reservation is released.
+    last_look(req, permit, route.as_ref().zip(address.as_deref())).await?;
     permit.mark_sent();
 
     let mut sent = match req.provider.as_str() {
-        "claude" => call_anthropic_claude(req, history, session_cache, vault, warm_start, cold_load_ms).await,
+        "claude" => call_anthropic_claude(req, permit, history, session_cache, vault, warm_start, cold_load_ms).await,
         "gemini" => call_google_gemini(req, vault, warm_start, cold_load_ms).await,
         "openai" => {
             call_remote_openai_compat(
@@ -1493,6 +1560,8 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     if let Err(e) = permit.claim(req) {
         return LocalStreamStart::Blocked(e.to_string());
     }
+    let held = held(req, permit);
+    let req = held.as_ref();
     let Some(ep) = req
         .endpoint
         .clone()
@@ -1505,7 +1574,7 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
         return LocalStreamStart::Failed(e);
     }
     if let Some(refusal) = privacy_refusal(req) {
-        return LocalStreamStart::Blocked(refusal.to_string());
+        return LocalStreamStart::Blocked(permit.named(refusal).to_string());
     }
     // Same egress gate and the same messages as the non-streamed path (#68).
     let plan = match plan_local_stream(req) {
@@ -1519,8 +1588,11 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     // measured times. Both use the same addresses as the call.
     let checked = async {
         let route = net::route(&ep).await?;
+        // Asked again: the look-up takes time, and the engine is asked next.
+        let again = self::held(req, permit);
+        let req = again.as_ref();
         if let Some(refusal) = route_refusal(req, &route, &ep) {
-            return Err(anyhow::Error::new(refusal));
+            return Err(anyhow::Error::new(permit.named(refusal)));
         }
         model_origin::check_request_via(req, &route).await?;
         Ok::<_, anyhow::Error>(route)
@@ -1542,6 +1614,11 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
     } else {
         format!("{}/v1/chat/completions", base)
     };
+    match last_look(req, permit, Some((&route, &ep))).await {
+        Ok(()) => {}
+        Err(e) if e.is::<model_origin::Unreachable>() => return LocalStreamStart::Failed(e),
+        Err(e) => return LocalStreamStart::Blocked(e.to_string()),
+    }
     let start = Instant::now();
     permit.mark_sent();
     let wait = net::ReplyWait::new(destination(&req.provider, Some(&ep)).is_paid());
@@ -1616,6 +1693,7 @@ impl crate::db::UsageCacheFields {
 
 async fn call_anthropic_claude(
     req: &GenerationRequest,
+    permit: &crate::spend::Permit,
     history: &replay::ReplayHistory,
     session_cache: bool,
     vault: &SecretVault,
@@ -1660,6 +1738,7 @@ async fn call_anthropic_claude(
         if !retried && replay::should_retry_without_thinking(status.as_u16(), &msg, &body) {
             retried = true;
             body = build(&replay::ReplayHistory::default()).0;
+            last_look(req, permit, None).await?;
             continue;
         }
         return Err(anyhow!("Claude API error ({}): {}", status, scrub_upstream_error(&msg, &api_key)));

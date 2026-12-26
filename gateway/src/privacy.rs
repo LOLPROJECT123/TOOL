@@ -12,7 +12,10 @@
 //!     per-request privacy flag (bots, delegation, channel @mentions,
 //!     cascade solve, the /v1 proxy, router, teams, benchmark).
 //!
-//! The gateway-wide lock is ON when either:
+//! Airplane Mode (the persisted setting `privacy.airplane_mode`) holds the same
+//! lock, and also stops price sync, downloads and balances.
+//!
+//! The gateway-wide lock is ON when Airplane Mode is, or when either:
 //!   * the `HARNESS_LOCAL_ONLY` environment variable is set to 1/true/yes/on
 //!     (operator lock; cannot be turned off over the API), or
 //!   * the persisted setting `privacy.local_only_lock` is `{"enabled": true}`
@@ -26,6 +29,14 @@ pub const LOCAL_ONLY: &str = "local_only";
 pub const API_OK: &str = "api_ok";
 pub const LOCK_SETTING_KEY: &str = "privacy.local_only_lock";
 pub const LOCK_ENV_VAR: &str = "HARNESS_LOCAL_ONLY";
+/// Airplane Mode: `{"enabled": true|false}`, on until turned off again.
+pub const AIRPLANE_SETTING_KEY: &str = "privacy.airplane_mode";
+/// `lock_source` when only Airplane Mode holds the lock.
+pub const AIRPLANE: &str = "airplane";
+
+const LOCAL_ONLY_LEAD: &str = "Local Only is on (for this chat or the whole gateway), so messages only go to models on this computer.";
+const AIRPLANE_LEAD: &str = "Airplane Mode is on, so messages only go to models on this computer.";
+const ALLOW_OWN_COMPUTERS: &str = " For another computer, allow your own computers.";
 
 /// Canonical spelling of a privacy class. Unknown values fail closed.
 pub fn normalize(class: &str) -> &'static str {
@@ -134,13 +145,13 @@ pub(crate) fn refused(class: &str, to: Destination, provider: &str, endpoint: Op
         let lead = if class == "fleet" {
             "This chat's privacy is \"linked devices\" (none can be linked yet), so messages only go to models on this computer."
         } else {
-            "Local Only is on (for this chat or the whole gateway), so messages only go to models on this computer."
+            LOCAL_ONLY_LEAD
         };
         match to {
             // On this computer, only an outside provider's kind is refused.
             Destination::InProcess | Destination::ThisComputer if custom => format!("{lead} TOOL cannot tell if the custom server at {shown} passes them on, so nothing was sent. {engines}"),
             Destination::InProcess | Destination::ThisComputer => format!("{lead} {name} counts as an outside provider, so nothing was sent. {engines}"),
-            Destination::LocalNetwork => format!("{lead} {shown} is on your network, so nothing was sent.{here} For another computer, allow your own computers."),
+            Destination::LocalNetwork => format!("{lead} {shown} is on your network, so nothing was sent.{here}{ALLOW_OWN_COMPUTERS}"),
             Destination::Internet if unplaceable && custom => format!("{lead} TOOL cannot tell where {shown} leads, so nothing was sent. {engines}"),
             Destination::Internet if unplaceable => format!("{lead} TOOL cannot tell where {shown} leads, so nothing was sent.{here}"),
             Destination::Internet => format!("{lead} {name} is on the internet, so nothing was sent. Choose a model on this computer."),
@@ -164,10 +175,20 @@ pub fn env_lock_on() -> bool {
 /// Persisted gateway-wide lock. No row means not locked. A row that cannot
 /// be read, or is not `{"enabled": true|false}`, means locked.
 pub fn setting_lock_on(db: &Database) -> bool {
+    stored_on(db, LOCK_SETTING_KEY)
+}
+
+/// Is Airplane Mode on? Read as `setting_lock_on` is: what cannot be read
+/// counts as on.
+pub fn airplane_on(db: &Database) -> bool {
+    stored_on(db, AIRPLANE_SETTING_KEY)
+}
+
+fn stored_on(db: &Database, key: &str) -> bool {
     // Read directly, so an error is seen.
     let row = db.with_conn(|conn| {
         Ok(conn
-            .query_row("SELECT value_json FROM settings WHERE key = ?1", [LOCK_SETTING_KEY], |r| r.get::<_, String>(0))
+            .query_row("SELECT value_json FROM settings WHERE key = ?1", [key], |r| r.get::<_, String>(0))
             .optional()?)
     });
     match row {
@@ -180,12 +201,15 @@ pub fn setting_lock_on(db: &Database) -> bool {
     }
 }
 
-/// Where the gateway-wide lock comes from, if it is on.
+/// Where the gateway-wide lock comes from, if it is on. The two ways to turn
+/// Local Only on are named before Airplane Mode.
 pub fn lock_source(db: &Database) -> Option<&'static str> {
     if env_lock_on() {
         Some("env")
     } else if setting_lock_on(db) {
         Some("setting")
+    } else if airplane_on(db) {
+        Some(AIRPLANE)
     } else {
         None
     }
@@ -193,6 +217,33 @@ pub fn lock_source(db: &Database) -> Option<&'static str> {
 
 pub fn local_only_locked(db: &Database) -> bool {
     lock_source(db).is_some()
+}
+
+/// The level to save with something, so that it is not held to "this computer
+/// only" for good because Airplane Mode was on when it was made. Local Only
+/// tightens it, as `effective` does. Never decide a send with this.
+pub fn to_save(db: &Database, candidates: &[&str]) -> String {
+    let mut out: &'static str = API_OK;
+    for c in candidates {
+        out = stricter(out, c);
+    }
+    if env_lock_on() || setting_lock_on(db) {
+        out = LOCAL_ONLY;
+    }
+    out.to_string()
+}
+
+/// `refusal`, naming Airplane Mode where that is what holds everything to this
+/// computer.
+pub fn named(db: &Database, refusal: Refused) -> Refused {
+    if refusal.class != LOCAL_ONLY || lock_source(db) != Some(AIRPLANE) {
+        return refusal;
+    }
+    let text = refusal
+        .text
+        .replacen(LOCAL_ONLY_LEAD, AIRPLANE_LEAD, 1)
+        .replacen(ALLOW_OWN_COMPUTERS, "", 1);
+    Refused { text, ..refusal }
 }
 
 /// Resolve the class to send to the provider layer: the strictest of all
@@ -325,6 +376,65 @@ mod tests {
             .unwrap();
         assert_eq!(effective(&db, &["api_ok", "local_only"]), "local_only");
         assert_eq!(effective(&db, &["api_ok"]), "api_ok");
+    }
+
+    fn set(db: &Database, key: &str, on: bool) {
+        db.set_setting(key, &serde_json::json!({ "enabled": on }), true).unwrap();
+    }
+
+    #[test]
+    fn airplane_mode_holds_the_lock_and_stays_until_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.db");
+        let db = Database::open(&file).unwrap();
+        if env_lock_on() {
+            return;
+        }
+        set(&db, AIRPLANE_SETTING_KEY, true);
+        assert_eq!(lock_source(&db), Some(AIRPLANE));
+        assert_eq!(effective(&db, &["api_ok"]), "local_only");
+        assert_eq!(to_save(&db, &["api_ok"]), "api_ok", "not saved as Local Only");
+        assert_eq!(to_save(&db, &["self_hosted", "api_ok"]), "self_hosted");
+
+        // Local Only is named first, and is what gets saved.
+        set(&db, LOCK_SETTING_KEY, true);
+        assert_eq!(lock_source(&db), Some("setting"));
+        assert_eq!(to_save(&db, &["api_ok"]), "local_only");
+        set(&db, LOCK_SETTING_KEY, false);
+
+        // Another connection to the same file, as after a restart.
+        drop(db);
+        let db = Database::open(&file).unwrap();
+        assert!(airplane_on(&db));
+        set(&db, AIRPLANE_SETTING_KEY, false);
+        assert_eq!(lock_source(&db), None);
+        assert_eq!(effective(&db, &["api_ok"]), "api_ok");
+
+        db.set_setting(AIRPLANE_SETTING_KEY, &serde_json::json!("off"), true).unwrap();
+        assert!(airplane_on(&db), "what cannot be understood counts as on");
+    }
+
+    #[test]
+    fn a_refusal_names_airplane_mode_only_when_that_is_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        if env_lock_on() {
+            return;
+        }
+        let lan = || refused("local_only", Destination::LocalNetwork, "ollama", Some("http://192.168.1.50:11434"));
+        assert_eq!(named(&db, lan()).to_string(), lan().to_string());
+
+        set(&db, AIRPLANE_SETTING_KEY, true);
+        for to in [Destination::ThisComputer, Destination::LocalNetwork, Destination::Internet] {
+            for provider in ["ollama", "openai_compat", "claude"] {
+                let text = named(&db, refused("local_only", to, provider, Some("http://192.168.1.50:1"))).to_string();
+                assert!(text.starts_with("Airplane Mode is on, so messages only go to"), "{text}");
+                assert!(!text.contains("Local Only") && !text.contains("allow your own"), "{text}");
+            }
+        }
+
+        set(&db, LOCK_SETTING_KEY, true);
+        assert!(named(&db, lan()).to_string().starts_with("Local Only is on"));
     }
 
     #[test]

@@ -16,6 +16,7 @@ Harness unifies a **Gemini-style plain-English Chat workspace**, a **Codex-style
 2. **Cloud and enterprise providers with your own key (`POST /api/providers/key`, `/v1/chat/completions`)**
    - Google Gemini, OpenRouter, Anthropic Claude, OpenAI, DeepSeek, MiniMax, Alibaba Qwen, Amazon Bedrock, Azure AI Foundry, Databricks Mosaic AI, OpenCode Zen, and custom OpenAI-compatible endpoints (for example Xiaomi MiMo or LiteLLM).
    - Hard `Local Only` privacy enforcement blocks outbound third-party calls when enabled.
+   - [Airplane Mode](docs/airplane-mode.md): while it is on, TOOL itself sends nothing off this computer. There is no switch for it on the pages yet; until then, use Local Only.
    - **Name the provider on `/v1`:** without `"provider"`, names starting with `gemini`, `claude`, `gpt-`, `o1` or `o3` (lowercase letters, digits, `.` and `-` only; not `gpt-oss` or `.gguf`) mean the hosted provider. Anything else needs `"provider"` unless `GET /v1/models` lists it; otherwise TOOL answers 400 and sends nothing. A listed `vendor/name` means OpenRouter, so if you run a model with such a name locally (LM Studio uses the same spelling), name the provider.
    - **Where a model runs:** before sending to a local engine or a custom endpoint on your computer or network, TOOL asks it whether the model runs there. A model that Ollama would run on another computer (including `:cloud` and `-cloud` names) is refused in every privacy class and nothing is sent. If Ollama cannot be asked, nothing is sent. A server that is not Ollama is used as it is: TOOL cannot tell where such a server computes. The first-token and reply times of a request do not include this check; whole-run timings (cascade, decide, benchmark) do.
 
@@ -65,7 +66,7 @@ curl -H "Authorization: Bearer $HARNESS_TOKEN" http://127.0.0.1:7700/api/health
 # or pin your own token:  HARNESS_TOKEN=... cargo run --release
 ```
 
-- **Agents:** the owner issues each agent its own token for one chat session (`POST /api/principals/agents`). Agent tokens can only run tools and sandbox commands in that session and post inbox cards; they cannot see or decide approvals, secrets, settings or keys. When an action needs approval, the agent gets an approval id, you approve it, and the agent's next identical request runs it once.
+- **Agents:** the owner issues each agent its own token for one chat session (`POST /api/principals/agents`). An agent token can do only what you allow: run tools and sandbox commands in that session, post inbox cards, propose memory notes, reserve devices, make calls through the egress proxy and issue tokens to helpers. It cannot see or decide approvals, secrets, settings or keys. When an action needs approval, the agent gets an approval id, you approve it, and the agent's next identical request runs it once.
 
 Limits: a program running as your own OS user can read `<data_dir>/auth-token` and the database, so this protects you from agents that only hold their own token and from commands in the sandbox (which cannot read the data folder), not from an unsandboxed program running as you.
 
@@ -98,4 +99,4 @@ Rust unit and integration tests, including security regression tests (auth rejec
 ```bash
 cd web && npm test
 ```
-Web UI tests (requires Node 22+, running `node --test "src/**/*.test.mjs"`). For manual desktop and mobile verification, see [docs/ui-qa-checklist.md](docs/ui-qa-checklist.md).
+Web UI tests (requires a current Node.js 22, running `node --test "src/**/*.test.mjs"`). For manual desktop and mobile verification, see [docs/ui-qa-checklist.md](docs/ui-qa-checklist.md).

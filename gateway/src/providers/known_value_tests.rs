@@ -138,7 +138,7 @@ async fn a_claude_request_is_sent_marked() {
 }
 
 /// A stored turn of Claude: thinking, then the visible text.
-fn turn(thinking: &str, text: &str) -> Value {
+pub(super) fn turn(thinking: &str, text: &str) -> Value {
     json!([
         { "type": "thinking", "thinking": thinking, "signature": "EqQBCgIYAhIM1gbcDa9GJwZA2b3h" },
         { "type": "text", "text": text }
@@ -146,7 +146,7 @@ fn turn(thinking: &str, text: &str) -> Value {
 }
 
 /// The history that stored `turns` for the assistant messages of `req`.
-fn history_of(req: &GenerationRequest, turns: &[Value]) -> ReplayHistory {
+pub(super) fn history_of(req: &GenerationRequest, turns: &[Value]) -> ReplayHistory {
     let system = replay::anthropic_system(&req.explanation_level, &req.messages);
     let target = replay::target_for(req, &system);
     let mut turns = turns.iter();

@@ -30,7 +30,6 @@ pub struct PreFlightStatus {
 
 #[derive(Clone)]
 pub struct OfflineState {
-    pub airplane_mode: Arc<RwLock<bool>>,
     pub outbox: Arc<RwLock<Vec<OutboxItem>>>,
     pub executed_keys: Arc<RwLock<HashSet<String>>>,
     pub cached_sessions: Arc<RwLock<Vec<String>>>,
@@ -39,7 +38,6 @@ pub struct OfflineState {
 impl Default for OfflineState {
     fn default() -> Self {
         Self {
-            airplane_mode: Arc::new(RwLock::new(false)),
             outbox: Arc::new(RwLock::new(Vec::new())),
             executed_keys: Arc::new(RwLock::new(HashSet::new())),
             cached_sessions: Arc::new(RwLock::new(vec!["Cached Session Snapshot #1".into()])),
@@ -48,13 +46,13 @@ impl Default for OfflineState {
 }
 
 impl OfflineState {
-    pub fn run_preflight(&self, session_count: usize) -> PreFlightStatus {
+    pub fn run_preflight(&self, session_count: usize, airplane_mode: bool) -> PreFlightStatus {
         *self.cached_sessions.write().unwrap() = (0..session_count.max(1))
             .map(|i| format!("Synced Session #{} (offline-readable)", i + 1))
             .collect();
         PreFlightStatus {
             ready: true,
-            airplane_mode: *self.airplane_mode.read().unwrap(),
+            airplane_mode,
             cached_sessions_count: session_count.max(1),
             cached_size_mb: ((session_count.max(1) as f64) * 2.4 * 10.0).round() / 10.0,
             channel_verified: true,
@@ -86,7 +84,6 @@ impl OfflineState {
 
     /// Reconnect and flush outbox with exactly-once execution via idempotency_key.
     pub fn reconnect_and_flush(&self) -> (usize, Vec<OutboxItem>) {
-        *self.airplane_mode.write().unwrap() = false;
         let mut q = self.outbox.write().unwrap();
         let mut seen = self.executed_keys.write().unwrap();
         let mut newly_executed = 0usize;
@@ -110,10 +107,9 @@ mod tests {
     #[test]
     fn phase8_offline_outbox_executes_exactly_once() {
         let off = OfflineState::default();
-        let pre = off.run_preflight(3);
+        let pre = off.run_preflight(3, false);
         assert!(pre.ready && pre.cached_sessions_count == 3);
 
-        *off.airplane_mode.write().unwrap() = true;
         let q1 = off.enqueue_outbox("idem_flight_001", "send_message", "Summarize repo changes");
         let q2 = off.enqueue_outbox("idem_flight_001", "send_message", "Summarize repo changes");
         assert_eq!(q1.id, q2.id);
