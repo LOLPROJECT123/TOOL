@@ -294,6 +294,27 @@ jobs:
         working-directory: gateway
         run: cargo test --locked -- --nocapture 2>&1 | tee ../test.log
 
+      # Computer control against a real screen: this runner's own, in one
+      # Windows job. The tests fail on any other computer.
+      - name: Computer control screen tests (Windows)
+        if: ${{ matrix.os == 'windows-latest' && !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
+        working-directory: gateway
+        run: |
+          log="$RUNNER_TEMP/hands-screen.log"
+          t=hands::watch::win::ci_tests
+          cargo test --locked --features hands-ci-screen-tests -- --ignored --exact \
+            "$t::hands_ci_first_look" \
+            "$t::hands_ci_the_stop_key_stops" \
+            "$t::hands_ci_a_removed_hook_is_noticed" \
+            "$t::hands_ci_an_ended_watch_leaves_nothing" \
+            --nocapture --test-threads=1 2>&1 | tee "$log"
+          # A test name that matches nothing would pass, so each test's own
+          # line is looked for.
+          grep -qF 'HANDS_PROBE {"ok":true' "$log"
+          grep -qF 'HANDS_STOP_KEY ok' "$log"
+          grep -qF 'HANDS_REMOVED_HOOK ok' "$log"
+          grep -qF 'HANDS_TEARDOWN ok' "$log"
+
       - name: npm ci + build
         if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: web

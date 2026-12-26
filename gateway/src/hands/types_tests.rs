@@ -96,16 +96,21 @@ fn program_names_are_read_with_either_separator() {
     assert_eq!(app_name(Path::new(&format!("{}.exe", "a".repeat(300)))).len(), 200);
 }
 
-/// Every source file of this module, by name.
+/// Every source file of this module, by its name under the module's folder.
 pub fn sources() -> Vec<(String, String)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("hands");
-    let files: Vec<(String, String)> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|f| {
+    fn read(dir: &Path, under: &str, files: &mut Vec<(String, String)>) {
+        for f in std::fs::read_dir(dir).unwrap() {
             let f = f.unwrap();
-            (f.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(f.path()).unwrap())
-        })
-        .collect();
+            let name = format!("{under}{}", f.file_name().to_string_lossy());
+            if f.file_type().unwrap().is_dir() {
+                read(&f.path(), &format!("{name}/"), files);
+            } else {
+                files.push((name, std::fs::read_to_string(f.path()).unwrap()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("hands"), "", &mut files);
     assert!(files.iter().any(|(name, _)| name == "mod.rs"));
     files
 }

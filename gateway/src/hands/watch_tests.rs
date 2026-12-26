@@ -43,7 +43,7 @@ fn after(events: &[Event]) -> (Tracker, Arc<FakeClock>) {
 #[test]
 fn the_owners_keys_buttons_wheel_pointer_and_touch_count_and_tools_own_do_not() {
     let down = What::ButtonDown { x: 1, y: 1 };
-    let all = [What::KeyDown, down, What::Wheel, What::Touch, What::Move { dx: 3, dy: 1 }];
+    let all = [What::KeyDown, down, What::Wheel, What::Touch];
     for what in all {
         for event in [owner(what), program(what)] {
             let (t, clock) = after(&[event]);
@@ -59,16 +59,30 @@ fn the_owners_keys_buttons_wheel_pointer_and_touch_count_and_tools_own_do_not() 
         assert!(!after(&[owner(up)]).0.memory.owner_input(), "{up:?}");
     }
 
-    // The pointer may rest unevenly: 3 pixels in all do not count, 4 do.
-    let small = owner(What::Move { dx: -1, dy: 0 });
-    let (mut t, _) = after(&[small, small, small]);
+    // What is told further as the owner's: never TOOL's own.
+    let mut t = tracker().0;
+    assert!(t.take_in(owner(What::KeyDown)));
+    assert!(!t.take_in(tool(What::KeyDown)));
+    assert!(!t.take_in(owner(What::KeyUp)));
+
+    // The pointer may rest unevenly: 3 pixels in all do not count, 4 do. The
+    // first event only says where it is.
+    let at = |x| owner(What::Move { x, y: 5 });
+    let (mut t, _) = after(&[at(10), at(9), at(8), at(7)]);
     assert!(!t.memory.owner_input());
-    t.take_in(small);
+    assert!(t.take_in(at(6)));
     assert!(t.memory.owner_input());
     t.memory.clear();
     assert!(!t.memory.owner_input());
-    t.take_in(small);
+    t.take_in(at(5));
     assert!(!t.memory.owner_input(), "the distance starts again");
+
+    // Where TOOL moved the pointer to is where the next move is measured from.
+    let sent = tool(What::Move { x: 500, y: 5 });
+    let (mut t, _) = after(&[at(10), sent, at(502)]);
+    assert!(!t.memory.owner_input());
+    t.take_in(at(504));
+    assert!(t.memory.owner_input());
 }
 
 fn key_proves(t: &mut Tracker) -> bool {
@@ -542,11 +556,14 @@ fn a_look_that_ended_the_session_keeps_its_reason() {
 #[test]
 fn a_proof_is_made_only_inside_the_watch() {
     // Put together here so this file does not name them itself.
-    let places: [(&str, &[(&str, usize)]); 6] = [
+    let places: [(&str, &[(&str, usize)]); 7] = [
+        // The definition in the session and the one call, where the sign is
+        // drawn.
+        (concat!("sign_", "shows("), &[("session.rs", 1), ("sign.rs", 1)]),
         (concat!("by_", "key("), &[("watch.rs", 1)]),
         (concat!("by_", "click("), &[("watch.rs", 1)]),
-        (concat!("take_", "in("), &[("watch.rs", 2), ("watch_state.rs", 1)]),
-        (concat!("Tracker::", "new("), &[]),
+        (concat!("take_", "in("), &[("watch.rs", 2), ("watch_state.rs", 1), ("win/hooks.rs", 1)]),
+        (concat!("Tracker::", "new("), &[("win/hooks.rs", 1)]),
         (concat!("Memory::", "default("), &[("watch.rs", 1)]),
         (concat!("RealInput::", "new("), &[("watch.rs", 3)]),
     ];
@@ -569,13 +586,113 @@ fn a_proof_is_made_only_inside_the_watch() {
     }
 }
 
+#[test]
+fn the_windows_watch_reads_no_key_and_no_text() {
+    // Put together here so this file does not name them itself.
+    let words = [
+        concat!("vk", "Code"),
+        concat!("scan", "Code"),
+        concat!("mouse", "Data"),
+        concat!("GetWindow", "Text"),
+        concat!("{:", "?}"),
+        concat!("De", "bug"),
+        concat!(".ti", "me"),
+    ];
+    let files = sources();
+    let product = files.iter().filter(|(file, _)| file.starts_with("win/") && !file.ends_with("_tests.rs"));
+    let mut read = 0;
+    for (file, text) in product {
+        read += 1;
+        for word in words {
+            assert!(!text.contains(word), "{file} names {word}");
+        }
+    }
+    assert_eq!(read, 3, "the files of the Windows watch");
+
+    // The hooks keep to the memory's list too: no log and no text.
+    let hooks = &files.iter().find(|(file, _)| file == "win/hooks.rs").unwrap().1;
+    for word in not_in_the_memory() {
+        assert!(!hooks.contains(word), "win/hooks.rs names {word}");
+    }
+}
+
+/// The Windows watch has one way to start, its calls are made in one place and
+/// only the screen tests send input.
+#[test]
+fn the_windows_watch_is_started_and_set_up_in_one_place() {
+    let files = sources();
+    let text_of = |name: &str| &files.iter().find(|(file, _)| file == name).unwrap().1;
+    let product = || files.iter().filter(|(file, _)| !file.ends_with("_tests.rs"));
+
+    for (word, file, times) in [
+        (concat!("Self::", "start("), "win/mod.rs", 1),
+        (concat!("thread::", "run("), "win/mod.rs", 1),
+        (concat!("SetWindowsHook", "ExW("), "win/thread.rs", 2),
+        (concat!("RegisterHot", "Key("), "win/thread.rs", 1),
+    ] {
+        let found = product()
+            .map(|(name, text)| (name.as_str(), text.matches(word).count()))
+            .filter(|(_, count)| *count > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(found, [(file, times)], "{word}");
+    }
+
+    // The one start is the screen tests' maker, which a test build alone has.
+    let lines = text_of("win/mod.rs").lines().collect::<Vec<_>>();
+    let at = lines.iter().position(|l| l.contains(concat!("Self::", "start("))).unwrap();
+    assert!(lines[at - 1].starts_with("    fn for_ci(_: &ci_tests::CiRunner,"), "{}", lines[at - 1]);
+    assert_eq!(lines[at - 2], "    #[cfg(test)]");
+
+    for (file, text) in &files {
+        assert!(!text.contains(concat!("SendInput", "(")) || file == "win/ci_tests.rs", "{file} sends input");
+        assert!(!text.contains(concat!("PostThread", "Message")), "{file} posts to a thread by its number");
+    }
+}
+
+/// Each screen test is left alone by an ordinary run, asks first where it is,
+/// and CI runs it and looks for its line.
+#[test]
+fn every_screen_test_is_ignored_and_asks_for_the_runner_first() {
+    let lines = include_str!("win/ci_tests.rs").lines().collect::<Vec<_>>();
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    let mut tests = 0;
+    for (at, line) in lines.iter().enumerate() {
+        if *line != "#[test]" {
+            continue;
+        }
+        tests += 1;
+        assert!(lines[at + 1].starts_with("#[ignore"), "{}", lines[at + 2]);
+        let name = lines[at + 2].strip_prefix("fn ").and_then(|l| l.split('(').next()).unwrap();
+        assert_eq!(lines[at + 3], "    let runner = ci_runner();", "{name}");
+        assert!(ci.contains(&format!("\"$t::{name}\"")), "CI does not run {name}");
+    }
+    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (4, 4));
+}
+
+/// The screen tests run in one place only: CI's own step on Windows.
+#[test]
+fn the_screen_tests_are_asked_for_in_one_place_only() {
+    let watch = include_str!("watch.rs").lines().collect::<Vec<_>>();
+    let gate = "#[cfg(all(windows, any(not(test), feature = \"hands-ci-screen-tests\")))]";
+    let at = watch.iter().position(|l| *l == "mod win;").unwrap();
+    assert_eq!((watch[at - 2], watch[at - 1]), (gate, "#[path = \"win/mod.rs\"]"));
+
+    let feature = concat!("hands-ci-", "screen-tests");
+    let manifest = include_str!("../../Cargo.toml");
+    let named = manifest.lines().filter(|l| l.contains(feature)).collect::<Vec<_>>();
+    assert!(named.len() == 1 && named[0].starts_with(feature), "in no other list: {named:?}");
+    let ci = include_str!("../../../.github/workflows/ci.yml");
+    assert_eq!(ci.matches(feature).count(), 1);
+    assert!(ci.contains("if: ${{ matrix.os == 'windows-latest' && !cancelled()"));
+}
+
 /// The product code of the watch's memory.
 const MEMORY: &str = include_str!("watch_state.rs");
 
-#[test]
-fn the_memory_has_no_place_for_a_key_or_any_text() {
+/// What the memory and the hooks do not name: keys, logging and text.
+fn not_in_the_memory() -> [&'static str; 11] {
     // Put together here so this file does not name them itself.
-    let words = [
+    [
         concat!("vk", "Code"),
         concat!("scan", "Code"),
         concat!("tra", "cing"),
@@ -587,8 +704,12 @@ fn the_memory_has_no_place_for_a_key_or_any_text() {
         concat!("Str", "ing"),
         concat!("Ve", "c<"),
         concat!("&st", "r"),
-    ];
-    for word in words {
+    ]
+}
+
+#[test]
+fn the_memory_has_no_place_for_a_key_or_any_text() {
+    for word in not_in_the_memory() {
         assert!(!MEMORY.contains(word), "{word}");
     }
     let fields = MEMORY
@@ -616,6 +737,9 @@ fn the_memory_has_no_place_for_a_key_or_any_text() {
         "release_y: i32,",
         "release_ms: u64,",
         "moved: u32,",
+        "pointed: bool,",
+        "last_x: i32,",
+        "last_y: i32,",
     ];
     assert_eq!(fields.collect::<Vec<_>>(), expected);
 }

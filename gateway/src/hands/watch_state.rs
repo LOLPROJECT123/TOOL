@@ -17,7 +17,8 @@ pub enum What {
     KeyUp,
     ButtonDown { x: i32, y: i32 },
     ButtonUp { x: i32, y: i32 },
-    Move { dx: i32, dy: i32 },
+    /// The pointer is here now.
+    Move { x: i32, y: i32 },
     Wheel,
     /// A finger or a pen on the screen.
     Touch,
@@ -64,11 +65,34 @@ pub struct Memory {
     release_ms: u64,
     /// How far the pointer moved since the mark was last cleared.
     moved: u32,
+    /// Where the pointer last was, once any event has said.
+    pointed: bool,
+    last_x: i32,
+    last_y: i32,
 }
 
+// A key that proves an answer is younger than any key a program typed that the
+// rule still looks at.
+const _: () = assert!(HOT_KEY_COUNTS_MS <= TYPED_BY_A_PROGRAM_MS);
+
 impl Memory {
-    /// Take in one event seen at `now`, in milliseconds.
-    pub fn take_in(&mut self, event: Event, now: u64) {
+    /// Note where the pointer is, and say how far that is from where it was.
+    /// The first place is no distance.
+    fn point(&mut self, x: i32, y: i32) -> u32 {
+        let step = x.abs_diff(self.last_x).saturating_add(y.abs_diff(self.last_y));
+        let step = if self.pointed { step } else { 0 };
+        (self.pointed, self.last_x, self.last_y) = (true, x, y);
+        step
+    }
+
+    /// Take in one event seen at `now`, in milliseconds. `true` if it counted
+    /// as the owner's.
+    pub fn take_in(&mut self, event: Event, now: u64) -> bool {
+        // TOOL's own events move the pointer too.
+        let step = match event.what {
+            What::Move { x, y } | What::ButtonDown { x, y } | What::ButtonUp { x, y } => self.point(x, y),
+            _ => 0,
+        };
         if event.ours {
             // TOOL's own input is not the owner's, and proves nothing.
             self.ours_seen = self.ours_seen.saturating_add(1);
@@ -77,7 +101,7 @@ impl Memory {
                 What::ButtonDown { .. } | What::ButtonUp { .. } | What::Touch => self.forget_click(),
                 _ => {}
             }
-            return;
+            return false;
         }
         let counts = match event.what {
             What::KeyDown => {
@@ -111,8 +135,7 @@ impl Memory {
                 }
                 false
             }
-            What::Move { dx, dy } => {
-                let step = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+            What::Move { .. } => {
                 self.moved = self.moved.saturating_add(step);
                 self.moved > STILL_PIXELS
             }
@@ -128,6 +151,7 @@ impl Memory {
             self.touched = true;
             self.touched_ms = now;
         }
+        counts
     }
 
     fn key_down(&mut self, by_program: bool, now: u64) {
