@@ -1979,7 +1979,8 @@ pub(crate) async fn stream_message(
                         // Text held back while checking for a split tag.
                         let tail = think.finish();
                         if !tail.is_empty() && stream_err.is_none() && too_slow.is_none() {
-                            if ttft_ms.is_none() {
+                            // White space alone is not the first words.
+                            if ttft_ms.is_none() && !tail.trim().is_empty() {
                                 ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                             }
                             full_text.push_str(&tail);
@@ -1988,7 +1989,7 @@ pub(crate) async fn stream_message(
                                 serde_json::json!({
                                     "delta": tail,
                                     "ttft_ms": ttft_ms,
-                                    "ttft_source": "measured",
+                                    "ttft_source": ttft_ms.map(|_| "measured"),
                                     "tok_per_sec_source": "estimated",
                                 }),
                             ) {
@@ -2016,7 +2017,11 @@ pub(crate) async fn stream_message(
                                 .max(chunk_count as f64) as i64;
                             let tok_per_sec =
                                 ((est_out as f64) / elapsed_sec * 10.0).round() / 10.0;
-                            let measured_ttft = ttft_ms.unwrap_or(elapsed_sec * 1000.0);
+                            // With no words shown, the time is the whole reply's.
+                            let (reply_ttft, ttft_source) = match ttft_ms {
+                                Some(first) => (first, "measured"),
+                                None => (elapsed_sec * 1000.0, "upper_bound_full_response"),
+                            };
                             let mut metrics = crate::providers::GenerationMetrics {
                                 input_tokens: plan.approx_input_tokens,
                                 output_tokens: est_out,
@@ -2024,8 +2029,8 @@ pub(crate) async fn stream_message(
                                 cache_write_tokens: 0,
                                 cache_reported: false,
                                 prefix: None,
-                                ttft_ms: (measured_ttft * 10.0).round() / 10.0,
-                                ttft_source: "measured".into(),
+                                ttft_ms: (reply_ttft * 10.0).round() / 10.0,
+                                ttft_source: ttft_source.into(),
                                 cold_load_ms,
                                 tok_per_sec,
                                 // The stream path counts the tokens itself.
@@ -5962,6 +5967,138 @@ mod security_tests {
         assert_eq!(metrics["engine_timings"]["prompt_tokens_cached"], 30);
         // TOOL counted the streamed tokens itself.
         assert_eq!(metrics["tok_per_sec_source"], "estimated");
+    }
+
+    /// The usage list says how each row's first words were timed: a streamed
+    /// reply when they came, a reply in one piece only the whole time.
+    #[tokio::test]
+    async fn the_usage_list_says_how_each_reply_was_timed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let (kind, body) = if String::from_utf8_lossy(&buf[..n]).contains("\"stream\":true") {
+                    let parts = [
+                        r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+                        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                        "[DONE]",
+                    ];
+                    ("text/event-stream", parts.iter().map(|p| format!("data: {p}\n\n")).collect::<String>())
+                } else {
+                    let one = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"message":{"content":"hi"},"done":true}"#;
+                    ("application/json", one.to_string())
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        for (route, want) in [("messages/stream", "measured"), ("messages", "upper_bound_full_response")] {
+            let sid = new_ollama_session(&app).await;
+            let resp = app
+                .clone()
+                .oneshot(authed_json(
+                    "POST",
+                    &format!("/api/sessions/{sid}/{route}"),
+                    serde_json::json!({
+                        "text": "hello",
+                        "provider": "ollama",
+                        "model_id": "llama3",
+                        "endpoint": format!("http://{addr}"),
+                        "privacy_class": "local_only"
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{route}");
+            if route == "messages/stream" {
+                read_sse_to_end(&mut resp.into_body()).await;
+            }
+            let (_, rows) = send(&app, authed_get(&format!("/api/usage?session_id={sid}"))).await;
+            assert_eq!(rows.as_array().map(Vec::len), Some(1), "{route}: {rows}");
+            assert_eq!(rows[0]["ttft_source"], want, "{route}: {rows}");
+        }
+    }
+
+    /// A streamed reply is "measured" only when words were shown. Without
+    /// them the time is the whole reply's, in the usage row and in the reply's
+    /// own figures alike.
+    #[tokio::test]
+    async fn a_stream_is_measured_only_when_words_were_shown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const WHOLE: &str = "upper_bound_full_response";
+        const STOP: &str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        const FILTERED: &str = r#"{"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#;
+        const WORDS: &str = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
+        let cases: [(&str, &[&str], &str); 8] = [
+            ("no text", &[STOP], WHOLE),
+            ("thinking never closed", &[r#"{"choices":[{"delta":{"content":"<think>hmm"}}]}"#, STOP], WHOLE),
+            ("thinking, then nothing", &[r#"{"choices":[{"delta":{"content":"<think>hmm</think>\n"}}]}"#, STOP], WHOLE),
+            ("white space only", &[r#"{"choices":[{"delta":{"content":" \n "}}]}"#, STOP], WHOLE),
+            ("declined with no text", &[FILTERED], WHOLE),
+            ("thinking, then words", &[r#"{"choices":[{"delta":{"content":"<think>hmm</think>"}}]}"#, WORDS, STOP], "measured"),
+            ("words held back to the end", &[r#"{"choices":[{"delta":{"content":"<thi"}}]}"#, STOP], "measured"),
+            ("declined after words", &[WORDS, FILTERED], "measured"),
+        ];
+        for (name, parts, want) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body: String = parts.iter().chain(&["[DONE]"]).map(|p| format!("data: {p}\n\n")).collect();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = sock.read(&mut buf).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let app = build_router(test_state(dir.path()));
+            let sid = new_ollama_session(&app).await;
+            let resp = app
+                .clone()
+                .oneshot(authed_json(
+                    "POST",
+                    &format!("/api/sessions/{sid}/messages/stream"),
+                    serde_json::json!({
+                        "text": "hello",
+                        "provider": "ollama",
+                        "model_id": "llama3",
+                        "endpoint": format!("http://{addr}"),
+                        "privacy_class": "local_only"
+                    }),
+                ))
+                .await
+                .unwrap();
+            let events = read_sse_to_end(&mut resp.into_body()).await;
+            let (_, rows) = send(&app, authed_get(&format!("/api/usage?session_id={sid}"))).await;
+            assert_eq!(rows.as_array().map(Vec::len), Some(1), "{name}: {rows}");
+            assert_eq!(rows[0]["ttft_source"], want, "{name}: {rows}");
+            // What was sent while it streamed never claims more than the row.
+            for delta in events.iter().filter(|e| e.event == "delta") {
+                let shown = delta.data["delta"].as_str().unwrap();
+                let source = if shown.trim().is_empty() { serde_json::Value::Null } else { "measured".into() };
+                assert_eq!(delta.data["ttft_source"], source, "{name}: {}", delta.data);
+            }
+            if name.starts_with("declined") {
+                assert!(events.iter().any(|e| e.event == "error"), "{name}: {events:?}");
+            } else {
+                let done = events.iter().find(|e| e.event == "done").expect(name);
+                let metrics = &done.data["metrics"];
+                assert_eq!(metrics["ttft_source"], want, "{name}: {metrics}");
+                assert_eq!(metrics["ttft_ms"], rows[0]["ttft_ms"], "{name}: {metrics}");
+            }
+        }
     }
 
     /// Acceptance: "reattach after browser close".

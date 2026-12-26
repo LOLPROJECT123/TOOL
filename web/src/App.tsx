@@ -2024,7 +2024,7 @@ export default function App() {
                         <th>In / Out / Cached</th>
                         <th>Prompt cache</th>
                         <th>Speed</th>
-                        <th>Time to first token<div className="muted" style={{ textTransform: 'none' }}>TOOL did not store how these were timed.</div></th>
+                        <th>Time to first token</th>
                         <th>Cost</th>
                       </tr>
                     </thead>
@@ -2047,7 +2047,7 @@ export default function App() {
                             )}
                           </td>
                           <td className="mono">{u.tok_per_sec} tok/s</td>
-                          <td className="mono">{firstTokenLabel(u.ttft_ms)}</td>
+                          <td className="mono">{firstTokenLabel(u.ttft_ms, u.ttft_source)}</td>
                           <td className="mono">{replyCost(u)}</td>
                         </tr>
                       ))}

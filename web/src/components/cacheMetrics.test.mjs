@@ -66,9 +66,10 @@ describe('where first-token times are shown', () => {
     assert.match(read('mobile/home/Messages.tsx'), /firstTokenLabel\(metrics\.ttftMs, metrics\.ttftSource\)/);
   });
 
-  it('the usage table gives no source and says so in its heading', () => {
-    assert.match(read('App.tsx'), /firstTokenLabel\(u\.ttft_ms\)/);
-    assert.match(read('App.tsx'), /<th>Time to first token<div[^>]*>TOOL did not store how these were timed\.<\/div><\/th>/);
+  it('the usage table passes each row its source, under a plain heading', () => {
+    assert.match(read('App.tsx'), /firstTokenLabel\(u\.ttft_ms, u\.ttft_source\)/);
+    assert.match(read('App.tsx'), /<th>Time to first token<\/th>/);
+    assert.match(read('types.ts'), /interface UsageRecord \{[^}]*ttft_source\?: string \| null;/);
   });
 
   it('no other place builds the text or renames the source', () => {
