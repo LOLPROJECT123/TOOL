@@ -2,6 +2,9 @@
 //! GitHub's own Windows runner: each fails at once anywhere else. Each prints a
 //! line of its own, which CI looks for.
 
+#[path = "ci_sign_tests.rs"]
+mod sign_tests;
+
 use super::{Halt, StopKey, Watch, WinWatch};
 use crate::hands::fake::FakeClock;
 use std::sync::{Mutex, MutexGuard, PoisonError};

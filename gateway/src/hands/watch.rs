@@ -16,6 +16,9 @@ use memory::{Event, Memory};
 #[path = "watch_events.rs"]
 mod events;
 
+#[path = "watch_sign.rs"]
+mod shown;
+
 // Left out of test builds unless the screen tests of CI are asked for.
 #[cfg(all(windows, any(not(test), feature = "hands-ci-screen-tests")))]
 #[path = "win/mod.rs"]

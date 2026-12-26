@@ -69,7 +69,7 @@ fn take(read: impl FnOnce(usize) -> Option<Event>) {
 
 /// A panic must not leave a procedure Windows calls: the watch is marked dead
 /// and its loop is asked to leave.
-fn guarded(body: impl FnOnce()) {
+pub(super) fn guarded(body: impl FnOnce()) {
     if catch_unwind(AssertUnwindSafe(body)).is_err() {
         LOCAL.with(|local| {
             if let Ok(local) = local.try_borrow() {

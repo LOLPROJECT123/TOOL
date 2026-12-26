@@ -1,0 +1,339 @@
+//! The sign's window, on the watch's thread. It has no name and no window text:
+//! the words are only painted. Messages about the session reach it too.
+
+use super::super::shown;
+use super::super::Halt;
+use super::{hooks, Shared};
+use crate::hands::types::{Refusal, SignView};
+use std::cell::RefCell;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, OnceLock};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const CLASS: PCWSTR = w!("harnessd-sign");
+const DESKTOP_SWITCH: u32 = 0x20;
+const THIS_SESSION: u32 = 0;
+
+struct State {
+    window: HWND,
+    shared: Arc<Shared>,
+    /// The number of the text the window has, and the text.
+    number: u64,
+    view: Option<SignView>,
+    /// Where the window was put, to see that it is still there.
+    placed: RECT,
+    /// Whether it has been painted since it was last hidden.
+    on_screen: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Reads or changes the state. The borrow ends before any call to Windows that
+/// can come back into the window's procedure.
+fn state<T>(with: impl FnOnce(&mut State) -> T) -> Option<T> {
+    STATE.with(|state| state.try_borrow_mut().ok()?.as_mut().map(with))
+}
+
+/// The window and what hangs on it. Dropping it takes all of it down; the
+/// window's class stays for the next one.
+pub(super) struct Sign {
+    window: HWND,
+    switches: HWINEVENTHOOK,
+    told_of_sessions: bool,
+}
+
+impl Drop for Sign {
+    fn drop(&mut self) {
+        // SAFETY: each was set up on this thread.
+        unsafe {
+            if self.switches.0 != 0 && !UnhookWinEvent(self.switches).as_bool() {
+                tracing::warn!("computer control: the desktop hook was not removed");
+            }
+            if self.told_of_sessions && WTSUnRegisterSessionNotification(self.window).is_err() {
+                tracing::warn!("computer control: session messages were not stopped");
+            }
+            STATE.with(|state| *state.borrow_mut() = None);
+            if self.window.0 != 0 && DestroyWindow(self.window).is_err() {
+                tracing::warn!("computer control: the sign's window was already gone");
+            }
+        }
+    }
+}
+
+/// Registers the window's class, once for the whole program.
+fn class_is_there(instance: HINSTANCE) -> bool {
+    static CLASS_MADE: OnceLock<bool> = OnceLock::new();
+    *CLASS_MADE.get_or_init(|| {
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            // SAFETY: one of the system's own cursors, which is never freed.
+            hCursor: unsafe { LoadCursorW(HINSTANCE(0), IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        // SAFETY: the record and its procedure live as long as the program.
+        unsafe { RegisterClassExW(&class) != 0 }
+    })
+}
+
+impl Sign {
+    pub(super) fn make(instance: HINSTANCE, shared: Arc<Shared>) -> Result<Self, Refusal> {
+        if !class_is_there(instance) {
+            return Err(Refusal::NoSign);
+        }
+        let mut sign = Sign { window: HWND(0), switches: HWINEVENTHOOK(0), told_of_sessions: false };
+        // SAFETY: a window of the class above, on this thread; all that is set
+        // up here is taken down in `drop`.
+        unsafe {
+            sign.window = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                CLASS,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                shown::WIDTH,
+                0,
+                HWND(0),
+                HMENU(0),
+                instance,
+                None,
+            );
+            if sign.window.0 == 0 || SetLayeredWindowAttributes(sign.window, COLORREF(0), 245, LWA_ALPHA).is_err() {
+                return Err(Refusal::NoSign);
+            }
+            WTSRegisterSessionNotification(sign.window, THIS_SESSION).map_err(|_| Refusal::NotSeen)?;
+            sign.told_of_sessions = true;
+            sign.switches = SetWinEventHook(DESKTOP_SWITCH, DESKTOP_SWITCH, None, Some(switched), 0, 0, 0);
+        }
+        if sign.switches.0 == 0 {
+            return Err(Refusal::NotSeen);
+        }
+        let window = sign.window;
+        shared.window.store(window.0, SeqCst);
+        STATE.with(|state| {
+            let (number, view, placed, on_screen) = (0, None, RECT::default(), false);
+            *state.borrow_mut() = Some(State { window, shared, number, view, placed, on_screen })
+        });
+        Ok(sign)
+    }
+}
+
+/// Takes up a new text if there is one, and says whether the sign can be seen.
+/// Called at each beat.
+pub(super) fn refresh() {
+    let Some((window, shared)) = state(|s| (s.window, s.shared.clone())) else { return };
+    // The window is gone. With no window, some calls below would mean every
+    // window, or this thread.
+    if window.0 == 0 {
+        return;
+    }
+    let (number, view) = {
+        let wanted = shared.wanted();
+        (wanted.number, wanted.view.clone())
+    };
+    let new = state(|s| {
+        let new = s.number != number;
+        if new {
+            (s.number, s.view) = (number, view.clone());
+            s.on_screen &= view.is_some();
+        }
+        new
+    });
+    if new == Some(true) {
+        // SAFETY: our own window.
+        unsafe {
+            if let Some(view) = &view {
+                place(window, view);
+                let _ = InvalidateRect(window, None, true);
+            } else {
+                let _ = ShowWindow(window, SW_HIDE);
+                shared.painted.store(number, SeqCst);
+            }
+        }
+    }
+    shared.sign_up.store(up(window), SeqCst);
+}
+
+/// Painted, and seen where it was put.
+fn up(window: HWND) -> bool {
+    let Some((on_screen, placed)) = state(|s| (s.on_screen, s.placed)) else { return false };
+    on_screen && can_be_seen(window, &placed)
+}
+
+fn words(view: &SignView) -> String {
+    std::iter::once(&view.status).chain(&view.lines).cloned().collect::<Vec<_>>().join("\n\n")
+}
+
+/// Runs `with` while the sign's font, sized for the screen, is the one of `on`.
+fn with_font<T>(on: HDC, dpi: u32, with: impl FnOnce() -> T) -> T {
+    // SAFETY: a font made here, put back and deleted here.
+    unsafe {
+        let font = CreateFontW(
+            -shown::scaled(shown::FONT_HEIGHT, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            u32::from(DEFAULT_CHARSET.0),
+            u32::from(OUT_DEFAULT_PRECIS.0),
+            u32::from(CLIP_DEFAULT_PRECIS.0),
+            u32::from(CLEARTYPE_QUALITY.0),
+            u32::from(FF_DONTCARE.0),
+            w!("Segoe UI"),
+        );
+        let before = SelectObject(on, font);
+        let done = with();
+        SelectObject(on, before);
+        let _ = DeleteObject(font);
+        done
+    }
+}
+
+/// At the top, in the middle of the main screen, as high as its text needs,
+/// without taking the keyboard.
+fn place(window: HWND, view: &SignView) {
+    // SAFETY: our own window and its device, given back here.
+    unsafe {
+        let dpi = GetDpiForWindow(window);
+        let (wide, high) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let width = shown::scaled(shown::WIDTH, dpi).min(wide);
+        let margin = shown::scaled(shown::MARGIN, dpi);
+        let on = GetDC(window);
+        let mut body = RECT { left: margin, top: 0, right: width - margin, bottom: 0 };
+        let needs = with_font(on, dpi, || text(on, &words(view), &mut body, DT_CALCRECT));
+        ReleaseDC(window, on);
+        let (x, height) = ((wide - width) / 2, shown::height(needs, high, dpi));
+        state(|s| s.placed = RECT { left: x, top: 0, right: x + width, bottom: height });
+        if SetWindowPos(window, HWND_TOPMOST, x, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err() {
+            tracing::warn!("computer control: the sign could not be placed");
+        }
+    }
+}
+
+fn can_be_seen(window: HWND, placed: &RECT) -> bool {
+    let mut cloaked = 0u32;
+    let mut area = RECT::default();
+    // SAFETY: reads about our own window into our own values.
+    unsafe {
+        let size = std::mem::size_of::<u32>() as u32;
+        IsWindowVisible(window).as_bool()
+            && !IsIconic(window).as_bool()
+            && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+            && DwmGetWindowAttribute(window, DWMWA_CLOAKED, std::ptr::addr_of_mut!(cloaked).cast(), size).is_ok()
+            && cloaked == 0
+            && GetWindowRect(window, &mut area).is_ok()
+            && area == *placed
+            && MonitorFromRect(&area, MONITOR_DEFAULTTONULL).0 != 0
+    }
+}
+
+/// Draws `text` into `area`, or only measures it; the height it takes.
+fn text(on: HDC, text: &str, area: &mut RECT, more: DRAW_TEXT_FORMAT) -> i32 {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: our own text and area, on the device we were given to paint on.
+    unsafe { DrawTextW(on, &mut wide, area, DT_WORDBREAK | DT_NOPREFIX | more) }
+}
+
+fn fill(on: HDC, area: &RECT, colour: u32) {
+    // SAFETY: a brush made, used and deleted here.
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(colour));
+        FillRect(on, area, brush);
+        let _ = DeleteObject(brush);
+    }
+}
+
+fn paint(window: HWND) {
+    let held = state(|s| (s.number, s.view.clone(), s.shared.clone()));
+    let mut record = PAINTSTRUCT::default();
+    // SAFETY: inside this window's paint message; ended below.
+    let on = unsafe { BeginPaint(window, &mut record) };
+    let mut painted = None;
+    if let Some((number, Some(view), shared)) = held {
+        let mut client = RECT::default();
+        // SAFETY: our own window.
+        if unsafe { GetClientRect(window, &mut client) }.is_ok() {
+            fill(on, &client, 0x0020_2020);
+            // SAFETY: the colours of the device we paint on; reads our window.
+            let dpi = unsafe {
+                SetTextColor(on, COLORREF(0x00FF_FFFF));
+                SetBkMode(on, TRANSPARENT);
+                GetDpiForWindow(window)
+            };
+            let margin = shown::scaled(shown::MARGIN, dpi);
+            let (right, bottom) = (client.right - margin, client.bottom - margin);
+            let mut body = RECT { left: margin, top: margin, right, bottom };
+            if with_font(on, dpi, || text(on, &words(&view), &mut body, DRAW_TEXT_FORMAT(0))) > 0 {
+                painted = Some((number, shared));
+            }
+        }
+    }
+    // SAFETY: ends what was begun above.
+    unsafe {
+        let _ = EndPaint(window, &record);
+    }
+    let Some((number, shared)) = painted else { return };
+    state(|s| s.on_screen = true);
+    // Up before painted, so that who asks finds both.
+    shared.sign_up.store(up(window), SeqCst);
+    shared.painted.store(number, SeqCst);
+}
+
+fn ends(halt: Halt) {
+    state(|s| s.shared.ends(halt));
+}
+
+/// The window is gone, whoever closed it.
+fn destroyed() {
+    state(|s| {
+        (s.window, s.on_screen) = (HWND(0), false);
+        s.shared.window.store(0, SeqCst);
+        s.shared.sign_up.store(false, SeqCst);
+    });
+}
+
+/// What this window does about a message, or `None` for the system's usual.
+fn handle(window: HWND, message: u32, wparam: WPARAM) -> Option<LRESULT> {
+    match message {
+        WM_PAINT => paint(window),
+        WM_DESTROY => destroyed(),
+        // Another screen size or scaling: the next beat places and paints again.
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            state(|s| s.number = u64::MAX);
+        }
+        WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
+        _ => {
+            if let Some(halt) = shown::system_halt(message, wparam.0) {
+                ends(halt);
+            }
+            return None;
+        }
+    }
+    Some(LRESULT(0))
+}
+
+unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut handled = None;
+    hooks::guarded(|| handled = handle(window, message, wparam));
+    // SAFETY: hands the message on as it came.
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(window, message, wparam, lparam) })
+}
+
+unsafe extern "system" fn switched(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    hooks::guarded(|| ends(Halt::Switched));
+}
