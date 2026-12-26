@@ -717,3 +717,81 @@ describe('Automatic turned on elsewhere, on the phone', () => {
       assert.deepEqual(models(phone), ['small:latest']);
     }));
 });
+describe('a pin set elsewhere after the phone read none', () => {
+  it('is not used unseen', async () => {
+    const pins = {};
+    await withPhone({ pins }, async (phone) => {
+      pins.a = PIN;
+      await phone.say('Hello');
+      assert.equal(phone.messages().length, 0);
+      assert.equal(phone.box(), 'Hello');
+      assert.match(phone.text(), /which the screen had not read/);
+      await phone.enter();
+      assert.equal(phone.messages().length, 1);
+    });
+  });
+});
+
+describe('a phone chat whose messages are being read', () => {
+  it('says so, and not once they are read', async () => {
+    const slow = held();
+    const route = (r) => (r.path.endsWith('/events') ? slow.promise : undefined);
+    await withPhone({ route }, async (phone) => {
+      const messages = () => find(phone.view.tree, (e) => e.type === Messages).props.chat;
+      assert.equal(messages().linesReading, true);
+      slow.give(reply(200, []));
+      await phone.view.settle();
+      assert.equal(messages().linesReading, false);
+    });
+  });
+});
+
+describe('a phone chat whose messages were not read', () => {
+  it('keeps saying so, with a way to read them again', async () => {
+    let fail = true;
+    const route = (r) => (fail && r.path.endsWith('/events') ? reply(500, {}) : undefined);
+    await withPhone({ route }, async (phone) => {
+      const composer = () => find(phone.view.tree, (e) => e.type === Composer);
+      assert.match(phone.text(), /This chat's messages could not be read\./);
+      assert.ok(composer());
+      fail = false;
+      await phone.press(() => phone.at.chat.readLines());
+      assert.doesNotMatch(phone.text(), /could not be read/);
+    });
+  });
+});
+
+describe('a phone chat never read, with a message not confirmed', () => {
+  it('says so, not that they are being read, when the chat is opened again', async () => {
+    const route = (r) => {
+      if (r.path.endsWith('/messages/stream')) throw new TypeError('lost');
+      if (r.path.endsWith('/events')) return reply(500, {});
+      return undefined;
+    };
+    await withPhone({ route }, async (phone) => {
+      await phone.say('Hello');
+      assert.equal(phone.messages().length, 1);
+      await phone.openChat('b');
+      await phone.openChat('a');
+      assert.match(phone.text(), /This chat's messages could not be read\./);
+      assert.doesNotMatch(phone.text(), /Reading…/);
+    });
+  });
+});
+
+describe('a pin the phone did not read', () => {
+  it('is said, and a pin found at Send is not used unseen', async () => {
+    const at = { fail: true };
+    const route = (r) => (at.fail && r.path.endsWith('/model-picker/pin') ? reply(500, {}) : undefined);
+    await withPhone({ route, pins: { a: PIN } }, async (phone) => {
+      assert.match(phone.text(), /Could not read whether this chat has a pinned model\./);
+      at.fail = false;
+      await phone.say('Hello');
+      assert.equal(phone.messages().length, 0);
+      assert.equal(phone.box(), 'Hello');
+      assert.match(phone.text(), /which the screen had not read/);
+      await phone.enter();
+      assert.equal(phone.messages().length, 1);
+    });
+  });
+});

@@ -488,3 +488,7 @@ export function formatBtwCost(costUsd: unknown): string | null {
   }
   return costUsd.toFixed(5);
 }
+
+/** For a queued message whose answer was lost or unreadable: it may be queued. */
+export const UNCONFIRMED_ADD =
+  'Could not confirm that the message was queued. Sending the same words again adds it once, as long as the reply is still being written and nothing else was queued since.';

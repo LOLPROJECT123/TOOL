@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AutoCompactNotices, AutoCompactPanel } from '../../components/autocompact/AutoCompactPanel';
 import { ModelPicker } from '../../components/ModelPicker';
-import { EFFORTS, notKnownModel } from '../../components/autoModel';
+import { EFFORTS, PIN_UNREAD, notKnownModel } from '../../components/autoModel';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
@@ -182,6 +182,11 @@ export function HomeScreen(props: Props) {
           {/* Always there, so a screen reader hears what appears in it. */}
           <div className="m-autoline" role="status">
             {autoProblem && <p>{autoProblem}</p>}
+            {chat.pinUnread && (
+              <p>
+                {PIN_UNREAD} <button type="button" className="btn sm" onClick={chat.pinChanged}>Try again</button>
+              </p>
+            )}
           </div>
           <Composer chat={chat} chatId={chatId} onSettings={() => setSettingsOpen(true)} />
         </>

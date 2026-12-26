@@ -39,8 +39,11 @@ export const NOW_AUTOMATIC =
 /** What to name as the model while it is not known whether Automatic is on. The
  *  name comes last, so a narrow screen cuts it and not the rest. */
 export const notKnownModel = (label: string) => `not known: Automatic, or else ${label}`;
+export const PIN_UNREAD = 'Could not read whether this chat has a pinned model.';
+export const PIN_FOUND =
+  'This chat has a pinned model, which the screen had not read when you pressed Send. Nothing was sent. Send again to use it.';
 export const PIN_REMOVED = "This chat's pin was removed. Nothing was sent. Check the model and send again.";
-export const TIGHTENED ='The privacy level was made stricter after you pressed Send. Nothing was sent. Send it again.';
+export const TIGHTENED = 'The privacy level was made stricter after you pressed Send. Nothing was sent. Send it again.';
 
 export const pickedLine = (name: string, reason: string) => `Picked ${name}: ${reason}`;
 

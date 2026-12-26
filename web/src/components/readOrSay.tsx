@@ -38,7 +38,7 @@ export async function readOnce<T>(url: string, fits: (body: unknown) => boolean)
   return { data, problem, why };
 }
 
-const NONE ={ url: null as string | null, data: null, problem: null, why: '', reading: false };
+const NONE = { url: null as string | null, data: null, problem: null, why: '', reading: false };
 
 /** Reads `url` at first and whenever it changes (null: not yet). Only the answer
  *  to the newest read counts; `done` gets it, or null when that read failed. */

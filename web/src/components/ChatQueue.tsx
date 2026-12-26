@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { isQueueList, reorderWaitingItems } from './coreHelpers';
+import { UNCONFIRMED_ADD, isQueueList, reorderWaitingItems } from './coreHelpers';
 
 // Messages typed while a reply is being written (#110). The gateway holds the
 // queue and sends from it; this only shows it and asks for changes.
@@ -35,6 +35,7 @@ const NO_STEERING =
   "This reply can't be steered midway. TOOL keeps what is written and continues with your message.";
 
 const UNREADABLE = 'TOOL could not read the list of waiting messages.';
+const LOST = 'Could not reach the gateway about the waiting messages.';
 // After these, what was read before is taken off. Only signing in again can be
 // followed by another look.
 const SIGNED_OUT = 'The waiting messages cannot be read: this browser is not signed in. Sign in again.';
@@ -134,7 +135,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
         }
         return readable ? null : UNREADABLE;
       } catch {
-        return 'Could not reach the gateway about the waiting messages.';
+        return LOST;
       } finally {
         if (isMutation) {
           inFlightMutationsRef.current -= 1;
@@ -201,7 +202,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
     if (retry.current?.of !== of) retry.current = { of, key: newKey() };
     const problem = await call(sid, '/items', 'POST', { ...model, text, mode, client_key: retry.current.key });
     if (!problem) retry.current = null;
-    return problem;
+    return problem === LOST || problem === UNREADABLE ? UNCONFIRMED_ADD : problem;
   };
 
   const act = async (tail: string, method: string, body?: unknown, deleted?: string[]) => {

@@ -65,6 +65,14 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           </button>
         )}
       </div>
+      {chat.linesUnread && (
+        <div className="m-problem m-error">
+          <span role="alert">This chat&apos;s messages could not be read. {chat.linesUnread}</span>
+          <button type="button" className="m-text-button" onClick={chat.readLines}>
+            Try again
+          </button>
+        </div>
+      )}
       {chat.kept && !chat.asking && (
         <div className="m-problem m-error">
           <span role="alert">{chat.kept}</span>

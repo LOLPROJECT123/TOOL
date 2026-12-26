@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 // PR feedback (#38). Owner-only screen.
 // Failed checks, merge conflicts and review comments on pull requests,
@@ -70,27 +71,15 @@ async function errorText(res: Response): Promise<string> {
 }
 
 export function PrFeedbackPanel() {
-  const [items, setItems] = useState<Item[]>([]);
-  const [counts, setCounts] = useState<Counts | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [action, setAction] = useState<Record<string, string>>({});
 
-  const load = useCallback(async () => {
-    const res = await fetch('/api/pr-feedback/items');
-    if (!res.ok) {
-      setError(`Could not load PR feedback: ${await errorText(res)}`);
-      return;
-    }
-    const d = await res.json();
-    setItems(d.items ?? []);
-    setCounts(d.counts ?? null);
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const read = useRead<{ items: Item[]; counts?: Counts | null }>('/api/pr-feedback/items', (body) => lists(body, 'items'));
+  const items = read.data?.items ?? [];
+  const counts = read.data?.counts ?? null;
+  const load = read.again;
 
   const post = async (path: string, body: unknown, done: (d: Record<string, unknown>) => string) => {
     setBusy(true);
@@ -129,7 +118,7 @@ export function PrFeedbackPanel() {
   return (
     <div className="card">
       <div className="card-header">
-        <h3 className="card-title">PR feedback ({total})</h3>
+        <h3 className="card-title">PR feedback ({read.data ? total : 'not known'})</h3>
         <button className="btn sm" onClick={() => void load()} disabled={busy}>
           Refresh
         </button>
@@ -159,7 +148,9 @@ export function PrFeedbackPanel() {
       )}
       <div role="alert">{error && <div style={{ color: 'var(--danger, #b42318)' }}>{error}</div>}</div>
       {notice && <div>{notice}</div>}
-      {total === 0 && <p>No PR feedback yet. Send a PR snapshot to POST /api/pr-feedback/ingest.</p>}
+      {readNote([['PR feedback', read]], Boolean(read.data))}
+      {!read.data && !read.problem && <p>Reading PR feedback…</p>}
+      {read.data && total === 0 && <p>No PR feedback yet. Send a PR snapshot to POST /api/pr-feedback/ingest.</p>}
       {items.map((it) => (
         <div key={it.id} style={{ borderTop: '1px solid var(--border)', padding: '8px 0' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>

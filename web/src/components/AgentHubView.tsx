@@ -202,6 +202,7 @@ export const AgentHubView: React.FC = () => {
   }, [showNewBotModal]);
   // Null until a model is picked in the dialog.
   const [newModel, setNewModel] = useState<string | null>(null);
+  const [newModelName, setNewModelName] = useState('');
   // The model picker's list. Null while it is read, or if it cannot be.
   const [models, setModels] = useState<ModelList | null>(null);
   const [listFailed, setListFailed] = useState(false);
@@ -465,11 +466,15 @@ export const AgentHubView: React.FC = () => {
   // While the list is on its way, and for a picked model without a full list,
   // the built-in test model must not take another's place.
   const pickUnchecked = newModel === choiceKey(BUILTIN) ? false : newModel === null ? !models && !listFailed : !models?.ready;
+  // The list was read and the picked model is not in it: none takes its place.
+  const gone = newModel !== null && !!models?.ready && !offered(models).some((c) => choiceKey(c) === newModel);
+  // A picked model keeps its place and name in the dropdown until the owner picks again.
+  const held = gone || (pickUnchecked && newModel !== null);
 
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
     // One at a time: a second press would make a second bot.
-    if (!newName.trim() || makingBot.current !== null || pickUnchecked) return;
+    if (!newName.trim() || makingBot.current !== null || pickUnchecked || gone) return;
     const picked = chosen(models, newModel);
     const opening = newBotOpening.current;
     makingBot.current = newName;
@@ -1231,10 +1236,15 @@ export const AgentHubView: React.FC = () => {
             <div style={{ display: 'grid', gap: 8 }}>
               <select
                 aria-label="Model"
-                value={choiceKey(chosen(models, newModel))}
-                onChange={(e) => setNewModel(e.target.value)}
+                value={held ? newModel : choiceKey(chosen(models, newModel))}
+                onChange={(e) => {
+                  setNewModel(e.target.value);
+                  const picked = offered(models).find((c) => choiceKey(c) === e.target.value);
+                  if (picked) setNewModelName(picked.label);
+                }}
                 style={{ minWidth: 0, padding: 8, borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
               >
+                {held && <option value={newModel!} disabled={gone}>{newModelName}</option>}
                 {offered(models).map((o) => (
                   <option key={choiceKey(o)} value={choiceKey(o)}>{o.label}</option>
                 ))}
@@ -1268,7 +1278,12 @@ export const AgentHubView: React.FC = () => {
                       : 'The model you picked is being checked again.'}
                 </span>
               )}
-              <button type="submit" className="btn primary" disabled={beingMade !== null || pickUnchecked}>{beingMade ? 'Creating…' : 'Create Bot'}</button>
+              {gone && (
+                <span role="status" style={{ alignSelf: 'center', fontSize: 12, color: 'var(--text-secondary)' }}>
+                  The model you picked is no longer offered. Pick another one.
+                </span>
+              )}
+              <button type="submit" className="btn primary" disabled={beingMade !== null || pickUnchecked || gone}>{beingMade ? 'Creating…' : 'Create Bot'}</button>
             </div>
           </form>
         </div>

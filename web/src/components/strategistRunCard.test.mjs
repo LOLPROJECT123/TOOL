@@ -462,3 +462,9 @@ test('the level cannot be changed while a start is on its way or a run is going'
   await view.settle();
   assert.equal(labelled(view, 'What may be used').props.disabled, true);
 });
+
+test('an answer with no list of models is a failed read, not a list of none', async () => {
+  gateway({ models: () => json(200, {}) });
+  const view = await card();
+  assert.ok(words(view.tree).includes(MODELS_FAILED), words(view.tree));
+});
