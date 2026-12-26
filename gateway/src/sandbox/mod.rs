@@ -595,12 +595,12 @@ fn file_search_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -
     let Ok(s) = serde_json::from_str::<SearchCommand>(command) else {
         return effect_err("error", "Malformed search request.".into());
     };
-    let root = match resolve_confined_path(workspace_dir, s.root.as_deref().unwrap_or(".")) {
-        Ok(r) => r,
+    let (top, root) = match project_files::search_start(workspace_dir, s.root.as_deref().unwrap_or(".")) {
+        Ok(start) => start,
         Err(r) => return effect_err("blocked_confinement", r),
     };
     let max = s.max_matches.unwrap_or(50).min(500) as usize;
-    match crate::worktrees::fast_search_no_links(&root, &s.query, s.case_sensitive, max) {
+    match crate::worktrees::fast_search_no_links(top, &root, &s.query, s.case_sensitive, max) {
         Ok(mut res) => {
             redact_search_result(&mut res);
             let out = serde_json::to_string(&res).unwrap_or_default();

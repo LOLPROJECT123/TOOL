@@ -405,11 +405,47 @@ fn copied_lines(src: &str, new: &str, edits: &[HashlineEdit]) -> Vec<(usize, usi
     copied
 }
 
+/// The hashline edit of the file at `first`: worked out from the text read
+/// there, and written to the same path, reached again, while the file still
+/// holds that text.
+fn edit_at_place(
+    workspace: &Path,
+    path: &str,
+    edits: &[HashlineEdit],
+    first: crate::sandbox::project_files::Place,
+) -> std::result::Result<(String, HashlineApplyResult), crate::sandbox::project_files::NotOpened> {
+    use crate::sandbox::git_guard;
+    use crate::sandbox::project_files::{self, NotOpened};
+    let failed = |e: String| NotOpened::Failed(std::io::Error::other(e));
+    let src = first.reader().and_then(std::io::read_to_string).map_err(NotOpened::from_open)?;
+    let applied = apply_to_file(&src, edits).map_err(|e| failed(e.to_string()))?;
+    let updated = format!("{}\n", applied.updated_content);
+    let copied = copied_lines(&src, &updated, edits);
+    let carried = carried_over(&hidden_ranges(&src), &copied);
+    let typed_mark = edits.iter().any(|e| git_guard::holds_placeholder(&e.replacement));
+    #[cfg(test)]
+    project_files::at(project_files::Step::Checked, &first.real);
+    let turn = git_guard::turn();
+    let name = first.real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let allowed = |real: &Path| git_guard::check_write(path, real);
+    let target = project_files::place_again(first, workspace, path, &allowed).map_err(|e| match e {
+        // A folder on the way went away since the file was read.
+        NotOpened::Failed(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            failed(git_guard::NotWritten::Changed(name).to_string())
+        }
+        other => other,
+    })?;
+    git_guard::write_edit_at(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried)
+        .map_err(|e| failed(e.to_string()))?;
+    Ok((src, applied))
+}
+
 /// Execute a sequence of tool operations in one gateway call (Nanocode 1.0 Code Mode)
 /// so only the reduced summary enters the LLM context window.
 ///
-/// Every path is confined to `workspace` with `resolve_confined_path`
-/// (search never follows links), and `diagnostics` is refused: it runs
+/// Files are reached as the file tools reach them (`project_files`): from the
+/// project folder held open, one name at a time (search passes links over),
+/// and `diagnostics` is refused: it runs
 /// project build tooling (build.rs etc.) outside the OS sandbox without an
 /// approval step, so it fails closed here.
 pub fn execute_code_mode(
@@ -417,7 +453,8 @@ pub fn execute_code_mode(
     ops: &[CodeModeOp],
     permission_mode: PermissionMode,
 ) -> CodeModeBatchResult {
-    use crate::sandbox::resolve_confined_path;
+    use crate::sandbox::git_guard;
+    use crate::sandbox::project_files::{self, Missing, NotOpened};
     let started = std::time::Instant::now();
     let mut results = Vec::with_capacity(ops.len());
     let mut all_ok = true;
@@ -429,15 +466,15 @@ pub fn execute_code_mode(
                 root,
                 max_matches,
             } => {
-                let root_path = match resolve_confined_path(workspace, root.as_deref().unwrap_or(".")) {
-                    Ok(p) => p,
+                let (top, root_path) = match project_files::search_start(workspace, root.as_deref().unwrap_or(".")) {
+                    Ok(start) => start,
                     Err(reason) => {
                         all_ok = false;
                         results.push(blocked_step(idx, "search", reason));
                         continue;
                     }
                 };
-                match fast_search_no_links(&root_path, query, false, max_matches.unwrap_or(20)) {
+                match fast_search_no_links(top, &root_path, query, false, max_matches.unwrap_or(20)) {
                     Ok(mut res) => {
                         crate::sandbox::redact_search_result(&mut res);
                         let summary = format!(
@@ -471,9 +508,12 @@ pub fn execute_code_mode(
                 path,
                 start_line,
                 end_line,
-            } => match resolve_confined_path(workspace, path)
-                .map_err(|r| (true, r))
-                .and_then(|p| std::fs::read_to_string(p).map_err(|e| (false, e.to_string())))
+            } => match project_files::open_to_read(workspace, path)
+                .map_err(|e| match e {
+                    NotOpened::Refused(r) => (true, r),
+                    NotOpened::Failed(e) => (false, e.to_string()),
+                })
+                .and_then(|(file, _)| std::io::read_to_string(file).map_err(|e| (false, e.to_string())))
             {
                 Err((true, reason)) => {
                     all_ok = false;
@@ -522,13 +562,24 @@ pub fn execute_code_mode(
                 }
             },
             CodeModeOp::EditHashline { path, edits } => {
-                let target = match crate::sandbox::git_guard::resolve_for_write(workspace, path) {
-                    Ok(t) => t,
-                    Err(reason) => {
+                // As `file_edit` does it: names first, then the place is judged
+                // before anything is read, and the text is written only where
+                // the file still holds what was read.
+                if git_guard::names_git_data(path) {
+                    all_ok = false;
+                    results.push(blocked_step(idx, "edit_hashline", git_guard::REFUSAL.into()));
+                    continue;
+                }
+                let allowed = |real: &Path| git_guard::check_write(path, real);
+                let first = match project_files::place(workspace, path, Missing::Leave, &allowed) {
+                    Ok(place) => Ok(place),
+                    Err(NotOpened::Refused(reason)) => {
                         all_ok = false;
                         results.push(blocked_step(idx, "edit_hashline", reason));
                         continue;
                     }
+                    // Said after the permission check, as any failure to read is.
+                    Err(failed) => Err(failed),
                 };
                 let perm = evaluate_permission(permission_mode, "edit_hashline", path);
                 if !perm.allowed {
@@ -542,19 +593,7 @@ pub fn execute_code_mode(
                     });
                     continue;
                 }
-                match std::fs::read_to_string(&target)
-                    .map_err(|e| anyhow!(e))
-                    .and_then(|src| {
-                        let applied = apply_to_file(&src, edits)?;
-                        let updated = format!("{}\n", applied.updated_content);
-                        let copied = copied_lines(&src, &updated, edits);
-                        let carried = carried_over(&hidden_ranges(&src), &copied);
-                        let typed_mark = edits.iter().any(|e| crate::sandbox::git_guard::holds_placeholder(&e.replacement));
-                        let turn = crate::sandbox::git_guard::turn();
-                        crate::sandbox::git_guard::write_edit(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried)
-                            .map_err(|e| anyhow!("{e}"))?;
-                        Ok((src, applied))
-                    }) {
+                match first.and_then(|first| edit_at_place(workspace, path, edits, first)) {
                     Ok((src, applied)) => {
                         let summary = format!(
                             "edited {} ({} edits applied, lines {}->{})",
@@ -567,6 +606,10 @@ pub fn execute_code_mode(
                             summary,
                             data: edit_answer(&src, &applied),
                         });
+                    }
+                    Err(NotOpened::Refused(reason)) => {
+                        all_ok = false;
+                        results.push(blocked_step(idx, "edit_hashline", reason));
                     }
                     Err(e) => {
                         all_ok = false;

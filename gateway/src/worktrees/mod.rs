@@ -3,6 +3,8 @@ pub mod agent_lifecycle;
 use crate::harness_engine::line_hash;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -1874,51 +1876,126 @@ const SKIP_DIRS: &[&str] = &[
     ".venv",
 ];
 
+/// Files larger than this are not searched.
+const MAX_SEARCHED_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What one search has found so far.
+struct Found {
+    needle: String,
+    case_sensitive: bool,
+    /// Match and return lines as their file is shown.
+    as_shown: bool,
+    limit: usize,
+    started: Instant,
+    files_scanned: usize,
+    matches: Vec<SearchMatch>,
+    truncated: bool,
+}
+
+impl Found {
+    fn new(query: &str, case_sensitive: bool, max_matches: usize, as_shown: bool) -> Result<Self> {
+        if query.trim().is_empty() {
+            return Err(anyhow!("Search query cannot be empty"));
+        }
+        Ok(Self {
+            needle: if case_sensitive { query.to_string() } else { query.to_lowercase() },
+            case_sensitive,
+            as_shown,
+            limit: max_matches.clamp(1, 500),
+            started: Instant::now(),
+            files_scanned: 0,
+            matches: Vec::new(),
+            truncated: false,
+        })
+    }
+
+    /// Search the bytes of the file `rel`; a binary file is passed over.
+    fn look_in(&mut self, rel: &Path, bytes: &[u8]) {
+        if bytes.iter().take(512).any(|&b| b == 0) {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else { return };
+        self.files_scanned += 1;
+        let rel = rel.to_string_lossy().to_string();
+
+        let (needle, case_sensitive) = (&self.needle, self.case_sensitive);
+        let holds = |line: &str| {
+            if case_sensitive {
+                line.contains(needle)
+            } else {
+                line.to_lowercase().contains(needle)
+            }
+        };
+        let mut shown = None;
+        for (idx, line) in text.lines().enumerate() {
+            if !holds(line) {
+                continue;
+            }
+            // Before the limit, so that a hit on hidden text takes no place.
+            let line = if self.as_shown { crate::egress::shown_line(&mut shown, text, idx) } else { line };
+            if holds(line) {
+                let h = line_hash(line);
+                let ln = idx + 1;
+                self.matches.push(SearchMatch {
+                    file: rel.clone(),
+                    line: ln,
+                    hash: h.clone(),
+                    text: line.to_string(),
+                    hashline_ref: format!("{}:{}:{}| {}", rel, ln, h, line),
+                });
+                if self.matches.len() >= self.limit {
+                    self.truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn result(self, query: &str, root: &Path) -> FastSearchResult {
+        FastSearchResult {
+            query: query.to_string(),
+            root: root.to_string_lossy().to_string(),
+            files_scanned: self.files_scanned,
+            matches: self.matches,
+            truncated: self.truncated,
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+        }
+    }
+}
+
+impl crate::sandbox::project_files::Search for Found {
+    fn folder(&mut self, rel: &Path) -> bool {
+        rel.file_name().is_some_and(|name| !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()))
+    }
+
+    fn file(&mut self, rel: &Path, file: std::fs::File) -> ControlFlow<()> {
+        // The size is that of the open file, and the read stops at the limit
+        // too: the file may grow meanwhile.
+        if !file.metadata().is_ok_and(|m| m.len() <= MAX_SEARCHED_BYTES) {
+            return ControlFlow::Continue(());
+        }
+        #[cfg(test)]
+        crate::sandbox::project_files::at(crate::sandbox::project_files::Step::Checked, rel);
+        let mut bytes = Vec::new();
+        let read = file.take(MAX_SEARCHED_BYTES + 1).read_to_end(&mut bytes);
+        if read.is_ok() && bytes.len() as u64 <= MAX_SEARCHED_BYTES {
+            self.look_in(rel, &bytes);
+        }
+        match self.truncated {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        }
+    }
+}
+
 pub fn fast_search(
     root: &Path,
     query: &str,
     case_sensitive: bool,
     max_matches: usize,
 ) -> Result<FastSearchResult> {
-    fast_search_impl(root, query, case_sensitive, max_matches, true, false)
-}
-
-/// `fast_search` that never follows symbolic links or junctions, so a link
-/// inside a confined root cannot expose files outside it. This is the search of
-/// the model's tools: it matches and returns lines as their file is shown.
-pub fn fast_search_no_links(
-    root: &Path,
-    query: &str,
-    case_sensitive: bool,
-    max_matches: usize,
-) -> Result<FastSearchResult> {
-    fast_search_impl(root, query, case_sensitive, max_matches, false, true)
-}
-
-fn fast_search_impl(
-    root: &Path,
-    query: &str,
-    case_sensitive: bool,
-    max_matches: usize,
-    follow_links: bool,
-    as_shown: bool,
-) -> Result<FastSearchResult> {
-    if query.trim().is_empty() {
-        return Err(anyhow!("Search query cannot be empty"));
-    }
-    let started = Instant::now();
-    let needle = if case_sensitive {
-        query.to_string()
-    } else {
-        query.to_lowercase()
-    };
-
+    let mut found = Found::new(query, case_sensitive, max_matches, false)?;
     let mut stack = vec![root.to_path_buf()];
-    let mut files_scanned = 0usize;
-    let mut matches = Vec::new();
-    let mut truncated = false;
-    let limit = max_matches.clamp(1, 500);
-
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
@@ -1928,9 +2005,6 @@ fn fast_search_impl(
             let path = entry.path();
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
-            if !follow_links && entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
-                continue;
-            }
             if path.is_dir() {
                 if !SKIP_DIRS.contains(&name.as_ref()) {
                     stack.push(path);
@@ -1942,74 +2016,43 @@ fn fast_search_impl(
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            if meta.len() > 2 * 1024 * 1024 {
+            if meta.len() > MAX_SEARCHED_BYTES {
                 continue;
             }
             let bytes = match std::fs::read(&path) {
                 Ok(b) => b,
                 Err(_) => continue,
             };
-            if bytes.iter().take(512).any(|&b| b == 0) {
-                continue;
-            }
-            let text = match std::str::from_utf8(&bytes) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            files_scanned += 1;
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
-
-            let holds = |line: &str| {
-                if case_sensitive {
-                    line.contains(&needle)
-                } else {
-                    line.to_lowercase().contains(&needle)
-                }
-            };
-            let mut shown = None;
-            for (idx, line) in text.lines().enumerate() {
-                if !holds(line) {
-                    continue;
-                }
-                // Before the limit, so that a hit on hidden text takes no place.
-                let line = if as_shown { crate::egress::shown_line(&mut shown, text, idx) } else { line };
-                if holds(line) {
-                    let h = line_hash(line);
-                    let ln = idx + 1;
-                    matches.push(SearchMatch {
-                        file: rel.clone(),
-                        line: ln,
-                        hash: h.clone(),
-                        text: line.to_string(),
-                        hashline_ref: format!("{}:{}:{}| {}", rel, ln, h, line),
-                    });
-                    if matches.len() >= limit {
-                        truncated = true;
-                        break;
-                    }
-                }
-            }
-            if truncated {
+            found.look_in(path.strip_prefix(root).unwrap_or(&path), &bytes);
+            if found.truncated {
                 break;
             }
         }
-        if truncated {
+        if found.truncated {
             break;
         }
     }
+    Ok(found.result(query, root))
+}
 
-    Ok(FastSearchResult {
-        query: query.to_string(),
-        root: root.to_string_lossy().to_string(),
-        files_scanned,
-        matches,
-        truncated,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+/// The search of the model's tools, of the folder `top` held open (`root` is
+/// its path): each name is opened from the folder that lists it and links are
+/// passed over. It matches and returns lines as their file is shown. With no
+/// folder there is nothing to find.
+pub(crate) fn fast_search_no_links(
+    top: Option<crate::sandbox::project_files::Held>,
+    root: &Path,
+    query: &str,
+    case_sensitive: bool,
+    max_matches: usize,
+) -> Result<FastSearchResult> {
+    use crate::sandbox::project_files::{walk_folder, Order};
+    let mut found = Found::new(query, case_sensitive, max_matches, true)?;
+    if let Some(top) = top {
+        // A folder that cannot be listed holds nothing to find.
+        let _ = walk_folder(top, Order::FoldersLast, &mut found);
+    }
+    Ok(found.result(query, root))
 }
 
 /// OMP-inspired post-edit compiler / type diagnostics hook.

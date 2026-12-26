@@ -2,15 +2,15 @@
 //! folder that is already open, without letting the system follow a link.
 
 use std::collections::VecDeque;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Missing, NotOpened, Refusal};
+use super::{Child, Missing, NotOpened, Refusal, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
 use crate::sandbox::{dir_id_of, is_unc_like, pin_dir_with_id, refused_folder, whole_line_or, NOT_THE_SAME_FOLDER};
@@ -19,8 +19,6 @@ use crate::sandbox::{dir_id_of, is_unc_like, pin_dir_with_id, refused_folder, wh
 const MAX_LINKS: u32 = 40;
 /// How often one name is looked at again when it changes while it is opened.
 const MAX_TRIES: u32 = 3;
-/// Folders held open below the project folder.
-const MAX_DEPTH: usize = 64;
 
 /// Where a file is or will be: its folder, held open, and its name there.
 /// `real` is its path with links followed.
@@ -31,6 +29,17 @@ pub(crate) struct Place {
     name: OsString,
     /// The path as asked, for a refusal.
     asked: String,
+    /// How far below the project folder `folder` is.
+    depth: usize,
+}
+
+/// A folder of the project, held open to be listed.
+pub(crate) struct Held {
+    folder: File,
+    /// Its path with links followed.
+    pub(crate) real: PathBuf,
+    /// How far below the project folder it is.
+    pub(super) depth: usize,
 }
 
 /// A folder on the way, held open.
@@ -76,6 +85,22 @@ pub(crate) fn place_again(
     before_making: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<Place, NotOpened> {
     place(workspace, raw, Missing::Leave, before_making)
+}
+
+/// The folder at `raw`, open to be listed.
+pub(crate) fn open_folder(workspace: &Path, raw: &str) -> Result<Held, NotOpened> {
+    let place = walk(workspace, raw, false, Missing::Leave, &|_| Ok(()))?;
+    let depth = place.depth + usize::from(place.name != ".");
+    if depth > MAX_DEPTH {
+        return Err(NotOpened::Refused(format!(
+            "Failed to resolve path '{}': {}",
+            place.asked,
+            io::Error::from_raw_os_error(libc::ENAMETOOLONG)
+        )));
+    }
+    // A descriptor of its own, also when the folder is the one already held.
+    let folder = open_folder_at(&place.folder, &place.name).map_err(NotOpened::Failed)?;
+    Ok(Held { folder, real: place.real, depth })
 }
 
 /// An ordinary file, open for reading, and its path. Nothing else is returned.
@@ -204,7 +229,7 @@ fn walk(
                 }
             }
             Some(Kind::Folder) if !last && levels.len() > MAX_DEPTH => return Err(unresolved(libc::ENAMETOOLONG)),
-            Some(Kind::Folder) if !last => match open_folder(&here.folder, &name) {
+            Some(Kind::Folder) if !last => match open_folder_at(&here.folder, &name) {
                 Ok(folder) => {
                     #[cfg(test)]
                     at(Step::Entered, &real);
@@ -245,7 +270,7 @@ fn walk(
                 }
                 #[cfg(test)]
                 at(Step::BeforeMaking, &real);
-                match make_folder(&here.folder, &name).and_then(|()| open_folder(&here.folder, &name)) {
+                match make_folder(&here.folder, &name).and_then(|()| open_folder_at(&here.folder, &name)) {
                     Ok(folder) => {
                         levels.push(Level { folder, real });
                         tries = 0;
@@ -267,14 +292,14 @@ fn walk(
         // The last name: a file, a folder, or nothing yet.
         before_making(&real).map_err(NotOpened::Refused)?;
         return match levels.pop() {
-            Some(held) => Ok(Place { real, folder: held.folder, name, asked: trimmed.to_string() }),
+            Some(held) => Ok(Place { real, folder: held.folder, name, asked: trimmed.to_string(), depth: levels.len() }),
             None => Err(outside()),
         };
     }
     // The path ends in a folder that is already held.
     let Some(held) = levels.pop() else { return Err(outside()) };
     before_making(&held.real).map_err(NotOpened::Refused)?;
-    Ok(Place { real: held.real, folder: held.folder, name: ".".into(), asked: trimmed.to_string() })
+    Ok(Place { real: held.real, folder: held.folder, name: ".".into(), asked: trimmed.to_string(), depth: levels.len() })
 }
 
 /// What follows `base` in `path`; macOS ignores letter case.
@@ -330,8 +355,102 @@ fn open_at(folder: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> 
     }
 }
 
-fn open_folder(folder: &File, name: &OsStr) -> io::Result<File> {
+fn open_folder_at(folder: &File, name: &OsStr) -> io::Result<File> {
     open_at(folder, name, libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+/// An open directory stream, closed when dropped.
+struct Listing(*mut libc::DIR);
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        // SAFETY: the stream is open and closed only here.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+impl Held {
+    /// The names in the folder, without `.` and `..`, in the system's order.
+    pub(crate) fn names(&self) -> io::Result<Vec<OsString>> {
+        // A descriptor of its own: a listing moves its place in the folder.
+        let again = OwnedFd::from(open_folder_at(&self.folder, OsStr::new("."))?).into_raw_fd();
+        // SAFETY: `again` is an open folder that nothing else owns.
+        let stream = unsafe { libc::fdopendir(again) };
+        if stream.is_null() {
+            let e = io::Error::last_os_error();
+            // SAFETY: the stream was not made, so `again` is still ours.
+            unsafe { libc::close(again) };
+            return Err(e);
+        }
+        let stream = Listing(stream);
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: the stream is open and used by this thread only.
+            #[cfg(target_os = "linux")]
+            let entry = unsafe { libc::readdir64(stream.0) };
+            // SAFETY: the stream is open and used by this thread only.
+            #[cfg(not(target_os = "linux"))]
+            let entry = unsafe { libc::readdir(stream.0) };
+            // The end, or an error: what was read so far is what there is.
+            if entry.is_null() {
+                return Ok(names);
+            }
+            // SAFETY: the entry is valid until the next call, and its name ends
+            // in zero.
+            let name = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) }.to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsString::from_vec(name.to_vec()));
+            }
+        }
+    }
+
+    /// Open `name` in the folder, without following a link there and without
+    /// waiting for the other end of a pipe. What is neither a file nor a folder
+    /// is not opened; what was opened says what it is.
+    pub(crate) fn child(&self, name: &OsStr) -> io::Result<Child> {
+        let name = one_name(name)?;
+        match look(&self.folder, name)? {
+            Some(Kind::Folder | Kind::File) => {}
+            Some(Kind::Link) => return Ok(Child::Link),
+            Some(Kind::Other) => return Ok(Child::Other),
+            None => return Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        }
+        #[cfg(test)]
+        at(Step::Looked, &self.real.join(name));
+        let file = match open_at(&self.folder, name, libc::O_RDONLY | libc::O_NONBLOCK) {
+            Ok(file) => file,
+            Err(e) => {
+                return match e.raw_os_error() {
+                    Some(libc::ELOOP) => Ok(Child::Link),
+                    // A socket, or a device with nothing behind it.
+                    Some(libc::ENXIO | libc::ENODEV | libc::EOPNOTSUPP) => Ok(Child::Other),
+                    _ => Err(e),
+                };
+            }
+        };
+        let kind = file.metadata()?.file_type();
+        Ok(if kind.is_dir() {
+            Child::Folder(Held { folder: file, real: self.real.join(name), depth: self.depth + 1 })
+        } else if kind.is_file() {
+            Child::File(file)
+        } else {
+            Child::Other
+        })
+    }
+
+    /// Whether `name` is a folder, for one that could not be opened.
+    pub(super) fn is_folder(&self, name: &OsStr) -> bool {
+        matches!(look(&self.folder, name), Ok(Some(Kind::Folder)))
+    }
+}
+
+/// `name`, when it is one name and not a path.
+pub(super) fn one_name(name: &OsStr) -> io::Result<&OsStr> {
+    match name.as_bytes() {
+        b"" | b"." | b".." => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        bytes if bytes.contains(&b'/') => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        _ => Ok(name),
+    }
 }
 
 fn make_folder(folder: &File, name: &OsStr) -> io::Result<()> {

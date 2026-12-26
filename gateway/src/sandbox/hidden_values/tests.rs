@@ -303,17 +303,25 @@ async fn a_value_that_also_stands_in_plain_sight_does_not_stop_edits() {
     assert!(e.get("app.conf") == text.replace("size = 1", "size = 2"), "the file is not as wanted");
 }
 
+/// The write of an edit that was worked out from `from`, as the tools make it.
+fn write_edit_of(ws: &std::path::Path, name: &str, bytes: &[u8], from: &str) -> Result<(), git_guard::NotWritten> {
+    use crate::sandbox::project_files::{place, Missing};
+    let turn = git_guard::turn();
+    let target = place(ws, name, Missing::Leave, &|_| Ok(())).unwrap();
+    git_guard::write_edit_at(&turn, &target, bytes, from, false, &[])
+}
+
 #[test]
 fn an_edit_is_not_written_over_a_later_change() {
     let e = env();
     let path = e.ws.join("app.conf");
     e.put("app.conf", "size = 2\n");
-    let refused = git_guard::write_edit(&git_guard::turn(), &path, b"size = 3\n", "size = 1\n", false, &[]).unwrap_err();
+    let refused = write_edit_of(&e.ws, "app.conf", b"size = 3\n", "size = 1\n").unwrap_err();
     assert!(refused.to_string() == "app.conf changed while it was being edited. Read it again.", "another answer");
     assert!(e.get("app.conf") == "size = 2\n", "the file changed");
     // A file that has gone is not made again.
     std::fs::remove_file(&path).unwrap();
-    assert!(git_guard::write_edit(&git_guard::turn(), &path, b"size = 3\n", "size = 2\n", false, &[]).is_err(), "written");
+    assert!(write_edit_of(&e.ws, "app.conf", b"size = 3\n", "size = 2\n").is_err(), "written");
     assert!(!path.exists(), "the file was made again");
 }
 
