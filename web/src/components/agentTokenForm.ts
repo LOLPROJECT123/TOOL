@@ -40,7 +40,7 @@ export const AGENT_CAPABILITIES = [
   {
     id: 'agents.delegate',
     label: 'Create helper tokens',
-    description: 'Let this agent issue weaker helper tokens for itself (also needs helper depth > 0).',
+    description: 'Let this agent issue helper tokens for itself with at most its own rights (also needs helper depth > 0).',
   },
 ] as const;
 
@@ -49,7 +49,7 @@ export type AgentCapId = (typeof AGENT_CAPABILITIES)[number]['id'];
 export const SANDBOX_MODES = [
   { id: 'read_only', label: 'Read-only (safest)' },
   { id: 'workspace_write', label: 'Workspace write' },
-  { id: 'container', label: 'Container' },
+  { id: 'container', label: 'Container (widest)' },
 ] as const;
 
 export type SandboxModeId = (typeof SANDBOX_MODES)[number]['id'];
@@ -107,6 +107,15 @@ export function needsDelegateCapWarning(
   if (isBlank(maxDepth)) return false;
   const d = parseStrictInt(maxDepth as string | number);
   return d !== null && d > 0 && !caps.includes('agents.delegate');
+}
+
+/** True when `agents.delegate` is ticked while helper depth is 0 (or blank, which means 0). */
+export function needsDelegateDepthNote(
+  caps: readonly string[],
+  maxDepth: string | number | null | undefined,
+): boolean {
+  if (!caps.includes('agents.delegate')) return false;
+  return isBlank(maxDepth) || parseStrictInt(maxDepth as string | number) === 0;
 }
 
 /**

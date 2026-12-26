@@ -74,11 +74,13 @@ enum Failed {
 /// or read counts as Local Only.
 pub fn refused(db: &Database, session: Option<&str>) -> Option<&'static str> {
     const LOCAL: &str = "Local Only is on, so nothing is sent.";
+    let lock = crate::privacy::lock_source(db);
+    let held = if lock == Some(crate::privacy::AIRPLANE) { AIRPLANE_ON } else { LOCAL };
     let class = match session {
-        None => return crate::privacy::local_only_locked(db).then_some(LOCAL),
+        None => return lock.is_some().then_some(held),
         Some(id) => match db.get_session(id) {
             Ok(Some(s)) => s.privacy_class,
-            _ => return Some(LOCAL),
+            _ => return Some(held),
         },
     };
     let class = crate::privacy::effective(db, &[&class]);
@@ -87,9 +89,11 @@ pub fn refused(db: &Database, session: Option<&str>) -> Option<&'static str> {
     }
     Some(match class.as_str() {
         "fleet" | "self_hosted" => "This chat's privacy does not allow the internet, so nothing is sent.",
-        _ => LOCAL,
+        _ => held,
     })
 }
+
+pub const AIRPLANE_ON: &str = "Airplane Mode is on, so nothing is sent.";
 
 /// The fixed address of one question.
 pub fn url(p: Provider, path: &str) -> String {
@@ -117,7 +121,7 @@ impl Engine {
                 destination: url.into(),
                 payload_preview: String::new(),
                 allowlist: vec![p.host().into()],
-                airplane_mode: *state.offline.airplane_mode.read().unwrap(),
+                airplane_mode: crate::privacy::airplane_on(&state.db),
             },
         );
         if !egress.is_ok_and(|e| e.allowed) {

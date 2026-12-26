@@ -217,7 +217,7 @@ async fn local_only_and_airplane_mode_send_nothing() {
     let e = env().await;
     for airplane in [false, true] {
         e.lock(!airplane);
-        *e.state.offline.airplane_mode.write().unwrap() = airplane;
+        e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &json!({ "enabled": airplane }), true).unwrap();
         let words = if airplane { AIRPLANE_ON } else { LOCAL_ONLY_ON };
         for (path, body) in [
             ("/model-downloads", Env::start_body()),

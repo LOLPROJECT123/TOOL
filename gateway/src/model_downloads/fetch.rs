@@ -123,12 +123,9 @@ impl reqwest::dns::Resolve for NoDns {
 
 /// Why nothing may be sent or received now.
 pub fn blocked(state: &AppState) -> Option<&'static str> {
-    if crate::privacy::local_only_locked(&state.db) {
-        Some(LOCAL_ONLY_ON)
-    } else if *state.offline.airplane_mode.read().unwrap_or_else(|e| e.into_inner()) {
-        Some(AIRPLANE_ON)
-    } else {
-        None
+    match crate::privacy::lock_source(&state.db)? {
+        crate::privacy::AIRPLANE => Some(AIRPLANE_ON),
+        _ => Some(LOCAL_ONLY_ON),
     }
 }
 
@@ -209,7 +206,7 @@ impl Engine {
                 destination: format!("https://{host}{}", url.path()),
                 payload_preview: preview.into(),
                 allowlist: vec![host.clone()],
-                airplane_mode: *state.offline.airplane_mode.read().unwrap_or_else(|e| e.into_inner()),
+                airplane_mode: crate::privacy::airplane_on(&state.db),
             },
         );
         if !egress.is_ok_and(|e| e.allowed) {

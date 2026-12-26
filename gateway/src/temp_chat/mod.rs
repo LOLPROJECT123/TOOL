@@ -153,11 +153,17 @@ fn build(state: &AppState, req: ReplyReq) -> Result<(GenerationRequest, bool, bo
     let paid = third_party || crate::spend::is_paid(&req.provider, endpoint.as_deref());
     let refused = crate::providers::privacy_refusal_for(&class, &req.provider, endpoint.as_deref());
     if let Some(p) = refused.filter(|_| paid) {
-        let refusal = refuse(
-            StatusCode::CONFLICT,
-            "local_only",
-            "This chat or the gateway is set to keep data local, so a paid or third-party model cannot be used. Nothing was sent.",
-        );
+        // The chosen level says why where it would refuse by itself.
+        let kept = crate::privacy::to_save(&state.db, &[asked]);
+        let own = crate::providers::privacy_refusal_for(&kept, &req.provider, endpoint.as_deref());
+        let airplane = own.is_none() && crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE);
+        let words = if airplane {
+            "Airplane Mode is on, so a paid or third-party model cannot be used. Nothing was sent."
+        } else {
+            "This chat or the gateway is set to keep data local, so a paid or third-party model cannot be used. Nothing was sent."
+        };
+        let refusal = refuse(StatusCode::CONFLICT, "local_only", words);
+        let p = own.unwrap_or_else(|| crate::privacy::named(&state.db, p));
         return Err(Refusal { privacy: Some(p), ..refusal });
     }
     let mut messages = vec![ChatMessage { role: "system".into(), content: SYSTEM_PROMPT.into() }];

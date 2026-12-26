@@ -306,6 +306,10 @@ jobs:
         working-directory: web
         run: npm test
 
+      - name: Command line tests
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
+        run: node --test adapters/cli/*.test.mjs
+
       - name: Upload test logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -421,6 +425,10 @@ jobs:
         if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
         working-directory: web
         run: npm test
+
+      - name: Command line tests
+        if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}
+        run: node --test adapters/cli/*.test.mjs
 
       - name: Upload test logs
         if: ${{ failure() }}

@@ -565,6 +565,79 @@ async fn an_ollama_gets_no_unlisted_route_whatever_the_request_looks_like() {
     }
 }
 
+/// Airplane Mode or the Local Only lock turned on while the key is read, after
+/// the first look: the request is looked at again and not sent. Turned on
+/// before, it is refused at the first look, for this computer and for any other.
+#[tokio::test]
+async fn airplane_mode_is_asked_again_before_the_proxy_sends() {
+    use super::super::loopback;
+    asked_again(
+        crate::privacy::AIRPLANE_SETTING_KEY,
+        loopback::AIRPLANE_REFUSAL,
+        "Airplane Mode is on: only loopback hosts can be called.",
+    )
+    .await;
+    asked_again(
+        crate::privacy::LOCK_SETTING_KEY,
+        loopback::LOCAL_ONLY_REFUSAL,
+        "Local Only is on for this chat (or the whole gateway): only loopback hosts can be called.",
+    )
+    .await;
+}
+
+async fn asked_again(key: &'static str, refusal: &str, away_refusal: &str) {
+    let e = env();
+    let sid = session(&e.db, "api_ok");
+    let (addr, seen) = engine(Kind::Ollama).await;
+    store(&e.db, &at(&addr.to_string(), "/api"));
+    store_as(&e.db, "away", &entry("api.example.test"));
+    let on = |db: &Database| {
+        db.set_setting(key, &json!({ "enabled": true }), true).unwrap();
+    };
+    let db = e.db.clone();
+    let secret = move |_: &str| {
+        on(&db);
+        Some(SECRET.to_string())
+    };
+    let env = ProxyEnv { db: &e.db, gateway_port: GATEWAY_PORT, resolver: &net::SystemResolver, secret: &secret };
+    let pull = EgressProxyRequest {
+        session_id: sid.clone(),
+        manifest_id: "api".into(),
+        method: "POST".into(),
+        url: format!("http://{addr}/api/pull"),
+        body: Some(r#"{"model":"m"}"#.into()),
+        content_type: Some("application/json".into()),
+    };
+    let (st, msg) = proxy(&env, &owner(), &pull).await.unwrap_err();
+    assert_eq!((st, msg.as_str()), (StatusCode::FORBIDDEN, refusal));
+    let sent = || seen.lock().unwrap().iter().any(|r| r.starts_with("POST /api/pull "));
+    assert!(!sent(), "the request was sent");
+
+    // Now it is on from the start.
+    let (st, msg) = proxy(&env, &owner(), &pull).await.unwrap_err();
+    assert_eq!((st, msg.as_str()), (StatusCode::FORBIDDEN, refusal));
+    assert!(!sent());
+    let resolver = FakeResolver { answers: vec!["10.0.0.1".parse().unwrap()], calls: AtomicUsize::new(0) };
+    let env = ProxyEnv { db: &e.db, gateway_port: GATEWAY_PORT, resolver: &resolver, secret: &secret };
+    let away = EgressProxyRequest {
+        session_id: sid,
+        manifest_id: "away".into(),
+        method: "GET".into(),
+        url: "https://api.example.test/v1/x".into(),
+        body: None,
+        content_type: None,
+    };
+    let (st, msg) = proxy(&env, &owner(), &away).await.unwrap_err();
+    assert_eq!((st, msg.as_str()), (StatusCode::FORBIDDEN, away_refusal));
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+}
+
+fn store_as(db: &Database, id: &str, x: &EgressManifestEntry) {
+    let mut x = x.clone();
+    x.id = id.into();
+    store(db, &x);
+}
+
 /// A read with nothing in it may go on when the server can't be told. The
 /// version question carries none of its path.
 #[tokio::test]

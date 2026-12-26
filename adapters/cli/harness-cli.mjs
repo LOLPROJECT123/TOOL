@@ -5,8 +5,9 @@
  * with the Chat UI via the loopback-only `harnessd` gateway (127.0.0.1:7700).
  *
  * Environment:
- *   HARNESS_URL     Loopback gateway origin (default: http://127.0.0.1:7700)
- *   HARNESS_TOKEN   Bearer token for Authorization header (required for `delegate`)
+ *   HARNESS_URL           Loopback gateway origin (default: http://127.0.0.1:7700)
+ *   HARNESS_TOKEN         Bearer token for every command except `delegate`
+ *   HARNESS_AGENT_TOKEN   The agent's own token; `delegate` uses only this one
  *
  * Usage:
  *   node harness-cli.mjs sessions
@@ -19,6 +20,8 @@
  */
 
 import { realpathSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,6 +41,59 @@ const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const TOKEN_RE = /^[\x21-\x7e]+$/;
 const INVALID_BASE_URL_ERROR =
   "HARNESS_URL must be a loopback http(s) origin (localhost, 127.x.x.x, or [::1]) with no credentials, path, query, or fragment.";
+const NO_AGENT_TOKEN_ERROR =
+  "delegate needs the agent's own token in HARNESS_AGENT_TOKEN. Set it to the token issued to that agent. HARNESS_TOKEN is not used by delegate.";
+// The limits Node's `fetch` has: this long without a byte, and the request ends.
+const IDLE_LIMIT_MS = 300_000;
+const MAX_ANSWER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * One request straight to the address, over a connection of its own. Every
+ * accepted address is on this computer, so no proxy belongs in between: the
+ * agent made here has none, whatever Node's settings say about a proxy from
+ * the environment. A redirect is an error. Errors name no address.
+ */
+export function directFetch(url, init, limits = {}) {
+  const { idleMs = IDLE_LIMIT_MS, maxBytes = MAX_ANSWER_BYTES } = limits;
+  const target = new URL(url);
+  const transport = target.protocol === "https:" ? https : http;
+  const agent = new transport.Agent();
+  return new Promise((resolve, reject) => {
+    const failed = (err) => reject(new Error(err.code ?? "the connection failed"));
+    const req = transport.request(target, {
+      method: init.method,
+      headers: init.headers,
+      agent,
+      autoSelectFamily: true,
+    });
+    const stop = (reason) => {
+      reject(new Error(reason));
+      req.destroy();
+    };
+    req.setTimeout(idleMs, () => stop("no answer in time"));
+    req.on("error", failed);
+    req.on("response", (res) => {
+      const status = res.statusCode;
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        stop("the answer was a redirect, which is not followed");
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      res.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > maxBytes) stop("the answer was too large");
+        else chunks.push(chunk);
+      });
+      res.on("error", failed);
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve({ ok: status >= 200 && status < 300, status, text: async () => text });
+      });
+    });
+    req.end(init.body);
+  });
+}
 
 function redactToken(message, token) {
   const s = typeof message === "string" ? message : String(message ?? "");
@@ -122,7 +178,7 @@ export function parseDelegateArgs(args) {
       const deduped = [];
       for (const cap of parts) {
         if (!VALID_CAPS.has(cap)) {
-          return { ok: false, error: `Unknown capability in --caps: ${cap}.` };
+          return { ok: false, error: `--caps names an unknown capability. Known: ${[...VALID_CAPS].join(", ")}.` };
         }
         if (!deduped.includes(cap)) {
           deduped.push(cap);
@@ -164,7 +220,10 @@ export function parseDelegateArgs(args) {
       if (!parsed.ok) return parsed;
       maxCalls = parsed.value;
     } else {
-      return { ok: false, error: `Unknown flag or argument: ${arg}` };
+      return {
+        ok: false,
+        error: `Argument ${i + 1} after delegate is not a known flag. Run with 'help' to see the flags.`,
+      };
     }
   }
 
@@ -207,7 +266,7 @@ export async function call(reqPath, method = "GET", body, token, opts = {}) {
     headers["Authorization"] = `Bearer ${rawToken}`;
   }
 
-  const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+  const fetchImpl = opts.fetchImpl ?? directFetch;
   let res;
   try {
     res = await fetchImpl(`${validatedBase.origin}${reqPath}`, {
@@ -239,23 +298,18 @@ export async function call(reqPath, method = "GET", body, token, opts = {}) {
 }
 
 export async function runDelegate(args, opts = {}) {
-  const token = Object.hasOwn(opts, "token") ? opts.token : process.env.HARNESS_TOKEN;
+  const token = Object.hasOwn(opts, "token") ? opts.token : process.env.HARNESS_AGENT_TOKEN;
   if (typeof token !== "string" || token.length === 0) {
-    return {
-      ok: false,
-      status: 0,
-      data: { error: "HARNESS_TOKEN is required for delegate (refusing to call gateway without a bearer token)." },
-    };
+    return { ok: false, status: 0, data: { error: NO_AGENT_TOKEN_ERROR } };
   }
   if (!TOKEN_RE.test(token)) {
-    return { ok: false, status: 0, data: { error: "HARNESS_TOKEN contains invalid characters." } };
+    return { ok: false, status: 0, data: { error: "HARNESS_AGENT_TOKEN contains invalid characters." } };
   }
 
   const parsed = parseDelegateArgs(args);
   if (!parsed.ok) {
     return { ok: false, status: 0, data: { error: parsed.error } };
   }
-
   return call("/api/principals/agents/delegate", "POST", parsed.body, token, {
     baseUrl: opts.baseUrl,
     fetchImpl: opts.fetchImpl,
@@ -265,15 +319,17 @@ export async function runDelegate(args, opts = {}) {
 
 async function main() {
   const [, , cmd, ...args] = process.argv;
-  const displayBase = process.env.HARNESS_URL || DEFAULT_BASE;
 
   if (!cmd || cmd === "help" || cmd === "--help") {
+    // Only an accepted origin is printed: a refused value may hold a user name and password.
+    const base = validateBaseUrl(process.env.HARNESS_URL || DEFAULT_BASE);
     console.log(
       [
-        "Harness CLI (loopback gateway: " + displayBase + ")",
+        "Harness CLI (loopback gateway: " + (base.ok ? base.origin : "HARNESS_URL is not a usable loopback origin") + ")",
         "Environment:",
         "  HARNESS_URL                       Loopback gateway origin (default: http://127.0.0.1:7700)",
-        "  HARNESS_TOKEN                     Bearer token sent as Authorization header (required for delegate)",
+        "  HARNESS_TOKEN                     Bearer token for every command except delegate",
+        "  HARNESS_AGENT_TOKEN               The agent's own token; delegate uses only this one",
         "Commands:",
         "  sessions                          List shared chat/terminal sessions",
         "  exec <sid> <command> [code]       Run sandboxed command in session",
@@ -281,7 +337,7 @@ async function main() {
         "  approve <code>                    Approve a single-use code (never bare 'yes')",
         "  deny <code>                       Deny a single-use approval code",
         "  delegate --caps <c1,c2> [--mode read_only|workspace_write|container] [--ttl <min>] [--max-calls <n>]",
-        "                                    Issue an attenuated helper token using HARNESS_TOKEN",
+        "                                    Issue a helper token using HARNESS_AGENT_TOKEN, with at most that agent's rights",
         "  airplane-test                     Run egress red-team + zero-outbound airplane test",
       ].join("\n")
     );
@@ -325,13 +381,15 @@ async function main() {
   } else if (cmd === "airplane-test") {
     result = await call("/api/egress/red-team", "POST", { model_name: "qwen3-4b-local" });
   } else {
-    console.error(`Unknown command: ${cmd}. Run with 'help'.`);
+    console.error("Unknown command. Run with 'help'.");
     process.exit(1);
   }
 
   if (!result.ok) {
     console.error(JSON.stringify(result.data, null, 2));
-    process.exit(1);
+    // Set, not forced: the process ends once the connection has closed.
+    process.exitCode = 1;
+    return;
   }
   console.log(JSON.stringify(result.data, null, 2));
 }
@@ -354,7 +412,7 @@ function isDirectExecution() {
 
 if (isDirectExecution()) {
   main().catch((err) => {
-    console.error("CLI error:", errorDetail(err, process.env.HARNESS_TOKEN));
+    console.error("CLI error:", redactToken(errorDetail(err, process.env.HARNESS_TOKEN), process.env.HARNESS_AGENT_TOKEN));
     process.exit(1);
   });
 }

@@ -7,6 +7,7 @@ import {
   SANDBOX_MODES,
   buildIssueAgentPayload,
   needsDelegateCapWarning,
+  needsDelegateDepthNote,
 } from './agentTokenForm';
 
 // Agent worktrees (#32). Owner-only screen.
@@ -54,9 +55,41 @@ interface IssuedToken {
   token: string;
   agentId: string;
   sessionId: string;
+  copied: boolean;
 }
 
-const MANUAL_SESSION_VALUE = '';
+/** Whether a list has been read: not the same as the list being empty. */
+type ReadState = 'loading' | 'ready' | 'failed';
+
+// Not a possible session ID, so it cannot be one of the chats.
+const MANUAL_SESSION_VALUE = '(manual)';
+
+const TOKEN_READY = 'Token ready. Copy it now; it is shown once.';
+const NO_ANSWER = 'No answer. The token may have been made; check the list and revoke it.';
+const UNREADABLE = 'The answer could not be read. The token may have been made; check the list and revoke it.';
+const REVOKE_NO_ANSWER = 'No answer. The token may still work; check the list.';
+const NO_TOKEN = 'The server did not return the token. It may have been made; check the list and revoke it.';
+const CHAT_MISSING = 'The chosen chat is no longer in the list. Choose a chat again.';
+const NO_CLIPBOARD = 'Clipboard access is unavailable. Select the token above and copy it manually.';
+
+/** The form's inputs and lists in the colours of the theme, readable in dark too. */
+const FIELD = {
+  background: 'var(--bg-app)',
+  border: '1px solid var(--border-strong)',
+  borderRadius: 4,
+  padding: '4px 6px',
+  minWidth: 0,
+} as const;
+
+/** Read out by screen readers, not drawn. */
+const HEARD_ONLY = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  overflow: 'hidden',
+  clipPath: 'inset(50%)',
+  whiteSpace: 'nowrap',
+} as const;
 
 async function errorText(res: Response): Promise<string> {
   try {
@@ -73,14 +106,19 @@ export function AgentWorktreesPanel() {
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [claims, setClaims] = useState<Claim[]>([]);
   const [sessions, setSessions] = useState<SessionOption[]>([]);
+  const [listState, setListState] = useState<ReadState>('loading');
+  const [chatsState, setChatsState] = useState<ReadState>('loading');
+  const [loadError, setLoadError] = useState('');
+  // The one status region: short sentences, never the token.
+  const [said, setSaid] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
   // Issue-agent form state.
   const [agentId, setAgentId] = useState('');
-  const [sessionChoice, setSessionChoice] = useState(MANUAL_SESSION_VALUE);
-  const [useManualSession, setUseManualSession] = useState(false);
+  // '' until a chat is chosen: none is chosen for you.
+  const [sessionChoice, setSessionChoice] = useState('');
   const [manualSessionId, setManualSessionId] = useState('');
   const [selectedCaps, setSelectedCaps] = useState<string[]>(['tools.call']);
   const [sandboxMode, setSandboxMode] = useState('read_only');
@@ -90,11 +128,12 @@ export function AgentWorktreesPanel() {
   const [formError, setFormError] = useState('');
   const [issuing, setIssuing] = useState(false);
 
-  // Raw token lives ONLY in component state and is cleared before re-issue,
-  // on revoke of that principal, on Dismiss, and on unmount. Never persisted or logged.
+  // Raw token lives ONLY in component state. It is cleared by Dismiss, by a
+  // confirmed revoke of that principal and on unmount, by nothing else: no new
+  // token is issued while one is shown. Never persisted or logged.
   const [issuedToken, setIssuedToken] = useState<IssuedToken | null>(null);
-  const [copied, setCopied] = useState(false);
   const [copyHint, setCopyHint] = useState('');
+  const issuingRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -105,47 +144,54 @@ export function AgentWorktreesPanel() {
     };
   }, []);
 
+  // Never throws: each list says for itself that it could not be read, and
+  // nothing else on the page (a shown token above all) changes.
   const load = useCallback(async () => {
-    const [p, w, s] = await Promise.all([
-      fetch('/api/principals'),
-      fetch('/api/worktrees/agents'),
-      fetch('/api/sessions').catch(() => null),
-    ]);
-    if (!mountedRef.current) return;
-    if (!p.ok || !w.ok) {
-      setError(`Could not load agent worktrees: ${await errorText(p.ok ? w : p)}`);
-      return;
-    }
-    const rows: AgentRow[] = await p.json();
-    const d = await w.json();
-    if (!mountedRef.current) return;
-    setAgents(rows.filter((r) => r.kind === 'agent' && r.active));
-    setWorktrees(d.worktrees ?? []);
-    setClaims(d.device_claims ?? []);
-
-    if (s && s.ok) {
+    const readAgents = async () => {
       try {
-        const list = (await s.json()) as unknown;
+        const [p, w] = await Promise.all([fetch('/api/principals'), fetch('/api/worktrees/agents')]);
+        if (!p.ok || !w.ok) throw new Error(await errorText(p.ok ? w : p));
+        const rows = (await p.json()) as AgentRow[];
+        const d = await w.json();
+        const active = rows.filter((r) => r.kind === 'agent' && r.active);
         if (!mountedRef.current) return;
-        const parsed = Array.isArray(list) ? (list as SessionOption[]) : [];
-        const validSessions = parsed.filter(
-          (item) => item && typeof item.id === 'string' && item.id.trim().length > 0,
-        );
-        setSessions(validSessions);
-        setSessionChoice((prev) => {
-          if (validSessions.length === 0) return MANUAL_SESSION_VALUE;
-          if (prev && validSessions.some((item) => item.id === prev)) return prev;
-          return validSessions[0].id;
-        });
-      } catch {
+        setAgents(active);
+        setWorktrees(d.worktrees ?? []);
+        setClaims(d.device_claims ?? []);
+        setLoadError('');
+        setListState('ready');
+      } catch (err) {
         if (!mountedRef.current) return;
-        setSessions([]);
-        setSessionChoice(MANUAL_SESSION_VALUE);
+        // A TypeError or SyntaxError is a lost or unreadable answer.
+        const why =
+          err instanceof Error && !(err instanceof TypeError) && !(err instanceof SyntaxError)
+            ? err.message
+            : 'No readable answer from TOOL.';
+        const text = `The list of agents could not be reloaded. ${why}`;
+        setLoadError(text);
+        setListState('failed');
+        // Added to what an action just said, not put in its place.
+        setSaid((prev) => (prev && !prev.includes(text) ? `${prev} ${text}` : text));
       }
-    } else {
-      setSessions([]);
-      setSessionChoice(MANUAL_SESSION_VALUE);
-    }
+    };
+
+    const readChats = async () => {
+      try {
+        const res = await fetch('/api/sessions');
+        const list: unknown = res.ok ? await res.json() : null;
+        if (!Array.isArray(list)) throw new Error('no list of chats');
+        if (!mountedRef.current) return;
+        setSessions(
+          (list as SessionOption[]).filter((item) => item && typeof item.id === 'string' && item.id.trim().length > 0),
+        );
+        setChatsState('ready');
+      } catch {
+        // The chats read before stay, and so does the choice.
+        if (mountedRef.current) setChatsState('failed');
+      }
+    };
+
+    await Promise.all([readAgents(), readChats()]);
   }, []);
 
   useEffect(() => {
@@ -156,17 +202,82 @@ export function AgentWorktreesPanel() {
     setSelectedCaps((prev) => (prev.includes(capId) ? prev.filter((c) => c !== capId) : [...prev, capId]));
   };
 
-  const showManualInput = useManualSession || sessions.length === 0;
+  // What the list and the input show is what is sent.
+  const showManualInput =
+    sessionChoice === MANUAL_SESSION_VALUE || (sessionChoice === '' && chatsState !== 'loading' && sessions.length === 0);
   const effectiveSessionId = showManualInput ? manualSessionId : sessionChoice;
+  const chatMissing = !showManualInput && sessionChoice !== '' && !sessions.some((s) => s.id === sessionChoice);
+  let chatsNote = '';
+  if (chatsState === 'loading') chatsNote = 'Reading the list of chats…';
+  else if (chatsState === 'failed') {
+    chatsNote = sessions.length
+      ? 'The list of chats could not be reloaded, so it may be out of date.'
+      : 'Could not read the list of chats. You can enter a session ID.';
+  } else if (sessions.length === 0) chatsNote = 'There are no chats yet. You can enter a session ID.';
   const showDelegateNote = needsDelegateCapWarning(selectedCaps, maxDepth);
+  const showDepthNote = needsDelegateDepthNote(selectedCaps, maxDepth);
+
+  const failForm = (text: string) => {
+    setFormError(text);
+    setSaid(text);
+  };
+
+  /** Sends one request for a token and shows what came of it. */
+  const send = async (payload: { agent_id: string; session_id: string }) => {
+    let res: Response;
+    try {
+      res = await fetch('/api/principals/agents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      if (mountedRef.current) failForm(NO_ANSWER);
+      return;
+    }
+    if (!mountedRef.current) return;
+    if (!res.ok) {
+      const text = await errorText(res);
+      if (mountedRef.current) failForm(text);
+      return;
+    }
+    let body: { token?: unknown; principal?: { id?: unknown } };
+    try {
+      body = await res.json();
+    } catch {
+      if (mountedRef.current) failForm(UNREADABLE);
+      return;
+    }
+    if (!mountedRef.current) return;
+    if (typeof body?.token !== 'string' || !body.token) {
+      failForm(NO_TOKEN);
+      return;
+    }
+    setCopyHint('');
+    setIssuedToken({
+      principalId: typeof body.principal?.id === 'string' ? body.principal.id : null,
+      token: body.token,
+      agentId: payload.agent_id,
+      sessionId: payload.session_id,
+      copied: false,
+    });
+    setSaid(TOKEN_READY);
+    setAgentId('');
+    setNotice(`Issued token for ${payload.agent_id}.`);
+  };
 
   const issue = async (e: FormEvent) => {
     e.preventDefault();
+    // A shown token stays until it is dismissed.
+    if (issuedToken || issuingRef.current) return;
     setFormError('');
     setNotice('');
-    setCopied(false);
-    setCopyHint('');
-    setIssuedToken(null);
+    setSaid('');
+
+    if (!showManualInput && (sessionChoice === '' || chatMissing)) {
+      failForm(chatMissing ? CHAT_MISSING : 'Choose a chat.');
+      return;
+    }
 
     const built = buildIssueAgentPayload({
       agent_id: agentId,
@@ -178,42 +289,18 @@ export function AgentWorktreesPanel() {
       max_depth: maxDepth,
     });
     if (!built.ok) {
-      setFormError(built.error);
+      failForm(built.error);
       return;
     }
 
+    issuingRef.current = true;
     setIssuing(true);
     try {
-      const res = await fetch('/api/principals/agents', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(built.payload),
-      });
-      if (!mountedRef.current) return;
-      if (!res.ok) {
-        setFormError(await errorText(res));
-        return;
-      }
-      const body = (await res.json()) as { token?: unknown; principal?: { id?: unknown } };
-      if (!mountedRef.current) return;
-      if (typeof body.token !== 'string' || !body.token) {
-        setFormError('Token was created, but the server did not return it.');
-        return;
-      }
-      setIssuedToken({
-        principalId: typeof body.principal?.id === 'string' ? body.principal.id : null,
-        token: body.token,
-        agentId: built.payload.agent_id,
-        sessionId: built.payload.session_id,
-      });
-      setAgentId('');
-      setNotice(`Issued token for ${built.payload.agent_id}.`);
-      await load();
-    } catch (err) {
-      if (mountedRef.current) {
-        setFormError(err instanceof Error ? err.message : String(err));
-      }
+      await send(built.payload);
+      // Also after a refusal or a lost answer: the list shows what was made.
+      if (mountedRef.current) await load();
     } finally {
+      issuingRef.current = false;
       if (mountedRef.current) {
         setIssuing(false);
       }
@@ -222,41 +309,52 @@ export function AgentWorktreesPanel() {
 
   const copyToken = async () => {
     if (!issuedToken) return;
+    const { token } = issuedToken;
     setCopyHint('');
-    if (!navigator.clipboard?.writeText) {
-      setCopied(false);
-      setCopyHint('Clipboard access is unavailable. Select the token above and copy it manually.');
-      return;
-    }
+    setSaid('');
+    const mark = (copied: boolean) => setIssuedToken((t) => (t && t.token === token ? { ...t, copied } : t));
     try {
-      await navigator.clipboard.writeText(issuedToken.token);
+      // Throws as well where there is no clipboard at all.
+      await navigator.clipboard.writeText(token);
       if (mountedRef.current) {
-        setCopied(true);
+        mark(true);
+        setSaid('Copied');
       }
     } catch {
       if (mountedRef.current) {
-        setCopied(false);
-        setCopyHint('Clipboard access is unavailable. Select the token above and copy it manually.');
+        mark(false);
+        setCopyHint(NO_CLIPBOARD);
+        setSaid(NO_CLIPBOARD);
       }
     }
   };
 
   const dismissToken = () => {
     setIssuedToken(null);
-    setCopied(false);
     setCopyHint('');
+    setSaid('');
   };
 
-  const run = async (what: () => Promise<Response>, done: string) => {
+  const run = async (what: () => Promise<Response>, done: string, confirmed?: () => void, noAnswer?: string) => {
     setBusy(true);
     setError('');
     setNotice('');
+    setSaid('');
     try {
       const res = await what();
-      if (!res.ok) setError(await errorText(res));
-      else setNotice(done);
+      if (!res.ok) {
+        const text = await errorText(res);
+        setError(text);
+        setSaid(text);
+      } else {
+        confirmed?.();
+        setNotice(done);
+        setSaid(done);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const text = noAnswer ?? (e instanceof Error ? e.message : String(e));
+      setError(text);
+      setSaid(text);
     } finally {
       setBusy(false);
       await load();
@@ -282,15 +380,14 @@ export function AgentWorktreesPanel() {
       'Copy made. This agent now works in its own copy.',
     );
 
-  const revoke = (a: AgentRow) => {
-    if (issuedToken?.principalId === a.id) {
-      dismissToken();
-    }
-    return run(
+  const revoke = (a: AgentRow) =>
+    run(
       () => fetch(`/api/principals/${encodeURIComponent(a.id)}`, { method: 'DELETE' }),
       'Token revoked, with every helper it made.',
+      // The shown token goes only once TOOL has confirmed it no longer works.
+      () => setIssuedToken((t) => (t && t.principalId === a.id ? null : t)),
+      REVOKE_NO_ANSWER,
     );
-  };
 
   // #27: who made this agent, how many calls it has used, when it expires.
   const details = (a: AgentRow) => {
@@ -313,7 +410,17 @@ export function AgentWorktreesPanel() {
     <div className="card">
       <div className="card-header">
         <h3 className="card-title">Agent copies of the workspace ({live.length})</h3>
-        <button className="btn sm" onClick={() => void load()} disabled={busy || issuing}>
+        <button
+          className="btn sm"
+          onClick={() => {
+            setSaid('');
+            // A list that could not be read is being read again.
+            setListState((s) => (s === 'failed' ? 'loading' : s));
+            setChatsState((s) => (s === 'failed' ? 'loading' : s));
+            void load();
+          }}
+          disabled={busy || issuing}
+        >
           Refresh
         </button>
       </div>
@@ -326,6 +433,10 @@ export function AgentWorktreesPanel() {
         you and other programs can still change any file. TOOL does not stop that, but it notices before an agent writes
         over it.
       </p>
+      <div role="status" style={HEARD_ONLY}>
+        {said}
+      </div>
+      {loadError && <div style={{ color: 'var(--danger-text, #b42318)' }}>{loadError}</div>}
       {error && <div style={{ color: 'var(--danger-text, #b42318)' }}>{error}</div>}
       {notice && <div>{notice}</div>}
 
@@ -341,11 +452,12 @@ export function AgentWorktreesPanel() {
         }}
       >
         <h4 style={{ margin: 0 }}>Issue agent token</h4>
-        <div style={{ display: 'grid', gap: 8, gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
+        <div style={{ display: 'grid', gap: 8, alignItems: 'start', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
           <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
             <span>Agent name</span>
             <input
               type="text"
+              style={FIELD}
               value={agentId}
               onChange={(e) => setAgentId(e.target.value)}
               placeholder="e.g. code-reviewer"
@@ -357,23 +469,23 @@ export function AgentWorktreesPanel() {
           <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
             <span>Chat session</span>
             <select
+              style={FIELD}
               value={showManualInput ? MANUAL_SESSION_VALUE : sessionChoice}
-              onChange={(e) => {
-                if (e.target.value === MANUAL_SESSION_VALUE) {
-                  setUseManualSession(true);
-                } else {
-                  setUseManualSession(false);
-                  setSessionChoice(e.target.value);
-                }
-              }}
+              onChange={(e) => setSessionChoice(e.target.value)}
             >
+              <option value="">Choose a chat</option>
               {sessions.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.title ? `${s.title} (${s.id.slice(0, 8)})` : s.id}
                 </option>
               ))}
+              {chatMissing && <option value={sessionChoice}>Chat {sessionChoice} (no longer in the list)</option>}
               <option value={MANUAL_SESSION_VALUE}>Enter session ID manually</option>
             </select>
+            {chatsNote && <span style={{ fontSize: 12 }}>{chatsNote}</span>}
+            {chatMissing && chatsState !== 'loading' && (
+              <span style={{ fontSize: 12, color: 'var(--warn-text, #b54708)' }}>{CHAT_MISSING}</span>
+            )}
           </label>
 
           {showManualInput && (
@@ -381,8 +493,13 @@ export function AgentWorktreesPanel() {
               <span>Session ID</span>
               <input
                 type="text"
+                style={FIELD}
                 value={manualSessionId}
-                onChange={(e) => setManualSessionId(e.target.value)}
+                onChange={(e) => {
+                  // Once typed in, the input stays chosen when the chats arrive.
+                  setSessionChoice(MANUAL_SESSION_VALUE);
+                  setManualSessionId(e.target.value);
+                }}
                 placeholder="Paste chat session ID"
                 autoComplete="off"
                 maxLength={128}
@@ -411,10 +528,10 @@ export function AgentWorktreesPanel() {
           </div>
         </fieldset>
 
-        <div style={{ display: 'grid', gap: 8, gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
+        <div style={{ display: 'grid', gap: 8, alignItems: 'start', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
           <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
             <span>Sandbox limit</span>
-            <select value={sandboxMode} onChange={(e) => setSandboxMode(e.target.value)}>
+            <select style={FIELD} value={sandboxMode}onChange={(e) => setSandboxMode(e.target.value)}>
               {SANDBOX_MODES.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
@@ -430,9 +547,12 @@ export function AgentWorktreesPanel() {
               min={1}
               max={AGENT_MAX_TTL_MINUTES}
               step={1}
+              style={FIELD}
               value={ttlMinutes}
               onChange={(e) => setTtlMinutes(e.target.value)}
+              placeholder={String(AGENT_DEFAULT_TTL_MINUTES)}
             />
+            <span style={{ fontSize: 12 }}>Left empty: {AGENT_DEFAULT_TTL_MINUTES} minutes.</span>
           </label>
 
           <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
@@ -441,10 +561,15 @@ export function AgentWorktreesPanel() {
               type="number"
               min={1}
               step={1}
+              style={FIELD}
               value={maxCalls}
               onChange={(e) => setMaxCalls(e.target.value)}
               placeholder="No limit"
             />
+            <span style={{ fontSize: 12 }}>
+              Counts tool calls, sandboxed commands and outside API calls, its helpers' calls included. Inbox cards,
+              memory notes, device reservations and making helpers are not counted.
+            </span>
           </label>
 
           <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
@@ -454,6 +579,7 @@ export function AgentWorktreesPanel() {
               min={0}
               max={MAX_DELEGATION_DEPTH}
               step={1}
+              style={FIELD}
               value={maxDepth}
               onChange={(e) => setMaxDepth(e.target.value)}
             />
@@ -467,22 +593,42 @@ export function AgentWorktreesPanel() {
           </div>
         )}
 
-        {formError && (
-          <div role="alert" style={{ fontSize: 13, color: 'var(--danger-text, #b42318)' }}>
-            {formError}
+        {showDepthNote && (
+          <div style={{ fontSize: 12, color: 'var(--warn-text, #b54708)' }}>
+            Note: "Create helper tokens" is checked, but helper depth is 0, so this agent cannot make helpers. Raise the
+            depth to allow it.
+          </div>
+        )}
+
+        {formError && <div style={{ fontSize: 13, color: 'var(--danger-text, #b42318)' }}>{formError}</div>}
+
+        {issuedToken && (
+          <div id="agent-token-blocked" style={{ fontSize: 12 }}>
+            To issue another token, first copy the one shown below and press Dismiss. It is shown only once.
+          </div>
+        )}
+        {issuing && !issuedToken && (
+          <div style={{ fontSize: 12 }}>
+            If you leave this page now, the token may still be made. It is then in the list here; revoke it, since it
+            cannot be shown again.
           </div>
         )}
 
         <div className="control-group">
-          <button className="btn sm" type="submit" disabled={issuing || busy}>
+          <button
+            className="btn sm"
+            type="submit"
+            disabled={issuing || busy || issuedToken !== null}
+            aria-describedby={issuedToken ? 'agent-token-blocked' : undefined}
+          >
             {issuing ? 'Issuing…' : 'Issue agent token'}
           </button>
         </div>
       </form>
 
       {issuedToken && (
+        // Not a live region: the token is not to be read out on its own.
         <div
-          role="status"
           style={{
             border: '1px solid var(--border)',
             borderRadius: 6,
@@ -514,7 +660,7 @@ export function AgentWorktreesPanel() {
           )}
           <div className="control-group">
             <button className="btn sm" type="button" onClick={() => void copyToken()}>
-              {copied ? 'Copied' : 'Copy'}
+              {issuedToken.copied ? 'Copied' : 'Copy'}
             </button>
             <button className="btn sm" type="button" onClick={dismissToken}>
               Dismiss
@@ -523,7 +669,13 @@ export function AgentWorktreesPanel() {
         </div>
       )}
 
-      {agents.length === 0 && <p>No active agent tokens yet. Issue one above to get started.</p>}
+      {agents.length === 0 && (
+        <p>
+          {listState === 'loading' && 'Reading the list of agent tokens…'}
+          {listState === 'failed' && 'Could not read the list of agent tokens, so it is not known whether any are active.'}
+          {listState === 'ready' && 'No active agent tokens yet. Issue one above to get started.'}
+        </p>
+      )}
       {agents.map((a) => {
         const w = byPrincipal.get(a.id);
         return (

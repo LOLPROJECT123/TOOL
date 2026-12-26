@@ -91,9 +91,19 @@ pub struct TeamProjectResult {
 
 /// Evaluate resource + privacy admission before executing a team.
 /// Local-only workspaces HARD-BLOCK any paid/third-party participant.
+#[cfg(test)]
 pub fn check_team_admission(
     req: &TeamProjectRequest,
     usable_local_gb: f64,
+) -> Result<ResourceAdmission> {
+    admit(req, usable_local_gb, |refusal| refusal)
+}
+
+/// `name` puts the gateway's own reason into a privacy refusal.
+fn admit(
+    req: &TeamProjectRequest,
+    usable_local_gb: f64,
+    name: impl Fn(crate::privacy::Refused) -> crate::privacy::Refused,
 ) -> Result<ResourceAdmission> {
     let active: Vec<&TeamParticipant> = req.participants.iter().filter(|p| !p.muted).collect();
     if active.is_empty() {
@@ -109,7 +119,7 @@ pub fn check_team_admission(
         }
     }
     let refused = active.iter().find_map(|p| {
-        crate::providers::privacy_refusal_for(&req.privacy_class, &p.provider, p.endpoint.as_deref()).map(|r| (p, r))
+        crate::providers::privacy_refusal_for(&req.privacy_class, &p.provider, p.endpoint.as_deref()).map(|r| (p, name(r)))
     });
     if let Some((p, refusal)) = refused {
         return Err(anyhow!("'{}' cannot take part in this team. {}", p.display_name, refusal));
@@ -231,7 +241,7 @@ pub async fn run_team_project(
     run: &crate::spend::Run,
     usable_local_gb: f64,
 ) -> Result<TeamProjectResult> {
-    let admission = check_team_admission(req, usable_local_gb)?;
+    let admission = admit(req, usable_local_gb, |refusal| crate::privacy::named(db, refusal))?;
     let active: Vec<&TeamParticipant> = req.participants.iter().filter(|p| !p.muted).collect();
     // Server-side run cap (#71); the request's max_budget_usd can only
     // have lowered it when the run was started.

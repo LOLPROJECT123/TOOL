@@ -128,11 +128,17 @@ fn choose(state: &AppState, session: &SessionRecord, req: &AskReq, class: &str) 
     }
     let paid = third_party || crate::spend::is_paid(&provider, endpoint.as_deref());
     if paid && class != crate::privacy::API_OK {
-        return Err(Refusal(
-            StatusCode::CONFLICT,
-            "local_only",
-            "This chat or the gateway is set to keep data local, so a paid or third-party model cannot be used.".into(),
-        ));
+        // Airplane Mode is named only where the chosen level would allow it.
+        let asked = req.privacy_class.as_deref().unwrap_or(&session.privacy_class);
+        let kept = crate::privacy::to_save(&state.db, &[&session.privacy_class, asked]);
+        let words = if kept == crate::privacy::API_OK
+            && crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE)
+        {
+            "Airplane Mode is on, so a paid or third-party model cannot be used."
+        } else {
+            "This chat or the gateway is set to keep data local, so a paid or third-party model cannot be used."
+        };
+        return Err(Refusal(StatusCode::CONFLICT, "local_only", words.into()));
     }
     Ok(Choice { provider, model_id, endpoint, paid })
 }

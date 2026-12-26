@@ -7,6 +7,7 @@ import type {
   UsageRecord,
   WarmModelEntry,
 } from './types';
+import { savedTheme, THEME_KEY, type Theme } from './theme';
 
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { ImprovePromptButton } from './components/ImprovePromptButton';
@@ -126,7 +127,7 @@ async function readPin(sessionId: string, signal?: AbortSignal): Promise<Key | n
 const keyBadge = (source: string) => (source === 'env_var' ? 'Key from environment' : 'Key saved');
 
 export default function App() {
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [theme, setTheme] = useState<Theme>(() => savedTheme());
   const [tab, setTab] = useState<Tab>('chat');
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -258,16 +259,11 @@ export default function App() {
   const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
   const preloadTimer = useRef<number | null>(null);
 
-  useEffect(() => {
+  // Before the page is painted, so it is never shown in the other look first.
+  useLayoutEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    try { localStorage.setItem('harness-theme', theme); } catch { /* private mode */ }
+    try { localStorage.setItem(THEME_KEY, theme); } catch { /* private mode */ }
   }, [theme]);
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem('harness-theme');
-      if (saved === 'dark' || saved === 'light') setTheme(saved);
-    } catch { /* ignore */ }
-  }, []);
 
   /** A choice of level is this page's alone. It never touches the gateway's lock. */
   const chooseLevel = (next: Level) => {

@@ -139,12 +139,15 @@ describe('harness-cli delegate', () => {
     }
   });
 
-  it('does not fall back to process.env.HARNESS_TOKEN when explicit token is null', async (t) => {
-    const prev = process.env.HARNESS_TOKEN;
+  it('does not fall back to the environment when explicit token is null', async (t) => {
+    const prev = [process.env.HARNESS_TOKEN, process.env.HARNESS_AGENT_TOKEN];
     process.env.HARNESS_TOKEN = 'hpa_ambient_token';
+    process.env.HARNESS_AGENT_TOKEN = 'hpa_ambient_agent_token';
     t.after(() => {
-      if (prev === undefined) delete process.env.HARNESS_TOKEN;
-      else process.env.HARNESS_TOKEN = prev;
+      for (const [i, name] of ['HARNESS_TOKEN', 'HARNESS_AGENT_TOKEN'].entries()) {
+        if (prev[i] === undefined) delete process.env[name];
+        else process.env[name] = prev[i];
+      }
     });
 
     let called = false;
@@ -158,7 +161,7 @@ describe('harness-cli delegate', () => {
     });
     assert.equal(result.ok, false);
     assert.equal(called, false);
-    assert.match(result.data.error, /HARNESS_TOKEN/i);
+    assert.match(result.data.error, /HARNESS_AGENT_TOKEN/);
 
     let seenAuth;
     await call('/api/sessions', 'GET', undefined, undefined, {
@@ -172,7 +175,7 @@ describe('harness-cli delegate', () => {
     assert.equal(seenAuth, undefined);
   });
 
-  it('refuses missing HARNESS_TOKEN without sending any HTTP request', async () => {
+  it('refuses a missing agent token without sending any HTTP request', async () => {
     let called = false;
     const baseUrl = await startServer(({ res }) => {
       called = true;
@@ -183,7 +186,7 @@ describe('harness-cli delegate', () => {
     const result = await runDelegate(['--caps', 'tools.call'], { baseUrl, token: '' });
     assert.equal(result.ok, false);
     assert.equal(called, false);
-    assert.match(result.data.error, /HARNESS_TOKEN/i);
+    assert.match(result.data.error, /HARNESS_AGENT_TOKEN/);
   });
 
   it('posts strict DelegateReq with Authorization Bearer token, redirect error, and returns 201 JSON', async () => {
@@ -229,7 +232,7 @@ describe('harness-cli delegate', () => {
     });
   });
 
-  it('handles fetch rejections and empty non-2xx bodies cleanly without leaking tokens', async () => {
+  it('handles fetch rejections and empty non-2xx bodies cleanly without repeating the token', async () => {
     const netFail = await runDelegate(['--caps', 'tools.call'], {
       baseUrl: 'http://127.0.0.1:7700',
       token: 'hpa_secret_xyz',
