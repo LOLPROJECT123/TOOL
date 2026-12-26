@@ -35,6 +35,10 @@ const NO_STEERING =
   "This reply can't be steered midway. TOOL keeps what is written and continues with your message.";
 
 const UNREADABLE = 'TOOL could not read the list of waiting messages.';
+// After these, what was read before is taken off. Only signing in again can be
+// followed by another look.
+const SIGNED_OUT = 'The waiting messages cannot be read: this browser is not signed in. Sign in again.';
+const NOT_ALLOWED = 'The waiting messages cannot be read: you are not allowed to see them.';
 
 const newKey =() => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
@@ -53,7 +57,12 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
   const [error, setError] = useState<string | null>(null);
   // Apart from `error`, so that the next good look clears it and nothing else.
   const [unreadable, setUnreadable] = useState<string | null>(null);
-  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  // `from` is the text the edit began from; `n` tells one opening from the next.
+  const [editing, setEditing] = useState<{ id: string; n: number; text: string; from: string } | null>(null);
+  // The edit as it is now, for a save that has been waiting on the gateway.
+  const openEdit = useRef(editing);
+  const opened = useRef(0);
+  const saving = useRef(false);
   const [asked, setAsked] = useState(false);
   const view = loaded && loaded.sid === sessionId ? loaded.view : null;
   const seen = useRef<{ sid: string; ids: string[] }>({ sid: '', ids: [] });
@@ -67,8 +76,11 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
   const mutationEpochRef = useRef(0);
   const latestMutSeqRef = useRef(0);
   const pollSeqRef = useRef(0);
+  /** Numbers the looks, so that only the newest one of the open visit is said. */
+  const looks = useRef(0);
   useEffect(() => {
     sent.current = onSent;
+    openEdit.current = editing;
   });
   useEffect(() => {
     mountedRef.current = true;
@@ -97,6 +109,10 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
           body: body ? JSON.stringify(body) : undefined,
         });
         const data = await res.json().catch(() => ({}));
+        if (!isMutation && (res.status === 401 || res.status === 403)) {
+          if (mountedRef.current && sessionRef.current === sid) setLoaded(null);
+          return res.status === 401 ? SIGNED_OUT : NOT_ALLOWED;
+        }
         if (!res.ok) return data.error ?? `The message queue request failed (${res.status}).`;
         const readable = isQueueList(data);
         if (mountedRef.current && sessionRef.current === sid) {
@@ -129,6 +145,13 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
     [],
   );
 
+  // Any failed look is said: without it a list never read is just not shown.
+  const look = async (sid: string) => {
+    const mine = ++looks.current;
+    const problem = await call(sid, '');
+    if (mine === looks.current) setUnreadable(problem);
+  };
+
   // Look again while there is something to watch, chained so slow responses never overlap.
   const busy = watching || asked || !!view?.items.length;
   useEffect(() => {
@@ -138,8 +161,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
     let stopped = false;
     let timer: number | undefined;
     const tick = async () => {
-      const problem = await call(sessionId, '');
-      if (!stopped) setUnreadable(problem === UNREADABLE ? problem : null);
+      await look(sessionId);
       if (!stopped && busy) {
         timer = window.setTimeout(() => void tick(), 1000);
       }
@@ -147,6 +169,8 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
     void tick();
     return () => {
       stopped = true;
+      // A look of the visit left behind, also one begun by "Try again".
+      looks.current++;
       window.clearTimeout(timer);
     };
   }, [sessionId, busy, watching, call]);
@@ -193,8 +217,51 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
   };
 
   const save = async () => {
-    if (editing && (await act(`/items/${encodeURIComponent(editing.id)}`, 'PUT', { text: editing.text }))) {
-      setEditing(null);
+    // One at a time, so that a second press does not take the first for another's change.
+    if (!editing || !sessionId || saving.current) return;
+    saving.current = true;
+    const { id, n } = editing;
+    try {
+      // The text may have been changed elsewhere since the edit began: read it now.
+      let fresh: View | null = null;
+      try {
+        const res = await fetch(`/api/chat-queue/${encodeURIComponent(sessionId)}`);
+        const data: unknown = await res.json();
+        if (res.ok && isQueueList(data)) fresh = data as View;
+      } catch {
+        // said below
+      }
+      // Cancelled, or the chat was left, while reading.
+      const edit = openEdit.current;
+      if (sessionRef.current !== sessionId || !edit || edit.n !== n) return;
+      if (!fresh) {
+        setError('The stored text could not be read, so nothing was saved.');
+        return;
+      }
+      const now = fresh.items.find((item) => item.id === id);
+      if (!now) {
+        setError('This message is no longer waiting, so nothing was saved.');
+        return;
+      }
+      // Stored as typed already, as after a save whose answer was lost.
+      if (now.text === edit.text.trim()) {
+        setError(null);
+        setEditing(null);
+        void look(sessionId);
+        return;
+      }
+      if (now.text !== edit.from) {
+        // Saving once more, with that said, replaces it.
+        setEditing((e) => e && { ...e, from: now.text });
+        setError(`This message was changed elsewhere to “${now.text}”. Nothing was saved: save again to replace it.`);
+        return;
+      }
+      if (await act(`/items/${encodeURIComponent(id)}`, 'PUT', { text: edit.text })) {
+        // What was typed while it was being saved stays in the box.
+        setEditing((e) => (e?.n !== n ? e : e.text === edit.text ? null : { ...e, from: edit.text.trim() }));
+      }
+    } finally {
+      saving.current = false;
     }
   };
 
@@ -227,6 +294,8 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
           <button
             type="button"
             className="btn sm"
+            // The gateway would also remove messages that were never shown here.
+            disabled={!!unreadable}
             onClick={() => void act('', 'DELETE', undefined, waiting.map((item) => item.id))}
           >
             Remove all
@@ -241,6 +310,12 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
       {problem && (
         <div role="alert" style={{ color: 'var(--danger-text)' }}>
           {problem}
+          {unreadable && waiting.length > 0 && ' What is shown is from the last time it was read.'}{' '}
+          {unreadable && unreadable !== NOT_ALLOWED && (
+            <button type="button" className="btn sm" onClick={() => void look(sessionId)}>
+              Try again
+            </button>
+          )}
         </div>
       )}
       {view && !unreadable && waiting.length === 0 && <p>Nothing is waiting in this chat.</p>}
@@ -259,7 +334,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
                   autoFocus
                   value={editing.text}
                   style={{ width: '100%' }}
-                  onChange={(e) => setEditing({ id: item.id, text: e.target.value })}
+                  onChange={(e) => setEditing({ ...editing, text: e.target.value })}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Escape') setEditing(null);
@@ -302,7 +377,7 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
                       type="button"
                       className="btn sm"
                       aria-label={`Edit ${name}`}
-                      onClick={() => setEditing({ id: item.id, text: item.text })}
+                      onClick={() => setEditing({ id: item.id, n: ++opened.current, text: item.text, from: item.text })}
                     >
                       Edit
                     </button>
