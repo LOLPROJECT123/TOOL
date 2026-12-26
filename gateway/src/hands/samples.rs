@@ -29,7 +29,7 @@ pub fn element(n: i32, kind: Kind, name: &str) -> Element {
         on_screen: true,
         password: kind == Kind::PasswordField,
         expands_only: kind == Kind::Menu,
-        can: Can::default(),
+        can: Can { scroll: kind == Kind::Pane, ..Can::default() },
         rect: Rect { x: n * 100, y: 0, width: 50, height: 20 },
         window: 1,
     }

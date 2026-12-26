@@ -1,6 +1,7 @@
 //! Plain data used by the rules: windows, what is read from them, the steps
 //! that can be asked for, and the fixed sentences the owner is told.
 
+use super::rules::shown_name;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +85,12 @@ pub struct Rect {
     pub height: i32,
 }
 
+impl Rect {
+    pub fn centre(&self) -> Point {
+        Point { x: self.x + self.width / 2, y: self.y + self.height / 2 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
     /// The id the newest look gave it, such as "e17".
@@ -161,6 +168,79 @@ pub enum Step {
     Click { at: Spot },
 }
 
+impl Step {
+    pub fn target(&self) -> Option<&Target> {
+        match self {
+            Step::Scroll { target, .. }
+            | Step::Open { target }
+            | Step::Tab { target }
+            | Step::Focus { target }
+            | Step::Press { target }
+            | Step::Type { target, .. }
+            | Step::Select { target }
+            | Step::Click { at: Spot::Target(target) } => Some(target),
+            Step::Front { .. } | Step::Key { .. } | Step::Click { at: Spot::Point(_) } => None,
+        }
+    }
+
+    /// The same step aimed at `new`. Steps without a target stay as they are.
+    pub fn aimed_at(&self, new: Target) -> Step {
+        let mut step = self.clone();
+        match &mut step {
+            Step::Scroll { target, .. }
+            | Step::Open { target }
+            | Step::Tab { target }
+            | Step::Focus { target }
+            | Step::Press { target }
+            | Step::Type { target, .. }
+            | Step::Select { target }
+            | Step::Click { at: Spot::Target(target) } => *target = new,
+            Step::Front { .. } | Step::Key { .. } | Step::Click { at: Spot::Point(_) } => {}
+        }
+        step
+    }
+}
+
+/// What was read from the named programs' windows at one time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    /// Given by the session; a step must name the newest one.
+    pub number: u64,
+    pub windows: Vec<WindowRef>,
+    pub elements: Vec<Element>,
+    /// The look was cut off at its size limit.
+    pub cut: bool,
+}
+
+/// How an act ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Done {
+    Did,
+    /// Handed to the app, which has not answered. Never sent again.
+    Unconfirmed,
+    /// The result of `Step::Front`.
+    Front { came: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskError {
+    Gone,
+    Changed,
+    Covered,
+    NotInFront,
+    OtherDesktop,
+    NotAnswering,
+    /// TOOL's own input did not reach the watch.
+    NotSeen,
+}
+
+/// What the sign shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignView {
+    pub status: String,
+    pub lines: Vec<String>,
+}
+
 /// Why something is never controlled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Never {
@@ -227,6 +307,7 @@ pub enum Refusal {
     NoAnswer,
     FocusUnknown,
     NotRecorded,
+    RecordIncomplete,
     FocusElsewhere(String),
     NotInFront(String),
     ClickToFront(String),
@@ -265,6 +346,7 @@ impl fmt::Display for Refusal {
             Refusal::NoAnswer => "The app does not answer.",
             Refusal::FocusUnknown => "TOOL cannot tell where the cursor is, so it does not press the key.",
             Refusal::NotRecorded => "TOOL could not write its record, so it did not act.",
+            Refusal::RecordIncomplete => "TOOL could not write how the step ended. Stopped.",
             Refusal::FocusElsewhere(app) => return write!(f, "The cursor is not in {app}'s window."),
             Refusal::NotInFront(app) => return write!(f, "{app} is not in front."),
             Refusal::ClickToFront(app) => {
@@ -297,9 +379,10 @@ pub fn program_name(exe: &Path) -> String {
     file.strip_suffix(".exe").unwrap_or(file).to_string()
 }
 
-/// The name the owner reads for a program, from its file name.
+/// The name the owner reads for a program, from its file name, cleaned like a
+/// name from the screen.
 pub fn app_name(exe: &Path) -> String {
-    let name = program_name(exe);
+    let name = shown_name(&program_name(exe));
     let mut chars = name.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
