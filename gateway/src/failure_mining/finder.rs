@@ -85,12 +85,12 @@ pub struct Report {
 }
 
 pub const NOT_RECORDED: &[&str] = &[
-    "A side question that fails is not kept as a record, so those failures are not counted.",
+    "Side questions that fail are not counted: of the timing records, only those of chat replies are read.",
     "Failed chat replies are known only from timing records.",
     "Refused tool calls with bad arguments are only counted on the tools side, not kept as rows.",
     "A command that ends with an error code is stored as executed, so it is not counted as a failure.",
     "A command stopped at its time limit can be stored as a sandbox error, not as a timeout.",
-    "A model refused because it runs elsewhere is named as that only for eval trials. In a chat it is listed as a request that was not sent; other calls keep no record.",
+    "A model refused because it runs elsewhere is named as that only for eval trials. In a chat it is listed as a request that was not sent; other calls are not listed.",
 ];
 
 struct Scan {

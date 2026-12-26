@@ -1,6 +1,6 @@
 //! The span table, the background writer and the on/off switch.
 
-use super::{ErrorClass, Span, Status};
+use super::{ErrorClass, Origin, Span, Status};
 use crate::db::Database;
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// The newest spans kept; older ones are removed.
+/// At most this many spans are kept; the rest are removed.
 pub const MAX_SPANS: i64 = 20_000;
 /// Most rows removed in one go.
 const REMOVE_BATCH: i64 = 500;
@@ -56,13 +56,18 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     // Columns added later. `served_tracked` marks rows where an empty
     // `model_served` means "not reported".
-    for (col, ddl) in [("decline_category", "TEXT"), ("served_tracked", "INTEGER NOT NULL DEFAULT 0")] {
+    // An empty `origin` is a row from before it was kept: a chat's.
+    for (col, ddl) in
+        [("decline_category", "TEXT"), ("served_tracked", "INTEGER NOT NULL DEFAULT 0"), ("origin", "TEXT")]
+    {
         let exists: bool =
             conn.prepare("SELECT 1 FROM pragma_table_info('trace_spans') WHERE name = ?1")?.exists(params![col])?;
         if !exists {
             conn.execute_batch(&format!("ALTER TABLE trace_spans ADD COLUMN {col} {ddl};"))?;
         }
     }
+    // Only now that the column is there.
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_trace_spans_other ON trace_spans(origin) WHERE origin <> 'chat';")?;
     Ok(())
 }
 
@@ -118,7 +123,7 @@ pub fn close_interrupted(db: &Database) -> Result<()> {
     })
 }
 
-/// Insert or finish one span, then keep the newest `max`. With tracing off no
+/// Insert or finish one span, then keep at most `max`. With tracing off no
 /// row is added; one already there is still finished.
 fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
     let on = read_switch(c);
@@ -150,8 +155,8 @@ fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
             "INSERT INTO trace_spans (span_id, trace_id, parent_id, session_id, run_id, kind, status, start_ns,
                 duration_ns, provider, model_asked, model_served, input_tokens, output_tokens, cached_tokens,
                 ttft_ms, ttft_source, error_class, retry_count, harness_version, privacy_class, left_computer,
-                decline_category, served_tracked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 1)",
+                decline_category, served_tracked, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 1, ?24)",
             params![
                 s.span_id,
                 s.trace_id,
@@ -176,17 +181,31 @@ fn write_on(c: &Connection, s: &Span, max: i64) -> Result<()> {
                 a.privacy_class,
                 a.left_computer,
                 a.decline_category,
+                a.origin.map(|o| o.label()),
             ],
         )?;
         let over: i64 = c.query_row("SELECT COUNT(*) FROM trace_spans", [], |r| r.get::<_, i64>(0))? - max;
         if over > 0 {
-            c.execute(
-                "DELETE FROM trace_spans WHERE rowid IN (SELECT rowid FROM trace_spans ORDER BY rowid LIMIT ?1)",
-                params![over.min(REMOVE_BATCH)],
-            )?;
+            remove_oldest(c, over.min(REMOVE_BATCH), max)?;
         }
         Ok(())
     }
+}
+
+/// Remove up to `n` rows. While more than half of `max` are rows of other
+/// requests than chats (an empty origin is a chat's), the oldest of those go,
+/// so that many of them cannot push out the chats' records.
+fn remove_oldest(c: &Connection, n: i64, max: i64) -> Result<()> {
+    let other: i64 = c.query_row("SELECT COUNT(*) FROM trace_spans WHERE origin <> 'chat'", [], |r| r.get(0))?;
+    let above = other - max / 2;
+    let (which, n) = if above > 0 { ("WHERE origin <> 'chat'", n.min(above)) } else { ("", n) };
+    c.execute(
+        &format!(
+            "DELETE FROM trace_spans WHERE rowid IN (SELECT rowid FROM trace_spans {which} ORDER BY rowid LIMIT ?1)"
+        ),
+        params![n],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,11 +344,18 @@ pub struct Row {
     pub decline_category: Option<String>,
     /// False for rows from before the answering model was kept apart.
     pub served_tracked: bool,
+    /// One of [`Origin`]'s words, or "other" for one this version does not
+    /// know. Empty in rows from before it was kept.
+    pub origin: Option<String>,
+}
+
+fn known_origin(stored: String) -> String {
+    Origin::ALL.iter().map(|o| o.label()).find(|word| *word == stored).unwrap_or("other").to_string()
 }
 
 const COLUMNS: &str = "span_id, trace_id, parent_id, session_id, kind, status, start_ns, duration_ns, provider,
     model_asked, model_served, input_tokens, output_tokens, cached_tokens, ttft_ms, ttft_source, error_class,
-    retry_count, harness_version, privacy_class, left_computer, decline_category, served_tracked";
+    retry_count, harness_version, privacy_class, left_computer, decline_category, served_tracked, origin";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -356,6 +382,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         left_computer: r.get(20)?,
         decline_category: r.get(21)?,
         served_tracked: r.get(22)?,
+        origin: r.get::<_, Option<String>>(23)?.map(known_origin),
     })
 }
 

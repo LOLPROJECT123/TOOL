@@ -88,7 +88,19 @@ async fn manual_compact(
         Err(e) => return context_error(&ContextError::Storage(e)),
     }
     let opts = crate::runtime::CompactOptions::new(context_limit, 0.0, true);
-    match crate::runtime::maybe_compact(&state.db, &session_id, &opts) {
+    // Trace (#48): the owner's "compact now". Turned away above: no record.
+    use crate::trace_log::{ErrorClass, Origin, Status, Turn};
+    let trace = Turn::start_as(Origin::Compaction, &state.db, &session_id, None, "");
+    let done = crate::runtime::maybe_compact(&state.db, &session_id, &opts);
+    match &done {
+        Ok(res) => {
+            trace.prepared(res.is_some());
+            trace.ended(Status::Ok, None);
+        }
+        Err(ContextError::Storage(_)) => trace.ended(Status::Failed, Some(ErrorClass::Internal)),
+        Err(_) => trace.ended(Status::Refused, Some(ErrorClass::RefusedBeforeSending)),
+    }
+    match done {
         Ok(Some(res)) => Json(serde_json::json!({ "ok": true, "compaction": res })).into_response(),
         Ok(None) => Json(serde_json::json!({
             "ok": false,

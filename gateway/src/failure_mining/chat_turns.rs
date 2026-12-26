@@ -162,6 +162,7 @@ pub(super) fn read(db: &Database, limits: Limits, dropped: u64) -> (Vec<Finding>
                         CASE WHEN typeof(model_asked) = 'text' AND length(model_asked) <= 1024 THEN model_asked END,
                         CASE WHEN typeof(start_ns) = 'integer' THEN start_ns END
                  FROM trace_spans WHERE kind = 'turn' AND status IS NOT 'ok'
+                     AND (origin IS NULL OR origin = 'chat')
                  ORDER BY rowid DESC LIMIT ?1",
             )?
             .query_map([limits.rows as i64 + 1], |r| {

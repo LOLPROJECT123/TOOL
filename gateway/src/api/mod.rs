@@ -1297,6 +1297,7 @@ async fn answer_message(
 
 /// A spend refusal as an HTTP response (nothing was sent upstream).
 fn spend_refusal(e: &crate::spend::SpendError) -> axum::response::Response {
+    crate::trace_log::spend_refused();
     (e.status(), Json(e.to_json())).into_response()
 }
 
@@ -2425,7 +2426,10 @@ async fn teams_run(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match run_team_project(&req, &state.vault, &state.db, &run, usable_gb).await {
+    // Trace (#48): one turn for the team, a model call for each member asked.
+    let call = run_team_project(&req, &state.vault, &state.db, &run, usable_gb);
+    let team = crate::trace_log::Origin::Team;
+    match crate::trace_log::traced(team, &state.db, "", None, &req.privacy_class, Result::is_ok, call).await {
         Ok(res) => {
             let payload = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
             let _ = state.db.save_team_run(
@@ -3000,6 +3004,20 @@ async fn openai_v1_chat_completions(
         &state.db,
         &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
     );
+    // Trace (#48): one turn, ended on every way out.
+    let (db, class, named, model) = (state.db.clone(), privacy_class.clone(), provider.clone(), req.model.clone());
+    let call = v1_call(state, principal, req, provider, privacy_class);
+    let (v1, asked) = (crate::trace_log::Origin::V1, Some((named.as_str(), model.as_str())));
+    crate::trace_log::traced(v1, &db, "", asked, &class, crate::trace_log::answered, call).await
+}
+
+async fn v1_call(
+    state: AppState,
+    principal: crate::principal::Principal,
+    req: OpenAiV1ChatReq,
+    provider: String,
+    privacy_class: String,
+) -> axum::response::Response {
     let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &req.model);
     let gen_req = GenerationRequest {
         provider: provider.clone(),
@@ -3026,6 +3044,7 @@ async fn openai_v1_chat_completions(
     {
         Ok(p) => p,
         Err(e) => {
+            crate::trace_log::spend_refused();
             return (
                 e.status(),
                 Json(serde_json::json!({
@@ -3997,7 +4016,15 @@ async fn execute_bot_turn(
         return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{HELD_BACK} {HELD_BACK_NEXT}")));
     }
     let mut turn = BotTurn::start(state, &bot.id, &bot.name);
-    let out = run_bot_turn(state, bot, user_text, simulate_only).await;
+    let call = run_bot_turn(state, bot, user_text, simulate_only);
+    // Trace (#48). A simulated reply asks no model.
+    let out = if simulate_only {
+        call.await
+    } else {
+        let (origin, class) = (crate::trace_log::Origin::Bot, crate::privacy::effective(&state.db, &[]));
+        let asked = Some((bot.provider.as_str(), bot.model.as_str()));
+        crate::trace_log::traced(origin, &state.db, "", asked, &class, Result::is_ok, call).await
+    };
     match &out {
         Ok((.., true)) => turn.end("done", Done, REPLY_CUT_OFF),
         Ok(_) => turn.end("done", Done, "Replied cleanly"),
@@ -4084,6 +4111,7 @@ async fn run_bot_turn(
     let principal = crate::spend::month_cap::bot_principal(&bot.id);
     let permit = crate::spend::RunLimits::from_env()
         .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&principal, l).with_month_cap(month), &gen_req))
+        .inspect_err(|_| crate::trace_log::spend_refused())
         .map_err(|e| (e.status(), e.to_string()))?;
     let gen = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_ms).await {
         Ok(mut g) => {
