@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import { button, elements, find, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 
 const { TeamsAndRouterView } = await import('./Phase2Views.tsx');
+const { RouteCard } = await import('./RouteCard.tsx');
 
 describe('the first state of the full layout', () => {
   const app = fs.readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
@@ -30,7 +31,10 @@ const NOBODY = 'No one is on the team. Add a local helper, or unmute a participa
 
 describe('the router and team forms', () => {
   it('start Local Only', () => {
-    assert.deepEqual(levels(mount(TeamsAndRouterView)), ['local_only', 'local_only']);
+    assert.deepEqual(levels(mount(TeamsAndRouterView)), ['local_only']);
+    // The card above the team is its own part; it reads the chats when shown.
+    globalThis.fetch = async () => new Response('[]');
+    assert.deepEqual(levels(mount(RouteCard)), ['local_only']);
   });
 
   it('start with only the built-in diagnostic on the team', () => {
@@ -50,7 +54,7 @@ describe('the router and team forms', () => {
     await view.settle();
     assert.match(words(view.tree), HINT);
     // My own computers allows no outside provider either.
-    elements(view.tree).filter((e) => e.type === 'select' && e.props.value === 'local_only')[1].props.onChange({ target: { value: 'self_hosted' } });
+    elements(view.tree).filter((e) => e.type === 'select' && e.props.value === 'local_only')[0].props.onChange({ target: { value: 'self_hosted' } });
     await view.settle();
     assert.match(words(view.tree), /while the level is My own computers, so the team cannot run/);
   });

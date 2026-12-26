@@ -136,7 +136,8 @@ level, the Local Only lock and the spend limits when it sends.
   `prompt`, for a chat set to Automatic. It returns the model, the reasons, up
   to two others with why not, and the effort used, or one reason why there is
   none. Nothing is sent to a model, started or loaded. The message is looked at
-  in memory only. Sending it afterwards passes the usual checks.
+  in memory only. Sending it afterwards passes the usual checks. With the
+  optional `explain: true` the pick is not kept as the chat's last model.
 
 A pinned model beats Automatic. The stricter of the chat's privacy level and
 the request's applies, and the same models are skipped as described above. No
@@ -155,6 +156,20 @@ Where two models rank equally, the chat keeps its last one.
 
 The stored choice stays until you change it. A branched chat starts without
 one.
+
+## Explain a choice
+
+The card on the **Teams & Auto-Router** page asks `POST /model-picker/resolve`
+about a message you type, for a chat set to Automatic, and shows the answer:
+the model, the reasons, up to two others with why not, and the effort and
+privacy level used. Nothing is sent or saved: the card sends `explain: true`,
+so the pick is not kept as the chat's last model and has no effect on later
+messages. The privacy level starts at the chat's own.
+
+Automatic's choice for a chat message is made only by the model picker.
+
+The decision helper does not name a task type for this. The picker tells the
+task from the words of the message and asks no model.
 
 ## In the chat
 

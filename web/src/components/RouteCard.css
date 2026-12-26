@@ -1,0 +1,19 @@
+/* The row wraps on a narrow screen, and a long chat title does not widen it. */
+.route-card .input-row {
+  flex-wrap: wrap;
+}
+
+.route-card .input-row > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.route-card .input-row > .text-input {
+  flex: 1 1 180px;
+}
+
+/* The button keeps the focus, so it is marked off instead of disabled. */
+.route-card .btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}

@@ -530,6 +530,33 @@ async fn the_last_model_is_kept_until_another_ranks_higher() {
 }
 
 #[tokio::test]
+async fn asking_why_saves_nothing_and_changes_no_later_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[]));
+    let (stand, engines) = Stand::start(&["b:1b"]).await;
+    let sid = session(&s, "local_only", "Auto");
+    automatic(&s, &sid, "medium").await;
+    let why = || json!({"session_id": sid, "privacy_class": "local_only", "prompt": "hi", "explain": true});
+
+    let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/resolve", why()).await;
+    assert_eq!((status, v["model_id"].as_str()), (StatusCode::OK, Some("b:1b")), "{}", v);
+    assert_eq!(saved(&s, &sid).await["last_model"], serde_json::Value::Null);
+
+    // Without it the pick is kept, as before.
+    assert_eq!(ask(&s, &engines, &sid, "local_only", "hi").await.1["model_id"], "b:1b");
+    assert_eq!(saved(&s, &sid).await["last_model"]["model_id"], "b:1b");
+
+    // Another model now ranks higher: asking why says so and keeps the old one.
+    *stand.models.lock().unwrap() = vec!["a:1b", "b:1b"];
+    *stand.loaded.lock().unwrap() = vec!["a:1b"];
+    let (_, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker/resolve", why()).await;
+    assert_eq!(v["model_id"], "a:1b", "{}", v);
+    assert_eq!(saved(&s, &sid).await["last_model"]["model_id"], "b:1b");
+    *stand.loaded.lock().unwrap() = vec![];
+    assert_eq!(ask(&s, &engines, &sid, "local_only", "hi").await.1["model_id"], "b:1b");
+}
+
+#[tokio::test]
 async fn a_model_changed_to_refuse_less_is_never_chosen() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path(), discovery(&[]));
@@ -587,7 +614,7 @@ async fn the_stricter_privacy_class_applies() {
     automatic(&s, &local, "auto").await;
     automatic(&s, &open, "auto").await;
     call(&s, closed(), owner(&s), "PUT", "/model-picker/allow-paid", json!({"allow": true})).await;
-    for (sid, requested) in [(&local, "api_ok"), (&open, "local_only"), (&open, "no-such-class")] {
+    for (sid, requested) in [(&local, "api_ok"), (&open, "local_only"), (&open, "self_hosted"), (&open, "fleet"), (&open, "no-such-class")] {
         let (status, v) = ask(&s, &closed(), sid, requested, "hi").await;
         assert_eq!((status, v["error"].as_str()), (StatusCode::CONFLICT, Some(resolve::NONE_PRIVATE)), "{}", v);
     }

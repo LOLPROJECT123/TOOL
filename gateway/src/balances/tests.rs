@@ -761,21 +761,26 @@ async fn a_key_that_may_not_read_the_account_shows_its_own_limit_or_stops() {
 async fn an_ollama_cloud_key_offers_no_model_and_never_reaches_a_local_ollama() {
     let e = env().await;
     let full = crate::api::build_router(e.state.clone());
-    let decide = json!({ "prompt": "write a parser", "privacy_class": "api_ok" });
     let ask = |method: &'static str, uri: &'static str, body: Option<Value>| {
         let full = full.clone();
         async move { call(&full, method, uri, ROOT, body).await.1 }
     };
-    let chosen = |v: &Value| (v["chosen_provider"].clone(), v["chosen_model"].clone());
-    let before = chosen(&ask("POST", "/api/router/decide", Some(decide.clone())).await);
+    // What the picker would choose, and everything it lists to choose from.
+    let chosen = |v: &Value| {
+        let listed: Vec<String> = v["entries"].as_array().unwrap().iter().map(|e| format!("{}:{}", e["provider"], e["model_id"])).collect();
+        (v["choice"]["status"].clone(), v["choice"]["pick"].clone(), listed)
+    };
+    let pick = json!({ "prompt": "write a parser", "privacy_class": "api_ok" });
+    ask("GET", "/api/discovery", None).await; // the picker lists from the last scan
+    let before = chosen(&ask("POST", "/api/model-picker", Some(pick.clone())).await);
     let prices = ask("GET", "/api/spend/prices", None).await;
 
     let body = json!({ "provider": "ollama_cloud", "api_key": OLLAMA_KEY });
     assert_eq!(call(&full, "POST", "/api/providers/key", ROOT, Some(body)).await.0, StatusCode::OK);
 
-    assert_eq!(chosen(&ask("POST", "/api/router/decide", Some(decide)).await), before);
+    ask("GET", "/api/discovery", None).await; // a new key drops the last scan
+    assert_eq!(chosen(&ask("POST", "/api/model-picker", Some(pick)).await), before);
     assert_eq!(ask("GET", "/api/spend/prices", None).await, prices);
-    ask("GET", "/api/discovery", None).await; // the picker lists from the last scan
     let picker = ask("POST", "/api/model-picker", Some(json!({}))).await.to_string();
     assert!(picker.contains("local_builtin"), "the picker answered: {picker}");
     assert!(!picker.contains("ollama_cloud"), "{picker}");

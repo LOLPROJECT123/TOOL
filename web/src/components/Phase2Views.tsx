@@ -1,31 +1,8 @@
 import { useRef, useState } from 'react';
 import { OFFERED, ONLY_HERE, choiceName, levelName, type Level } from './privacyLevel';
 import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
+import { RouteCard } from './RouteCard';
 import { StrategistRunCard } from './StrategistRunCard';
-
-interface RouteDecision {
-  id: string;
-  task_type: string;
-  mode: string;
-  privacy_class: string;
-  chosen_provider: string;
-  chosen_model: string;
-  tier: string;
-  strategy: string;
-  est_cost_usd: number;
-  est_tokens: number;
-  escalation_path: string[];
-  speculative_gate: { enabled: boolean; mode: string; reason: string };
-  reason: string;
-  /** What picked the task type: step_role, keywords or decision_lane (#28). */
-  classified_by?: string;
-}
-
-const CLASSIFIED_BY: Record<string, string> = {
-  step_role: 'the step role you gave',
-  keywords: 'built-in word rules',
-  decision_lane: 'your local decision helper',
-};
 
 interface TeamParticipant {
   id: string;
@@ -79,15 +56,6 @@ interface TeamResult {
 }
 
 export function TeamsAndRouterView() {
-  // Auto-Router state
-  const [routePrompt, setRoutePrompt] = useState(
-    'Design a system architecture and migration strategy for our multi-region SQLite sync.'
-  );
-  const [routeMode, setRouteMode] = useState('Auto');
-  const [routePrivacy, setRoutePrivacy] = useState<Level>('local_only');
-  const [routeDecision, setRouteDecision] = useState<RouteDecision | null>(null);
-  const [routing, setRouting] = useState(false);
-
   // Cross-provider team builder state
   const [teamTask, setTeamTask] = useState(
     'Design a rate-limited cache with deterministic eviction and privacy receipts.'
@@ -131,26 +99,6 @@ export function TeamsAndRouterView() {
   // The team run a Stop would end.
   const running = useRef<Run | null>(null);
   const taskRef = useRef<HTMLInputElement>(null);
-
-  const runRouter = async (overridePrompt?: string) => {
-    setRouting(true);
-    try {
-      const p = overridePrompt ?? routePrompt;
-      if (overridePrompt) setRoutePrompt(overridePrompt);
-      const res = await fetch('/api/router/decide', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: p,
-          mode: routeMode,
-          privacy_class: routePrivacy,
-        }),
-      });
-      if (res.ok) setRouteDecision(await res.json());
-    } finally {
-      setRouting(false);
-    }
-  };
 
   const toggleMute = (id: string) => {
     setParticipants((prev) =>
@@ -254,82 +202,7 @@ export function TeamsAndRouterView() {
     <div className="content-scroll">
       <div className="container-wide">
         <StrategistRunCard />
-        <div className="card" style={{ marginBottom: 20 }}>
-          <div className="card-header">
-            <h2 className="card-title">Auto-Router (Route-First + Cascade-on-Doubt)</h2>
-            <div className="control-group">
-              <button
-                className="btn sm"
-                onClick={() => runRouter('Extract invoice_id, date, and total as JSON from this receipt.')}
-              >
-                Test Extraction (Cheap Tier)
-              </button>
-              <button
-                className="btn sm"
-                onClick={() => runRouter('Design a system architecture and migration strategy for our database.')}
-              >
-                Test Planning (Strong Tier)
-              </button>
-            </div>
-          </div>
-          <div className="input-row">
-            <input
-              id="router-prompt-input"
-              className="text-input"
-              value={routePrompt}
-              onChange={(e) => setRoutePrompt(e.target.value)}
-              placeholder="Enter any prompt to inspect task classification, chosen tier, cost, and reason…"
-            />
-            <select
-              className="select-pill"
-              value={routeMode}
-              onChange={(e) => setRouteMode(e.target.value)}
-            >
-              <option value="Auto">Auto</option>
-              <option value="Low">Low</option>
-              <option value="Medium">Medium</option>
-              <option value="High">High</option>
-              <option value="Max">Max</option>
-            </select>
-            <select
-              className="select-pill"
-              value={routePrivacy}
-              onChange={(e) => setRoutePrivacy(e.target.value as Level)}
-            >
-              {OFFERED.map((level) => (
-                <option key={level} value={level}>{choiceName(level, 'API Allowed')}</option>
-              ))}
-            </select>
-            <button id="router-decide-btn" className="btn primary" onClick={() => runRouter()} disabled={routing}>
-              {routing ? 'Routing…' : 'Explain Route'}
-            </button>
-          </div>
-
-          {routePrivacy === 'local_only' && <p className="muted-sm">{ONLY_HERE} The lock is in Settings, Privacy.</p>}
-          {routeDecision && (
-            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-              <div className="control-group" style={{ marginBottom: 8 }}>
-                <span className="badge local">Task: {routeDecision.task_type}</span>
-                <span className="badge">Tier: {routeDecision.tier}</span>
-                <span className="badge">
-                  Model: {routeDecision.chosen_provider}:{routeDecision.chosen_model}
-                </span>
-                <span className="badge">Strategy: {routeDecision.strategy}</span>
-                <span className="mono">Est. ${routeDecision.est_cost_usd.toFixed(5)}</span>
-              </div>
-              <p style={{ margin: '0 0 6px', fontSize: 13.5 }}>{routeDecision.reason}</p>
-              {routeDecision.classified_by && (
-                <p style={{ margin: '0 0 6px', fontSize: 12.5, color: 'var(--text-muted)' }}>
-                  Task type picked by {CLASSIFIED_BY[routeDecision.classified_by] || routeDecision.classified_by}.
-                </p>
-              )}
-              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)' }}>
-                Speculative gate: {routeDecision.speculative_gate.reason} · Escalation path:{' '}
-                {routeDecision.escalation_path.join(' -> ')}
-              </p>
-            </div>
-          )}
-        </div>
+        <RouteCard />
 
         <div className="card">
           <div className="card-header">

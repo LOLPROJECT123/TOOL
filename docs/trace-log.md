@@ -75,9 +75,9 @@ does not exist. A team run has no span either when the run limits cannot be
 read.
 
 It ends when the request does. A caller that goes away is `cancelled`, and so is
-a routing question to the decision helper that is given up after its 8 seconds.
-PR feedback's question has the same 8 second limit. The status follows the request and the reason follows the latest model call. A
-turn that gave the caller what was asked for is `ok`, also when a later model
+PR feedback's question to the decision helper that is given up after its 8
+seconds. The status follows the request and the reason follows the latest model
+call. A turn that gave the caller what was asked for is `ok`, also when a later model
 call failed, was declined or was refused (a cascade that answered with its draft
 after an escalation failed); the turn keeps that call's reason. A turn without
 an answer says how its latest model call ended, except that one refused after a

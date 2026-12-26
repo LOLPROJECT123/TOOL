@@ -17,7 +17,6 @@ use crate::offline::OfflineState;
 use crate::packages::run_security_audit;
 use crate::policy::{evaluate_high_stakes_policy, HighStakesCheckRequest};
 use crate::providers::{generate_completion, Declined, GenerationRequest, SecretVault};
-use crate::router::{decide_route, RouteRequest};
 use crate::runtime::{
     available_runtime_adapters, WarmPool,
 };
@@ -198,10 +197,7 @@ pub fn build_router(state: AppState) -> Router {
         // Usage by actor and by chat (#48): owner only, read only.
         .merge(crate::usage_report::routes())
         .merge(crate::notices::routes())
-        // Phase 2: Auto-router, Cross-provider teams
-        .route("/router/decide", post(router_decide))
-        .route("/router/predict", post(router_predict_and_preload))
-        .route("/router/decisions", get(list_router_decisions))
+        // Phase 2: Cross-provider teams
         .route("/teams/run", post(teams_run).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/teams/runs", get(list_teams_runs))
         // Phase 3: Tool sandbox, exec approvals, audit log, egress verification, high-stakes policy
@@ -813,13 +809,11 @@ async fn truncate_small_window_handler(
     Json(out)
 }
 
-/// The two routes that may load a model, without the gateway's allowlist in
-/// front of them, so a test can check their own owner checks.
+/// The route that may load a model, without the gateway's allowlist in front
+/// of it, so a test can check its own owner check.
 #[cfg(test)]
 pub(crate) fn warm_pool_routes() -> Router<AppState> {
-    Router::new()
-        .route("/warm-pool/preload", post(preload_model))
-        .route("/router/predict", post(router_predict_and_preload))
+    Router::new().route("/warm-pool/preload", post(preload_model))
 }
 
 async fn get_warm_pool(State(state): State<AppState>) -> impl IntoResponse {
@@ -2305,103 +2299,7 @@ async fn get_usage_budgets(State(state): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(crate::spend::budget_rows(&state.db))).into_response()
 }
 
-// ---------- Phase 2 Handlers: Auto-Router, Teams ----------
-
-#[derive(Debug, Deserialize)]
-struct RouterApiReq {
-    prompt: String,
-    mode: Option<String>,
-    privacy_class: Option<String>,
-    step_role: Option<String>,
-    max_budget_usd: Option<f64>,
-    active_concurrency: Option<usize>,
-    measured_spec_acceptance: Option<f64>,
-}
-
-async fn router_decide(
-    principal: crate::principal::Principal,
-    State(state): State<AppState>,
-    Json(req): Json<RouterApiReq>,
-) -> impl IntoResponse {
-    let available = state.vault.configured_providers();
-    // #28: the local decision lane may pick the task type (owner only, when
-    // its slot is set); the keyword classifier is the fallback.
-    let owner_label = principal.is_owner().then(|| principal.label());
-    let class = crate::decide::classify_for_router(&state, owner_label.as_deref(), &req.prompt, req.step_role.as_deref()).await;
-    let route_req = RouteRequest {
-        prompt: req.prompt,
-        mode: req.mode.unwrap_or_else(|| "Auto".into()),
-        privacy_class: crate::privacy::effective(
-            &state.db,
-            &[req.privacy_class.as_deref().unwrap_or("local_only")],
-        ),
-        step_role: req.step_role,
-        max_budget_usd: req.max_budget_usd,
-        active_concurrency: req.active_concurrency,
-        measured_spec_acceptance: req.measured_spec_acceptance,
-        available_api_providers: available,
-    };
-    let decision = crate::router::decide_route_as(&route_req, class.task_type, class.classified_by);
-    let mut payload = serde_json::to_value(&decision).unwrap_or(serde_json::Value::Null);
-    if let (Some(obj), Some(lane)) = (payload.as_object_mut(), class.lane) {
-        obj.insert("decision_lane".into(), lane);
-    }
-    let _ = state.db.save_route_decision(
-        &decision.id,
-        &format!("{:?}", decision.task_type),
-        &decision.mode,
-        &decision.privacy_class,
-        &decision.chosen_provider,
-        &decision.chosen_model,
-        &format!("{:?}", decision.tier),
-        &decision.strategy,
-        decision.est_cost_usd,
-        &decision.reason,
-        &payload,
-    );
-    Json(payload).into_response()
-}
-
-async fn router_predict_and_preload(
-    principal: Option<axum::Extension<crate::principal::Principal>>,
-    State(state): State<AppState>,
-    Json(req): Json<RouterApiReq>,
-) -> impl IntoResponse {
-    let available = state.vault.configured_providers();
-    let decision = decide_route(&RouteRequest {
-        prompt: req.prompt,
-        mode: req.mode.unwrap_or_else(|| "Auto".into()),
-        privacy_class: crate::privacy::effective(
-            &state.db,
-            &[req.privacy_class.as_deref().unwrap_or("local_only")],
-        ),
-        step_role: req.step_role,
-        max_budget_usd: req.max_budget_usd,
-        active_concurrency: req.active_concurrency,
-        measured_spec_acceptance: req.measured_spec_acceptance,
-        available_api_providers: available,
-    });
-    // Only the owner's call may load the predicted model, and only if they
-    // turned loading while typing on.
-    let mut preloaded = None;
-    let (provider, model) = (&decision.chosen_provider, &decision.chosen_model);
-    let caller = principal.map(|p| p.0);
-    if crate::model_picker::load::global().predict_for(&state, caller, provider, model).await.is_ok() {
-        preloaded = Some(serde_json::json!({ "provider": provider, "model_id": model, "state": "loading" }));
-    }
-    Json(serde_json::json!({
-        "decision": decision,
-        "preloaded": preloaded
-    }))
-    .into_response()
-}
-
-async fn list_router_decisions(State(state): State<AppState>) -> impl IntoResponse {
-    match state.db.list_route_decisions() {
-        Ok(list) => Json(list).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    }
-}
+// ---------- Phase 2 Handlers: Teams ----------
 
 async fn teams_run(
     State(state): State<AppState>,
@@ -5900,13 +5798,9 @@ mod security_tests {
         .await;
         assert!(is_local_only_block(&body), "v1: {}", body);
 
-        // Router decisions respect the lock too.
-        let (_, body) = send(
-            &app,
-            authed_json("POST", "/api/router/decide", serde_json::json!({ "prompt": "plan a migration", "privacy_class": "api_ok" })),
-        )
-        .await;
-        assert_eq!(body["privacy_class"], "local_only", "router: {}", body);
+        // The model picker answers by the lock too.
+        let (_, body) = send(&app, authed_json("POST", "/api/model-picker", serde_json::json!({ "privacy_class": "api_ok" }))).await;
+        assert_eq!(body["privacy_class"], "local_only", "picker: {}", body);
     }
 
     #[tokio::test]

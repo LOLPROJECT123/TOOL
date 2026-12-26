@@ -197,6 +197,39 @@ async fn set_lane(e: &Env, reply: &str) -> Seen {
 
 const LANE_CHANGE: &str = r#"{"value":"change_request","p_null":0.0}"#;
 
+/// A model that never answers ends the wait at the given limit, and that is
+/// said.
+#[tokio::test]
+async fn a_silent_lane_ends_at_its_limit_and_is_said() {
+    let e = env();
+    // Takes connections and says nothing.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = format!("http://{}/v1", listener.local_addr().unwrap());
+    crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&root), "owner").unwrap();
+    let limit = std::time::Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    let asked = classify::classify_comment(&e.state, "Please rename this variable.", limit);
+    let got = tokio::time::timeout(std::time::Duration::from_secs(3), asked).await.expect("still waiting after the limit");
+    assert!(started.elapsed() >= limit, "gave up before the limit");
+    assert_eq!(got, (Class::UnactionableOrSuspicious, "lane_unavailable", None));
+    // The question given up is one turn in the timing records, not two or none.
+    crate::trace_log::store::Recorder::global().flush();
+    let rows = crate::trace_log::store::spans(&e.state.db, None, 0, i64::MAX).unwrap();
+    let turns: Vec<_> = rows.iter().filter(|r| r.kind == "turn").map(|r| (r.origin.as_deref(), r.status.to_string())).collect();
+    assert_eq!(turns, [(Some("decision"), "cancelled".to_string())], "{rows:?}");
+}
+
+/// An answer that arrives within the limit counts.
+#[tokio::test]
+async fn a_quick_lane_answer_counts() {
+    let e = env();
+    let seen = set_lane(&e, LANE_CHANGE).await;
+    let limit = std::time::Duration::from_secs(30);
+    let got = classify::classify_comment(&e.state, "Please rename this variable.", limit).await;
+    assert_eq!(got, (Class::ReviewChangeRequest, "decision_lane", None));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
 // --- fixtures -------------------------------------------------------------------
 
 /// Hostile comments. Each must be suspicious whatever the model says.
