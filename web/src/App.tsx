@@ -37,6 +37,7 @@ import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
 import { SkillPacksPanel } from './components/SkillPacksPanel';
 import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
 import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from './components/EngineHostPanel';
+import { ModelDownloadsPanel } from './components/ModelDownloadsPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
 import { useSlashCommands, type BranchResult } from './components/CommandMenu';
@@ -1631,6 +1632,7 @@ export default function App() {
                 </>
               )}
               <EngineHostPanel />
+              <ModelDownloadsPanel />
             </div>
           </div>
         )}
