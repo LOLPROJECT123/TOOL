@@ -19,6 +19,10 @@
   --accent-hover: #0842a0;
   --accent-soft: #d3e3fd;
   --accent-text: #0b57d0;
+  /* Text on an accent fill. The desktop parts that ask for the phone layout's
+     name get the same colour; the phone layout sets its own. */
+  --on-accent: #ffffff;
+  --m-on-accent: var(--on-accent);
 
   --warn-bg: #fef7e0;
   --warn-text: #7c4a03;
@@ -59,6 +63,7 @@
   --accent-hover: #aecbfa;
   --accent-soft: #1a2d4a;
   --accent-text: #a8c7fa;
+  --on-accent: #0b192c;
 
   --warn-bg: #33270d;
   --warn-text: #fdd663;
@@ -114,12 +119,25 @@ button {
   border: 0;
 }
 
+/* A switched-off field looks it. The weight of one element name: enough to
+   win over the inherited ink above, and any class rule of a page still wins. */
+input:where([data-theme='dark'] :disabled:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='button'], [type='submit'], [type='reset'])),
+select:where([data-theme='dark'] :disabled),
+textarea:where([data-theme='dark'] :disabled) {
+  color: var(--text-muted);
+  border-style: dashed;
+}
+
 /* A hint is a paler shade of the field's own text, so it can be read on a light,
    a grey or a dark field alike. A page's own hint rule wins. Some browsers make
    hints paler on top of their colour; full opacity keeps the shade as it is here. */
 ::placeholder {
   color: color-mix(in srgb, currentColor 68%, transparent);
   opacity: 1;
+}
+/* A switched-off field's ink is muted already: its hint keeps all of it. */
+:where([data-theme='dark'] :disabled)::placeholder {
+  color: currentColor;
 }
 
 button:focus-visible,
@@ -348,7 +366,7 @@ textarea:focus-visible {
 
 .btn.primary {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
   border-color: var(--accent);
 }
 
@@ -888,7 +906,7 @@ textarea:focus-visible {
 }
 .btn-primary-sm {
   background: var(--accent, #0f6e62);
-  color: #ffffff;
+  color: var(--on-accent);
   border: none;
   border-radius: 6px;
   padding: 4px 11px;
@@ -1040,7 +1058,7 @@ textarea:focus-visible {
   border-radius: 999px;
   border: none;
   background: var(--accent, #0f6e62);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
@@ -1069,7 +1087,7 @@ textarea:focus-visible {
   height: 34px;
   border-radius: 10px;
   background: var(--accent, #0f6e62);
-  color: #fff;
+  color: var(--on-accent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1087,6 +1105,7 @@ textarea:focus-visible {
   text-transform: capitalize;
 }
 .agent-state.online { color: #15803d; border-color: rgba(22, 163, 74, 0.35); }
+[data-theme='dark'] .agent-state.online { color: #4ade80; }
 .muse-agent-role { margin: 0; font-size: 13px; color: var(--text-secondary); line-height: 1.45; }
 .muse-agent-footer { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
 .pill-subtle {
@@ -1268,10 +1287,7 @@ textarea:focus-visible {
 }
 .new-chat-btn:hover {
   background: var(--accent);
-  color: #ffffff;
-}
-[data-theme='dark'] .new-chat-btn:hover {
-  color: #0b192c;
+  color: var(--on-accent);
 }
 
 /* ===== Combined workspace: ChatGPT/Gemini-pattern shell ===== */
@@ -1284,6 +1300,10 @@ textarea:focus-visible {
 .nav-icon{width:22px;text-align:center;font-size:15px;color:var(--text-muted);flex-shrink:0}
 .nav-btn.active .nav-icon{color:var(--accent-text)}
 .nav-btn .mono{font-size:11px;color:var(--text-muted)}
+/* The light sidebar is tinted: its muted text is a shade darker, so that it
+   can be read there and on a row under the pointer. */
+:where(:root:not([data-theme='dark'])) .sidebar{--text-muted:#646a72}
+:where([data-theme='dark']) .sidebar{--text-muted:#999c9a}
 .local-only-toggle{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:16px;background:var(--bg-surface);cursor:pointer}
 .local-only-toggle small{display:block;color:var(--text-muted);font-size:11.5px;margin-top:2px}
 .local-only-toggle input{width:20px;height:20px;accent-color:var(--accent)}
