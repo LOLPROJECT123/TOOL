@@ -287,9 +287,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/channels/{id}/control", post(control_channel_handler))
         .route("/themes", get(list_themes_handler))
         .route("/host/state", get(host_state_handler))
-        // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
+        // Local engine list, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
-        .route("/inference/route-model", post(route_local_model_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -2418,7 +2417,8 @@ async fn teams_run(
         .unwrap()
         .as_ref()
         .map(|d| d.recommendations.usable_compute_gb)
-        .unwrap_or(12.0);
+        // 0: not known, also before the first scan.
+        .unwrap_or(0.0);
 
     // One spend run for the whole team (#71); max_budget_usd may only lower it.
     let run = match start_run(&principal.label(), req.max_budget_usd, None) {
@@ -4672,32 +4672,13 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
         .into_response()
 }
 
-// ---------- Basalt / Magnitude / Mika / Coder / OpenUU Handlers ----------
+// ---------- Engines / Mika / Coder / OpenUU Handlers ----------
 
 async fn list_inference_engines_handler() -> impl IntoResponse {
     match tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await {
         Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct RouteLocalModelReq {
-    model_name: String,
-    is_blackwell_gpu: Option<bool>,
-    exceeds_vram: Option<bool>,
-}
-
-async fn route_local_model_handler(Json(req): Json<RouteLocalModelReq>) -> impl IntoResponse {
-    let Ok(profile) = tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let decision = crate::local_engines::route_local_model_to_engine(
-        &req.model_name,
-        req.is_blackwell_gpu.unwrap_or(profile.is_nvidia_blackwell),
-        req.exceeds_vram.unwrap_or(false),
-    );
-    (StatusCode::OK, Json(decision)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -5118,6 +5099,22 @@ mod security_tests {
         }
     }
 
+    /// Before a scan has answered, no memory figure is assumed for a team.
+    #[tokio::test]
+    async fn a_team_run_before_any_scan_queues_local_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        let local = |id: &str| {
+            serde_json::json!({ "id": id, "display_name": id, "provider": "local_builtin",
+                "model_id": "qwen3-4b-local", "role": "implementer", "muted": false })
+        };
+        let body = serde_json::json!({ "task": "t", "strategy": "solo", "privacy_class": "local_only",
+            "participants": [local("a"), local("b")] });
+        let (st, v) = send(&app, authed_json("POST", "/api/teams/run", body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["admission"]["action"], "queue_sequential", "{v}");
+        assert_eq!(v["admission"]["note"], "The memory for models is not known, so turns run one after another.");
+    }
     /// A store that cannot keep a key, so that saving one logs a line.
     struct Refusing;
 

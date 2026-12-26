@@ -920,11 +920,45 @@ fn free_graphics_memory_that_could_not_be_read_is_said_as_unknown() {
         assert!(!f.reason.contains("on the graphics card"), "{}", f.reason);
         if ram < 6.0 {
             assert_eq!(f.badge, Badge::Unknown, "{}", f.reason);
-            assert!(f.reason.contains("could not be read"), "{}", f.reason);
+            assert!(f.reason.contains("more than the 4 GB of memory free"), "{}", f.reason);
         } else {
             assert_eq!(f.badge, Badge::Fits, "{}", f.reason);
         }
+        assert!(f.reason.contains("How much graphics memory is free is not known."), "{}", f.reason);
     }
+}
+
+#[test]
+fn a_fit_from_system_memory_alone_says_that_the_graphics_memory_is_unknown() {
+    let mut unread = report("amd-sysfs", &[(8.0, 0.0)]);
+    unread.gpus.value[0].vram_free_known = false;
+    let mut h = gather::hardware(&unread, 32.0);
+    h.kept_free_gb = Some(3.0);
+    let f = fit(&h, Some(18.35), Some(1.0), 0.0, 8192, false);
+    assert_eq!(f.badge, Badge::Fits);
+    assert_eq!(f.reason, "About 20 GB needed, 32 GB of memory free (estimate). How much graphics memory is free is not known.");
+    let sum = f.sum.unwrap();
+    assert_eq!((sum.free_gpu_gb, sum.left_gb), (None, Some(9.0)));
+    // More than the memory free: nothing is said about what is left.
+    assert_eq!(fit(&h, Some(40.0), Some(1.0), 0.0, 8192, false).sum.unwrap().left_gb, None);
+    // With no card there is nothing unknown to say.
+    let none = fit(&hw(32.0, None), Some(18.35), Some(1.0), 0.0, 8192, false);
+    assert!(!none.reason.contains("graphics"), "{}", none.reason);
+}
+
+#[test]
+fn what_the_system_keeps_free_counts_where_the_graphics_memory_is_unknown() {
+    // 32 GB in all, 29 free, 3 kept for the system.
+    let mut h = hw(29.0, None);
+    h.kept_free_gb = Some(3.0);
+    h.gpu_reading_reliable = false;
+    h.cards = 1;
+    // 64K of context makes 27.5 GB in all: within what is free, not within what
+    // is left after the reserve.
+    let over = fit(&h, Some(18.85), gigabyte_per_8k().context_gb(65536, "f16"), 0.0, 65536, false).sum.unwrap();
+    assert_eq!((over.total_gb, over.left_gb), (Some(27.5), Some(-1.5)));
+    let suggested = gather::suggest_context(&h, Some(18.85), &gigabyte_per_8k(), 0.0, Some(131072), false);
+    assert_eq!(suggested.tokens, Some(32768));
 }
 
 // ---------- context, reasons, pins ----------

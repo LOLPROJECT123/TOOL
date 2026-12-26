@@ -18,7 +18,7 @@ export const detectedModels = (discovery: SystemDiscoveryReport | null): ChatOpt
   (discovery?.local_models ?? []).map((m) => ({
     provider: chatProvider(m.source_runtime),
     model_id: m.path_or_ref || m.name,
-    label: `${m.name} (${m.source_runtime}, ${m.quant})`,
+    label: `${m.name} (${m.source_runtime}${m.quant === 'unknown' ? '' : `, ${m.quant}`})`,
     residency: 'Local',
     endpoint: m.endpoint ?? undefined,
   }));

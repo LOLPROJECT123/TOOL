@@ -195,6 +195,8 @@ async fn no_card_found_says_what_gave_no_answer() {
         assert_eq!(found.confidence, Confidence::Low);
         assert!(found.source.contains("no answer from nvidia-smi"), "{}", found.source);
         assert_eq!(found.source.contains("PowerShell"), family == "windows", "{}", found.source);
+        let silent: &[&str] = if family == "windows" { &["nvidia-smi", "windows-device-list"] } else { &["nvidia-smi"] };
+        assert_eq!(found.unanswered, silent);
     }
 }
 
@@ -495,4 +497,33 @@ async fn free_memory_the_driver_cannot_say_is_unknown() {
     let found = detect_gpus_in(&os("linux", "x86_64"), &mem, dir.path()).await;
     let card = &found.value[0];
     assert_eq!((card.vram_total_gb, card.vram_free_gb, card.vram_free_known), (8.0, 0.0, false));
+}
+
+/// The Windows device list gives a size at most and no free memory.
+#[tokio::test]
+async fn the_windows_device_list_says_nothing_about_free_memory() {
+    let _asked = answer_with(|program, _, _| {
+        (program == "powershell")
+            .then(|| "\"Name\",\"AdapterRAM\",\"DriverVersion\"\n\"AMD Radeon RX\",\"4293918720\",\"31.0\"\n\"Odd card\",\"\",\"1\"".into())
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mem = detect_memory(&System::new(), &os("windows", "x86_64")).value;
+    let found = detect_gpus_in(&os("windows", "x86_64"), &mem, dir.path()).await;
+    let read: Vec<(f64, bool)> = found.value.iter().map(|g| (g.vram_total_gb, g.vram_free_known)).collect();
+    assert_eq!(read, [(4.0, false), (0.0, false)]);
+}
+
+/// Every engine listed says what was seen, and none hands over a command.
+#[tokio::test]
+async fn engine_notes_name_a_site_in_words() {
+    let _asked = answer_with(|_, _, _| None);
+    let dir = tempfile::tempdir().unwrap();
+    let (runtimes, _) = detect_runtimes_and_models(dir.path(), &os("macos", "aarch64")).await;
+    for runtime in &runtimes {
+        for bad in ["curl", "| sh", "http://", "https://"] {
+            assert!(!runtime.note.contains(bad), "{}: {}", runtime.id, runtime.note);
+        }
+    }
+    let mlx = runtimes.iter().find(|r| r.id == "mlx").unwrap();
+    assert!(mlx.note.ends_with("TOOL does not download or install engines."), "{}", mlx.note);
 }

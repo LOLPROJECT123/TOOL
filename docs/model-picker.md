@@ -12,8 +12,10 @@ or **unknown**. Nothing is filled in when it is not known.
 The fit badge shows its sum: model file + context memory + extra (vision
 add-on file and about 0.65 GB of engine working memory), against free memory.
 It is an estimate. Context memory assumes 16-bit, the engines' default. The
-graphics reading is the one from the last hardware scan; if it cannot be read
-or may be wrong, a model larger than it shows as unknown. Where there is more
+graphics reading is the one from the last hardware scan. If the free graphics
+memory is not known, a model that fits in the free system memory shows as
+fitting and says so, and a larger one shows as unknown. A reading that may be
+wrong never makes a model too large. Where there is more
 than one graphics card, only one is counted. Speed is shown as reported when
 every reply in it had a token count from the provider or engine, otherwise as
 estimated.
@@ -36,7 +38,9 @@ Ollama), context memory (estimated), extra files and engine working memory
 estimated) and what is left or short (estimated), against the memory free now.
 Where the scan says the system and the graphics processor share one memory, it
 is one pool and counted once. What is left is not shown for a model that is
-already loaded, or when the graphics reading may be wrong.
+already loaded, or when the graphics reading may be wrong. Where the free
+graphics memory is not known and the model fits in system memory, what is left
+of the system memory is shown.
 
 ## Context size
 
