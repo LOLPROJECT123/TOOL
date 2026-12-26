@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AutoCompactNotices, AutoCompactPanel } from '../../components/autocompact/AutoCompactPanel';
 import { ModelPicker } from '../../components/ModelPicker';
+import { EFFORTS } from '../../components/autoModel';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
@@ -64,6 +65,10 @@ export function HomeScreen(props: Props) {
   const stricter = known && chat.effective.level !== chat.privacy;
   // Said as long as it holds, also before the models have been found.
   const offLine = lockLine(chat.privacy, chat.gatewayLock, chat.lockWarn);
+  const { auto, autoOn, picked } = chat;
+  const effortWord = EFFORTS.find(([value]) => value === (auto.effort === 'auto' ? 'medium' : auto.effort))?.[1];
+  // A failure is said once: not here while the error below says it.
+  const autoProblem = auto.problem && chat.error?.includes(auto.problem) ? null : auto.problem;
   const chips = (before: () => void) => (
     <>
       <button
@@ -76,7 +81,7 @@ export function HomeScreen(props: Props) {
         disabled={!chat.ready}
       >
         <span>
-          Model: {chat.ready ? chat.selected.label : 'unknown'}
+          Model: {!chat.ready ? 'unknown' : autoOn ? `Automatic · ${effortWord}` : chat.selected.label}
           {chat.pinModel ? ' (pinned)' : ''}
         </span>
       </button>
@@ -172,6 +177,10 @@ export function HomeScreen(props: Props) {
           ) : (
             <Messages key={chatId} chat={chat} />
           )}
+          {/* Always there, so a screen reader hears what appears in it. */}
+          <div className="m-autoline" role="status">
+            {autoProblem && <p>{autoProblem}</p>}
+          </div>
           <Composer chat={chat} chatId={chatId} onSettings={() => setSettingsOpen(true)} />
         </>
       )}
@@ -220,6 +229,7 @@ export function HomeScreen(props: Props) {
                 else setModelsOpen(false);
               }}
               onPinChange={chat.pinChanged}
+              automatic={{ ...auto, problem: autoProblem, pinned: Boolean(chat.pinModel), choose: chat.chooseAuto }}
             />
           </div>
         </Sheet>
@@ -231,8 +241,8 @@ export function HomeScreen(props: Props) {
               key={compactFor}
               sid={compactFor}
               chatName={chatName}
-              provider={chat.selected.provider}
-              modelId={chat.selected.model_id}
+              provider={autoOn ? picked?.provider : chat.selected.provider}
+              modelId={autoOn ? picked?.model_id : chat.selected.model_id}
             />
           </div>
         </Sheet>

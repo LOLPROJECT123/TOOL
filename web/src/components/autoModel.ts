@@ -32,7 +32,9 @@ export const SETTING_UNREAD = 'Could not read whether this chat is set to Automa
 export const NOT_SAVED = 'Could not save the Automatic setting for this chat.';
 export const NOT_PICKED = 'TOOL could not pick a model.';
 const NOTHING = 'Nothing was sent.';
-export const TIGHTENED = 'The privacy level was made stricter after you pressed Send. Nothing was sent. Send it again.';
+export const NO_LONGER_AUTOMATIC = 'This chat is no longer set to Automatic. Nothing was sent. Check the model and send again.';
+export const PIN_REMOVED = "This chat's pin was removed. Nothing was sent. Check the model and send again.";
+export const TIGHTENED ='The privacy level was made stricter after you pressed Send. Nothing was sent. Send it again.';
 
 export const pickedLine = (name: string, reason: string) => `Picked ${name}: ${reason}`;
 
