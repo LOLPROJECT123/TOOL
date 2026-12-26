@@ -1,9 +1,18 @@
 use super::*;
 use crate::sandbox::git_private::{snapshot, Private, Seen, Settings};
+use crate::sandbox::git_rules::{end_unfinished_runs, unfinished_runs};
+use crate::worktrees::FILTER_READS;
 use std::process::Command;
 
 fn host_git(args: &[&str], dir: &Path, input: &[u8]) -> std::process::Output {
+    // Kept apart from this computer's own global and system settings.
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut child = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("XDG_CONFIG_HOME", std::env::temp_dir().join("no-git-settings-here"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false"])
         .args(args)
         .current_dir(dir)
@@ -1776,16 +1785,20 @@ fn a_lock_that_could_not_be_removed_stays_in_the_journal() {
     let lock = theirs.clone();
     BEFORE_LOCK.set(Some(Box::new(move || std::fs::write(&lock, "").unwrap())));
     UNLOCK_FAILS.set(true);
-    run.take();
+    let out = run.take();
     UNLOCK_FAILS.set(false);
     BEFORE_LOCK.set(None);
     std::fs::remove_file(theirs).unwrap();
+    // Left for the next start, and the command still gets its line.
+    assert!(out.folder_kept.is_some() && !out.kept.is_empty(), "{out:?}");
+    assert!(!run.private.run_dir.join("kept").exists() && is_unfinished(&run), "{out:?}");
     assert!(run.git_dir.join("index.lock").exists());
     let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
     let journal: Journal = serde_json::from_slice(&journal).unwrap();
     assert!(journal.lock.is_some(), "{journal:?}");
-    recover(&run.private.run_dir, &run.git_dir);
-    assert!(!run.git_dir.join("index.lock").exists());
+    let lines = gateway_start(&run);
+    assert!(!run.git_dir.join("index.lock").exists(), "{lines:?}");
+    assert!(run.private.run_dir.join("kept").exists() && !is_unfinished(&run), "{lines:?}");
 }
 
 #[test]
@@ -2223,6 +2236,9 @@ fn what_cannot_be_read_after_an_undo_is_not_listed_as_taken_over() {
     let journal = std::fs::read(run.private.run_dir.join("takeover.json")).unwrap();
     let journal: Journal = serde_json::from_slice(&journal).unwrap();
     assert!(journal.unsettled, "{journal:?}");
+    assert!(!run.private.run_dir.join("kept").exists() && is_unfinished(&run), "{out:?}");
+    let lines = gateway_start(&run);
+    assert!(run.private.run_dir.join("kept").exists() && !is_unfinished(&run), "{lines:?}");
 }
 
 #[test]
@@ -2401,3 +2417,385 @@ fn no_command_is_given_for_a_switch_to_an_unchecked_commit() {
 #[cfg(unix)]
 #[path = "linux_tests.rs"]
 mod linux;
+
+#[test]
+fn the_tests_git_reads_no_global_or_system_settings() {
+    let run = Run::new();
+    let scopes = run.owner(&["config", "--list", "--show-scope"]);
+    assert!(scopes.lines().all(|l| l.starts_with("local") || l.starts_with("command")), "{scopes}");
+}
+
+/// A repository with a filter driver in its settings.
+fn with_a_filter() -> Run {
+    Run::after(|ws| {
+        done_with(&["config", "filter.x.clean", "cat"], ws, &[]);
+    })
+}
+
+/// How often git read the filter names in `take`, and what each call carried.
+fn reads_of(run: &Run) -> (Outcome, usize, Vec<Vec<String>>) {
+    FILTER_READS.set(0);
+    CARRIED.with_borrow_mut(Vec::clear);
+    let out = run.take();
+    (out, FILTER_READS.get(), CARRIED.with_borrow(Clone::clone))
+}
+
+#[test]
+fn the_filter_names_are_read_once_and_every_call_carries_them() {
+    let run = with_a_filter();
+    let new = run.commit("b.txt");
+    let (out, reads, carried) = reads_of(&run);
+    assert_eq!(run.id("main"), new, "{out:?}");
+    assert_eq!(reads, 1, "{out:?}");
+    assert!(carried.len() > 10 && carried.iter().all(|c| c == &["filter.x.clean="]), "{carried:?}");
+}
+
+#[test]
+fn the_filter_names_are_read_again_after_the_settings_change() {
+    let run = with_a_filter();
+    let new = run.commit("b.txt");
+    let ws = run.ws.clone();
+    MEANWHILE.set(Some((Step::Kept, Box::new(move || {
+        done_with(&["config", "filter.y.clean", "cat"], &ws, &[]);
+    }))));
+    let (out, reads, carried) = reads_of(&run);
+    assert_eq!(run.id("main"), new, "{out:?}");
+    assert_eq!(reads, 2, "{out:?}");
+    assert_eq!(carried.last().unwrap(), &["filter.x.clean=", "filter.y.clean="], "{carried:?}");
+}
+
+#[test]
+fn settings_that_include_a_file_are_read_before_every_call() {
+    let run = Run::after(|ws| {
+        // Outside the repository: a file of the git folder cannot be included.
+        std::fs::write(ws.parent().unwrap().join("more"), "[filter \"z\"]\n\tclean = cat\n").unwrap();
+        done_with(&["config", "includeIf.onbranch:main.path", "../../more"], ws, &[]);
+    });
+    let new = run.commit("b.txt");
+    let (out, reads, carried) = reads_of(&run);
+    assert_eq!(run.id("main"), new, "{out:?}");
+    assert_eq!(reads, carried.len(), "{out:?}");
+    assert!(carried.iter().all(|c| c == &["filter.z.clean="]), "{carried:?}");
+}
+
+#[test]
+fn a_setting_that_refuses_git_is_seen_during_a_take_over() {
+    let run = with_a_filter();
+    let old = run.id("main");
+    run.commit("b.txt");
+    let ws = run.ws.clone();
+    MEANWHILE.set(Some((Step::Kept, Box::new(move || {
+        done_with(&["config", "hook.h.command", "true"], &ws, &[]);
+    }))));
+    let out = run.take();
+    assert!(MEANWHILE.with_borrow(Option::is_none), "{out:?}");
+    assert!(out.moved.is_empty(), "{out:?}");
+    assert!(out.nothing_taken.as_deref().is_some_and(|why| why.contains("defines a hook")), "{out:?}");
+    run.owner(&["config", "--unset", "hook.h.command"]);
+    assert_eq!(run.id("main"), old, "{out:?}");
+}
+
+/// A run whose commit has a file that the repository holds already, in an
+/// object that no ref reaches; and the file of that object.
+fn with_an_object_that_was_there() -> (Run, PathBuf) {
+    let run = Run::new();
+    let id = run.command_with(&["hash-object", "--stdin"], b"held\n");
+    done_with(&["hash-object", "-w", "--stdin"], &run.ws, b"held\n");
+    std::fs::write(run.ws.join("b.txt"), "held\n").unwrap();
+    run.command(&["add", "b.txt"]);
+    run.command(&["commit", "-qm", "two"]);
+    let object = run.git_dir.join("objects").join(&id[..2]).join(&id[2..]);
+    assert!(object.is_file(), "{id}");
+    (run, object)
+}
+
+fn remove_object(object: &Path) {
+    let mut permissions = std::fs::metadata(object).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(object, permissions).unwrap();
+    std::fs::remove_file(object).unwrap();
+}
+
+#[test]
+fn an_object_that_went_before_the_refs_move_takes_nothing_over() {
+    // One that the repository held before, and one that this take-over brought.
+    for brought in [false, true] {
+        let (run, object) = if brought {
+            let run = Run::new();
+            run.commit("b.txt");
+            let id = run.command(&["rev-parse", "HEAD:b.txt"]);
+            let object = run.git_dir.join("objects").join(&id[..2]).join(&id[2..]);
+            (run, object)
+        } else {
+            with_an_object_that_was_there()
+        };
+        let old = run.id("main");
+        let gone = object.clone();
+        MEANWHILE.set(Some((Step::Kept, Box::new(move || remove_object(&gone)))));
+        let out = run.take();
+        assert!(MEANWHILE.with_borrow(Option::is_none) && !object.exists(), "{brought}: {out:?}");
+        assert_eq!(out.nothing_taken.as_deref(), Some(NOT_ALL_THERE), "{brought}: {out:?}");
+        assert!(out.folder_kept.is_some() && out.kept.is_empty() && out.moved.is_empty(), "{brought}: {out:?}");
+        assert_eq!(run.id("main"), old, "{brought}: {out:?}");
+    }
+}
+
+#[test]
+fn an_unfinished_change_is_not_finished_when_an_object_went() {
+    let (run, object) = with_an_object_that_was_there();
+    let old = run.id("main");
+    STOP_AT.set(Some(Step::Refs));
+    run.take();
+    STOP_AT.set(None);
+    assert_eq!(run.id("main"), old);
+    remove_object(&object);
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.left_behind.iter().any(|l| l.contains("not in the repository")), "{out:?}");
+    assert_eq!(run.id("main"), old, "{out:?}");
+}
+
+/// A take-over that stopped with the branch moved, the new staging area not yet
+/// in and TOOL's lock in place; and the branch's value from before.
+fn stopped_before_the_index(prepare: impl FnOnce(&Path)) -> (Run, String) {
+    let run = Run::after(prepare);
+    let old = run.id("main");
+    let new = run.commit("b.txt");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    assert_eq!(run.id("main"), new);
+    assert!(run.git_dir.join("index.lock").exists());
+    (run, old)
+}
+
+#[test]
+fn an_unfinished_change_is_undone_when_git_cannot_be_asked() {
+    // One case for each question that is asked before finishing.
+    for (question, worktree) in [("rev-list", false), ("worktree", true)] {
+        let (run, old) = stopped_before_the_index(|ws| {
+            if worktree {
+                done_with(&["worktree", "add", "-q", "../other", "side"], ws, &[]);
+            }
+        });
+        FAILING.set(vec![(question.to_string(), false)]);
+        let out = recover(&run.private.run_dir, &run.git_dir);
+        assert!(FAILING.with_borrow(Vec::is_empty), "{question}: {out:?}");
+        assert!(out.left_behind.iter().any(|l| l.contains("could not be checked")), "{question}: {out:?}");
+        assert!(!run.git_dir.join("index.lock").exists(), "{question}: {out:?}");
+        assert_eq!(run.id("main"), old, "{question}: {out:?}");
+    }
+}
+
+/// What the owner is told of a run that could not be settled.
+const SAID_OF_UNFINISHED: &str = "Git: an unfinished change could not be checked; a branch may hold the command's commit while your staging area is from before: check `git status` before the next commit.";
+
+/// What a start of the gateway does with the runs it finds unfinished.
+fn gateway_start(run: &Run) -> Vec<String> {
+    let root = run.private.run_dir.parent().unwrap();
+    end_unfinished_runs(root, unfinished_runs(root))
+}
+
+fn is_unfinished(run: &Run) -> bool {
+    unfinished_runs(run.private.run_dir.parent().unwrap()).contains(&run.private.run_dir)
+}
+
+/// The one line of an unfinished run: it names the run's folder, and the
+/// repository where the record could be read.
+fn assert_says_unfinished(run: &Run, lines: &[String], record_read: bool, case: &str) {
+    assert!(lines.len() == 1 && lines[0].starts_with(SAID_OF_UNFINISHED), "{case}: {lines:?}");
+    let folder = format!(" Run folder: {}.", run.private.run_dir.display());
+    let repository = format!(" Repository: {}.", run.git_dir.parent().unwrap().display());
+    assert!(lines[0].contains(&folder), "{case}: {lines:?}");
+    assert_eq!(lines[0].contains(&repository), record_read, "{case}: {lines:?}");
+}
+
+#[test]
+fn a_branch_git_does_not_move_back_is_moved_at_the_next_start() {
+    // The owner has something staged, so it is held before the index goes in.
+    let (run, old) = stopped_before_the_index(|ws| {
+        std::fs::write(ws.join("s.txt"), "s\n").unwrap();
+        done_with(&["add", "s.txt"], ws, &[]);
+    });
+    let new = run.id("main");
+    // Holding it, and then moving the branch back.
+    FAILING.set(vec![("update-ref".to_string(), false); 2]);
+    let lines = gateway_start(&run);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{lines:?}");
+    assert_eq!(run.id("main"), new, "{lines:?}");
+    assert!(!run.private.run_dir.join("kept").exists() && is_unfinished(&run), "{lines:?}");
+    let lines = gateway_start(&run);
+    assert_eq!(run.id("main"), old, "{lines:?}");
+    assert!(run.private.run_dir.join("kept").exists() && !is_unfinished(&run), "{lines:?}");
+}
+
+#[test]
+fn a_branch_is_not_moved_back_while_the_staging_area_cannot_be_listed() {
+    // Where the refs can be read, and where they cannot at first.
+    for failing in [&["ls-files"][..], &["ls-files", "for-each-ref"]] {
+        let (run, _) = stopped_before_the_index(|_| {});
+        let new = run.id("main");
+        std::fs::rename(run.git_dir.join("index.lock"), run.git_dir.join("index")).unwrap();
+        // Written again in another form: the same entries in other bytes.
+        done_with(&["update-index", "--index-version", "4"], &run.ws, &[]);
+        FAILING.set(failing.iter().map(|call| (call.to_string(), false)).collect());
+        let lines = gateway_start(&run);
+        assert!(FAILING.with_borrow(Vec::is_empty), "{failing:?}: {lines:?}");
+        assert_eq!(run.id("main"), new, "{failing:?}: {lines:?}");
+        assert!(is_unfinished(&run), "{failing:?}: {lines:?}");
+        let lines = gateway_start(&run);
+        assert_eq!(run.id("main"), new, "{failing:?}: {lines:?}");
+        assert!(!is_unfinished(&run), "{failing:?}: {lines:?}");
+    }
+}
+
+#[test]
+fn a_failure_that_has_passed_is_settled_at_once() {
+    let (run, old) = stopped_before_the_index(|_| {});
+    FAILING.set(vec![("for-each-ref".to_string(), false)]);
+    let lines = gateway_start(&run);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{lines:?}");
+    assert_eq!(run.id("main"), old, "{lines:?}");
+    assert!(!run.git_dir.join("index.lock").exists(), "{lines:?}");
+    assert!(lines.len() == 1 && lines[0].contains("it could not be checked, so it was not finished"), "{lines:?}");
+    assert!(run.private.run_dir.join("kept").exists() && !is_unfinished(&run), "{lines:?}");
+}
+
+#[test]
+fn a_branch_whose_staging_area_is_in_is_not_moved_back() {
+    let (run, _) = stopped_before_the_index(|_| {});
+    let new = run.id("main");
+    // As the take-over puts it in: the lock becomes the index.
+    std::fs::rename(run.git_dir.join("index.lock"), run.git_dir.join("index")).unwrap();
+    FAILING.set(vec![("for-each-ref".to_string(), false)]);
+    let lines = gateway_start(&run);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{lines:?}");
+    assert_eq!(run.id("main"), new, "{lines:?}");
+    assert!(is_unfinished(&run), "{lines:?}");
+}
+
+#[test]
+fn a_run_that_could_not_be_settled_is_looked_at_again() {
+    let (run, old) = stopped_before_the_index(|_| {});
+    let new = run.id("main");
+    // Where the refs are, asked before and while they would be put back.
+    FAILING.set(vec![("for-each-ref".to_string(), false); 2]);
+    let lines = gateway_start(&run);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{lines:?}");
+    assert_says_unfinished(&run, &lines, true, "refs not read");
+    assert_eq!(run.id("main"), new);
+    assert!(!run.git_dir.join("index.lock").exists(), "{lines:?}");
+    assert!(!run.private.run_dir.join("kept").exists() && is_unfinished(&run), "{lines:?}");
+    // No clearing up takes it, however late.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(365 * 24 * 3600);
+    git_private::sweep(run.private.run_dir.parent().unwrap(), later, std::time::Duration::ZERO, 0);
+    assert!(run.private.run_dir.join("takeover.json").exists());
+    let lines = gateway_start(&run);
+    assert_eq!(run.id("main"), old, "{lines:?}");
+    assert!(run.private.run_dir.join("kept").exists() && !is_unfinished(&run), "{lines:?}");
+}
+
+#[test]
+fn a_run_stays_unfinished_while_git_cannot_be_asked_at_all() {
+    let (run, old) = stopped_before_the_index(|_| {});
+    let new = run.id("main");
+    let config = run.git_dir.join("config");
+    let settings = std::fs::read(&config).unwrap();
+    std::fs::write(&config, "[unclosed\n").unwrap();
+    for start in 0..2 {
+        let lines = gateway_start(&run);
+        assert_says_unfinished(&run, &lines, true, "git not asked");
+        assert!(!run.git_dir.join("index.lock").exists(), "{start}");
+        assert!(!run.private.run_dir.join("kept").exists() && is_unfinished(&run), "{start}");
+    }
+    let out = recover(&run.private.run_dir, &run.git_dir);
+    assert!(out.nothing_taken.is_none() && out.folder_kept.is_none() && out.unfinished.is_some(), "{out:?}");
+    std::fs::write(&config, settings).unwrap();
+    assert_eq!(run.id("main"), new);
+    let lines = gateway_start(&run);
+    assert_eq!(run.id("main"), old, "{lines:?}");
+    assert!(run.private.run_dir.join("kept").exists() && !is_unfinished(&run), "{lines:?}");
+}
+
+/// Two starts that find a run that cannot be opened: it is left as it is, with
+/// one line each time.
+fn stays_unfinished_over_two_starts(run: &Run, record_read: bool, case: &str) {
+    for start in 0..2 {
+        let lines = gateway_start(run);
+        assert_says_unfinished(run, &lines, record_read, case);
+        assert!(!run.private.run_dir.join("kept").exists() && is_unfinished(run), "{case}, start {start}");
+    }
+}
+
+#[test]
+fn a_begun_run_whose_repository_is_away_is_settled_when_it_is_back() {
+    let (run, _) = stopped_before_the_index(|_| {});
+    let new = run.id("main");
+    let away = run.ws.with_file_name("away");
+    std::fs::rename(&run.ws, &away).unwrap();
+    stays_unfinished_over_two_starts(&run, true, "repository away");
+    std::fs::rename(&away, &run.ws).unwrap();
+    let lines = gateway_start(&run);
+    assert_eq!(run.id("main"), new, "{lines:?}");
+    assert!(!run.git_dir.join("index.lock").exists(), "{lines:?}");
+    assert!(!is_unfinished(&run), "{lines:?}");
+}
+
+#[test]
+fn a_begun_run_whose_journal_cannot_be_read_stays_unfinished() {
+    let (run, _) = stopped_before_the_index(|_| {});
+    let journal = run.private.run_dir.join("takeover.json");
+    std::fs::write(&journal, "{").unwrap();
+    stays_unfinished_over_two_starts(&run, true, "journal");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"{");
+}
+
+#[test]
+fn a_begun_run_whose_record_cannot_be_read_stays_unfinished() {
+    for case in ["unreadable record", "no record"] {
+        let (run, _) = stopped_before_the_index(|_| {});
+        let record = run.private.run_dir.join("record.json");
+        if case == "no record" {
+            std::fs::remove_file(&record).unwrap();
+        } else {
+            std::fs::write(&record, "{").unwrap();
+        }
+        stays_unfinished_over_two_starts(&run, false, case);
+        assert!(run.private.run_dir.join("takeover.json").exists(), "{case}");
+    }
+}
+
+#[test]
+fn a_change_without_a_new_staging_area_is_not_moved_back() {
+    let run = Run::new();
+    run.command(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    let old = run.id("main");
+    STOP_AT.set(Some(Step::Index));
+    run.take();
+    STOP_AT.set(None);
+    let new = run.id("main");
+    assert_ne!(new, old);
+    FAILING.set(vec![("for-each-ref".to_string(), false)]);
+    let lines = gateway_start(&run);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{lines:?}");
+    assert_eq!(run.id("main"), new, "{lines:?}");
+    assert!(is_unfinished(&run), "{lines:?}");
+}
+
+#[test]
+fn a_change_past_its_refs_is_not_moved_back() {
+    let run = Run::new();
+    let new = run.commit("b.txt");
+    STOP_AT.set(Some(Step::Others));
+    run.take();
+    STOP_AT.set(None);
+    assert_eq!(run.id("main"), new);
+    // The staging area has changed since, so it is not the one that went in.
+    std::fs::write(run.ws.join("c.txt"), "c\n").unwrap();
+    done_with(&["add", "c.txt"], &run.ws, &[]);
+    FAILING.set(vec![("for-each-ref".to_string(), false)]);
+    let lines = gateway_start(&run);
+    assert!(FAILING.with_borrow(Vec::is_empty), "{lines:?}");
+    assert_eq!(run.id("main"), new, "{lines:?}");
+    assert!(is_unfinished(&run), "{lines:?}");
+}
