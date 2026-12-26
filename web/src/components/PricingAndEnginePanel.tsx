@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { SpendSettingsPanel } from './SpendSettingsPanel';
+import { UsageReportCard } from './usage-report/UsageReportCard';
 
 interface PricingModel {
   model_id: string;
@@ -124,6 +125,8 @@ export const PricingAndEnginePanel: React.FC = () => {
           {runLimitsError ? ` ${runLimitsError}` : ''}
         </p>
       </div>
+
+      <UsageReportCard />
 
       {/* Price list */}
       <div className="card">
