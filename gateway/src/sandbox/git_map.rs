@@ -1593,7 +1593,7 @@ struct HooksContent {
 fn follow(folder: &Path, text: &Path, links_followed: usize) -> Result<PathBuf, &'static str> {
     const NOWHERE: &str = "is a link that leads nowhere";
     if links_followed == MAX_LINKS_FOLLOWED {
-        return Err("is a link that does not end");
+        return Err(ENDLESS);
     }
     let mut at = folder.to_path_buf();
     for c in local_form(text)?.components() {
@@ -1608,9 +1608,12 @@ fn follow(folder: &Path, text: &Path, links_followed: usize) -> Result<PathBuf, 
                 at.push(name);
                 let meta = std::fs::symlink_metadata(&at).map_err(|_| NOWHERE)?;
                 if meta.file_type().is_symlink() {
-                    let next = std::fs::read_link(&at).map_err(|_| NOWHERE)?;
-                    let from = at.parent().ok_or(NOWHERE)?.to_path_buf();
-                    at = follow(&from, &next, links_followed + 1)?;
+                    let next = link_text(&at).map_err(|_| NOWHERE)?;
+                    // A mounted volume is gone through as a folder is.
+                    if !is_volume_root(&next) {
+                        let from = at.parent().ok_or(NOWHERE)?.to_path_buf();
+                        at = follow(&from, &next, links_followed + 1)?;
+                    }
                 }
             }
         }
@@ -1682,11 +1685,98 @@ fn on_a_remote_drive(_letter: u8) -> bool {
     false
 }
 
+/// What `local_form` says of a link's text that names another place.
+const ELSEWHERE: &str = "is a link to a network or device place";
+/// And of a chain of links longer than it follows.
+const ENDLESS: &str = "is a link that does not end";
+
+/// What a link's own text says about going on through it.
+#[derive(Debug, PartialEq)]
+pub(super) enum LinkText {
+    /// The root of a volume and nothing more: a disk of this computer that is
+    /// mounted at that folder.
+    MountedVolume,
+    Here,
+    Elsewhere,
+}
+
+/// Looks at the text and the drive letter only.
+pub(super) fn link_says(text: &Path) -> LinkText {
+    if is_volume_root(text) {
+        LinkText::MountedVolume
+    } else if local_form(text).is_err() {
+        LinkText::Elsewhere
+    } else {
+        LinkText::Here
+    }
+}
+
+/// Whether `text` is `\\?\Volume{number}\`, also with the `\??\` prefix.
+fn is_volume_root(text: &Path) -> bool {
+    let text = text.to_string_lossy();
+    let Some(volume) = text.strip_prefix(r"\\?\").or_else(|| text.strip_prefix(r"\??\")) else { return false };
+    let number = volume.strip_prefix("Volume{").and_then(|rest| rest.strip_suffix(r"}\"));
+    cfg!(windows) && number.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
+/// The text of the link at `link`.
+fn link_text(link: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(all(test, windows))]
+    if let Some(text) = TEXT_TOLD.with(|t| t.borrow().as_ref().filter(|(at, _)| *at == super::strip_verbatim_prefix(link)).map(|(_, text)| text.clone())) {
+        return Ok(text);
+    }
+    std::fs::read_link(link)
+}
+
+/// Windows: whether a link on the way to `path` names a network or device
+/// place, or starts more links than are followed. Each link's own text is read
+/// and judged before anything behind it is looked at.
+pub(super) fn link_leads_away(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    // As Windows does before it opens a path: `.` and `..` are taken out of the
+    // text, so `link\..` is the folder that holds the link.
+    let mut plain = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other.as_os_str()),
+        }
+    }
+    let mut at = PathBuf::new();
+    for c in plain.components() {
+        at.push(c.as_os_str());
+        if !matches!(c, Component::Normal(_)) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&at) else { return false };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let (Ok(text), Some(folder)) = (link_text(&at), at.parent()) else { return false };
+        match link_says(&text) {
+            LinkText::MountedVolume => continue,
+            LinkText::Elsewhere => return true,
+            LinkText::Here => {}
+        }
+        match follow(folder, &text, 0) {
+            Ok(end) => at = end,
+            // A chain too long to follow is not looked through either; any
+            // other reason is left to the look that follows.
+            Err(why) => return why == ELSEWHERE || why == ENDLESS,
+        }
+    }
+    false
+}
+
 /// A link's text, when it names a place on this computer's own drives. Looks
 /// at the text and the drive letter only: nothing is contacted.
 #[cfg(windows)]
 fn local_form(text: &Path) -> Result<PathBuf, &'static str> {
-    const ELSEWHERE: &str = "is a link to a network or device place";
     let text = text.to_str().ok_or(ELSEWHERE)?.replace('/', "\\");
     let text = match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
@@ -1878,11 +1968,33 @@ thread_local! {
     /// A drive letter that a test says is a network drive.
     #[cfg(windows)]
     static REMOTE_DRIVE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// A link and what a test says its text is.
+    #[cfg(windows)]
+    static TEXT_TOLD: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, windows))]
 pub(super) fn asked_of_the_network() -> Vec<PathBuf> {
     ASKED.take()
+}
+
+/// Tests: the link has this text until this is dropped.
+#[cfg(all(test, windows))]
+pub(super) struct ToldText;
+
+#[cfg(all(test, windows))]
+impl ToldText {
+    pub(super) fn new(link: PathBuf, text: &str) -> ToldText {
+        TEXT_TOLD.set(Some((link, PathBuf::from(text))));
+        ToldText
+    }
+}
+
+#[cfg(all(test, windows))]
+impl Drop for ToldText {
+    fn drop(&mut self) {
+        TEXT_TOLD.set(None);
+    }
 }
 
 /// Tests: the letter is a network drive until this is dropped.
