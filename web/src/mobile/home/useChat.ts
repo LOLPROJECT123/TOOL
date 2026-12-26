@@ -6,6 +6,7 @@ import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
 import { NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
 import { levelName, refusalHint } from '../../components/privacyLevel';
+import { envOnly } from '../../components/airplane';
 import { airplaneOf, type AirplaneState } from '../../components/airplane';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { GatewayProblem, getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
@@ -50,8 +51,9 @@ interface Doubt {
 }
 const LOCKED_ELSEWHERE = 'Local Only was turned on elsewhere, so nothing from here goes to an online model.';
 const TURN_OFF = 'To use an online model, turn it off under the privacy button.';
-const LOCK_STOPPED_OWN = `Local Only is on. Nothing was sent; your words are still in the box. ${TURN_OFF}`;
-const LOCK_STOPPED = `Local Only was turned on elsewhere. Nothing was sent; your words are still in the box. ${TURN_OFF}`;
+/** Why words stayed in the box. `source` is where the lock comes from. */
+const lockStopped = (own: boolean, source: string | null) =>
+  `${own ? 'Local Only is on.' : 'Local Only was turned on elsewhere.'} Nothing was sent; your words are still in the box. ${source === 'env' ? envOnly('use an online model') : TURN_OFF}`;
 const LOST = 'Lost the connection to the reply. It may still be running.';
 const LOST_SEND = 'Lost the connection. The reply may still be running.';
 const NOT_ARRIVED = 'That message did not arrive. It is back in the box.';
@@ -105,6 +107,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   // Local Only until the gateway has said otherwise.
   const [privacy, setPrivacy] = useState<Privacy>('local_only');
   const [lockSource, setLockSource] = useState<string | null>(null);
+  const lockSourceRef = useRef<string | null>(null);
   /** Airplane Mode, said apart. The page's own level does not change with it. */
   const [airplane, setAirplane] = useState<AirplaneState>('loading');
   const airplaneRef = useRef<AirplaneState>('loading');
@@ -233,6 +236,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       heard(lockWord(lock.enabled));
       heardAirplane(airplaneOf(answer));
       setLockSource(lock.source);
+      lockSourceRef.current = lock.source;
       if (!lock.enabled) setLockNote(null);
       else if (privacyRef.current !== 'local_only') {
         choose('local_only');
@@ -253,7 +257,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     elsewhere.current = true;
     await readLock();
     const locked = was !== 'local_only' && privacyRef.current === 'local_only';
-    setLockNote(!locked ? null : elsewhere.current ? LOCK_STOPPED : LOCK_STOPPED_OWN);
+    setLockNote(!locked ? null : lockStopped(!elsewhere.current, lockSourceRef.current));
     return locked;
   };
 
@@ -279,6 +283,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         if (asked === lockChanges.current && read >= reads.current.taken) {
           reads.current.taken = read;
           setLockSource(lock.source);
+          lockSourceRef.current = lock.source;
           heard(lockWord(lock.enabled));
           heardAirplane(airplaneOf(rawLock));
         }
@@ -1147,7 +1152,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   // The lock may have been turned on while the page was not in front.
   useEffect(() => {
     const look = () => {
-      if (document.visibilityState === 'visible') void readLock();
+      if (document.visibilityState !== 'visible') return;
+      // What was read before being away is not current until it is read again,
+      // and neither is an answer still on its way. A change answers for itself.
+      if (!putting.current) {
+        reads.current.taken = reads.current.begun + 1;
+        heard('unknown');
+        heardAirplane('loading');
+      }
+      void readLock();
     };
     const soon = reachable ? window.setTimeout(look, 0) : undefined;
     document.addEventListener('visibilitychange', look);
@@ -1157,7 +1170,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       document.removeEventListener('visibilitychange', look);
       window.removeEventListener('focus', look);
     };
-  }, [reachable, readLock]);
+  }, [reachable, readLock, heard, heardAirplane]);
 
   // While it is not known whether words arrived, keep trying to read the chat.
   useEffect(() => {

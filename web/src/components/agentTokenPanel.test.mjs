@@ -17,11 +17,14 @@ const made = { token: TOKEN, principal: { id: 'p1' } };
 const row = { id: 'p1', kind: 'agent', agent_id: 'reviewer', session_id: 'chat-1', active: true, expires_at: 1900000000 };
 const chats = [{ id: 'chat-1', title: 'First' }, { id: 'chat-2', title: 'Second' }];
 const lost = () => Promise.reject(new TypeError('lost'));
+const LIST = 'GET /api/principals?with_counts=true';
+/** The list answer around some rows. */
+const listed = (rows, ended = 0) => ({ principals: rows, ended_not_shown: ended });
 
 /** A gateway with one made-up agent; `more` replaces routes. */
 const stand = (more = {}) =>
   gateway({
-    'GET /api/principals': () => [row],
+    [LIST]: () => listed([row]),
     'GET /api/worktrees/agents': () => ({ worktrees: [], device_claims: [] }),
     'GET /api/sessions': () => chats,
     [ISSUE]: () => answer(201, made),
@@ -92,7 +95,7 @@ describe('a shown token', () => {
   });
 
   it('stays when only the reload of the list fails', async () => {
-    const panel = await open({ 'GET /api/principals': (n) => (n === 0 ? [row] : lost()) });
+    const panel = await open({ [LIST]: (n) => (n === 0 ? listed([row]) : lost()) });
     const tree = await issue(panel);
     assert.ok(shown(tree));
     assert.match(words(tree), /The list of agents could not be reloaded/);
@@ -147,7 +150,7 @@ describe('leaving the page', () => {
       const store = storage();
       const arrives = held();
       let reads = 0;
-      const panel = await open({ 'GET /api/principals': () => (reads++, [row]) });
+      const panel = await open({ [LIST]: () => (reads++, listed([row])) });
       const stood = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
         if (url !== '/api/principals/agents' || init?.method !== 'POST') return stood(url, init);
@@ -173,7 +176,7 @@ describe('a revoke whose answer is lost', () => {
 
   it('says so in plain words, reads the list again and keeps the shown token', async () => {
     let reads = 0;
-    const panel = await open({ 'DELETE /api/principals/p1': lost, 'GET /api/principals': () => (reads++, [row]) });
+    const panel = await open({ 'DELETE /api/principals/p1': lost, [LIST]: () => (reads++, listed([row])) });
     let tree = await issue(panel);
     const before = reads;
     button(tree, 'Revoke (and its helpers)').props.onClick();
@@ -186,7 +189,7 @@ describe('a revoke whose answer is lost', () => {
   });
 
   it('is still said when the list cannot be read either', async () => {
-    const panel = await open({ 'DELETE /api/principals/p1': lost, 'GET /api/principals': (n) => (n === 0 ? [row] : lost()) });
+    const panel = await open({ 'DELETE /api/principals/p1': lost, [LIST]: (n) => (n === 0 ? listed([row]) : lost()) });
     button(panel.tree, 'Revoke (and its helpers)').props.onClick();
     const tree = await panel.settle();
     assert.ok(status(tree).startsWith(SAID), status(tree));
@@ -203,7 +206,7 @@ describe('an answer to the request that cannot be used', () => {
   ]) {
     it(`${how}: says so and reads the list again`, async () => {
       let reads = 0;
-      const panel = await open({ [ISSUE]: reply, 'GET /api/principals': () => (reads++, [row]) });
+      const panel = await open({ [ISSUE]: reply, [LIST]: () => (reads++, listed([row])) });
       const tree = await issue(panel);
       assert.equal(status(tree), said);
       assert.ok(words(tree).includes(said));
@@ -283,12 +286,52 @@ describe('which chat', () => {
   });
 });
 
+describe('ended rows the list leaves out', () => {
+  const LEFT_OUT = /Every agent token that still works is shown here\. Older ended tokens, sign-ins and phones that TOOL's list leaves out: /;
+
+  it('are counted in plain words, and working agents are listed in the order given', async () => {
+    const newer = { ...row, id: 'p2', agent_id: 'writer' };
+    const ended = { ...row, id: 'p3', agent_id: 'gone', active: false };
+    const panel = await open({ [LIST]: () => listed([newer, row, ended], 50) });
+    const text = words(panel.tree);
+    assert.match(text, LEFT_OUT);
+    assert.match(text, /leaves out: 50\./);
+    assert.ok(text.indexOf('writer') < text.indexOf('reviewer'), text);
+    assert.doesNotMatch(text, /gone/);
+    panel.unmount();
+  });
+
+  it('are no longer spoken for once the list cannot be read', async () => {
+    const panel = await open({ [LIST]: (n) => (n === 0 ? listed([row], 5) : lost()) });
+    assert.match(words(panel.tree), LEFT_OUT);
+    button(panel.tree, 'Refresh').props.onClick();
+    const text = words(await panel.settle());
+    assert.match(text, /could not be reloaded/);
+    assert.doesNotMatch(text, /Every agent token that still works is shown here/);
+    panel.unmount();
+  });
+
+  it('are said to be uncounted when the answer gives no number', async () => {
+    for (const ended of [undefined, null, '5']) {
+      const panel = await open({ [LIST]: () => ({ principals: [row], ended_not_shown: ended }) });
+      assert.match(words(panel.tree), /TOOL could not tell how many ended ones are not shown\./, String(ended));
+      panel.unmount();
+    }
+  });
+
+  it('are not mentioned when none is left out', async () => {
+    const panel = await open();
+    assert.doesNotMatch(words(panel.tree), LEFT_OUT);
+    panel.unmount();
+  });
+});
+
 describe('loading, failed and empty', () => {
   const NONE = /No active agent tokens yet/;
 
   it('are three states of the list of agents', async () => {
     const first = held();
-    stand({ 'GET /api/principals': (n) => (n === 0 ? first.promise : []) });
+    stand({ [LIST]: (n) => (n === 0 ? first.promise : listed([])) });
     const panel = mount(AgentWorktreesPanel);
     let tree = await panel.settle();
     assert.match(words(tree), /Reading the list of agent tokens/);

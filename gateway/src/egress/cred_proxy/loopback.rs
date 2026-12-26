@@ -20,13 +20,24 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// Said of another host for a call that has to stay on this computer.
-pub fn host_refusal(cause: crate::privacy::Cause) -> String {
-    crate::privacy::sentence(cause, "only loopback hosts can be called", "send this")
+pub fn host_refusal(cause: crate::privacy::Cause, owner: bool) -> String {
+    said(cause, "only loopback hosts can be called", owner)
 }
 
 /// Said of a route on this computer that could leave it.
+pub fn route_refusal_for(cause: crate::privacy::Cause, owner: bool) -> String {
+    said(cause, "this request was not sent: it could leave your computer", owner)
+}
+
+/// The same as the owner reads it.
+#[cfg(test)]
 pub fn route_refusal(cause: crate::privacy::Cause) -> String {
-    crate::privacy::sentence(cause, "this request was not sent: it could leave your computer", "send this")
+    route_refusal_for(cause, true)
+}
+
+fn said(cause: crate::privacy::Cause, so: &str, owner: bool) -> String {
+    let say = if owner { crate::privacy::sentence } else { crate::privacy::ask_owner };
+    say(cause, so, "send this")
 }
 
 pub const UNKNOWN_ROUTE_REFUSAL: &str = "TOOL doesn't know this Ollama route, so nothing was sent.";

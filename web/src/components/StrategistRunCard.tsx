@@ -196,7 +196,7 @@ export function StrategistRunCard() {
     let body;
     try {
       // While a switch is not known, this run stays on this computer.
-      const { level, note } = await levelNow(privacy);
+      const { level, note } = await levelNow(privacy, 'this goes to models on this computer only, and this session stays Local Only from now on');
       setHeldNote(note);
       body = {
         session_id: sessionId,

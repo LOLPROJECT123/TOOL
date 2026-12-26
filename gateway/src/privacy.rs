@@ -56,10 +56,11 @@ pub enum Of {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     /// The environment variable. `airplane_too`: Airplane Mode is on as well.
-    Env { airplane_too: bool },
+    /// `own_too`: the thing's own level refuses as well.
+    Env { airplane_too: bool, own_too: Option<(Of, &'static str)> },
     /// The Local Only setting. `unreadable`: it could not be read, so it
     /// counts as on.
-    Setting { unreadable: bool, airplane_too: bool },
+    Setting { unreadable: bool, airplane_too: bool, own_too: Option<(Of, &'static str)> },
     Airplane { unreadable: bool },
     /// The thing's own level refuses, whatever the switches say.
     Own { of: Of, level: &'static str },
@@ -72,35 +73,66 @@ pub enum Cause {
 /// cause is changed in order `to` do it.
 pub fn sentence(cause: Cause, so: &str, to: &str) -> String {
     let airplane_as_well = |on: bool| if on { format!(" Airplane Mode is on as well: turn it off in {AIRPLANE_PLACE} too.") } else { String::new() };
+    let own_as_well = |own: Option<(Of, &'static str)>| own.map_or_else(String::new, |(of, level)| format!(" {} is set to {} as well.", whose(of).0, level_name(level)));
     let unread = |switch: &str, place: &str| format!("TOOL could not read whether {switch} is on, so it is treated as on and {so}. Turn it off in {place} to save it again and {to}.");
     match cause {
-        Cause::Env { airplane_too } => format!(
-            "Local Only is on, so {so}. {LOCK_ENV_VAR} set it where TOOL is started, not on the page: remove it there and restart TOOL to {to}.{}",
+        Cause::Env { airplane_too, own_too } => format!(
+            "Local Only is on, so {so}. {LOCK_ENV_VAR} set it where TOOL is started, not on the page: remove it there and restart TOOL to {to}.{}{}",
+            own_as_well(own_too),
             airplane_as_well(airplane_too)
         ),
-        Cause::Setting { unreadable: false, airplane_too } => format!("Local Only is on, so {so}. Turn it off in {LOCAL_ONLY_PLACE} to {to}.{}", airplane_as_well(airplane_too)),
-        Cause::Setting { unreadable: true, airplane_too } => format!("{}{}", unread("Local Only", LOCAL_ONLY_PLACE), airplane_as_well(airplane_too)),
+        Cause::Setting { unreadable: false, airplane_too, own_too } => {
+            format!("Local Only is on, so {so}. Turn it off in {LOCAL_ONLY_PLACE} to {to}.{}{}", own_as_well(own_too), airplane_as_well(airplane_too))
+        }
+        Cause::Setting { unreadable: true, airplane_too, own_too } => {
+            format!("{}{}{}", unread("Local Only", LOCAL_ONLY_PLACE), own_as_well(own_too), airplane_as_well(airplane_too))
+        }
         Cause::Airplane { unreadable: false } => format!("Airplane Mode is on, so {so}. Turn it off in {AIRPLANE_PLACE} to {to}."),
         Cause::Airplane { unreadable: true } => unread("Airplane Mode", AIRPLANE_PLACE),
         Cause::Own { of, level } => {
-            let name = match normalize(level) {
-                // Curly quotes: they read the same in a JSON reply.
-                "fleet" => "“linked devices” (none can be linked yet)",
-                "self_hosted" => "“My own computers”",
-                "api_ok" => "API Allowed",
-                _ => "Local Only",
-            };
-            let (what, fix) = match of {
-                Of::Chat => ("This chat", "Start a new chat with another level"),
-                Of::Team => ("This team", "Run the team with another level"),
-                Of::Work => ("This work", "Start it with another level"),
-                Of::Run => ("This run", "Start a run with another level"),
-                Of::Request => ("This request", "Send it with another level"),
-            };
-            format!("{what} is set to {name}, so {so}. {fix} to {to}.")
+            let (what, fix) = whose(of);
+            format!("{what} is set to {}, so {so}. {fix} to {to}.", level_name(level))
         }
         Cause::UnreadableChat => format!("TOOL could not read this chat's privacy level, so it counts as Local Only and {so}. Open another chat to {to}."),
     }
+}
+
+/// What a level belongs to, and how another one is chosen for it.
+fn whose(of: Of) -> (&'static str, &'static str) {
+    match of {
+        Of::Chat => ("This chat", "Start a new chat with another level"),
+        Of::Team => ("This team", "Run the team with another level"),
+        Of::Work => ("This work", "Start it with another level"),
+        Of::Run => ("This run", "Start a run with another level"),
+        Of::Request => ("This request", "Send it with another level"),
+    }
+}
+
+fn level_name(level: &str) -> &'static str {
+    match normalize(level) {
+        // Curly quotes: they read the same in a JSON reply.
+        "fleet" => "“linked devices” (none can be linked yet)",
+        "self_hosted" => "“My own computers”",
+        "api_ok" => "API Allowed",
+        _ => "Local Only",
+    }
+}
+
+/// `sentence` for a caller who is not the owner and cannot change either
+/// switch: it says whom to ask, and names no variable or page.
+pub fn ask_owner(cause: Cause, so: &str, to: &str) -> String {
+    let switch = match cause {
+        Cause::Env { .. } | Cause::Setting { unreadable: false, .. } => "Local Only is on",
+        Cause::Setting { unreadable: true, .. } => "TOOL could not read whether Local Only is on, so it is treated as on",
+        Cause::Airplane { unreadable: false } => "Airplane Mode is on",
+        Cause::Airplane { unreadable: true } => "TOOL could not read whether Airplane Mode is on, so it is treated as on",
+        Cause::Own { of, level } => {
+            let what = whose(of).0;
+            return format!("{what} is set to {}, so {so}. Ask the owner for another level to {to}.", level_name(level));
+        }
+        Cause::UnreadableChat => "TOOL could not read this chat's privacy level, so it counts as Local Only",
+    };
+    format!("{switch}, so {so}. Ask the owner to change that to {to}.")
 }
 
 /// Canonical spelling of a privacy class. Unknown values fail closed.
@@ -165,6 +197,8 @@ pub struct Refused {
     /// What the cause holds it to, and what was found out about the destination.
     so: &'static str,
     detail: String,
+    /// Whose level `class` is.
+    whose: Of,
 }
 
 impl Refused {
@@ -222,7 +256,7 @@ pub(crate) fn refused(class: &str, to: Destination, provider: &str, endpoint: Op
         (ONLY_MODELS_HERE, detail)
     };
     let text = format!("{} {detail}", sentence(Cause::Own { of: Of::Request, level: class }, so, "send this"));
-    Refused { class, to, text, so, detail }
+    Refused { class, to, text, so, detail, whose: Of::Request }
 }
 
 impl Refused {
@@ -240,7 +274,7 @@ impl Refused {
     /// The same refusal, saying whose own level it is.
     pub fn of(self, of: Of) -> Refused {
         let cause = Cause::Own { of, level: self.class };
-        self.for_cause(cause)
+        Refused { whose: of, ..self.for_cause(cause) }
     }
 }
 
@@ -306,22 +340,37 @@ pub fn airplane_cause(db: &Database) -> Option<Cause> {
 /// The switch that holds the whole gateway now, the two ways to turn Local
 /// Only on named before Airplane Mode.
 pub fn held_by(db: &Database) -> Option<Cause> {
-    let airplane_too = airplane_on(db);
-    match lock_source(db)? {
-        "env" => Some(Cause::Env { airplane_too }),
-        AIRPLANE => airplane_cause(db),
-        _ => Some(Cause::Setting { unreadable: stored(db, LOCK_SETTING_KEY).is_none(), airplane_too }),
+    let airplane = airplane_cause(db);
+    #[cfg(test)]
+    after_lock_read();
+    let airplane_too = airplane.is_some();
+    if env_lock_on() {
+        Some(Cause::Env { airplane_too, own_too: None })
+    } else if setting_lock_on(db) {
+        Some(Cause::Setting { unreadable: stored(db, LOCK_SETTING_KEY).is_none(), airplane_too, own_too: None })
+    } else {
+        // Airplane Mode as first read: a switch turned meanwhile frees nothing.
+        airplane.or_else(|| airplane_cause(db))
+    }
+}
+
+/// `cause` of a switch, saying that the thing's own level refuses as well.
+fn with_own(cause: Cause, own: Option<(Of, &'static str)>) -> Cause {
+    match cause {
+        Cause::Env { airplane_too, .. } => Cause::Env { airplane_too, own_too: own },
+        Cause::Setting { unreadable, airplane_too, .. } => Cause::Setting { unreadable, airplane_too, own_too: own },
+        other => other,
     }
 }
 
 /// Why something of level `own`, which refuses by itself if `own_refuses`, is
 /// refused. Airplane Mode is never the cause of what would be refused anyway.
 pub fn cause(db: &Database, of: Of, own: &str, own_refuses: bool) -> Cause {
-    let own = Cause::Own { of, level: normalize(own) };
+    let level = normalize(own);
     match held_by(db) {
-        Some(c @ (Cause::Env { .. } | Cause::Setting { .. })) => c,
+        Some(c @ (Cause::Env { .. } | Cause::Setting { .. })) => with_own(c, own_refuses.then_some((of, level))),
         Some(c) if !own_refuses => c,
-        _ => own,
+        _ => Cause::Own { of, level },
     }
 }
 
@@ -370,7 +419,7 @@ pub fn explain(db: &Database, refusal: Refused, own: Option<Refused>) -> Refused
         return own.unwrap_or(refusal);
     }
     match held_by(db) {
-        Some(c @ (Cause::Env { .. } | Cause::Setting { .. })) => refusal.for_cause(c),
+        Some(c @ (Cause::Env { .. } | Cause::Setting { .. })) => refusal.for_cause(with_own(c, own.map(|o| (o.whose, o.class)))),
         held => match (own, held) {
             (Some(own), _) => own,
             (None, Some(c)) => refusal.for_cause(c),
@@ -395,6 +444,12 @@ pub fn effective(db: &Database, candidates: &[&str]) -> String {
         out = LOCAL_ONLY;
     }
     out.to_string()
+}
+
+/// The stricter of the levels as they were chosen, whatever a switch says: for
+/// the words of a refusal. Never decide a send with this.
+pub fn chosen(candidates: &[&str]) -> String {
+    candidates.iter().fold(API_OK, |out, c| stricter(out, c)).to_string()
 }
 
 /// `effective` and `to_save` of the same candidates, from one reading of the
@@ -610,7 +665,30 @@ mod tests {
 
         set(&db, LOCK_SETTING_KEY, true);
         for text in [named(&db, lan()).to_string(), explain(&db, lan(), own()).to_string()] {
-            assert!(text.starts_with("Local Only is on, so messages only go to models on this computer. Turn it off in Settings → Privacy → Local Only lock (on a phone: Home, the privacy button) to send this. Airplane Mode is on as well"), "{text}");
+            assert!(text.starts_with("Local Only is on, so messages only go to models on this computer. Turn it off in Settings → Privacy → Local Only lock (on a phone: Home, the privacy button) to send this. ") && text.contains("Airplane Mode is on as well: turn it off"), "{text}");
+        }
+    }
+
+    /// Airplane Mode turned off between the two looks of `held_by` does not
+    /// read as "no switch holds".
+    #[test]
+    fn a_switch_turned_between_two_readings_frees_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        if env_lock_on() {
+            return;
+        }
+        for local_goes_on in [true, false] {
+            set(&db, AIRPLANE_SETTING_KEY, true);
+            set(&db, LOCK_SETTING_KEY, false);
+            let other = Database::open(&dir.path().join("p.db")).unwrap();
+            set_test_after_lock_read(Some(Box::new(move || {
+                set(&other, LOCK_SETTING_KEY, local_goes_on);
+                set(&other, AIRPLANE_SETTING_KEY, false);
+            })));
+            let held = held_by(&db);
+            set_test_after_lock_read(None);
+            assert!(held.is_some(), "Local Only goes on: {local_goes_on}");
         }
     }
 
@@ -640,25 +718,31 @@ mod tests {
             // Pi is not run at all: no switch is why.
             "that enforces Local Only and gives Pi",
         ];
-        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, read: &mut usize, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                let shown = path.to_string_lossy().replace('\\', "/");
+                // Below `src` only: where the code is checked out says nothing.
+                let shown = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                 if path.is_dir() {
-                    walk(&path, found);
+                    walk(root, &path, read, found);
                     continue;
                 }
                 let name = shown.rsplit('/').next().unwrap();
                 if !name.ends_with(".rs") || name == "privacy.rs" || shown.contains("test") {
                     continue;
                 }
+                *read += 1;
                 let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
                 // A file's own tests are at its end.
                 let tests = source
                     .match_indices("#[cfg(test)]\nmod ")
                     .find(|(at, found)| source[at + found.len()..].lines().next().is_some_and(|l| l.ends_with('{')));
                 let code = &source[..tests.map_or(source.len(), |(at, _)| at)];
-                for line in code.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+                // A text that goes on over lines is read as one line.
+                let mut parts = code.split("\\\n");
+                let mut joined = parts.next().unwrap_or_default().to_string();
+                parts.for_each(|part| joined.push_str(part.trim_start()));
+                for line in joined.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
                     let quoted = line.split('"').skip(1).step_by(2).any(|s| s.contains("Local Only") || s.contains("Airplane Mode"));
                     if quoted && !NOT_REFUSALS.iter().chain(&ALSO).any(|ok| line.contains(ok)) {
                         found.push(format!("{shown}: {line}"));
@@ -666,8 +750,10 @@ mod tests {
                 }
             }
         }
-        let mut found = Vec::new();
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        let (mut read, mut found) = (0, Vec::new());
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src, &src, &mut read, &mut found);
+        assert!(read > 100, "only {read} files were read");
         assert!(found.is_empty(), "these should be made by privacy::sentence:\n{}", found.join("\n"));
     }
 

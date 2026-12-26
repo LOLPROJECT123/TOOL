@@ -172,7 +172,7 @@ pub(super) async fn cascade_solve(
         &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
     );
     // A reason of its own where only Airplane Mode keeps the paid model out.
-    let chosen = crate::privacy::to_save(&state.db, &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)]);
+    let chosen = crate::privacy::chosen(&[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)]);
     let kept_out = keeps_paid_out(&privacy_class).map(|reason| match keeps_paid_out(&chosen) {
         Some(own) => own,
         None if crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE) => {

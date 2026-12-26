@@ -77,12 +77,12 @@ test("after the page's own read failed, neither on nor off is left standing", as
   }
 });
 
-test('an outside provider refused under the switch says where to turn it off', () => {
-  const no = { class: 'local_only', destination: 'internet' };
-  assert.equal(level.refusalHint(no, 'off', 'api_ok', 'api_ok', 'on'), air.AIRPLANE_HINT);
-  assert.equal(level.refusalHint(no, 'on', 'api_ok', 'api_ok', 'on'), level.LOCK_HINT);
-  assert.equal(level.refusalHint(no, 'off', 'local_only', 'api_ok', 'on'), null);
-  assert.equal(level.refusalHint(no, 'off', 'api_ok', 'local_only', 'on'), null);
+test('nothing is added under a refusal whose own sentence names the switch', () => {
+  for (const destination of ['internet', 'your_network']) {
+    const no = { class: 'local_only', destination };
+    assert.equal(level.refusalHint(no, 'off', 'api_ok', 'api_ok', 'on'), null, destination);
+    assert.equal(level.refusalHint(no, 'on', 'api_ok', 'api_ok', 'off'), null, destination);
+  }
 });
 
 test('a page that is reading again shows neither on nor off', async () => {
@@ -195,14 +195,15 @@ test('the chat says Airplane Mode where it is what holds', () => {
   assert.notEqual(level.headerBadge('api_ok', 'off', 'api_ok', 'unreadable'), 'Local + BYOK API');
   assert.equal(level.chatNote('api_ok', 'api_ok', 'off', 'on'), air.AIRPLANE_NOTE);
   const no = { class: 'local_only', destination: 'your_network' };
-  assert.equal(level.refusalHint(no, 'off', 'api_ok', 'api_ok', 'on'), air.AIRPLANE_HINT);
+  assert.equal(level.refusalHint(no, 'off', 'api_ok', 'api_ok', 'on'), null);
 });
 
 test('pages that say why nothing is sent name the right switch', async () => {
   assert.equal(parseLocalOnlyResult(200, HELD).label, air.AIRPLANE_BADGE);
   assert.equal(parseLocalOnlyResult(200, { enabled: true, source: 'settings' }).label, 'On');
 
-  for (const [lock, name] of [[HELD, /^Airplane Mode/], [{ enabled: true, source: 'settings' }, /^Local Only/]]) {
+  const fromEnv = /^Local Only is on, so .*HARNESS_LOCAL_ONLY set it where TOOL is started, not on the page/;
+  for (const [lock, name] of [[HELD, /^Airplane Mode/], [{ enabled: true, source: 'settings' }, /^Local Only is on.*Turn it off in Settings/], [{ enabled: true, source: 'env' }, fromEnv]]) {
     let said = '';
     gateway({ [`GET ${LOCK}`]: () => lock });
     assert.equal(await readLocalOnly(fetch, (words) => (said = words)), true);

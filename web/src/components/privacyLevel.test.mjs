@@ -7,7 +7,7 @@ import { registerHooks } from 'node:module';
 import { describe, it } from 'node:test';
 import { answer, elements, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 import {
-  AGAIN_HINT, CHOOSE_HINT, LOCK_HINT, LOCK_RULES, LOCK_WORDS, NEW_CHAT_HINT, OFFERED, START_NEW_HINT, badgeWords, chatNote, choiceName, headerBadge, levelName,
+  AGAIN_HINT, CHOOSE_HINT, LOCK_RULES, LOCK_WORDS, NEW_CHAT_HINT, OFFERED, START_NEW_HINT, badgeWords, chatNote, choiceName, headerBadge, levelName,
   levelOf, lockStateOf, refusalHint, sendAs, shortName, stricter, untickedLevel,
 } from './privacyLevel.ts';
 
@@ -132,12 +132,10 @@ describe('the line under a refusal', () => {
     assert.equal(START_NEW_HINT, 'Start a new chat.');
   });
 
-  it('names the lock while it is on, and says nothing while it cannot be told', () => {
+  it('adds nothing while the lock is on, whose sentence names it, or cannot be told', () => {
     for (const chosen of OFFERED) {
-      assert.equal(refusalHint(home, 'on', chosen, 'api_ok'), LOCK_HINT, chosen);
-      for (const lock of ['unreadable', 'loading']) assert.equal(refusalHint(home, lock, chosen, 'api_ok'), null, `${lock} ${chosen}`);
+      for (const lock of ['on', 'unreadable', 'loading']) assert.equal(refusalHint(home, lock, chosen, 'api_ok'), null, `${lock} ${chosen}`);
     }
-    assert.equal(LOCK_HINT, 'Local Only is locked for the whole gateway; turn the lock off in Settings first.');
   });
 });
 
@@ -195,10 +193,11 @@ describe('the Codex view', () => {
 describe('the eval arena', () => {
   const OTHER = 'This server is on another of my computers';
 
-  async function arena() {
+  async function arena(lock = () => ({ enabled: false, airplane: false })) {
     const sent = [];
     const real = globalThis.fetch;
     gateway({
+      'GET /api/settings/local-only': lock,
       'GET /api/discovery': () => ({ runtimes: [], local_models: [], api_providers: [] }),
       'GET /api/skill-packs': () => ({ skills: [] }),
       'GET /api/lora-adapters': () => ({ adapters: [] }),
@@ -235,6 +234,19 @@ describe('the eval arena', () => {
       },
     };
   }
+
+  it('stays on this computer, and says so, while a switch is not known', async () => {
+    const panel = await arena(() => ({ enabled: false }));
+    try {
+      await panel.choose();
+      await panel.address('http://192.168.1.20:11434');
+      await panel.tick();
+      assert.equal(await panel.estimate(), 'local_only');
+      assert.match(words(panel.view.tree), /TOOL could not tell whether Airplane Mode is on, so this goes to models on this computer only\./);
+    } finally {
+      panel.done();
+    }
+  });
 
   it('sends self_hosted only when the owner says the other computer is theirs', async () => {
     const panel = await arena();
@@ -308,7 +320,9 @@ describe('the full layout', () => {
     assert.ok(from > 0 && row.length > 100);
     assert.match(row, /<span role="status">\{LOCK_WORDS\[lockState\]\}<\/span>/);
     assert.doesNotMatch(row, /privacyClass|sentAs|usedLevel/);
-    assert.equal(app.match(/setLockState\(/g).length, 1);
+    // Once by an answer, once to "loading" when the page is shown again.
+    assert.equal(app.match(/setLockState\(/g).length, 2);
+    assert.match(app, /setLockState\('loading'\);/);
     assert.match(app, /const state = lockStateOf\(answer\);[\s\S]{0,80}?setLockState\(state\);/);
   });
 
@@ -347,7 +361,8 @@ describe('the full layout', () => {
   });
 
   it('reads the lock again when the page comes back into view', () => {
-    assert.match(app, /if \(document\.visibilityState === 'visible'\) void readLock\(\);/);
+    // Neither "Off" nor "On" read before is left standing while it reads.
+    assert.match(app, /if \(document\.visibilityState !== 'visible'\) return;[\s\S]{0,200}?if \(!lockBusy\.current\) \{\s*lockNow\.current = 'loading';\s*setLockState\('loading'\);\s*airplaneNow\.current = 'loading';\s*setAirplane\('loading'\);\s*\}\s*void readLock\(\);/);
     assert.match(app, /document\.addEventListener\('visibilitychange', look\);\s*window\.addEventListener\('focus', look\);/);
   });
 

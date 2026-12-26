@@ -154,7 +154,7 @@ fn build(state: &AppState, req: ReplyReq) -> Result<(GenerationRequest, bool, bo
     let refused = crate::providers::privacy_refusal_for(&class, &req.provider, endpoint.as_deref());
     if let Some(p) = refused.filter(|_| paid) {
         // The chosen level says why where it would refuse by itself.
-        let kept = crate::privacy::to_save(&state.db, &[asked]);
+        let kept = crate::privacy::chosen(&[asked]);
         let own = crate::providers::privacy_refusal_for(&kept, &req.provider, endpoint.as_deref()).map(|r| r.of(crate::privacy::Of::Chat));
         let why = crate::privacy::cause(&state.db, crate::privacy::Of::Chat, &kept, own.is_some());
         let words = crate::privacy::sentence(why, "a paid or third-party model cannot be used and nothing was sent", "send this");
@@ -258,6 +258,7 @@ fn upstream_status(error: &str) -> Option<&str> {
 /// A future dropped here (the page stopped waiting) drops the permit, which
 /// leaves a sent call's reservation counted as unconfirmed spend.
 async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value, Refusal> {
+    let asked = crate::privacy::chosen(&[req.privacy_class.as_deref().unwrap_or(crate::privacy::LOCAL_ONLY)]);
     let (gen, paid, allow_paid) = build(state, req)?;
     if paid && !allow_paid {
         return Err(refuse(
@@ -293,7 +294,13 @@ async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value
         // Not sent: a refusal by this gateway, in its own words.
         let error = if sent { no_answer(&e) } else { e.to_string() };
         let kind = if sent { "model_error" } else { "model_refused" };
-        let privacy = e.downcast_ref::<crate::privacy::Refused>().filter(|_| !sent).cloned();
+        // The chat's own level is named where it refuses by itself, for every
+        // destination. Words only: what is refused was settled above.
+        let privacy = e.downcast_ref::<crate::privacy::Refused>().filter(|_| !sent).cloned().map(|refused| {
+            let own = crate::providers::privacy_refusal_for(&asked, &gen.provider, gen.endpoint.as_deref()).map(|r| r.of(crate::privacy::Of::Chat));
+            crate::privacy::explain(&state.db, refused, own)
+        });
+        let error = privacy.as_ref().map_or(error, |p| p.to_string());
         Refusal { status: StatusCode::BAD_GATEWAY, kind, error, sent, privacy }
     })?;
     permit.settle(&mut resp.metrics);

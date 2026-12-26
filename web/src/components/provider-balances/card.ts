@@ -3,7 +3,7 @@
 
 import { answerLost, GatewayProblem, onSignOut } from '../../mobile/shell/reach';
 import { askNow, readBalances, readLocalOnly, setEnabled, storeKey } from './api';
-import { AIRPLANE_OFF_WORDS, cannotAsk, LOCAL_ONLY_WORDS, stateWords, takeKey, UNSURE_OFF_WORDS, type Entry } from './logic';
+import { AIRPLANE_OFF_WORDS, cannotAsk, ENV_OFF_WORDS, LOCAL_ONLY_WORDS, stateWords, takeKey, UNSURE_OFF_WORDS, type Entry } from './logic';
 
 export const KEY_PROVIDER = 'ollama_cloud';
 const READING = 'Reading the balances…';
@@ -86,7 +86,7 @@ export function createCard(now: () => number = Date.now) {
     const localOnly = Boolean(locked) || Boolean(held);
     const offWords = held
       ? held.state
-      : locked === 'airplane' ? AIRPLANE_OFF_WORDS : locked === 'unsure' ? UNSURE_OFF_WORDS : LOCAL_ONLY_WORDS;
+      : locked === 'airplane' ? AIRPLANE_OFF_WORDS : locked === 'unsure' ? UNSURE_OFF_WORDS : locked === 'env' ? ENV_OFF_WORDS : LOCAL_ONLY_WORDS;
     set({ reading: waiting > 0, providers, problem: '', localOnly, offWords, readAt: now() });
   }
 

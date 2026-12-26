@@ -452,7 +452,16 @@ export default function App() {
   // So may another window or device, while this one was away.
   useEffect(() => {
     const look = () => {
-      if (document.visibilityState === 'visible') void readLock();
+      if (document.visibilityState !== 'visible') return;
+      // What was read before being away is not current until it is read again.
+      // A change on its way answers for itself.
+      if (!lockBusy.current) {
+        lockNow.current = 'loading';
+        setLockState('loading');
+        airplaneNow.current = 'loading';
+        setAirplane('loading');
+      }
+      void readLock();
     };
     document.addEventListener('visibilitychange', look);
     window.addEventListener('focus', look);

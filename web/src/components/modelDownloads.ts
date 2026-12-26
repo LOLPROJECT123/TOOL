@@ -1,7 +1,7 @@
 // What the model downloads page works out and asks. No page code here, so it
 // can be tested on its own. The routes are those of docs/model-downloads.md.
 
-import { airplaneHolds } from './airplane.ts';
+import { airplaneHolds, envOnly } from './airplane.ts';
 
 export const SEARCH_NOTE = 'Your search words are sent to huggingface.co.';
 export const LOCAL_ONLY_TEXT =
@@ -100,14 +100,14 @@ export async function ask(fetcher: Fetch, path: string, method = 'GET', body?: u
  */
 export async function readLocalOnly(fetcher: Fetch, said?: (words: string) => void): Promise<boolean | null> {
   const answer = await ask(fetcher, '/api/settings/local-only', 'GET', undefined, 10000);
-  const data = (answer.kind === 'ok' ? answer.data : null) as { enabled?: unknown; airplane?: unknown } | null;
+  const data = (answer.kind === 'ok' ? answer.data : null) as { enabled?: unknown; airplane?: unknown; source?: unknown } | null;
   const enabled = data?.enabled;
   // "Not locked" counts only with Airplane Mode said to be off.
   if (typeof enabled !== 'boolean' || (!enabled && typeof data?.airplane !== 'boolean')) {
     said?.(UNSURE_TEXT);
     return null;
   }
-  said?.(airplaneHolds(data) ? AIRPLANE_TEXT : LOCAL_ONLY_TEXT);
+  said?.(airplaneHolds(data) ? AIRPLANE_TEXT : data?.source === 'env' ? envOnly('download', 'TOOL downloads nothing') : LOCAL_ONLY_TEXT);
   return enabled;
 }
 

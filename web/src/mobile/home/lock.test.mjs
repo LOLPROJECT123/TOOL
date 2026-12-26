@@ -87,6 +87,59 @@ async function openApi(g) {
 }
 
 describe('the lock in the chat', () => {
+  it('does not point at a switch for a Local Only set where TOOL is started', async () => {
+    const g = gateway();
+    g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+    await openApi(g);
+    g.answers['GET /api/settings/local-only'] = () => json({ enabled: true, source: 'env' });
+    view.now.changePrompt('hello');
+    await view.settle();
+    await view.now.slash.submit();
+    const chat = await view.settle();
+    assert.match(chat.lockNote, /HARNESS_LOCAL_ONLY set it where TOOL is started, not on the page/);
+    assert.doesNotMatch(chat.lockNote, /privacy button/);
+  });
+
+  /** The page was away and is shown again, while the read is still on its way. */
+  async function back(g, before) {
+    const listeners = [];
+    const add = document.addEventListener;
+    document.addEventListener = (type, run) => type === 'visibilitychange' && listeners.push(run);
+    let give;
+    try {
+      await openApi(g);
+    } finally {
+      document.addEventListener = add;
+    }
+    const slow = new Promise((r) => (give = r));
+    g.answers['GET /api/settings/local-only'] = () => slow;
+    for (const run of listeners) run();
+    return { chat: await view.settle(), give };
+  }
+
+  for (const [was, airplane, now] of [['Off', false, true], ['On', true, false]]) {
+    it(`shown again, an older "${was}" for Airplane Mode is not left standing`, async () => {
+      const g = gateway();
+      g.answers['GET /api/settings/local-only'] = () => json({ enabled: airplane, airplane, source: airplane ? 'airplane' : null });
+      g.pin = { pin: { provider: 'ollama', model_id: 'q' } };
+      const { chat, give } = await back(g);
+      assert.equal(chat.airplane, 'loading');
+      assert.equal(chat.gatewayLock, 'unknown');
+      assert.equal(chat.effective.level, 'local_only');
+      assert.equal(chat.chosen, 'api_ok');
+      // Sent in between: it goes as Local Only, whatever the read then says.
+      view.now.changePrompt('hello');
+      await view.settle();
+      const sending = view.now.slash.submit();
+      await view.settle();
+      delete g.answers['GET /api/settings/local-only'];
+      give(json({ enabled: now, airplane: now, source: now ? 'airplane' : null }));
+      await sending;
+      await view.settle();
+      assert.equal(g.sent.find((r) => r.path.endsWith('/messages/stream')).body.privacy_class, 'local_only');
+    });
+  }
+
   it('holds sends here while Airplane Mode is not known, and keeps the choice', async () => {
     const g = gateway();
     await openApi(g);
@@ -632,7 +685,8 @@ describe('choosing a level and the lock', () => {
 
   for (const [lock, line] of [
     [false, 'Choose My own computers, then start a new chat.'],
-    [true, 'Local Only is locked for the whole gateway; turn the lock off in Settings first.'],
+    // The gateway's sentence above names the lock.
+    [true, null],
   ]) {
     it(`names the way on under a refusal for the home network, lock ${lock ? 'on' : 'off'}`, async () => {
       const g = gateway();

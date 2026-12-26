@@ -34,7 +34,7 @@ pub fn airplane_words() -> String {
 
 #[cfg(test)]
 pub fn local_only_words() -> String {
-    held_words(crate::privacy::Cause::Setting { unreadable: false, airplane_too: false })
+    held_words(crate::privacy::Cause::Setting { unreadable: false, airplane_too: false, own_too: None })
 }
 
 pub const NO_ANSWER: &str = "Hugging Face did not answer in time.";

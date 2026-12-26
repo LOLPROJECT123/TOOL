@@ -4,9 +4,12 @@
 use super::*;
 
 const PROVIDER_TEXT: &str = "This address belongs to an AI model provider. Add it under providers instead, so your spending limits count it.";
+fn own_level() -> crate::privacy::Cause {
+    crate::privacy::Cause::Own { of: crate::privacy::Of::Chat, level: crate::privacy::LOCAL_ONLY }
+}
+/// What an agent is told; the owner is told where to change it.
 fn local_text() -> String {
-    let cause = crate::privacy::Cause::Own { of: crate::privacy::Of::Chat, level: crate::privacy::LOCAL_ONLY };
-    super::super::loopback::route_refusal(cause)
+    super::super::loopback::route_refusal_for(own_level(), false)
 }
 const FORWARDED_TEXT: &str = "This Ollama model runs on another company's computer";
 const UNCHECKED_TEXT: &str = "TOOL could not check where this model runs, so nothing was sent.";
@@ -234,7 +237,7 @@ async fn a_model_behind_loopback_has_to_run_here_in_every_class() {
 async fn local_only_keeps_ollama_to_routes_that_stay_here() {
     for class in ["fleet", "self_hosted"] {
         let l = Loop::new(Kind::Ollama, class).await;
-        let why = super::super::loopback::route_refusal(crate::privacy::Cause::Own { of: crate::privacy::Of::Chat, level: class });
+        let why = super::super::loopback::route_refusal_for(crate::privacy::Cause::Own { of: crate::privacy::Of::Chat, level: class }, false);
         for path in ["/api/pull", "/api/web_search", "/v1/messages"] {
             l.refused(path, r#"{"q":"PROMPTTEXT"}"#, &why).await;
         }
@@ -538,7 +541,7 @@ async fn an_address_saved_for_a_small_job_model_counts_as_a_providers() {
 async fn an_ollama_gets_no_unlisted_route_whatever_the_request_looks_like() {
     for class in ["api_ok", "local_only"] {
         let l = Loop::new(Kind::Ollama, class).await;
-        let local = local_text();
+        let local = super::super::loopback::route_refusal(own_level());
         let text = if class == "local_only" { local.as_str() } else { UNKNOWN_TEXT };
         let reads = AtomicUsize::new(0);
         let secret = |_: &str| {
@@ -579,9 +582,9 @@ async fn airplane_mode_is_asked_again_before_the_proxy_sends() {
     use crate::privacy::Cause;
     for (key, cause) in [
         (crate::privacy::AIRPLANE_SETTING_KEY, Cause::Airplane { unreadable: false }),
-        (crate::privacy::LOCK_SETTING_KEY, Cause::Setting { unreadable: false, airplane_too: false }),
+        (crate::privacy::LOCK_SETTING_KEY, Cause::Setting { unreadable: false, airplane_too: false, own_too: None }),
     ] {
-        asked_again(key, &loopback::route_refusal(cause), &loopback::host_refusal(cause)).await;
+        asked_again(key, &loopback::route_refusal(cause), &loopback::host_refusal(cause, true)).await;
     }
 }
 

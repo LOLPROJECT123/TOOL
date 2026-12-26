@@ -547,7 +547,7 @@ fn view_after(state: &AppState, session_id: &str, saved: bool) -> Reply {
         .map(|i| {
             let now = send_class(db, &i.privacy_class, &chat);
             let changed = (now != i.privacy_class).then(|| {
-                let own = crate::privacy::to_save(db, &[&i.privacy_class, &chat]);
+                let own = crate::privacy::chosen(&[&i.privacy_class, &chat]);
                 // A switch that holds it is named, with where it is turned off.
                 if now == crate::privacy::LOCAL_ONLY && crate::privacy::local_only_locked(db) {
                     let cause = crate::privacy::cause(db, crate::privacy::Of::Chat, &own, own == crate::privacy::LOCAL_ONLY);

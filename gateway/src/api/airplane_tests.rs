@@ -215,6 +215,13 @@ fn ways_at(e: &Env, level: &str) -> Vec<(&'static str, String, Value)> {
         ("side question", "/api/btw/ask".into(),
             json!({ "session_id": chat(e, "openai", PAID), "question": "what now?", "provider": "openai",
                 "model_id": PAID, "allow_paid": true })),
+        // A model on your network is not paid: the level is what keeps it out.
+        ("temporary chat to another computer", "/api/temp-chat/reply".into(),
+            json!({ "provider": "ollama", "model_id": "m", "endpoint": other_computer(e), "privacy_class": level,
+                "messages": [{ "role": "user", "content": "hi" }] })),
+        ("side question to another computer", "/api/btw/ask".into(),
+            json!({ "session_id": chat(e, "ollama", "m"), "question": "what now?", "provider": "ollama",
+                "model_id": "m", "endpoint": other_computer(e), "privacy_class": level })),
         ("web search", "/api/search/cited".into(),
             json!({ "query": "rust", "channel": "local_searxng_loopback" })),
     ]
@@ -357,6 +364,8 @@ async fn every_path_names_the_cause_and_where() {
         ("both", true, true, false, "api_ok"),
         ("own level", false, false, false, "local_only"),
         ("own level under airplane", true, false, false, "local_only"),
+        ("own level under the setting", false, true, false, "local_only"),
+        ("own level under the environment", false, false, true, "local_only"),
     ];
     let mut wrong = Vec::new();
     for (cause, air, setting, environment, level) in causes {
@@ -379,7 +388,9 @@ async fn every_path_names_the_cause_and_where() {
             let says = |words: &str| out.contains(words);
             let right = match cause {
                 "airplane" => says("Airplane Mode is on") && says(AIRPLANE_PLACE) && !says("Local Only is on"),
-                "setting" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && !says("Airplane"),
+                "setting" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && !says("Airplane") && !says("as well"),
+                "own level under the setting" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && says("is set to Local Only as well"),
+                "own level under the environment" => says("Local Only is on") && says(LOCK_ENV_VAR) && says("is set to Local Only as well"),
                 "environment" => says("Local Only is on") && says(LOCK_ENV_VAR) && !says("Airplane"),
                 "both" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && says("Airplane Mode is on as well"),
                 _ => says("is set to Local Only") && !says("Airplane") && !says("Local Only is on"),

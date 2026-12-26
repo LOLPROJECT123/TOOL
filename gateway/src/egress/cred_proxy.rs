@@ -351,10 +351,12 @@ pub struct ProxyEnv<'a> {
 /// What a level that keeps a call on this computer says: of another host, and
 /// of a route on this computer that could leave it. `class` is the session's
 /// own level, so Airplane Mode is named only where that level would allow it.
-fn refusals(db: &Database, session_class: &str) -> (String, String) {
-    let class = crate::privacy::to_save(db, &[session_class]);
+fn refusals(db: &Database, session_class: &str, who: &Principal) -> (crate::privacy::Cause, String, String) {
+    let class = crate::privacy::chosen(&[session_class]);
     let cause = crate::privacy::cause(db, crate::privacy::Of::Chat, &class, class != crate::privacy::API_OK);
-    (loopback::host_refusal(cause), loopback::route_refusal(cause))
+    // Only the owner can change a switch, or be told where one is set.
+    let owner = matches!(who, Principal::Owner(_));
+    (cause, loopback::host_refusal(cause, owner), loopback::route_refusal_for(cause, owner))
 }
 
 fn audit(db: &Database, session: &str, actor: &str, what: &str, outcome: &str, reason: &str) {
@@ -452,12 +454,12 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
     // lookup or key read. Loopback stays allowed (it is this computer).
     let class = crate::privacy::effective(env.db, &[&session.privacy_class]);
     let internet = crate::privacy::may_send(&class, crate::providers::Destination::Internet, false);
-    let (host_refusal, route_refusal) = refusals(env.db, &session.privacy_class);
+    let (cause, host_refusal, route_refusal) = refusals(env.db, &session.privacy_class, who);
     let blocked = !internet && !loopback;
 
     // The egress check logs every attempt (egress_log: host, size and
     // reason only) and re-checks the canary and the host.
-    let check = crate::egress::check_egress(
+    let check = crate::egress::check_egress_because(
         env.db,
         &crate::egress::EgressCheckRequest {
             session_id: session.id.clone(),
@@ -467,6 +469,8 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
             allowlist: vec![c.host_port.split(':').next().unwrap_or("").to_string()],
             airplane_mode: blocked,
         },
+        // The log names the cause the answer names.
+        Some(cause),
     )
     .map_err(internal)?;
     if blocked {
@@ -525,7 +529,7 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
     // looked up, the engine asked and the key read.
     let now = crate::privacy::effective(env.db, &[&session.privacy_class]);
     if internet && !crate::privacy::may_send(&now, crate::providers::Destination::Internet, false) {
-        let (host_refusal, route_refusal) = refusals(env.db, &session.privacy_class);
+        let (_, host_refusal, route_refusal) = refusals(env.db, &session.privacy_class, who);
         if !loopback {
             return Err(deny(StatusCode::FORBIDDEN, host_refusal));
         }

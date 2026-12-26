@@ -23,7 +23,9 @@ export const AIRPLANE_LIMITS =
   "A reply already being written is finished. A command you or an agent runs can use the network where this computer has no sandbox for commands. Your browser and other programs aren't held. A server on this computer that isn't Ollama may pass a request on, and TOOL can't tell.";
 export const AIRPLANE_BADGE = 'Airplane Mode on';
 export const AIRPLANE_NOTE = 'Airplane Mode is on: only a model on this computer can answer.';
-export const AIRPLANE_HINT = 'Airplane Mode is on for the whole gateway; turn it off in Settings first.';
+/** For a Local Only that no switch on the pages turns off. `so` is what that stops. */
+export const envOnly = (to: string, so?: string): string =>
+  `Local Only is on${so ? `, so ${so}` : ''}. HARNESS_LOCAL_ONLY set it where TOOL is started, not on the page: remove it there and restart TOOL to ${to}.`;
 export const AIRPLANE_BUTTON: Record<'on' | 'off', string> = { on: 'Turn off', off: 'Turn on' };
 export const airplaneUnconfirmed = (on: boolean): string =>
   `Could not confirm whether Airplane Mode was turned ${on ? 'on' : 'off'}.`;

@@ -1,7 +1,7 @@
 // The privacy levels as the page names them, and the words for the gateway's
 // Local Only lock. The gateway decides what may be sent; this only says it.
 
-import { AIRPLANE_BADGE, AIRPLANE_HINT, AIRPLANE_NOTE, TREATED_AS_ON, airplaneHolds, airplaneOf, type AirplaneState } from './airplane.ts';
+import { AIRPLANE_BADGE, AIRPLANE_NOTE, TREATED_AS_ON, airplaneHolds, airplaneOf, type AirplaneState } from './airplane.ts';
 
 /** The levels the page offers, strictest first. */
 export type Level = 'local_only' | 'self_hosted' | 'api_ok';
@@ -117,11 +117,11 @@ export const NEW_CHAT_STAYS ='this new chat starts as Local Only and stays so';
  * For a screen with a level of its own, asked at the send: the chosen level,
  * or Local Only with the reason while a switch is not known.
  */
-export async function levelNow(chosen: string): Promise<{ level: string; note: string | null }> {
+export async function levelNow(chosen: string, so?: string): Promise<{ level: string; note: string | null }> {
   const answer = await fetch('/api/settings/local-only', { cache: 'no-store', signal: AbortSignal.timeout(2000) })
     .then((r) => (r.ok ? r.json() : null))
     .catch(() => null);
-  const note = unsureNote(chosen, lockStateOf(answer), airplaneOf(answer));
+  const note = unsureNote(chosen, lockStateOf(answer), airplaneOf(answer), so);
   return { level: note ? 'local_only' : chosen, note };
 }
 
@@ -165,29 +165,20 @@ export const NEW_CHAT_HINT = 'Choose My own computers, then start a new chat.';
 export const AGAIN_HINT = 'Send it again.';
 export const START_NEW_HINT = 'Start a new chat.';
 export const CHOOSE_HINT = 'Choosing My own computers is enough: this chat allows it.';
-export const LOCK_HINT = 'Local Only is locked for the whole gateway; turn the lock off in Settings first.';
 
 /**
- * The line under a refusal, from the `privacy_refused` of the gateway's answer.
- * For an address on the owner's network it says how to go on; `chosen` is the
- * level the page has chosen and `chat` the one the chat has recorded: a chat
- * that allows My own computers needs no new one. Anywhere else it names the
- * switch that holds, when both levels allow outside providers. Null for every
- * other refusal, and while the lock cannot be told.
+ * The line under a refusal, from the `privacy_refused` of the gateway's answer:
+ * for an address on the owner's network, how to go on. `chosen` is the level the
+ * page has chosen and `chat` the one the chat has recorded: a chat that allows
+ * My own computers needs no new one. Null for every other refusal, while a lock
+ * holds (the gateway's own sentence names it), and while the lock cannot be told.
  */
 export function refusalHint(refused: unknown, lock: LockState, chosen: Level, chat?: unknown, airplane?: AirplaneState): string | null {
   const r = refused as { class?: unknown; destination?: unknown } | null | undefined;
-  if (!r || typeof r.destination !== 'string') return null;
+  if (!r || r.destination !== 'your_network') return null;
   const level = levelOf(r.class);
   if (level !== 'local_only' && level !== 'fleet') return null;
-  if (r.destination !== 'your_network') {
-    if (chosen !== 'api_ok' || chat !== 'api_ok') return null;
-    if (lock === 'on') return LOCK_HINT;
-    return airplane === 'on' ? AIRPLANE_HINT : null;
-  }
-  if (lock === 'on') return LOCK_HINT;
-  if (airplane === 'on') return AIRPLANE_HINT;
-  if (lock !== 'off') return null;
+  if (lock !== 'off' || airplane === 'on') return null;
   const allows = stricter(chat, 'self_hosted') === 'self_hosted';
   if (chosen === 'local_only') return allows ? CHOOSE_HINT : NEW_CHAT_HINT;
   return allows ? AGAIN_HINT : START_NEW_HINT;

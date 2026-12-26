@@ -394,9 +394,10 @@ pub(super) async fn openai_v1_chat_completions(
         &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
     );
     // Where the caller's own level refuses by itself, it is the one named.
-    let own_refusal = crate::providers::privacy_refusal_for(&own, &provider, None).map(|own| {
-        let in_force = crate::providers::privacy_refusal_for(&privacy_class, &provider, None).unwrap_or_else(|| own.clone());
-        crate::privacy::explain(&state.db, in_force, Some(own)).to_string()
+    let own_refusal = crate::providers::privacy_refusal_for(&own, &provider, None).map(|kept| {
+        let in_force = crate::providers::privacy_refusal_for(&privacy_class, &provider, None).unwrap_or_else(|| kept.clone());
+        let asked = crate::privacy::chosen(&[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)]);
+        crate::privacy::explain(&state.db, in_force, crate::providers::privacy_refusal_for(&asked, &provider, None)).to_string()
     });
     // Trace (#48): one turn, ended on every way out.
     let (db, class, named, model) = (state.db.clone(), privacy_class.clone(), provider.clone(), req.model.clone());

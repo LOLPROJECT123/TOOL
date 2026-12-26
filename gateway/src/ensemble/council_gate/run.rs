@@ -56,9 +56,15 @@ fn joined(
     }
 }
 
+/// The level as it was chosen, whatever a switch says: for the words of a
+/// refusal only.
+fn chosen(_: &Database, candidates: &[&str]) -> String {
+    crate::privacy::chosen(candidates)
+}
+
 /// Why the work is held to this computer.
 pub(super) fn held(db: &Database, work: &Work, requested: Option<&str>) -> crate::privacy::Cause {
-    let own = joined(crate::privacy::to_save, db, work, requested);
+    let own = joined(chosen, db, work, requested);
     crate::privacy::cause(db, crate::privacy::Of::Work, &own, own == crate::privacy::LOCAL_ONLY)
 }
 
@@ -113,7 +119,7 @@ pub(super) fn may_send(
     };
     if bars(&class) {
         // The work's own level says why where it would refuse by itself.
-        let own = joined(crate::privacy::to_save, db, work, requested);
+        let own = joined(chosen, db, work, requested);
         let level = if bars(&own) { own.clone() } else { class };
         let cause = crate::privacy::cause(db, crate::privacy::Of::Work, &level, bars(&own));
         return Err(Refusal::Level { cause, provider: spec.provider.clone() });

@@ -129,6 +129,18 @@ test('permission for a paid model is taken back when another paid model is chose
   assert.equal(button(view.tree, 'Start').props.disabled, true);
 });
 
+test('a start kept here because a switch is not known says the session stays so', async () => {
+  const g = gateway();
+  const view = await card();
+  await change(view, 'What may be used', 'api_ok');
+  await ready(view);
+  g.answers.lock = () => json(500, {});
+  button(view.tree, 'Start').props.onClick();
+  await view.settle();
+  assert.equal(g.sent('start')[0].body.privacy_class, 'local_only');
+  assert.match(words(view.tree), /this goes to models on this computer only, and this session stays Local Only from now on\./);
+});
+
 test('two presses of Start before the page draws again start one run', async () => {
   const check = held();
   const g = gateway({ use: () => check.promise.then(() => json(200, { provider: 'ollama', model_id: 'Small' })) });

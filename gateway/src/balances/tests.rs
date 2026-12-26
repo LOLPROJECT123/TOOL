@@ -993,7 +993,7 @@ fn own_words(level: &'static str) -> String {
 }
 
 fn locked_words() -> String {
-    super::fetch::words(crate::privacy::Cause::Setting { unreadable: false, airplane_too: false })
+    super::fetch::words(crate::privacy::Cause::Setting { unreadable: false, airplane_too: false, own_too: None })
 }
 
 #[tokio::test]

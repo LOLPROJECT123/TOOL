@@ -521,7 +521,7 @@ async fn set_local_only_lock(
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "error": crate::privacy::sentence(
-                    crate::privacy::Cause::Env { airplane_too: crate::privacy::airplane_on(&state.db) },
+                    crate::privacy::Cause::Env { airplane_too: crate::privacy::airplane_on(&state.db), own_too: None },
                     "it cannot be turned off here",
                     "turn it off",
                 )
@@ -1072,7 +1072,7 @@ async fn answer_message(
     );
     // The privacy level, before the message is stored, anything reserved or
     // an engine asked. The provider layer asks again where it sends.
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &kept_class, req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen(&[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)]), req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
@@ -1333,14 +1333,15 @@ fn refused_by_privacy(
     provider: &str,
     model_id: &str,
     privacy_class: &str,
-    kept_class: &str,
+    // The level as it was chosen, whatever a switch says: for the words only.
+    chosen_class: &str,
     endpoint: Option<&str>,
 ) -> Option<axum::response::Response> {
     let refusal = crate::providers::privacy_refusal_at(privacy_class, provider, endpoint)?;
     // The chat's own level says why where it would refuse by itself.
-    let chats = state.db.get_session(session_id).ok().flatten().is_some_and(|s| crate::privacy::stricter(crate::privacy::API_OK, &s.privacy_class) == kept_class);
+    let chats = state.db.get_session(session_id).ok().flatten().is_some_and(|s| crate::privacy::stricter(crate::privacy::API_OK, &s.privacy_class) == chosen_class);
     let of = if chats { crate::privacy::Of::Chat } else { crate::privacy::Of::Request };
-    let own = crate::providers::privacy_refusal_at(kept_class, provider, endpoint).map(|r| r.of(of));
+    let own = crate::providers::privacy_refusal_at(chosen_class, provider, endpoint).map(|r| r.of(of));
     let refusal = crate::privacy::explain(&state.db, refusal, own);
     // Trace (#48): metadata only.
     crate::trace_log::Turn::start(&state.db, session_id, provider, model_id, privacy_class)
@@ -1687,7 +1688,7 @@ pub(crate) async fn stream_message(
         &[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)],
     );
     // The privacy level, before the message is stored (also for a queued one).
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &kept_class, req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen(&[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)]), req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
@@ -2334,12 +2335,14 @@ async fn teams_run(
 ) -> impl IntoResponse {
     // What the run's record keeps, and what it is run with.
     let kept_class = crate::privacy::to_save(&state.db, &[&req.privacy_class]);
+    let asked_class = crate::privacy::chosen(&[&req.privacy_class]);
     req.privacy_class = crate::privacy::effective(&state.db, &[&req.privacy_class]);
     // Where the level asked for refuses a member by itself, it is the one named.
     let own_refusal = req.participants.iter().filter(|p| !p.muted).find_map(|p| {
-        let own = crate::providers::privacy_refusal_for(&kept_class, &p.provider, p.endpoint.as_deref())?.of(crate::privacy::Of::Team);
+        crate::providers::privacy_refusal_for(&kept_class, &p.provider, p.endpoint.as_deref())?;
         let in_force = crate::providers::privacy_refusal_for(&req.privacy_class, &p.provider, p.endpoint.as_deref())?;
-        let why = crate::privacy::explain(&state.db, in_force, Some(own));
+        let own = crate::providers::privacy_refusal_for(&asked_class, &p.provider, p.endpoint.as_deref()).map(|r| r.of(crate::privacy::Of::Team));
+        let why = crate::privacy::explain(&state.db, in_force, own);
         Some(format!("'{}' cannot take part in this team. {why}", p.display_name))
     });
     let team_models: Vec<&str> = req.participants.iter().map(|p| p.model_id.as_str()).collect();

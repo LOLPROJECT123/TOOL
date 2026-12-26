@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { levelNow } from './privacyLevel';
 
 // Eval arena (#42). Owner-only screen.
 // Runs the built-in task set against one model twice, changing one setting,
@@ -181,6 +182,7 @@ export function EvalArenaPanel() {
   const [allowSend, setAllowSend] = useState(false);
   // The address said to be on another computer of the owner's. Another address asks again.
   const [ownServer, setOwnServer] = useState<string | null>(null);
+  const [heldNote, setHeldNote] = useState<string | null>(null);
   const [change, setChange] = useState<Change>('strategy');
   const [strategy, setStrategy] = useState('solo');
   const [temperature, setTemperature] = useState('0.2');
@@ -285,6 +287,14 @@ export function EvalArenaPanel() {
       trials: Number(trials),
       token_cap: Number(tokenCap) || null,
     };
+  };
+
+  /** The request as it is sent: it stays on this computer while a switch is not known. */
+  const held = async () => {
+    const asked = request();
+    const { level, note } = await levelNow(String(asked.privacy_class));
+    setHeldNote(note);
+    return { ...asked, privacy_class: level };
   };
 
   // Any change to the form makes the shown estimate stale.
@@ -419,7 +429,7 @@ export function EvalArenaPanel() {
           className="card"
           onSubmit={(e) => {
             e.preventDefault();
-            void act(async () => setEstimate(await getJson<Estimate>('/api/benchmark/estimate', post(request()))));
+            void act(async () => setEstimate(await getJson<Estimate>('/api/benchmark/estimate', post(await held()))));
           }}
         >
           <h3 className="card-title">Set up a comparison</h3>
@@ -534,6 +544,7 @@ export function EvalArenaPanel() {
           <button className="btn" type="submit" disabled={busy || running}>
             Check cost first
           </button>
+          <div role="status">{heldNote && <p className="muted-sm">{heldNote}</p>}</div>
 
           {estimate && (
             <div role="status" style={{ marginTop: 12 }}>
@@ -552,7 +563,7 @@ export function EvalArenaPanel() {
                 disabled={busy || running}
                 onClick={() =>
                   void act(async () => {
-                    const started = await getJson<{ run_id: string }>('/api/benchmark/run', post(request()));
+                    const started = await getJson<{ run_id: string }>('/api/benchmark/run', post(await held()));
                     setEstimate(null);
                     await show(started.run_id);
                     await loadRuns();

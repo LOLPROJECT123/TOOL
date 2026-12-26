@@ -32,13 +32,13 @@ export async function readBalances(): Promise<Entry[]> {
 }
 
 /** Whether Local Only is on for the gateway, or `airplane` when Airplane Mode is what holds. Nothing is sent to a provider. */
-export async function readLocalOnly(): Promise<boolean | 'airplane'> {
-  const answer = await ask<{ enabled?: unknown; airplane?: unknown }>('/api/settings/local-only', 'Could not read Local Only');
+export async function readLocalOnly(): Promise<boolean | 'airplane' | 'env'> {
+  const answer = await ask<{ enabled?: unknown; airplane?: unknown; source?: unknown }>('/api/settings/local-only', 'Could not read Local Only');
   if (typeof answer.enabled !== 'boolean') throw unreadable();
   if (airplaneHolds(answer)) return 'airplane';
   // "Not locked" counts only with Airplane Mode said to be off.
   if (!answer.enabled && typeof answer.airplane !== 'boolean') throw unreadable();
-  return answer.enabled;
+  return answer.enabled && answer.source === 'env' ? 'env' : answer.enabled;
 }
 
 async function change(url: string, otherwise: string, init: RequestInit): Promise<Entry> {

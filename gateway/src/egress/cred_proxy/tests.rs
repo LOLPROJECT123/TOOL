@@ -699,6 +699,18 @@ async fn local_only_refuses_before_lookup_for_both_kinds() {
     assert_eq!(r.calls.load(Ordering::SeqCst), 0, "gateway lock: no lookup");
     let log = serde_json::to_string(&e.db.list_egress_log().unwrap()).unwrap();
     assert!(log.contains("Local Only is on"), "the refusal is in the egress log: {log}");
+    // An agent cannot change a switch: it is told to ask, and not where one is.
+    assert!(b.contains("Ask the owner") && !b.contains("Settings") && !b.contains("HARNESS_"), "{b}");
+
+    // The log names the cause the answer names.
+    e.db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": false }), true).unwrap();
+    let own = session(&e.db, "self_hosted");
+    let tok3 = agent(&e.app, "alpha", &own, &["egress.proxy"]).await;
+    let (st, b) = proxy_call(&e.app, &tok3, &own, "GET", url, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+    let log = serde_json::to_string(&e.db.list_egress_log().unwrap()).unwrap();
+    assert!(b.contains("“My own computers”") && log.contains("“My own computers”"), "{b} / {log}");
+    e.db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": true }), true).unwrap();
     net::TEST_RESOLVER.with(|t| *t.borrow_mut() = None);
 
     // Loopback stays allowed under Local Only.
