@@ -597,6 +597,7 @@ fn the_windows_watch_reads_no_key_and_no_text() {
         concat!("{:", "?}"),
         concat!("De", "bug"),
         concat!(".ti", "me"),
+        concat!("RID_", "INPUT"),
     ];
     let files = sources();
     let product = files.iter().filter(|(file, _)| file.starts_with("win/") && !file.ends_with("_tests.rs"));
@@ -607,7 +608,7 @@ fn the_windows_watch_reads_no_key_and_no_text() {
             assert!(!text.contains(word), "{file} names {word}");
         }
     }
-    assert_eq!(read, 3, "the files of the Windows watch");
+    assert_eq!(read, 4, "the files of the Windows watch");
 
     // The hooks keep to the memory's list too: no log and no text.
     let hooks = &files.iter().find(|(file, _)| file == "win/hooks.rs").unwrap().1;
@@ -624,17 +625,21 @@ fn the_windows_watch_is_started_and_set_up_in_one_place() {
     let text_of = |name: &str| &files.iter().find(|(file, _)| file == name).unwrap().1;
     let product = || files.iter().filter(|(file, _)| !file.ends_with("_tests.rs"));
 
-    for (word, file, times) in [
-        (concat!("Self::", "start("), "win/mod.rs", 1),
-        (concat!("thread::", "run("), "win/mod.rs", 1),
-        (concat!("SetWindowsHook", "ExW("), "win/thread.rs", 2),
-        (concat!("RegisterHot", "Key("), "win/thread.rs", 1),
+    for (word, expected) in [
+        (concat!("Self::", "start("), &[("win/mod.rs", 1)][..]),
+        (concat!("thread::", "run("), &[("win/mod.rs", 1)]),
+        (concat!("SetWindowsHook", "ExW("), &[("win/thread.rs", 2)]),
+        (concat!("RegisterHot", "Key("), &[("win/thread.rs", 1)]),
+        (concat!("CreateWindow", "ExW("), &[("win/sign.rs", 1)]),
+        (concat!("Sign::", "make("), &[("win/thread.rs", 1)]),
+        (concat!("SetWinEvent", "Hook("), &[("win/sign.rs", 1)]),
     ] {
-        let found = product()
+        let mut found = product()
             .map(|(name, text)| (name.as_str(), text.matches(word).count()))
             .filter(|(_, count)| *count > 0)
             .collect::<Vec<_>>();
-        assert_eq!(found, [(file, times)], "{word}");
+        found.sort_unstable();
+        assert_eq!(found, expected, "{word}");
     }
 
     // The one start is the screen tests' maker, which a test build alone has.
@@ -653,20 +658,23 @@ fn the_windows_watch_is_started_and_set_up_in_one_place() {
 /// and CI runs it and looks for its line.
 #[test]
 fn every_screen_test_is_ignored_and_asks_for_the_runner_first() {
-    let lines = include_str!("win/ci_tests.rs").lines().collect::<Vec<_>>();
     let ci = include_str!("../../../.github/workflows/ci.yml");
     let mut tests = 0;
-    for (at, line) in lines.iter().enumerate() {
-        if *line != "#[test]" {
-            continue;
+    for (module, text) in [("", include_str!("win/ci_tests.rs")), ("sign_tests::", include_str!("win/ci_sign_tests.rs"))]
+    {
+        let lines = text.lines().collect::<Vec<_>>();
+        for (at, line) in lines.iter().enumerate() {
+            if *line != "#[test]" {
+                continue;
+            }
+            tests += 1;
+            assert!(lines[at + 1].starts_with("#[ignore"), "{}", lines[at + 2]);
+            let name = lines[at + 2].strip_prefix("fn ").and_then(|l| l.split('(').next()).unwrap();
+            assert_eq!(lines[at + 3], "    let runner = ci_runner();", "{name}");
+            assert!(ci.contains(&format!("\"$t::{module}{name}\"")), "CI does not run {name}");
         }
-        tests += 1;
-        assert!(lines[at + 1].starts_with("#[ignore"), "{}", lines[at + 2]);
-        let name = lines[at + 2].strip_prefix("fn ").and_then(|l| l.split('(').next()).unwrap();
-        assert_eq!(lines[at + 3], "    let runner = ci_runner();", "{name}");
-        assert!(ci.contains(&format!("\"$t::{name}\"")), "CI does not run {name}");
     }
-    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (4, 4));
+    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (7, 7));
 }
 
 /// The screen tests run in one place only: CI's own step on Windows.

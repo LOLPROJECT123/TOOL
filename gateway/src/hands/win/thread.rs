@@ -1,8 +1,8 @@
 //! The watch's thread: sets up, serves its messages, and takes everything down
 //! again however it leaves.
 
-use super::super::{events, Halt};
-use super::{hooks, Shared};
+use super::super::{events, shown, Halt};
+use super::{hooks, sign, Shared};
 use crate::hands::session::SharedClock;
 use crate::hands::types::Refusal;
 use std::sync::atomic::Ordering::SeqCst;
@@ -18,10 +18,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const STOP_ID: i32 = 1;
 const BEAT_MS: u32 = 100;
 
-/// What has been set up, undone when this is dropped: the hooks first, the
-/// stop key last.
+/// What has been set up, undone when this is dropped: the hooks first, then the
+/// sign, the stop key last.
 struct Setup {
     shared: Arc<Shared>,
+    sign: Option<sign::Sign>,
     beat_timer: usize,
     stop_key: bool,
 }
@@ -30,6 +31,9 @@ impl Drop for Setup {
     fn drop(&mut self) {
         self.shared.unhook();
         hooks::end();
+        self.sign = None;
+        self.shared.window.store(0, SeqCst);
+        self.shared.sign_up.store(false, SeqCst);
         // SAFETY: the timer and the hot key were set up on this thread.
         unsafe {
             if self.beat_timer != 0 && KillTimer(HWND(0), self.beat_timer).is_err() {
@@ -80,6 +84,7 @@ impl Setup {
             let mouse =
                 SetWindowsHookExW(WH_MOUSE_LL, Some(hooks::mouse), module, 0).map_err(|_| Refusal::NotSeen)?;
             self.shared.mouse.store(mouse.0, SeqCst);
+            self.sign = Some(sign::Sign::make(module, self.shared.clone())?);
             self.beat_timer = SetTimer(HWND(0), 0, BEAT_MS, None);
         }
         if self.beat_timer == 0 {
@@ -101,15 +106,29 @@ impl Setup {
                 -1 => return self.shared.died(),
                 _ => {}
             }
+            // The stop key and the timer are the thread's own; the rest is for
+            // the sign's window.
             match message.message {
-                WM_HOTKEY if message.wParam.0 == STOP_ID as usize => self.shared.ends(Halt::StopKey),
-                WM_TIMER => self.beat(&mut unseen),
-                _ => {}
+                WM_HOTKEY if message.hwnd.0 == 0 && message.wParam.0 == STOP_ID as usize => {
+                    self.shared.ends(Halt::StopKey)
+                }
+                WM_TIMER if message.hwnd.0 == 0 => {
+                    self.beat(&mut unseen);
+                    sign::refresh();
+                }
+                // SAFETY: the message as it came.
+                _ => unsafe {
+                    DispatchMessageW(&message);
+                },
             }
         }
     }
 
     fn beat(&self, unseen: &mut u32) {
+        // A jump between two beats: the computer slept.
+        if shown::slept(self.shared.quiet_beat_ms()) {
+            self.shared.ends(Halt::Slept);
+        }
         self.shared.beat();
         let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         // SAFETY: the record is ours and its size is set.
@@ -127,7 +146,7 @@ impl Setup {
 }
 
 pub(super) fn run(clock: SharedClock, tag: usize, shared: Arc<Shared>, ready: SyncSender<Result<(), Refusal>>) {
-    let mut setup = Setup { shared, beat_timer: 0, stop_key: false };
+    let mut setup = Setup { shared, sign: None, beat_timer: 0, stop_key: false };
     let outcome = setup.set_up(clock, tag);
     let works = outcome.is_ok();
     // If nobody waits for the answer any more, there is no session to watch.

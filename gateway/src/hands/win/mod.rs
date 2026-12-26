@@ -4,18 +4,20 @@
 //! Nothing starts it yet.
 
 mod hooks;
+mod sign;
 mod thread;
 
 // This module is in a test build only when the CI feature is on.
 #[cfg(test)]
 mod ci_tests;
 
-use super::{events, Halt, StopKey, Watch};
+use super::{events, shown, Halt, StopKey, Watch};
+use crate::hands::desk::Sign;
 use crate::hands::session::SharedClock;
-use crate::hands::types::Refusal;
+use crate::hands::types::{Refusal, SignView};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -49,6 +51,20 @@ struct Shared {
     leave: AtomicBool,
     keyboard: AtomicIsize,
     mouse: AtomicIsize,
+    /// What the sign is to show. Never taken in a hook.
+    wanted: Mutex<Wanted>,
+    /// The number of the last text painted.
+    painted: AtomicU64,
+    sign_up: AtomicBool,
+    /// The sign's window, while there is one.
+    window: AtomicIsize,
+}
+
+/// The text for the sign, and a number that changes with it.
+#[derive(Default)]
+struct Wanted {
+    number: u64,
+    view: Option<SignView>,
 }
 
 impl Shared {
@@ -65,7 +81,15 @@ impl Shared {
             leave: AtomicBool::new(false),
             keyboard: AtomicIsize::new(0),
             mouse: AtomicIsize::new(0),
+            wanted: Mutex::default(),
+            painted: AtomicU64::new(0),
+            sign_up: AtomicBool::new(false),
+            window: AtomicIsize::new(0),
         }
+    }
+
+    fn wanted(&self) -> MutexGuard<'_, Wanted> {
+        self.wanted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn now_ms(&self) -> u64 {
@@ -81,16 +105,24 @@ impl Shared {
         self.owner_ms.store(self.now_ms(), SeqCst);
     }
 
-    /// The first mark that ends a session stays.
-    fn ends(&self, halt: Halt) {
-        let code = match halt {
-            Halt::OwnerInput => return,
-            Halt::StopKey => 1,
-            Halt::Locked => 2,
-            Halt::Slept => 3,
-            Halt::Switched => 4,
-        };
-        let _ = self.halt.compare_exchange(0, code, SeqCst, SeqCst);
+    /// The mark that ends a session: the first one, but for what `holds` says.
+    fn ends(&self, new: Halt) {
+        if new == Halt::OwnerInput {
+            return;
+        }
+        let mut held = self.halt.load(SeqCst);
+        loop {
+            let next = code(shown::holds(marked(held), new));
+            match self.halt.compare_exchange(held, next, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+    }
+
+    /// Since the last beat.
+    fn quiet_beat_ms(&self) -> u64 {
+        self.now_ms().saturating_sub(self.beat_ms.load(SeqCst))
     }
 
     fn died(&self) {
@@ -131,10 +163,60 @@ impl Shared {
     }
 }
 
+fn code(halt: Halt) -> u8 {
+    match halt {
+        Halt::OwnerInput => 0,
+        Halt::StopKey => 1,
+        Halt::Locked => 2,
+        Halt::Slept => 3,
+        Halt::Switched => 4,
+    }
+}
+
+/// The ending mark a code stands for.
+fn marked(code: u8) -> Option<Halt> {
+    match code {
+        1 => Some(Halt::StopKey),
+        2 => Some(Halt::Locked),
+        3 => Some(Halt::Slept),
+        4 => Some(Halt::Switched),
+        _ => None,
+    }
+}
+
 /// The running watch. Dropping it ends its thread.
 struct WinWatch {
     shared: Arc<Shared>,
     done: Receiver<()>,
+}
+
+/// The sign on the screen, painted by the watch's thread.
+struct WinSign(Arc<Shared>);
+
+impl Sign for WinSign {
+    /// Never waits: the caller may hold the session's lock.
+    fn show(&self, view: &SignView) -> bool {
+        let number = {
+            let mut wanted = self.0.wanted();
+            if wanted.view.as_ref() != Some(view) {
+                wanted.number += 1;
+                wanted.view = Some(view.clone());
+            }
+            wanted.number
+        };
+        self.0.painted.load(SeqCst) == number && self.up()
+    }
+
+    fn hide(&self) {
+        let mut wanted = self.0.wanted();
+        if wanted.view.take().is_some() {
+            wanted.number += 1;
+        }
+    }
+
+    fn up(&self) -> bool {
+        self.0.sign_up.load(SeqCst) && self.0.wanted().view.is_some() && !self.0.dead.load(SeqCst)
+    }
 }
 
 impl WinWatch {
@@ -164,6 +246,10 @@ impl WinWatch {
         }
     }
 
+    fn sign(&self) -> WinSign {
+        WinSign(self.shared.clone())
+    }
+
     /// The maker of the screen tests, which run on CI's runner only.
     #[cfg(test)]
     fn for_ci(_: &ci_tests::CiRunner, clock: SharedClock) -> Result<Self, Refusal> {
@@ -182,13 +268,12 @@ impl Drop for WinWatch {
 
 impl Watch for WinWatch {
     fn halted(&self) -> Option<Halt> {
-        match self.shared.halt.load(SeqCst) {
-            1 => Some(Halt::StopKey),
-            2 => Some(Halt::Locked),
-            3 => Some(Halt::Slept),
-            4 => Some(Halt::Switched),
-            _ => self.shared.owner_input.load(SeqCst).then_some(Halt::OwnerInput),
+        // Just woken, the thread may not have beaten yet.
+        if !self.shared.dead.load(SeqCst) && shown::slept(self.shared.quiet_beat_ms()) {
+            self.shared.ends(Halt::Slept);
         }
+        let ending = marked(self.shared.halt.load(SeqCst));
+        ending.or_else(|| self.shared.owner_input.load(SeqCst).then_some(Halt::OwnerInput))
     }
 
     fn clear_halt(&self) {
@@ -198,7 +283,7 @@ impl Watch for WinWatch {
     }
 
     fn alive(&self) -> bool {
-        let quiet = self.shared.now_ms().saturating_sub(self.shared.beat_ms.load(SeqCst));
+        let quiet = self.shared.quiet_beat_ms();
         if u128::from(quiet) >= BEAT_STALE.as_millis() && !self.shared.dead.swap(true, SeqCst) {
             self.shared.unhook();
         }
