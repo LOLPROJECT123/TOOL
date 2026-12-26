@@ -6,10 +6,20 @@
 //! be renamed while a tool works (where the system allows it); the tool keeps
 //! to the folders it opened.
 //!
+//! A search walks the project the same way (`walk_folder`): each name it
+//! lists is opened from the folder it holds, and what was opened says what it
+//! is. Links are passed over.
+//!
 //! Linux and macOS: `project_files_unix.rs`. Windows:
 //! `project_files_windows.rs`.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+
+/// Folders held open below the project folder.
+const MAX_DEPTH: usize = 64;
 
 #[cfg(unix)]
 #[path = "project_files_unix.rs"]
@@ -19,7 +29,121 @@ mod system;
 mod system;
 #[cfg(windows)]
 pub(crate) use system::{final_path, make_folder};
-pub(crate) use system::{open_to_read, place, place_again, Place};
+pub(crate) use system::{open_folder, open_to_read, place, place_again, Held, Place};
+
+/// What one name in a held folder is, told by what was opened.
+pub(crate) enum Child {
+    /// An ordinary file, open for reading.
+    File(std::fs::File),
+    /// A folder, held open.
+    Folder(Held),
+    Link,
+    /// A pipe, a device and the like.
+    #[cfg_attr(windows, allow(dead_code))]
+    Other,
+}
+
+/// The order in which a search meets files and folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// The files of a folder first, then its folders, the one listed last
+    /// first.
+    FoldersLast,
+    /// Into a folder where it is listed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    WhereListed,
+}
+
+/// What a search does with what a walk meets. `rel` is the path below the
+/// folder the walk started at.
+pub(crate) trait Search {
+    /// A name was listed, nothing of it opened. `false` leaves it alone,
+    /// `Break` ends the walk.
+    fn listed(&mut self, _name: &OsStr) -> ControlFlow<(), bool> {
+        ControlFlow::Continue(true)
+    }
+    /// Whether to go into this folder.
+    fn folder(&mut self, rel: &Path) -> bool;
+    /// An ordinary file, open for reading. `Break` ends the walk.
+    fn file(&mut self, rel: &Path, file: std::fs::File) -> ControlFlow<()>;
+    /// A folder that could not be opened or listed. Nothing else is told about
+    /// what was passed over.
+    fn unlisted(&mut self) {}
+}
+
+/// Walk what is below `top`. Only the folders from `top` to the one being
+/// listed are held. `Err` means that `top` itself could not be listed.
+pub(crate) fn walk_folder(top: Held, order: Order, search: &mut dyn Search) -> io::Result<()> {
+    let names = top.names()?;
+    let _ = walk_names(&top, Path::new(""), names, order, search);
+    Ok(())
+}
+
+fn walk_names(folder: &Held, rel: &Path, names: Vec<OsString>, order: Order, search: &mut dyn Search) -> ControlFlow<()> {
+    // Folders to go into after the files. Only their names are kept.
+    let mut later = Vec::new();
+    for name in names {
+        if !search.listed(&name)? {
+            continue;
+        }
+        let path = rel.join(&name);
+        #[cfg(test)]
+        at(Step::Listed, &folder.real.join(&name));
+        match folder.child(&name) {
+            Ok(Child::File(file)) => search.file(&path, file)?,
+            Ok(Child::Folder(inner)) if inner.depth <= MAX_DEPTH && search.folder(&path) => match order {
+                Order::WhereListed => walk_held(&inner, &path, order, search)?,
+                Order::FoldersLast => later.push(name),
+            },
+            Ok(Child::Folder(_) | Child::Link | Child::Other) => {}
+            Err(_) => {
+                if folder.is_folder(&name) {
+                    search.unlisted();
+                }
+            }
+        }
+    }
+    while let Some(name) = later.pop() {
+        #[cfg(test)]
+        at(Step::Reopening, &folder.real.join(&name));
+        // Opened again, and judged again: it may be something else by now.
+        match folder.child(&name) {
+            Ok(Child::Folder(inner)) => walk_held(&inner, &rel.join(&name), order, search)?,
+            Ok(_) => {}
+            Err(_) => {
+                if folder.is_folder(&name) {
+                    search.unlisted();
+                }
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn walk_held(folder: &Held, rel: &Path, order: Order, search: &mut dyn Search) -> ControlFlow<()> {
+    match folder.names() {
+        Ok(names) => walk_names(folder, rel, names, order, search),
+        Err(_) => {
+            search.unlisted();
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// The folder a search starts at, held, and its path. No folder when there is
+/// none at `raw` to list: the search then finds nothing. `Err` is a refusal.
+pub(crate) fn search_start(workspace: &Path, raw: &str) -> Result<(Option<Held>, PathBuf), String> {
+    match open_folder(workspace, raw) {
+        Ok(top) => {
+            let real = top.real.clone();
+            Ok((Some(top), real))
+        }
+        Err(NotOpened::Refused(why)) => Err(why),
+        // Not there, or not a folder: judged and named as a path, and nothing
+        // is read.
+        Err(NotOpened::Failed(_)) => Ok((None, crate::sandbox::resolve_confined_path(workspace, raw)?)),
+    }
+}
 
 /// What happens when folders on the way to a file are not there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +194,22 @@ impl std::fmt::Display for NotOpened {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    /// What is opened below a held folder is one name, never a path.
+    #[test]
+    fn only_one_name_is_taken_as_a_name() {
+        for not_one in ["", ".", "..", "a/b"] {
+            assert!(super::system::one_name(OsStr::new(not_one)).is_err(), "{not_one:?}");
+        }
+        // A backslash is part of a name except on Windows.
+        assert_eq!(super::system::one_name(OsStr::new(r"a\b")).is_err(), cfg!(windows));
+        assert!(super::system::one_name(OsStr::new("a.txt")).is_ok());
+    }
+}
+
 /// A moment in a tool's work at which a test makes a change in the project.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +227,10 @@ pub(crate) enum Step {
     Opening,
     /// The file is open, nothing checked.
     Opened,
+    /// A search listed a name, nothing of it opened.
+    Listed,
+    /// A search is about to open again a folder it noted.
+    Reopening,
     /// All checks are done, nothing emptied or returned.
     Checked,
 }

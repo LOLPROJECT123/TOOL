@@ -11,7 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 
-use super::{Missing, NotOpened, Refusal};
+use super::{Child, Missing, NotOpened, Refusal, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
 use crate::sandbox::git_map::{link_says, link_text_of, LinkText};
@@ -23,8 +23,6 @@ use crate::sandbox::{
 const MAX_LINKS: u32 = 40;
 /// How often a name is tried again when something takes it while it is made.
 const MAX_TRIES: u32 = 3;
-/// Folders held open below the project folder.
-const MAX_DEPTH: usize = 64;
 
 const FILE_NOT_FOUND: i32 = 2;
 const PATH_NOT_FOUND: i32 = 3;
@@ -36,6 +34,8 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
+/// Listing a folder; for a file the same right reads its data.
+const FILE_LIST_DIRECTORY: u32 = 0x1;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -131,6 +131,18 @@ pub(crate) struct Place {
     name: Option<OsString>,
     /// The path as asked, for a refusal.
     asked: String,
+    /// How far below the project folder `folder` is.
+    depth: usize,
+}
+
+/// A folder of the project, held open to be listed. The handle lets others
+/// read, write, rename and delete.
+pub(crate) struct Held {
+    folder: File,
+    /// Its path with links followed, as the system spells it.
+    pub(crate) real: PathBuf,
+    /// How far below the project folder it is.
+    pub(super) depth: usize,
 }
 
 /// What is still to be walked.
@@ -163,6 +175,30 @@ pub(crate) fn place_again(
     before_making: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<Place, NotOpened> {
     place(workspace, raw, Missing::Leave, before_making)
+}
+
+/// The folder at `raw`, open to be listed.
+pub(crate) fn open_folder(workspace: &Path, raw: &str) -> Result<Held, NotOpened> {
+    let place = walk(workspace, raw, Missing::Leave, &|_| Ok(()))?;
+    let depth = place.depth + usize::from(place.name.is_some());
+    if depth > MAX_DEPTH {
+        return Err(NotOpened::Refused(format!(
+            "Failed to resolve path '{}': {}",
+            place.asked,
+            io::Error::from_raw_os_error(TOO_LONG)
+        )));
+    }
+    // An empty name opens the held folder itself once more.
+    let name = place.name.clone().unwrap_or_default();
+    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+    let options = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
+    let (folder, attributes) = open_at(&place.folder, &name, access, FILE_OPEN, options)
+        .and_then(|folder| past_reparse(&place.folder, &name, folder, access, options))
+        .map_err(NotOpened::Failed)?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(NotOpened::Refused(changed_while_opening(&place.asked)));
+    }
+    Ok(Held { folder, real: place.real, depth })
 }
 
 /// A file, open for reading, and its path.
@@ -374,8 +410,94 @@ fn finish(
 ) -> Result<Place, NotOpened> {
     before_making(&real).map_err(NotOpened::Refused)?;
     match folders.pop() {
-        Some(folder) => Ok(Place { real, folder, name, asked: asked.to_string() }),
+        Some(folder) => Ok(Place { real, folder, name, asked: asked.to_string(), depth: folders.len() }),
         None => Err(NotOpened::Failed(io::Error::from_raw_os_error(PATH_NOT_FOUND))),
+    }
+}
+
+/// The names in a buffer of `FILE_ID_BOTH_DIR_INFO` entries.
+fn listed_names(entries: &[u8], names: &mut Vec<OsString>) {
+    const NAME_LENGTH: usize = 60;
+    const NAME: usize = 104;
+    let number = |at: usize| entries.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let mut start = 0;
+    loop {
+        let (Some(next), Some(length)) = (number(start), number(start + NAME_LENGTH)) else { return };
+        let Some(bytes) = entries.get(start + NAME..start + NAME + length as usize) else { return };
+        let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let name = OsString::from_wide(&wide);
+        if name != "." && name != ".." {
+            names.push(name);
+        }
+        if next == 0 {
+            return;
+        }
+        start += next as usize;
+    }
+}
+
+impl Held {
+    /// The names in the folder, without `.` and `..`, in the system's order.
+    pub(crate) fn names(&self) -> io::Result<Vec<OsString>> {
+        const ID_BOTH_DIRECTORY_INFO: i32 = 10;
+        const ID_BOTH_DIRECTORY_RESTART_INFO: i32 = 11;
+        const NO_MORE_FILES: i32 = 18;
+        // Whole numbers, so that the entries are aligned.
+        let mut buffer = vec![0u64; 8 * 1024];
+        let size = buffer.len() * 8;
+        let mut names = Vec::new();
+        let mut class = ID_BOTH_DIRECTORY_RESTART_INFO;
+        loop {
+            // SAFETY: the handle is open and `buffer` is writable for `size`.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(self.folder.as_raw_handle(), class, buffer.as_mut_ptr().cast(), size as u32)
+            };
+            if ok == 0 {
+                let e = io::Error::last_os_error();
+                // The end; after the first part, any error ends the list with
+                // what was read.
+                let end = matches!(e.raw_os_error(), Some(NO_MORE_FILES | FILE_NOT_FOUND));
+                return match end || class == ID_BOTH_DIRECTORY_INFO {
+                    true => Ok(names),
+                    false => Err(e),
+                };
+            }
+            // SAFETY: the buffer is `size` bytes, all of them set.
+            listed_names(unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size) }, &mut names);
+            class = ID_BOTH_DIRECTORY_INFO;
+        }
+    }
+
+    /// Open `name` in the folder, without following a link there.
+    pub(crate) fn child(&self, name: &OsStr) -> io::Result<Child> {
+        let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+        // Files and folders alike open without backup intent.
+        let options = FILE_OPEN_REPARSE_POINT;
+        let name = one_name(name)?;
+        let file = open_at(&self.folder, name, access, FILE_OPEN, options)?;
+        let (file, attributes) = past_reparse(&self.folder, name, file, access, options)?;
+        Ok(if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            Child::Link
+        } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            Child::Folder(Held { folder: file, real: self.real.join(name), depth: self.depth + 1 })
+        } else {
+            Child::File(file)
+        })
+    }
+
+    /// Whether `name` is a folder, for one that could not be opened.
+    pub(super) fn is_folder(&self, name: &OsStr) -> bool {
+        matches!(look(&self.folder, name), Ok(Some((_, attributes)))
+            if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == FILE_ATTRIBUTE_DIRECTORY)
+    }
+}
+
+/// `name`, when it is one name and not a path.
+pub(super) fn one_name(name: &OsStr) -> io::Result<&OsStr> {
+    let path = name.encode_wide().any(|c| c == u16::from(b'\\') || c == u16::from(b'/'));
+    match path || name.is_empty() || name == "." || name == ".." {
+        true => Err(io::Error::new(io::ErrorKind::InvalidInput, "not one name")),
+        false => Ok(name),
     }
 }
 

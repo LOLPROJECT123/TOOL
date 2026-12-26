@@ -179,6 +179,13 @@ some third way (through another link, a short name or a `subst` drive), and a
 file more than 64 folders below the project folder. If a name is taken while a
 tool makes it, the tool says "changed while TOOL was opening it": try again.
 
+Search (`file_search`, and Search in Code Mode) lists a folder and opens each
+name from that folder. It passes over links, files over 2 MiB, and folders more
+than 64 below the project folder. Reading and editing lines in Code Mode work as
+the read and edit tools do. While a search runs, Windows may refuse to rename a
+folder above the one it is listing, as it does for any program that has
+something open there.
+
 Git settings are read from your own settings files, from the usual places Git
 for Windows is installed, and from each git on `PATH` as TOOL was started, so a
 `core.hooksPath` set in any of them counts. A git somewhere else is not looked

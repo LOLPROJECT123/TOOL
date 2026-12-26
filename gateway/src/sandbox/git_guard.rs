@@ -89,7 +89,7 @@ pub enum Over {
 /// one name: the count is read from the handle that is then written, and so is
 /// what `over` and `hidden_values` compare with.
 pub(crate) fn write_file(_turn: &Turn, place: &Place, bytes: &[u8], over: &Over) -> Result<(), NotWritten> {
-    write_over(At::Place(place), bytes, over, None, super::hidden_values::must_read(bytes), &[])
+    write_over(place, bytes, over, None, super::hidden_values::must_read(bytes), &[])
 }
 
 /// SHA-256 of everything `from` still holds, read in pieces.
@@ -117,22 +117,6 @@ pub(super) fn hash_now(place: &Place) -> io::Result<Option<String>> {
     }
 }
 
-/// Open `path` without waiting for the other end of a named pipe, and hand back
-/// only an ordinary file.
-fn open_plain(options: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "This is not an ordinary file."));
-    }
-    Ok(file)
-}
-
 /// Whether `text` holds a placeholder for a hidden value.
 pub fn holds_placeholder(text: &str) -> bool {
     super::hidden_values::must_read(text.as_bytes())
@@ -150,89 +134,31 @@ pub(crate) fn write_edit_at(
     typed_mark: bool,
     carried: &[(usize, usize)],
 ) -> Result<(), NotWritten> {
-    write_over(At::Place(place), bytes, &Over::Any, Some(from), typed_mark, carried)
-}
-
-/// `write_edit_at` for a caller that takes a path that was already resolved.
-pub fn write_edit(
-    _turn: &Turn,
-    path: &Path,
-    bytes: &[u8],
-    from: &str,
-    typed_mark: bool,
-    carried: &[(usize, usize)],
-) -> Result<(), NotWritten> {
-    write_over(At::Path(path), bytes, &Over::Any, Some(from), typed_mark, carried)
-}
-
-/// The file a write goes to.
-#[derive(Clone, Copy)]
-enum At<'a> {
-    Path(&'a Path),
-    Place(&'a Place),
-}
-
-impl At<'_> {
-    fn real(&self) -> &Path {
-        match self {
-            At::Path(path) => path,
-            At::Place(place) => &place.real,
-        }
-    }
-
-    fn by_path(read: bool) -> std::fs::OpenOptions {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(read).write(true).truncate(false);
-        options
-    }
-
-    /// The file that is there, for writing.
-    fn existing(&self, read: bool) -> io::Result<std::fs::File> {
-        match self {
-            At::Path(path) => open_plain(&mut Self::by_path(read), path),
-            At::Place(place) => place.open_existing(read, true),
-        }
-    }
-
-    /// A new file; fails when the name is taken.
-    fn new_file(&self, read: bool) -> io::Result<std::fs::File> {
-        match self {
-            At::Path(path) => open_plain(Self::by_path(read).create_new(true), path),
-            At::Place(place) => place.create_new(read),
-        }
-    }
-
-    /// The file that is there, or a new one.
-    fn existing_or_new(&self, read: bool) -> io::Result<std::fs::File> {
-        match self {
-            At::Path(path) => open_plain(Self::by_path(read).create(true), path),
-            At::Place(place) => place.open_or_create(read),
-        }
-    }
+    write_over(place, bytes, &Over::Any, Some(from), typed_mark, carried)
 }
 
 fn write_over(
-    at: At<'_>,
+    place: &Place,
     bytes: &[u8],
     over: &Over,
     from: Option<&str>,
     typed_mark: bool,
     carried: &[(usize, usize)],
 ) -> Result<(), NotWritten> {
-    let name = at.real().file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let name = place.real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let compares = matches!(over, Over::Only(_));
     let read = from.is_some() || typed_mark || compares;
     let opened = match over {
-        Over::Any if from.is_none() => at.existing_or_new(read),
-        Over::Any | Over::Only(_) => at.existing(read),
-        Over::OnlyNew => at.new_file(read),
+        Over::Any if from.is_none() => place.open_or_create(read),
+        Over::Any | Over::Only(_) => place.open_existing(read, true),
+        Over::OnlyNew => place.create_new(read),
     };
     // `made`: this call created the file, so there is nothing in it to compare.
     let (mut file, made) = match opened {
         Ok(file) => (file, false),
         // The file that was read is gone, so there is nothing to lose.
         Err(e) if e.kind() == io::ErrorKind::NotFound && compares => {
-            let file = at.new_file(read).map_err(|e| match e.kind() {
+            let file = place.create_new(read).map_err(|e| match e.kind() {
                 io::ErrorKind::AlreadyExists => NotWritten::Changed(name.clone()),
                 _ => NotWritten::from_open(e),
             })?;
@@ -262,9 +188,9 @@ fn write_over(
         return Err(refused);
     }
     #[cfg(test)]
-    super::project_files::at(super::project_files::Step::Checked, at.real());
+    super::project_files::at(super::project_files::Step::Checked, &place.real);
     #[cfg(test)]
-    pause::here(at.real());
+    pause::here(&place.real);
     file.set_len(0).and_then(|_| file.write_all(bytes)).map_err(NotWritten::Io)
 }
 
@@ -378,7 +304,7 @@ fn unquoted(raw: &str) -> &str {
 }
 
 /// Whether a path as a request wrote it names git data, told by its text.
-pub(super) fn names_git_data(raw: &str) -> bool {
+pub(crate) fn names_git_data(raw: &str) -> bool {
     has_git_name(unquoted(raw))
 }
 

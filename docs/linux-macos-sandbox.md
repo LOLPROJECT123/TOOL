@@ -110,6 +110,11 @@ folder you may pass through but not list cannot be passed. A file more than 64
 folders below the project folder is refused. If a name keeps changing while a
 tool opens it, the tool says "changed while TOOL was opening it": try again.
 
+Search (`file_search`, and Search in Code Mode) lists a folder and opens each
+name from that folder. It passes over links, pipes, devices, sockets, files
+over 2 MiB, and folders more than 64 below the project folder. Reading and
+editing lines in Code Mode work as the read and edit tools do.
+
 ## Linux (bubblewrap)
 
 - A sandboxed command does not see TOOL's own data folder; where the project

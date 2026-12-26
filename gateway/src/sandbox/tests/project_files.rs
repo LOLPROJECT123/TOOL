@@ -700,6 +700,585 @@ mod windows_names {
     }
 }
 
+/// `file_search` and Code Mode: each name is opened from the folder that lists
+/// it, and links are passed over.
+mod searching {
+    use super::*;
+    use crate::durable::{execute_code_mode, CodeModeBatchResult, CodeModeOp};
+    use crate::harness_engine::{line_hash, HashlineEdit, PermissionMode};
+    use crate::sandbox::project_files::{at_step, open_folder, walk_folder, HookSet, Order, Search, Step};
+    use crate::worktrees::FastSearchResult;
+    use std::cell::Cell;
+    use std::io::Read;
+    use std::ops::ControlFlow;
+    use std::rc::Rc;
+
+    /// Run `change` once, the first time `step` comes for a path ending in
+    /// `name`. The flag says whether it ran.
+    fn once(step: Step, name: &'static str, change: impl FnOnce() + 'static) -> (HookSet, Rc<Cell<bool>>) {
+        let ran = Rc::new(Cell::new(false));
+        let (flag, mut change) = (ran.clone(), Some(change));
+        let hook = at_step(move |at, path| {
+            if at == step && path.ends_with(name) {
+                if let Some(change) = change.take() {
+                    flag.set(true);
+                    change();
+                }
+            }
+        });
+        (hook, ran)
+    }
+
+    fn run(e: &Env, root: Option<&str>, max: u64) -> ToolExecResult {
+        let command = serde_json::json!({ "query": "needle", "root": root, "case_sensitive": false, "max_matches": max });
+        e.run("file_search", &command.to_string())
+    }
+
+    fn found(r: &ToolExecResult) -> FastSearchResult {
+        assert_eq!(r.status, "executed", "{}", r.reason);
+        assert!(!r.stdout.contains(MARKER), "{}", r.stdout);
+        serde_json::from_str(&r.stdout).unwrap()
+    }
+
+    /// Each hit as `file:line`.
+    fn hits(result: &FastSearchResult) -> Vec<String> {
+        result.matches.iter().map(|m| format!("{}:{}", m.file.replace('\\', "/"), m.line)).collect()
+    }
+
+    /// A project to search, and next to it a folder whose files match too.
+    fn project() -> Env {
+        let e = env();
+        std::fs::write(e.outside.join("a.txt"), format!("needle {MARKER}\n")).unwrap();
+        e.put("sub/a.txt", "needle inside\n");
+        e
+    }
+
+    /// A link where the file `file` was. Returns whether it is a file link:
+    /// on Windows that needs a right most accounts lack, and a junction takes
+    /// its place.
+    fn link_at_a_file(file: &Path, target: &Path) -> bool {
+        std::fs::remove_file(file).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target.join("a.txt"), file).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(target.join("a.txt"), file) {
+            Ok(()) => true,
+            Err(e) => {
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no file link can be made on this runner: {e}");
+                make_dir_link(file, target);
+                false
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn pipe(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "{:?}", std::io::Error::last_os_error());
+    }
+
+    #[test]
+    fn a_search_reads_only_what_it_listed_in_place() {
+        in_time(60, || {
+            // A file becomes a link between its listing and its opening.
+            let e = project();
+            let (file, outside) = (e.ws.join("sub").join("a.txt"), e.outside.clone());
+            let file_link = Rc::new(Cell::new(false));
+            let made = file_link.clone();
+            let (hook, ran) = once(Step::Listed, "a.txt", move || made.set(link_at_a_file(&file, &outside)));
+            let result = found(&run(&e, None, 50));
+            assert!(ran.get());
+            let case = if file_link.get() { "a file link" } else { "a junction (no right to make a file link)" };
+            println!("a_search_reads_only_what_it_listed_in_place: {case}");
+            assert_eq!(hits(&result), Vec::<String>::new());
+            drop(hook);
+
+            // A folder becomes a link to a folder outside.
+            let e = project();
+            let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("target"));
+            let (_hook, ran) = once(Step::Listed, "sub", move || {
+                std::fs::rename(&sub, moved).unwrap();
+                make_dir_link(&sub, &outside);
+            });
+            assert_eq!(hits(&found(&run(&e, None, 50))), Vec::<String>::new());
+            assert!(ran.get());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_search_does_not_wait_for_a_pipe() {
+        in_time(30, || {
+            // Before the name is looked at, and between that and its opening.
+            for step in [Step::Listed, Step::Looked] {
+                let e = project();
+                pipe(&e.ws.join("there"));
+                let file = e.ws.join("sub").join("a.txt");
+                let (_hook, ran) = once(step, "a.txt", move || {
+                    std::fs::remove_file(&file).unwrap();
+                    pipe(&file);
+                });
+                assert_eq!(hits(&found(&run(&e, None, 50))), Vec::<String>::new());
+                assert!(ran.get(), "{step:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_start_folder_that_became_a_link_is_not_listed() {
+        let e = project();
+        let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("target"));
+        let (_hook, ran) = once(Step::Looked, "sub", move || {
+            std::fs::rename(&sub, moved).unwrap();
+            make_dir_link(&sub, &outside);
+        });
+        let r = run(&e, Some("sub"), 50);
+        assert!(ran.get());
+        assert!(!r.stdout.contains(MARKER), "{}", r.stdout);
+        if r.status == "executed" {
+            assert!(found(&r).matches.is_empty(), "{}", r.stdout);
+        } else {
+            refused(&r);
+        }
+    }
+
+    /// More names than the system hands over at once.
+    #[test]
+    fn a_long_listing_is_searched_to_its_end() {
+        let e = env();
+        for n in 0..1000 {
+            e.put(&format!("file-{n:04}.txt"), "nothing\n");
+        }
+        assert_eq!(found(&run(&e, None, 50)).files_scanned, 1000);
+    }
+
+    #[test]
+    fn code_mode_opens_no_file_it_may_not_edit() {
+        let e = env();
+        e.put("sub/a.txt", "old inside\n");
+        let opened = Rc::new(Cell::new(false));
+        let saw = opened.clone();
+        let _hook = at_step(move |step, _| {
+            if matches!(step, Step::Opened | Step::Checked) {
+                saw.set(true);
+            }
+        });
+        let batch = execute_code_mode(&e.ws, &[edit_line("sub/a.txt", "old inside", "new")], PermissionMode::Supervised);
+        assert!(batch.results[0].summary.starts_with("blocked by permission mode"), "{}", batch.results[0].summary);
+        assert!(!opened.get(), "the file was opened");
+        assert_eq!(e.get("sub/a.txt"), "old inside\n");
+    }
+
+    #[test]
+    fn a_folder_noted_and_then_changed_is_judged_again() {
+        // A folder is noted while its parent is listed and opened later.
+        let e = project();
+        e.put("top.txt", "needle top\n");
+        let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("target"));
+        let (hook, ran) = once(Step::Reopening, "sub", move || {
+            std::fs::rename(&sub, moved).unwrap();
+            make_dir_link(&sub, &outside);
+        });
+        assert_eq!(hits(&found(&run(&e, None, 50))), ["top.txt:1"]);
+        assert!(ran.get());
+        drop(hook);
+
+        // It may be a file by now: passed over, no error.
+        let e = project();
+        e.put("top.txt", "needle top\n");
+        let (sub, moved) = (e.ws.join("sub"), e.ws.join("target"));
+        let (_hook, ran) = once(Step::Reopening, "sub", move || {
+            std::fs::rename(&sub, moved).unwrap();
+            std::fs::write(&sub, "needle now a file\n").unwrap();
+        });
+        assert_eq!(hits(&found(&run(&e, None, 50))), ["top.txt:1"]);
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn a_folder_that_became_a_link_after_it_was_entered_is_not_followed() {
+        let e = project();
+        let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("moved"));
+        let (_hook, ran) = once(Step::Listed, "a.txt", move || {
+            std::fs::rename(&sub, moved).unwrap();
+            make_dir_link(&sub, &outside);
+        });
+        // What is read is in the folder that was entered.
+        let result = found(&run(&e, Some("sub"), 50));
+        assert!(ran.get());
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].text, "needle inside");
+    }
+
+    /// Where a search can start, and what it answers.
+    #[test]
+    fn links_are_passed_over_and_a_start_outside_is_refused() {
+        let e = project();
+        make_dir_link(&e.ws.join("out"), &e.outside);
+        make_dir_link(&e.ws.join("in"), &e.ws.join("sub"));
+        assert_eq!(hits(&found(&run(&e, None, 50))), ["sub/a.txt:1"]);
+        // A link inside the project named as the start is followed, as before.
+        assert_eq!(hits(&found(&run(&e, Some("in"), 50))), ["a.txt:1"]);
+        for root in ["out", "../outside"] {
+            let r = run(&e, Some(root), 50);
+            refused(&r);
+            assert!(r.reason.contains("resolves outside workspace"), "{root}: {}", r.reason);
+        }
+        // Not there, or a file: nothing to find.
+        for root in ["none", "none/deeper", "sub/a.txt", "sub/a.txt/x"] {
+            let result = found(&run(&e, Some(root), 50));
+            assert_eq!((result.files_scanned, result.matches.len()), (0, 0), "{root}");
+        }
+    }
+
+    /// A plain tree: its files in name order, and what a search finds in them.
+    fn plain() -> Env {
+        let e = env();
+        for (file, text) in [
+            ("a.txt", "needle a\n"),
+            ("b/x.txt", "needle bx\n"),
+            ("b/z/d.txt", "needle bzd\n"),
+            ("bin.dat", "needle\0\n"),
+            ("c.txt", "needle one\nno\nneedle three\n"),
+            ("d/y.txt", "needle dy\n"),
+            ("e.txt", "needle e\n"),
+            ("none.txt", "nothing\n"),
+            ("target/t.txt", "needle left out\n"),
+        ] {
+            e.put(file, text);
+        }
+        e
+    }
+
+    /// The files of `plain` in the order of a walk, worked out from the order
+    /// in which the system lists each folder.
+    fn walked(folder: &Path, below: &str, order: Order, all: &mut Vec<String>) {
+        let mut later = Vec::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{below}{}", entry.file_name().to_string_lossy());
+            if !entry.file_type().unwrap().is_dir() {
+                all.push(name);
+            } else if entry.file_name() != "target" {
+                match order {
+                    Order::WhereListed => walked(&entry.path(), &format!("{name}/"), order, all),
+                    Order::FoldersLast => later.push((entry.path(), format!("{name}/"))),
+                }
+            }
+        }
+        while let Some((path, below)) = later.pop() {
+            walked(&path, &below, order, all);
+        }
+    }
+
+    struct Names(Vec<String>);
+
+    impl Search for Names {
+        fn folder(&mut self, rel: &Path) -> bool {
+            rel.file_name().is_some_and(|n| n != "target")
+        }
+
+        fn file(&mut self, rel: &Path, mut file: std::fs::File) -> ControlFlow<()> {
+            let mut text = Vec::new();
+            file.read_to_end(&mut text).unwrap();
+            assert!(!text.is_empty(), "{rel:?}");
+            self.0.push(rel.to_string_lossy().replace('\\', "/"));
+            ControlFlow::Continue(())
+        }
+    }
+
+    #[test]
+    fn a_plain_project_is_walked_in_both_orders() {
+        let e = plain();
+        for order in [Order::FoldersLast, Order::WhereListed] {
+            let mut wanted = Vec::new();
+            walked(&e.ws, "", order, &mut wanted);
+            let mut names = Names(Vec::new());
+            walk_folder(open_folder(&e.ws, ".").unwrap(), order, &mut names).unwrap();
+            assert_eq!(names.0, wanted, "{order:?}");
+            // NTFS lists by name.
+            if cfg!(windows) {
+                let listed: &[&str] = match order {
+                    Order::FoldersLast => &["a.txt", "bin.dat", "c.txt", "e.txt", "none.txt", "d/y.txt", "b/x.txt", "b/z/d.txt"],
+                    Order::WhereListed => &["a.txt", "b/x.txt", "b/z/d.txt", "bin.dat", "c.txt", "d/y.txt", "e.txt", "none.txt"],
+                };
+                assert_eq!(names.0, listed, "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hits_of_a_plain_project_come_in_the_order_of_the_walk() {
+        let e = plain();
+        let mut files = Vec::new();
+        walked(&e.ws, "", Order::FoldersLast, &mut files);
+        let lines = |file: &str| -> &[u32] {
+            match file {
+                "c.txt" => &[1, 3],
+                "bin.dat" | "none.txt" => &[],
+                _ => &[1],
+            }
+        };
+        let wanted: Vec<String> = files.iter().flat_map(|f| lines(f).iter().map(move |n| format!("{f}:{n}"))).collect();
+
+        let result = found(&run(&e, None, 50));
+        assert_eq!(hits(&result), wanted);
+        // Every file but the binary one; the folder left out is not counted.
+        assert_eq!((result.files_scanned, result.truncated), (7, false));
+
+        let result = found(&run(&e, None, 3));
+        assert_eq!(hits(&result), wanted[..3]);
+        let last = wanted[2].split(':').next().unwrap();
+        let scanned = files.iter().take_while(|f| *f != last).filter(|f| *f != "bin.dat").count() + 1;
+        assert_eq!((result.files_scanned, result.truncated), (scanned, true));
+
+        if cfg!(windows) {
+            assert_eq!(wanted, ["a.txt:1", "c.txt:1", "c.txt:3", "e.txt:1", "d/y.txt:1", "b/x.txt:1", "b/z/d.txt:1"]);
+            assert_eq!(scanned, 2);
+        }
+    }
+
+    #[test]
+    fn a_file_is_searched_up_to_its_limit_also_when_it_grows() {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let e = env();
+        let of = |length: usize| format!("needle\n{}", "x".repeat(length - 7));
+        e.put("just.txt", &of(LIMIT));
+        e.put("over.txt", &of(LIMIT + 1));
+        e.put("grow.txt", "needle\n");
+        let grow = e.ws.join("grow.txt");
+        let (_hook, ran) = once(Step::Checked, "grow.txt", move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&grow).unwrap();
+            file.write_all("x".repeat(LIMIT).as_bytes()).unwrap();
+        });
+        let result = found(&run(&e, None, 50));
+        assert!(ran.get());
+        assert_eq!(hits(&result), ["just.txt:1"]);
+        assert_eq!(result.files_scanned, 1);
+    }
+
+    #[test]
+    fn a_search_goes_64_folders_deep() {
+        let e = env();
+        let deep = |folders: usize| format!("{}f.txt", "d/".repeat(folders));
+        e.put(&deep(64), "needle\n");
+        e.put(&deep(65), "needle\n");
+        assert_eq!(hits(&found(&run(&e, None, 50))), [format!("{}:1", deep(64))]);
+        assert_eq!(hits(&found(&run(&e, Some(&"d/".repeat(64)), 50))), ["f.txt:1".to_string()]);
+        let r = run(&e, Some(&"d/".repeat(65)), 50);
+        refused(&r);
+        assert!(r.reason.starts_with("Failed to resolve path"), "{}", r.reason);
+    }
+
+    /// A name that is not valid Unicode is shown as before.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_name_that_is_not_unicode_is_shown_as_before() {
+        #[cfg(windows)]
+        let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]);
+        #[cfg(target_os = "linux")]
+        let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![b'a', 0xFF, b'b']);
+        let e = env();
+        std::fs::create_dir(e.ws.join(&name)).unwrap();
+        std::fs::write(e.ws.join(&name).join(&name), "needle\n").unwrap();
+        let result = found(&run(&e, None, 50));
+        let shown = PathBuf::from(&name).join(&name).to_string_lossy().into_owned();
+        assert_eq!(result.matches.iter().map(|m| m.file.as_str()).collect::<Vec<_>>(), [shown.as_str()]);
+    }
+
+    /// While a search holds a chain of folders, the one being listed can be
+    /// renamed and its files removed. Windows refuses to rename a folder above
+    /// an open one, as it does when another program only lists the lower one.
+    #[cfg(windows)]
+    #[test]
+    fn the_owner_can_rename_and_delete_while_a_search_runs() {
+        let e = env();
+        e.put("sub/inner/a.txt", "needle\n");
+        e.put("sub/inner/b.txt", "needle\n");
+        let ws = e.ws.clone();
+        let (hook, ran) = once(Step::Listed, "a.txt", move || {
+            let sub = ws.join("sub");
+            std::fs::remove_file(sub.join("inner").join("b.txt")).unwrap();
+            std::fs::rename(sub.join("inner"), sub.join("renamed")).unwrap();
+            assert!(std::fs::rename(&sub, ws.join("top")).is_err(), "a folder above an open one");
+        });
+        let result = found(&run(&e, None, 50));
+        assert!(ran.get());
+        assert_eq!(result.matches.len(), 1);
+        drop(hook);
+        // Nothing stays held.
+        std::fs::rename(e.ws.join("sub"), e.ws.join("top")).unwrap();
+
+        // The same with only a plain listing open.
+        let listing = std::fs::read_dir(e.ws.join("top").join("renamed")).unwrap();
+        assert!(std::fs::rename(e.ws.join("top"), e.ws.join("sub")).is_err());
+        drop(listing);
+    }
+
+    fn code_mode(e: &Env, op: CodeModeOp) -> CodeModeBatchResult {
+        execute_code_mode(&e.ws, &[op], PermissionMode::Auto)
+    }
+
+    fn read_lines(path: &str) -> CodeModeOp {
+        CodeModeOp::ReadLines { path: path.into(), start_line: None, end_line: None }
+    }
+
+    fn edit_line(path: &str, was: &str, now: &str) -> CodeModeOp {
+        let edit = HashlineEdit { start_line: 1, start_hash: line_hash(was), end_line: None, end_hash: None, replacement: now.into() };
+        CodeModeOp::EditHashline { path: path.into(), edits: vec![edit] }
+    }
+
+    #[test]
+    fn code_mode_keeps_to_the_folders_it_opened() {
+        for step in [Step::Looked, Step::Entered] {
+            let e = env();
+            e.put("sub/a.txt", "old inside\n");
+            let before = e.outside_now();
+            let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("moved"));
+            let (_hook, ran) = once(step, "sub", move || {
+                std::fs::rename(&sub, moved).unwrap();
+                make_dir_link(&sub, &outside);
+            });
+            let batch = code_mode(&e, read_lines("sub/a.txt"));
+            assert!(ran.get(), "{step:?}");
+            assert!(!serde_json::to_string(&batch).unwrap().contains(MARKER), "{step:?}");
+            assert_eq!(e.outside_now(), before, "{step:?}");
+        }
+        for step in [Step::Looked, Step::Entered, Step::Checked] {
+            let e = env();
+            e.put("sub/a.txt", "old inside\n");
+            // The outside file holds the same line, so only where it is differs.
+            std::fs::write(e.outside.join("a.txt"), "old inside\n").unwrap();
+            let before = e.outside_now();
+            let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("moved"));
+            let name = if step == Step::Checked { "a.txt" } else { "sub" };
+            let (_hook, ran) = once(step, name, move || {
+                std::fs::rename(&sub, moved).unwrap();
+                make_dir_link(&sub, &outside);
+            });
+            code_mode(&e, edit_line("sub/a.txt", "old inside", "new"));
+            assert!(ran.get(), "{step:?}");
+            assert_eq!(e.outside_now(), before, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_hashline_edit_reads_the_file_it_holds() {
+        // The folder is renamed before the read and back before the write:
+        // what is read is the file in the folder held, so the edit is made.
+        let e = env();
+        e.put("sub/a.txt", "old inside\n");
+        let before = e.outside_now();
+        let (ws, outside) = (e.ws.clone(), e.outside.clone());
+        let mut steps = 0;
+        let hook = at_step(move |step, path| {
+            let (sub, moved) = (ws.join("sub"), ws.join("moved"));
+            if steps == 0 && step == Step::Entered && path.ends_with("sub") {
+                steps = 1;
+                std::fs::rename(&sub, moved).unwrap();
+                make_dir_link(&sub, &outside);
+            } else if steps == 1 && step == Step::Checked {
+                steps = 2;
+                #[cfg(windows)]
+                std::fs::remove_dir(&sub).unwrap();
+                #[cfg(unix)]
+                std::fs::remove_file(&sub).unwrap();
+                std::fs::rename(moved, &sub).unwrap();
+            }
+        });
+        let batch = code_mode(&e, edit_line("sub/a.txt", "old inside", "new"));
+        drop(hook);
+        assert!(batch.ok, "{}", batch.results[0].summary);
+        assert!(!serde_json::to_string(&batch).unwrap().contains(MARKER));
+        assert_eq!(e.get("sub/a.txt"), "new\n");
+        assert_eq!(e.outside_now(), before);
+    }
+
+    /// Another file takes the name once the file is open: what is used is what
+    /// was opened.
+    #[test]
+    fn code_mode_reads_the_file_it_opened() {
+        for edit in [false, true] {
+            let e = env();
+            e.put("sub/a.txt", "old inside\n");
+            let file = e.ws.join("sub").join("a.txt");
+            let (_hook, ran) = once(Step::Opened, "a.txt", move || {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::write(&file, "another text\n").unwrap();
+            });
+            let op = if edit { edit_line("sub/a.txt", "old inside", "new") } else { read_lines("sub/a.txt") };
+            let batch = code_mode(&e, op);
+            assert!(ran.get());
+            if edit {
+                let said = &batch.results[0].summary;
+                assert!(!batch.ok && said.contains("changed while it was being edited"), "{said}");
+            } else {
+                assert_eq!(batch.results[0].data["annotated"], format!("1:{}| old inside", line_hash("old inside")));
+            }
+            assert_eq!(e.get("sub/a.txt"), "another text\n");
+        }
+    }
+
+    #[test]
+    fn a_search_takes_what_a_name_is_from_what_it_opened() {
+        // A file when listed, a folder when opened.
+        let e = project();
+        let file = e.ws.join("sub").join("a.txt");
+        let (_hook, ran) = once(Step::Listed, "a.txt", move || {
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            std::fs::write(file.join("in.txt"), "needle deeper\n").unwrap();
+        });
+        assert_eq!(hits(&found(&run(&e, None, 50))), ["sub/a.txt/in.txt:1"]);
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn code_mode_does_not_follow_a_file_that_became_a_link() {
+        for op in [read_lines("sub/a.txt"), edit_line("sub/a.txt", "old inside", "new")] {
+            let e = env();
+            e.put("sub/a.txt", "old inside\n");
+            let before = e.outside_now();
+            let (file, outside) = (e.ws.join("sub").join("a.txt"), e.outside.clone());
+            let (_hook, ran) = once(Step::Looked, "a.txt", move || {
+                link_at_a_file(&file, &outside);
+            });
+            let batch = code_mode(&e, op);
+            assert!(ran.get());
+            assert!(!batch.ok);
+            assert!(!serde_json::to_string(&batch).unwrap().contains(MARKER));
+            assert_eq!(e.outside_now(), before);
+        }
+    }
+
+    #[test]
+    fn code_mode_reads_and_edits_as_before() {
+        let e = env();
+        e.put("sub/a.txt", "old inside\n");
+        make_dir_link(&e.ws.join("out"), &e.outside);
+        let batch = code_mode(&e, read_lines("sub/a.txt"));
+        assert_eq!(batch.results[0].data["annotated"], format!("1:{}| old inside", line_hash("old inside")));
+        assert!(code_mode(&e, edit_line("sub/a.txt", "old inside", "new")).ok);
+        assert_eq!(e.get("sub/a.txt"), "new\n");
+        for op in [read_lines("out/a.txt"), edit_line("out/a.txt", "old", "new")] {
+            let batch = code_mode(&e, op);
+            assert!(!batch.ok);
+            assert!(batch.results[0].summary.contains("resolves outside workspace"), "{}", batch.results[0].summary);
+        }
+        let batch = code_mode(&e, edit_line(".git/config", "old", "new"));
+        assert!(batch.results[0].summary.contains(git_guard::REFUSAL), "{}", batch.results[0].summary);
+        // Without the right to edit, nothing is read and nothing is changed.
+        let batch = execute_code_mode(&e.ws, &[edit_line("sub/none.txt", "old", "new")], PermissionMode::Supervised);
+        assert!(batch.results[0].summary.starts_with("blocked by permission mode"), "{}", batch.results[0].summary);
+    }
+}
+
 /// Changes made at a step of a tool's own work. Windows refuses to rename a
 /// folder while something inside it is open, so a change there is made to the
 /// deepest folder held, or to one not opened yet.
