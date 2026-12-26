@@ -582,3 +582,55 @@ fn hashes_are_length_prefixed() {
     assert_ne!(content_sha256(b"ab", b"c"), content_sha256(b"a", b"bc"));
     assert_ne!(apply_action_hash("w", "s", "ab", "c"), apply_action_hash("w", "s", "a", "bc"));
 }
+
+/// Applying uses an approval up inside its own transaction, so it has its own
+/// copy of `Database::consume_granted_approval`. Both must behave the same.
+#[test]
+fn the_apply_step_uses_an_approval_up_as_the_database_does() {
+    let e = env();
+    let hash = "a".repeat(64);
+    let new_row = |change: &str| -> String {
+        let expires = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let (public, _code) = e
+            .db
+            .create_pending_requested_approval(&e.session, "s", Some(&hash), OPENSPEC_RISK, &expires, "owner")
+            .unwrap();
+        let id = public["id"].as_str().unwrap().to_string();
+        if !change.is_empty() {
+            e.db.with_conn(|c| Ok(c.execute(&format!("UPDATE approvals SET {change} WHERE id = ?1"), params![id])?))
+                .unwrap();
+        }
+        id
+    };
+    let used_at = |id: &str| -> bool {
+        e.db.with_conn(|c| {
+            Ok(c.query_row("SELECT consumed_at IS NOT NULL FROM approvals WHERE id = ?1", params![id], |r| r.get(0))?)
+        })
+        .unwrap()
+    };
+    let cases = [
+        ("", e.session.as_str(), hash.as_str()),
+        ("status = 'approved'", e.session.as_str(), hash.as_str()),
+        ("status = 'approved', decided_by = 'me'", e.session.as_str(), hash.as_str()),
+        ("status = 'denied'", e.session.as_str(), hash.as_str()),
+        ("status = 'expired'", e.session.as_str(), hash.as_str()),
+        ("status = 'approved', expires_at = '2000-01-01T00:00:00Z'", e.session.as_str(), hash.as_str()),
+        ("status = 'approved', expires_at = 'no date'", e.session.as_str(), hash.as_str()),
+        ("status = 'approved', consumed_at = '2000-01-01T00:00:00Z'", e.session.as_str(), hash.as_str()),
+        ("status = 'approved'", "another-chat", hash.as_str()),
+        ("status = 'approved'", e.session.as_str(), "another-hash"),
+    ];
+    for (change, session, asked) in cases {
+        let (one, two) = (new_row(change), new_row(change));
+        // Twice, so that "used once" is compared too.
+        for _ in 0..2 {
+            let shared = e.db.consume_granted_approval(&one, session, asked).unwrap();
+            let own = e.db.with_conn(|c| Ok(consume_granted_approval_in_tx(c, &two, session, asked)?)).unwrap();
+            assert_eq!(shared, own, "{change} {session} {asked}");
+            assert_eq!(used_at(&one), used_at(&two), "{change} {session} {asked}");
+        }
+    }
+    let shared = e.db.consume_granted_approval("none", &e.session, &hash).unwrap();
+    let own = e.db.with_conn(|c| Ok(consume_granted_approval_in_tx(c, "none", &e.session, &hash)?)).unwrap();
+    assert_eq!(shared, own);
+}

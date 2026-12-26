@@ -46,7 +46,8 @@ kept.
 | the model's reply | the audit line; an `unconfirmed` reservation |
 
 After the reply has arrived nothing waits any more, so it is saved whole or not
-at all.
+at all. While timing records are on, a request stopped once its turn has begun
+also leaves that turn there as `cancelled` (see [trace-log.md](trace-log.md)).
 
 ## Bots and channels: where a stop can fall
 

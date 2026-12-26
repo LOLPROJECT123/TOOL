@@ -9,7 +9,8 @@ Harness unifies a **Gemini-style plain-English Chat workspace**, a **Codex-style
 ## Key Capabilities (see audit notes for real-vs-stubbed status)
 
 1. **Auto-Detection of OS, Hardware & Local Inference Engines (`GET /api/discovery`, `GET /api/inference/engines`)**
-   - Detects OS/kernel/WSL2, CPU SIMD & core topology, RAM/swap, GPUs (NVIDIA, Apple Silicon, AMD, Intel), and NVMe/SSD headroom.
+   - Detects OS/kernel/WSL2, processor features and cores, memory, graphics cards (NVIDIA; Apple Silicon; AMD on Linux and Windows; Intel on Windows only) and free disk space. The Hardware page shows only what was read; the rest is shown as unknown.
+   - `HARNESS_MODEL_DIRS` adds folders to look in for model files, written as `PATH` is on your system.
    - **Local engines:** Looks for Ollama, llama.cpp, LM Studio, vLLM, MLX (Apple Silicon), Basalt and Magnitude on this computer. The [model picker](docs/model-picker.md) lists local models, and TOOL can [start and stop an installed `llama-server`](docs/engine-host.md).
 
 2. **Cloud and enterprise providers with your own key (`POST /api/providers/key`, `/v1/chat/completions`)**

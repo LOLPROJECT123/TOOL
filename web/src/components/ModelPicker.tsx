@@ -13,6 +13,10 @@ import {
   withControlHeld,
 } from './coreHelpers';
 import { modelKey } from './EngineHostPanel';
+import { AUTOMATIC_WORDS, PINNED_NOTE, type AutoChange, type Effort } from './autoModel';
+import { EffortPicker } from './EffortPicker';
+import { amountWords, answerWords, type Amount } from './provider-balances/logic';
+import { formatCurrencyAmount } from './usage-meter/format';
 
 // Model picker (#117). Owner-only. Shows what the gateway reports about each
 // model, with the source of every value, and the automatic choice with its
@@ -72,6 +76,32 @@ interface Entry {
   refusals_removed: 'name' | 'header' | null;
   suggested_ctx: { tokens: number | null; reason: string } | null;
   context_short: string | null;
+  /** On a paid model: what TOOL has stored; `null` is unknown. */
+  balance?: StoredBalance | null;
+}
+
+interface StoredBalance {
+  amounts?: Amount[];
+  measured_at?: string;
+  age_seconds?: number;
+  old?: boolean;
+  entered?: { amount: number; currency: string; date: string };
+}
+
+/** One line about the balance, in the words of the balances card. */
+function balanceWords(b: StoredBalance | null | undefined): string {
+  if (b?.entered) {
+    const { amount, currency, date } = b.entered;
+    return `Balance: ${formatCurrencyAmount(amount, currency)}, entered by you on ${date}. Spending since then is not taken off.`;
+  }
+  if (!b?.amounts?.length) return 'Balance: unknown.';
+  // A reason is a sentence: its full stop would double the one that follows.
+  const amounts = b.amounts.map((a) => {
+    const words = amountWords({ ...a, reason: a.reason?.replace(/\.$/, '') });
+    return a.label === 'balance' ? words : `${a.label}: ${words}`;
+  });
+  const age = answerWords({ measured_at: b.measured_at, age_seconds: b.age_seconds, old: b.old === true }, new Date());
+  return `Balance: ${amounts.join('; ')}.${age ? ` ${age}` : ''}`;
 }
 
 export interface Key {
@@ -162,6 +192,40 @@ interface Props {
   onChoose?: (model: PickedModel) => void;
   /** Called after a pin was set or removed. */
   onPinChange?: () => void;
+  /** Automatic for this chat, where the screen offers it. */
+  automatic?: AutomaticControl;
+}
+
+export interface AutomaticControl {
+  mode: 'auto' | 'fixed';
+  effort: Effort;
+  problem: string | null;
+  pinned: boolean;
+  choose: (change: AutoChange) => void;
+}
+
+/** The entry "Automatic". Effort is offered only while Automatic is in use. */
+function Automatic({ auto, pinned }: { auto: AutomaticControl; pinned: boolean }) {
+  const note = useId();
+  return (
+    <section className="card" aria-label="Automatic">
+      <label>
+        <input
+          type="checkbox"
+          aria-describedby={note}
+          checked={auto.mode === 'auto'}
+          onChange={(e) => auto.choose({ mode: e.target.checked ? 'auto' : 'fixed' })}
+        />{' '}
+        <strong>Automatic</strong>
+      </label>
+      <p className="muted-sm" id={note}>
+        {AUTOMATIC_WORDS}
+        {pinned && ` ${PINNED_NOTE}`}
+      </p>
+      {auto.problem && <p role="alert">{auto.problem}</p>}
+      {auto.mode === 'auto' && !pinned && <EffortPicker effort={auto.effort} onChange={(effort) => auto.choose({ mode: 'auto', effort })} />}
+    </section>
+  );
 }
 
 const BADGE: Record<Entry['fit']['badge'], string> = {
@@ -690,7 +754,7 @@ async function errorText(res: Response): Promise<string> {
   return `Request failed (HTTP ${res.status}).`;
 }
 
-export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose, onPinChange }: Props) {
+export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose, onPinChange, automatic }: Props) {
   // A list belongs to the chat it was asked for.
   const [loaded, setLoaded] = useState<{ chat: string | null; list: PickerList } | null>(null);
   const data = loaded && loaded.chat === sessionId ? loaded.list : null;
@@ -812,7 +876,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
 
   // Closing the picker, or a model taken from the chat's own list, counts as a
   // newer press: an older Use must not put the owner back on a model they left.
-  useEffect(() => () => uses.drop(), [uses, current?.provider, current?.model_id, current?.hosted]);
+  // So does turning Automatic on or off.
+  useEffect(() => () => uses.drop(), [uses, current?.provider, current?.model_id, current?.hosted, automatic?.mode]);
 
   // A button of this chat, so another chat does not show its check.
   const spot = (button: string) => `${sessionId}|${button}`;
@@ -885,9 +950,13 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
         {checkingStatus(checking, sessionId)}
       </p>
       {error && <Problem text={error} />}
+      {automatic && <Automatic auto={automatic} pinned={automatic.pinned || !!data?.pin} />}
       {data && (
         <>
           <section aria-label="Automatic choice">
+            {/* With Automatic in use a suggestion for one model says nothing. */}
+            {!(automatic?.mode === 'auto' && !automatic.pinned && !data.pin) && (
+            <>
             <p>
               <strong>
                 {data.choice.status === 'pinned' && 'Pinned: '}
@@ -912,6 +981,8 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
               <button type="button" className="btn sm" onClick={() => use(data.choice.pick!, 'choice')}>
                 {labelFor('choice', 'Use this model')}
               </button>
+            )}
+            </>
             )}
             {(data.pin || data.pin_error) && (
               <button type="button" className="btn sm" disabled={pinBusy} onClick={() => pin(null)}>
@@ -992,6 +1063,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                           {e.price ? `Price: $${e.price.input_per_m} in / $${e.price.output_per_m} out per million tokens.` : 'Price: unknown.'}
                         </p>
                       )}
+                      {e.paid && <p className="muted-sm">{balanceWords(e.balance)}</p>}
                       {e.file_check && (
                         <p className="muted-sm">
                           {e.provider === 'ollama' && e.file_check.status === 'not_checked' ? 'Not checked by TOOL' : CHECK[e.file_check.status]}: {e.file_check.detail}

@@ -211,6 +211,13 @@ async fn leased_agents_write_the_same_file_in_separate_forks() {
     assert_ne!(fa, fb);
     assert!(fa.starts_with(e.ws.join(".harness-worktrees")));
 
+    // An agent reads a file before it writes over it.
+    for (token, session) in [(&ta, "s1"), (&tb, "s2")] {
+        let (st, resp) = call(&e.app, "POST", "/api/tools/call", Some(token), Some(read_call(session, "shared.txt"))).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(j(&resp)["status"], "executed", "{resp}");
+    }
+
     let ra = exec_with_approval(&e, &ta, write_req("s1", "shared.txt", "from-alpha")).await;
     assert_eq!(ra["status"], "executed", "{ra}");
     let rb = exec_with_approval(&e, &tb, write_req("s2", "shared.txt", "from-beta")).await;

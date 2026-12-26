@@ -263,6 +263,11 @@ async fn improve_handler(
         }
         Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     };
+    // Trace (#48): one turn, under the named chat only if there is such a chat.
+    let db = state.db.clone();
+    let chat = req.session_id.clone().filter(|id| db.get_session(id).ok().flatten().is_some()).unwrap_or_default();
+    let (provider, model) = (slot.provider.clone(), slot.model_id.clone());
+    let call = async move {
     // Re-checked on every use, not only when the slot was saved.
     let endpoint = match crate::spend::slots::local_only_target(&slot.provider, slot.endpoint.as_deref()) {
         Ok(ep) => ep,
@@ -282,12 +287,18 @@ async fn improve_handler(
     }
     let limits = match crate::spend::RunLimits::from_env() {
         Ok(l) => l,
-        Err(e) => return (e.status(), Json(e.to_json())).into_response(),
+        Err(e) => {
+            crate::trace_log::spend_refused();
+            return (e.status(), Json(e.to_json())).into_response();
+        }
     };
     let run = crate::spend::Run::start(&owner.label(), limits);
     let permit = match crate::spend::reserve(&state.db, &run, &gen_req) {
         Ok(p) => p,
-        Err(e) => return (e.status(), Json(e.to_json())).into_response(),
+        Err(e) => {
+            crate::trace_log::spend_refused();
+            return (e.status(), Json(e.to_json())).into_response();
+        }
     };
     let mut resp = match crate::providers::generate_completion(&gen_req, &permit, &state.vault, true, 0.0).await {
         Ok(r) => r,
@@ -320,4 +331,8 @@ async fn improve_handler(
         "label": "suggestion",
     }))
     .into_response()
+    };
+    let (origin, asked) = (crate::trace_log::Origin::ImprovePrompt, Some((provider.as_str(), model.as_str())));
+    let level = crate::privacy::LOCAL_ONLY;
+    crate::trace_log::traced(origin, &db, &chat, asked, level, crate::trace_log::answered, call).await
 }

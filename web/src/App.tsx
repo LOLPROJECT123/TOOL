@@ -20,6 +20,8 @@ import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
+import { AUTOMATIC_WORDS, PINNED_NOTE, SIDE_NOTE, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from './components/autoModel';
+import { EffortPicker } from './components/EffortPicker';
 import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
 import { ALLOW_PAID_FIRST, decidePaid } from './components/startModel';
 import {
@@ -27,7 +29,8 @@ import {
   type Level, type LockState,
 } from './components/privacyLevel';
 import { DesktopMeter } from './components/DesktopMeter';
-import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
+import { replyCost } from './components/meterText';
+import { EngineList, HardwareFacts } from './components/HardwareFacts';
 import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
@@ -90,6 +93,13 @@ const BUILTIN_MODELS = [
   { provider: 'opencode', model_id: 'deepseek-v4.1-flash-free', label: 'OpenCode Zen — DeepSeek V4.1 Flash (BYOK)', residency: 'Third-party API' },
 ];
 
+/** The model list's entry for Automatic. No model has this key. */
+const AUTOMATIC_KEY = 'automatic';
+const NO_LONGER_AUTOMATIC = 'This chat is no longer set to Automatic. Nothing was sent. Check the model and send again.';
+const PIN_REMOVED = "This chat's pin was removed. Nothing was sent. Check the model and send again.";
+/** For a side question while the chat is Automatic: the gateway takes a local model. */
+const NO_MODEL_NAMED = { provider: AUTOMATIC_KEY, model_id: '', label: '', residency: '' };
+
 /** The provider name the chat uses for a model found on this computer. */
 const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
 
@@ -100,9 +110,12 @@ const ENV_LOCKED_NOTE =
 /** In an error that holds the only copy of the words; watching a reply keeps it. */
 const NOT_PUT_BACK = 'Could not check whether your message was saved, so it was not put back.';
 
+/** What a message goes to, why it may not go, or that Automatic is to pick. */
+type Target = { model: ChatOption; line?: string } | { error: string } | { automatic: true };
+
 /** The chat's pinned model, or null. Throws when it cannot be read. */
-async function readPin(sessionId: string): Promise<Key | null> {
-  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`);
+async function readPin(sessionId: string, signal?: AbortSignal): Promise<Key | null> {
+  const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal });
   if (!res.ok) throw new Error('pin');
   return (await res.json()).pin;
 }
@@ -130,6 +143,7 @@ export default function App() {
   }, []);
 
   const [discovery, setDiscovery] = useState<SystemDiscoveryReport | null>(null);
+  const [scanFailed, setScanFailed] = useState(false);
   const [scanning, setScanning] = useState(false);
 
   const [keyProvider, setKeyProvider] = useState<string>('openrouter');
@@ -183,7 +197,19 @@ export default function App() {
   const chosenNow = useRef(chosen);
   chosenNow.current = chosen;
   const [explanationLevel, setExplanationLevel] = useState<'Simple' | 'Standard' | 'Technical' | 'Expert'>('Simple');
-  const [efficiencyMode, setEfficiencyMode] = useState<'Low' | 'Medium' | 'High' | 'Max' | 'Auto'>('Auto');
+  // Automatic, per chat. The number only makes the page look again.
+  const [, setAutoSeen] = useState(0);
+  const [autos] = useState(() => autoChats((input, init) => fetch(input, init), () => setAutoSeen((n) => n + 1)));
+  /** What Automatic picked for the last message sent from here. */
+  const [autoPick, setAutoPick] = useState<{ sid: string; line: string; provider: string; model_id: string } | null>(null);
+  /** The send that has not left yet, so Stop ends it here and nothing follows. */
+  const unsent = useRef<AbortController | null>(null);
+  const stops = useRef(0);
+  /** The choice of level as it is now, for a send that took a while. */
+  const privacyNow = useRef(privacyClass);
+  useLayoutEffect(() => {
+    privacyNow.current = privacyClass;
+  }, [privacyClass]);
   const [sending, setSending] = useState(false);
   // Send takes Stop's place when a reply ends, so it stays off for a second:
   // a click meant for Stop must not send the draft. Enter in the box still does.
@@ -333,6 +359,7 @@ export default function App() {
       if (lockRead === lockAsked.current) showLock(answer);
       return answer;
     });
+    let scanned = false;
     try {
       const [discRes, sessRes, adaptRes, warmRes, useRes] = await Promise.all([
         fetch('/api/discovery'),
@@ -343,9 +370,11 @@ export default function App() {
       ]);
       const lockData = await lockAnswer;
       const gatewayOff = lockData?.enabled === false;
+      setScanFailed(!discRes.ok);
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
+        scanned = true;
         void (async () => {
           try {
             const res = await fetch('/api/model-picker/starting-model', { signal: AbortSignal.timeout(10000) });
@@ -391,6 +420,7 @@ export default function App() {
       if (useRes.ok) setUsage(await useRes.json());
     } catch {
       // Gateway may still be booting
+      if (!scanned) setScanFailed(true);
       setAdapters((now) => now ?? null);
       if (lockRead === lockAsked.current) showLock(await lockAnswer);
     }
@@ -434,7 +464,7 @@ export default function App() {
     const detected = (discovery?.local_models ?? []).map((m) => ({
       provider: chatProvider(m.source_runtime),
       model_id: m.path_or_ref || m.name,
-      label: `${m.name} (${m.source_runtime}, ${m.quant})`,
+      label: `${m.name} (${m.source_runtime}${m.quant === 'unknown' ? '' : `, ${m.quant}`})`,
       residency: 'Local',
       endpoint: m.endpoint ?? undefined,
     }));
@@ -469,11 +499,39 @@ export default function App() {
     };
   }, [activeSessionId, pinVersion]);
 
+  // A chat's setting is read when it is opened. What was chosen for a chat
+  // not made yet belongs to no other chat.
+  useEffect(() => {
+    if (!activeSessionId) return;
+    autos.dropDraft();
+    void autos.load(activeSessionId);
+  }, [autos, activeSessionId]);
+
+  const auto = autos.shown(activeSessionId);
+  // A pinned model beats Automatic.
+  const autoOn = auto.mode === 'auto' && !pinModel;
+  const pickHere = autoOn && autoPick?.sid === activeSessionId ? autoPick : null;
+
+  // A failure is said once: not here while the error above the box says it.
+  const problemLine = auto.problem && chatError?.includes(auto.problem) ? null : auto.problem;
+
+  const chooseAuto = (change: AutoChange) => {
+    setAutoPick(null);
+    // A failed save is said by the chat's own line, until a save works.
+    void autos.choose(activeSessionId, change);
+  };
+  /**
+   * A model chosen by hand ends Automatic for the chat. It is always saved: what
+   * the screen shows may be behind what the gateway has.
+   */
+  const leaveAuto = () => chooseAuto({ mode: 'fixed' });
+
   const chooseFromPicker = (m: PickedModel) => {
     if (pinModel) {
       setChatError('This chat has a pinned model. Remove the pin to use another one here.');
       return;
     }
+    leaveAuto();
     setRefused(null);
     setChosen({ provider: m.provider, model_id: m.model_id, hosted: m.hosted, endpoint: m.endpoint ?? undefined, name: m.name, fromPicker: true });
     setShowPicker(false);
@@ -481,18 +539,38 @@ export default function App() {
 
   /**
    * The model to send to, checked for this chat. Its pin is read now, not
-   * from the screen. Returns a plain message when nothing may be sent.
+   * from the screen. Returns a plain message when nothing may be sent, and
+   * `automatic` when the chat leaves the choice to `pickFor`.
    */
-  const modelForSend = async (sid: string, level: Level = sentAs): Promise<{ model: ChatOption } | { error: string }> => {
+  const targetFor = async (
+    sid: string,
+    level: Level = sentAs,
+    // `signal`: ends the waits, for a send that Stop can still end.
+    // `wasAuto`, `wasPinned`: the screen showed Automatic, or a pin, when this
+    // message was sent off.
+    { signal, wasAuto = false, wasPinned = false }: { signal?: AbortSignal; wasAuto?: boolean; wasPinned?: boolean } = {},
+  ): Promise<Target> => {
+    // The pin and the setting are read side by side.
+    const setting = autos.forSend(sid, signal);
     let pin: Key | null;
     try {
-      pin = await readPin(sid);
+      pin = await until(readPin(sid, signal), signal);
     } catch {
       return { error: "Could not check this chat's pinned model, so nothing was sent." };
     }
+    // A read that was ended says nothing about the pin.
+    if (signal?.aborted) return { error: 'Nothing was sent.' };
     // What is on screen changes only if this chat is still the one shown.
     const shown = () => (activeSessionRef.current ?? sid) === sid;
     if (shown()) setPinned(pin ? { sessionId: sid, model: pin } : null);
+    if (!pin) {
+      const read = await setting;
+      if ('error' in read) return read;
+      if (read.setting.mode === 'auto') return { automatic: true };
+      // The model that would be used now was not the one on screen.
+      if (wasAuto) return { error: NO_LONGER_AUTOMATIC };
+      if (wasPinned) return { error: PIN_REMOVED };
+    }
     const want: Selected = pin ? { ...pin, fromPicker: true } : chosen;
     const options = [...modelOptions, ...hostedModelEntries(hosted, modelKey(want))];
     const found = resolveSelection(options, want, null);
@@ -500,7 +578,14 @@ export default function App() {
     if (found.problem) return { error: UNAVAILABLE_MESSAGE };
     // A choice from the picker is checked again, even if the chat lists it too.
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
-    const answer = await askToUse({ session_id: sid, privacy_class: level, provider: want.provider, model_id: want.model_id, hosted: want.hosted });
+    // Stop ends this wait too.
+    const ask = async (url: RequestInfo | URL, init?: RequestInit) => {
+      const res = await until(fetch(url, { ...init, signal }), signal);
+      if (!res) throw new Error('Stopped');
+      return res;
+    };
+    const answer = await askToUse({ session_id: sid, privacy_class: level, provider: want.provider, model_id: want.model_id, hosted: want.hosted }, ask);
+    if (signal?.aborted) return { error: 'Nothing was sent.' };
     if ('unconfirmed' in answer) return { error: MODEL_NOT_CONFIRMED };
     if ('why' in answer) {
       if (shown()) setRefused(modelKey(want));
@@ -514,11 +599,40 @@ export default function App() {
     };
   };
 
+  /** Automatic's model for one message. Never another one in its place. */
+  const pickFor = async (
+    sid: string,
+    level: Level,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<Target> => {
+    const answer = await pickAutomatic(sid, level, text, fetch, signal);
+    if ('error' in answer) return answer;
+    const { provider, model_id, hosted, endpoint, name } = answer.picked;
+    return {
+      model: { provider, model_id, hosted, endpoint: endpoint ?? undefined, label: name, residency: '' },
+      line: answer.line,
+    };
+  };
+
+  /** Why nothing may go at `level` any more: the choice or the lock is stricter now. */
+  const tightened = (level: Level) =>
+    stricter(level, sendAs(privacyNow.current, lockNow.current)) === level ? null : TIGHTENED;
+
+  /** A side question does not use Automatic: no model is named for it. */
+  const sideModel = async (sid: string) => {
+    const target = await targetFor(sid);
+    return 'automatic' in target ? { model: NO_MODEL_NAMED } : target;
+  };
+
   const handleRescan = async () => {
     setScanning(true);
     try {
       const res = await fetch('/api/discovery/rescan', { method: 'POST' });
       if (res.ok) setDiscovery(await res.json());
+      setScanFailed(!res.ok);
+    } catch {
+      setScanFailed(true);
     } finally {
       setScanning(false);
     }
@@ -575,12 +689,14 @@ export default function App() {
         privacy_class: level,
         provider: baseModel.provider,
         model_id: baseModel.model_id,
-        efficiency_mode: efficiencyMode,
+        efficiency_mode: 'Auto',
         explanation_level: explanationLevel,
         runtime_adapter: 'native',
       }),
     });
     const created: SessionRecord = await res.json();
+    // Saved before the first message: the send waits for it.
+    if (typeof created?.id === 'string') void autos.bind(created.id);
     setSessions((prev) => [created, ...prev]);
     setActiveSessionId(created.id);
     return { sid: created.id, level, recorded: level };
@@ -602,13 +718,14 @@ export default function App() {
         privacy_class: level,
         provider: baseModel.provider,
         model_id: baseModel.model_id,
-        efficiency_mode: efficiencyMode,
+        efficiency_mode: 'Auto',
         explanation_level: explanationLevel,
         runtime_adapter: 'native',
       }),
     });
     if (res.ok) {
       const created: SessionRecord = await res.json();
+      void autos.bind(created.id);
       setSessions((prev) => [created, ...prev]);
       setActiveSessionId(created.id);
       setEvents([]);
@@ -627,7 +744,8 @@ export default function App() {
     setPrompt(val);
     setChatError((e) => (e === keptError.current ? null : e));
     if (preloadTimer.current) window.clearTimeout(preloadTimer.current);
-    if (typingLoads && val.trim().length > 8 && selectedModel) {
+    // With Automatic the model is not known yet, so none is loaded ahead.
+    if (typingLoads && val.trim().length > 8 && selectedModel && !autoOn) {
       preloadTimer.current = window.setTimeout(() => {
         fetch('/api/warm-pool/preload', {
           method: 'POST',
@@ -645,7 +763,13 @@ export default function App() {
   // switching chats only stops watching (the reply keeps going and can be
   // picked up again); the Stop button asks the gateway to end it.
   const stopGeneration = async () => {
+    stops.current += 1;
     const controller = abortControllerRef.current;
+    // Nothing has left for the gateway: ending the send here is all there is to stop.
+    if (controller && unsent.current === controller) {
+      controller.abort();
+      return;
+    }
     const sid = runSessionRef.current;
     if (sid) {
       try {
@@ -900,7 +1024,7 @@ export default function App() {
       return;
     }
     // With no chat yet there is no pin: check before making one.
-    if (!activeSessionId && selection.problem) {
+    if (!activeSessionId && selection.problem && !autos.drafted()) {
       setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
       giveBack();
       return;
@@ -913,11 +1037,15 @@ export default function App() {
     if (typed !== undefined) takingDraft.current = mine;
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    unsent.current = controller;
+    setAutoPick(null);
     const reqStart = performance.now();
     // Set once the words are on their way to the gateway.
     let posted = false;
     // A chat whose running reply to watch once this send is done.
     let watch: string | null = null;
+    // What this press of Send goes with, as the screen has it.
+    const modelForSend = (to: string, at: Level) => targetFor(to, at, { signal: controller.signal, wasAuto: autoOn, wasPinned: Boolean(pinModel) });
     try {
       const made = await oneChatAtATime(ensureSession);
       if (!made) {
@@ -926,13 +1054,21 @@ export default function App() {
       }
       const { sid, level, recorded } = made;
       runSessionRef.current = sid;
-      const target = await modelForSend(sid, level);
-      if (controller.signal.aborted) {
+      let target: Target = await modelForSend(sid, level);
+      if ('automatic' in target && !controller.signal.aborted) {
+        target = await pickFor(sid, level, text, controller.signal);
+      }
+      // Stopped, or another chat was opened: a late answer sends nothing.
+      if (controller.signal.aborted || 'automatic' in target) {
+        // Another chat's reply may be on screen by now.
+        if (abortControllerRef.current === controller) setStreamingText(null);
         giveBack();
         return;
       }
-      if ('error' in target) {
-        setChatError(target.error);
+      unsent.current = null;
+      const refusal = 'error' in target ? target.error : tightened(level);
+      if ('error' in target || refusal) {
+        setChatError(refusal);
         setStreamingText(null);
         giveBack();
         return;
@@ -985,7 +1121,7 @@ export default function App() {
           } else if (saved === null) {
             setChatError(unsure(about(sid, errData.error || 'This chat is still working on a reply.')));
           } else {
-            const problem = await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel));
+            const problem = tightened(level) ?? (await chatQueue.add(sid, 'queue', text, queuedModel(target.model, overrideLevel)));
             // Not queued (a full queue, say): the words go back in the box.
             if (problem && typed !== undefined) putBack(typed);
             if (problem) {
@@ -1006,6 +1142,9 @@ export default function App() {
           : null;
         await failed(why, refused, line);
         return;
+      }
+      if ('model' in target && target.line) {
+        setAutoPick({ sid, line: target.line, provider: target.model.provider, model_id: target.model.model_id });
       }
 
       let streamError: string | null = null;
@@ -1035,6 +1174,7 @@ export default function App() {
       }
     } finally {
       if (takingDraft.current === mine) takingDraft.current = null;
+      if (unsent.current === controller) unsent.current = null;
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
         runSessionRef.current = null;
@@ -1055,8 +1195,11 @@ export default function App() {
   const chatQueue = useChatQueue({
     sessionId: activeSessionId,
     watching: sending,
-    currentModel: selectedModel.model_id,
+    // With Automatic every waiting message names the model it was given.
+    currentModel: autoOn ? '' : selectedModel.model_id,
     onSent: (sid) => {
+      // The line was about an earlier message.
+      setAutoPick(null);
       fetch(`/api/sessions/${sid}/events?after_seq=0`)
         .then((r) => r.json())
         .then((data) => {
@@ -1098,8 +1241,16 @@ export default function App() {
     const mine = {};
     takingDraft.current = mine;
     try {
-      const target = await modelForSend(sid);
+      const before = stops.current;
+      let target: Target = await targetFor(sid, sentAs, { wasAuto: autoOn, wasPinned: Boolean(pinModel) });
+      if ('automatic' in target) {
+        // Picked now, for the queued words; the queue keeps it.
+        if (stops.current === before) target = await pickFor(sid, sentAs, text);
+        if (stops.current !== before || 'automatic' in target) return notQueued('You pressed Stop, so nothing was sent.');
+      }
       if ('error' in target) return notQueued(target.error);
+      const late = tightened(sentAs);
+      if (late) return notQueued(late);
       const problem = await chatQueue.add(sid, mode, text, queuedModel(target.model));
       if (problem) return notQueued(problem);
       removeSent(typed);
@@ -1400,169 +1551,16 @@ export default function App() {
 
         {tab === 'discovery' && (
           <div className="content-scroll">
-            <div className="container-wide">
-              {!discovery ? (
-                <div className="card">Probing OS, CPU, memory, GPUs, storage, and local model runtimes…</div>
-              ) : (
+            <div className="container-wide hardware-view">
+              <HardwareFacts discovery={discovery} failed={scanFailed} onOpenChat={() => setTab('chat')} />
+              {discovery && (
                 <>
-                  <section className="summary-banner">
-                    <div>
-                      <h2>What TOOL found on this computer ({discovery.probe_duration_ms} ms)</h2>
-                      <p>{discovery.os.value.name} ({discovery.os.value.arch}), {discovery.memory.value.total_gb} GB of memory, graphics processors: {discovery.gpus.value.length}, local models: {discovery.local_models.length}.</p>
-                    </div>
-                    <button className="btn primary" onClick={() => setTab('chat')}>
-                      Open Chat
-                    </button>
-                  </section>
-
                   <div className="grid-2">
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title">Operating System &amp; Topology</h3>
-                        <span className="badge local">{discovery.os.confidence}</span>
-                      </div>
-                      <div className="kv-list">
-                        <div className="kv-row">
-                          <span className="kv-key">OS</span>
-                          <span className="kv-val">{discovery.os.value.name}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Family / Arch</span>
-                          <span className="kv-val">{discovery.os.value.family} / {discovery.os.value.arch}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Kernel</span>
-                          <span className="kv-val">{discovery.os.value.kernel}</span>
-                        </div>
-                      </div>
-                      {discovery.os.value.topology_note && (
-                        <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 10, marginBottom: 0 }}>
-                          {discovery.os.value.topology_note}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title">Compute: CPU, Memory &amp; Storage</h3>
-                        <span className="badge local">{discovery.cpu.source}</span>
-                      </div>
-                      <div className="kv-list">
-                        <div className="kv-row">
-                          <span className="kv-key">CPU</span>
-                          <span className="kv-val">{discovery.cpu.value.brand}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Cores (Decode / Prefill)</span>
-                          <span className="kv-val">
-                            {discovery.cpu.value.physical_cores}P / {discovery.cpu.value.logical_cores}L (
-                            {discovery.cpu.value.recommended_decode_threads}t / {discovery.cpu.value.recommended_prefill_threads}t)
-                          </span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">SIMD</span>
-                          <span className="kv-val">{discovery.cpu.value.simd_features.join(', ') || 'baseline'}</span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">RAM (Usable for models)</span>
-                          <span className="kv-val">
-                            {discovery.memory.value.available_gb} / {discovery.memory.value.total_gb} GB (usable {discovery.memory.value.usable_for_models_gb} GB)
-                          </span>
-                        </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Storage ({discovery.storage.value.disk_kind})</span>
-                          <span className="kv-val">
-                            {discovery.storage.value.free_gb} / {discovery.storage.value.total_gb} GB free
-                          </span>
-                        </div>
-                      </div>
-                      {discovery.storage.value.warning && (
-                        <div className="badge warn" style={{ marginTop: 10 }}>
-                          {discovery.storage.value.warning}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="card" style={{ marginBottom: 20 }}>
-                    <div className="card-header">
-                      <h3 className="card-title">Detected GPUs &amp; Accelerators</h3>
-                      <span className="badge">{discovery.gpus.source}</span>
-                    </div>
-                    {discovery.gpus.value.length === 0 ? (
-                      <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                        No graphics processor was detected.
-                      </p>
-                    ) : (
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>Vendor</th>
-                            <th>Device</th>
-                            <th>VRAM (Free / Total)</th>
-                            <th>Primary / Fallback</th>
-                            <th>Est. BW</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {discovery.gpus.value.map((g, i) => (
-                            <tr key={i}>
-                              <td>{g.vendor}</td>
-                              <td className="mono">{g.name}</td>
-                              <td className="mono">{gpuMemory(g, discovery.gpus.source)}</td>
-                              <td>{g.primary_backend} / {g.fallback_backend}</td>
-                              <td className="mono">{gpuBandwidth(g)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-                  </div>
-
-                  <div className="grid-2">
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title">Detected Local Runtimes &amp; Models</h3>
-                        <span className="badge">{discovery.local_models.length} model(s)</span>
-                      </div>
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>Runtime</th>
-                            <th>Status</th>
-                            <th>License</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {discovery.runtimes.map((rt) => (
-                            <tr key={rt.id}>
-                              <td>{rt.name}</td>
-                              <td>
-                                <span className={`badge ${rt.status === 'running' ? 'local' : ''}`}>
-                                  {rt.status}
-                                </span>
-                              </td>
-                              <td className="mono">{rt.license}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                      {discovery.local_models.length > 0 && (
-                        <div style={{ marginTop: 12 }}>
-                          <div className="section-label" style={{ paddingLeft: 0 }}>Discovered Local Models</div>
-                          {discovery.local_models.map((m) => (
-                            <div className="kv-row" key={m.id}>
-                              <span>{m.name} ({m.source_runtime})</span>
-                              <span className="kv-val">{m.quant} · {m.size_gb} GB</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
+                    <EngineList discovery={discovery} />
                     <ModelPicker
                       sessionId={activeSessionId}
                       privacyClass={sentAs}
+                      automatic={{ ...auto, pinned: Boolean(pinModel), choose: chooseAuto }}
                       onChoose={chooseFromPicker}
                       onPinChange={() => setPinVersion((v) => v + 1)}
                     />
@@ -1774,8 +1772,8 @@ export default function App() {
               )}
               <DesktopMeter
                 chatId={activeSessionId}
-                selectedModel={selectedModel.model_id}
-                selectedProvider={selectedModel.provider}
+                selectedModel={autoOn ? pickHere?.model_id : selectedModel.model_id}
+                selectedProvider={autoOn ? pickHere?.provider : selectedModel.provider}
                 sending={sending}
                 refreshKey={events.length}
               />
@@ -1806,6 +1804,7 @@ export default function App() {
                     privacyClass={sentAs}
                     prompt={prompt}
                     current={{ provider: selectedModel.provider, model_id: selectedModel.model_id, hosted: selectedModel.hosted }}
+                    automatic={{ ...auto, problem: problemLine, pinned: Boolean(pinModel), choose: chooseAuto }}
                     onChoose={chooseFromPicker}
                     onPinChange={() => setPinVersion((v) => v + 1)}
                   />
@@ -1818,15 +1817,22 @@ export default function App() {
                   question={btw.question}
                   onAsked={() => setBtw((b) => b && { ...b, question: '' })}
                   models={modelOptions}
-                  current={selectedModel}
-                  checkCurrent={modelForSend}
+                  current={autoOn ? NO_MODEL_NAMED : selectedModel}
+                  checkCurrent={sideModel}
                   privacyClass={sentAs}
                   onClose={() => setBtw(null)}
                   onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
                 />
               )}
+              {btw && btw.sid === activeSessionId && autoOn && <p className="muted-sm">{SIDE_NOTE}</p>}
               {chatQueue.panel}
               {slash.menu}
+              <div role="status" style={{ width: '100%', maxWidth: 780, margin: '0 auto' }}>
+                {autoOn && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{AUTOMATIC_WORDS}</p>}
+                {auto.mode === 'auto' && pinModel && <p className="muted-sm">{PINNED_NOTE}</p>}
+                {problemLine && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{problemLine}</p>}
+                {pickHere && !sending && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{pickHere.line}</p>}
+              </div>
               <div className="composer-box" tabIndex={-1}>
                 <textarea
                   id="chat-composer"
@@ -1857,16 +1863,22 @@ export default function App() {
                       id="model-picker"
                       className="select-pill"
                       aria-label="Select model"
-                      value={wantedKey}
+                      value={autoOn ? AUTOMATIC_KEY : wantedKey}
                       disabled={!!pinModel}
                       title={pinModel ? 'This chat has a pinned model. Remove the pin in the model picker to change it.' : undefined}
                       onChange={(e) => {
                         const val = e.target.value;
+                        if (val === AUTOMATIC_KEY) {
+                          chooseAuto({ mode: 'auto' });
+                          return;
+                        }
+                        leaveAuto();
                         const next = modelOptions.find((m) => modelKey(m) === val);
                         if (next) setChosen({ provider: next.provider, model_id: next.model_id, hosted: next.hosted });
                         setRefused(null);
                       }}
                     >
+                      <option value={AUTOMATIC_KEY}>Automatic</option>
                       {!selection.listed && <option value={wantedKey}>{selectedModel.label}</option>}
                       {modelOptions.map((m) => (
                         <option key={modelKey(m)} value={modelKey(m)}>
@@ -1911,19 +1923,7 @@ export default function App() {
                       <option value="Technical">Technical</option>
                       <option value="Expert">Expert</option>
                     </select>
-                    <select
-                      id="efficiency-picker"
-                      className="select-pill"
-                      aria-label="Efficiency mode"
-                      value={efficiencyMode}
-                      onChange={(e) => setEfficiencyMode(e.target.value as typeof efficiencyMode)}
-                    >
-                      <option value="Auto">Auto</option>
-                      <option value="Low">Low</option>
-                      <option value="Medium">Medium</option>
-                      <option value="High">High</option>
-                      <option value="Max">Max</option>
-                    </select>
+                    {autoOn && <EffortPicker effort={auto.effort} onChange={(effort) => chooseAuto({ mode: 'auto', effort })} />}
                   </div>
                   {sending ? (
                     <>
@@ -2064,7 +2064,7 @@ export default function App() {
             </div><span className={`badge ${sentAs==='api_ok'?'api':'local'}`}>{lockState === 'on' ? badgeWords(sentAs, lockState) : sentAs === 'api_ok' ? 'Your choice: API allowed (BYOK)' : `Your choice: ${levelName(sentAs)}`}</span></section>
             <div className="grid-2">
               <div className="card"><div className="card-header"><h3 className="card-title">Local models</h3></div>
-                <p className="muted-sm">Auto-detected on this machine: {discovery ? `${discovery.local_models.length} local model(s), ${discovery.runtimes.filter(r=>r.status==='running').length} runtime(s) running` : 'scanning…'}</p>
+                <p className="muted-sm">Auto-detected on this machine: {discovery ? `${discovery.local_models.length} local model(s), ${discovery.runtimes.filter(r=>r.status==='running').length} runtime(s) running` : scanFailed ? 'the scan failed' : 'scanning…'}</p>
                 <button className="btn sm" onClick={()=>setTab('discovery')}>Open Hardware &amp; Models</button>
               </div>
               <div className="card"><div className="card-header"><h3 className="card-title">Paid &amp; enterprise providers</h3><span className="badge api">Optional BYOK</span></div>
@@ -2110,8 +2110,7 @@ export default function App() {
                 </span>
               </div>
               <div className="kv-row"><span>Explanation depth</span><select className="select-pill" value={explanationLevel} onChange={(e)=>setExplanationLevel(e.target.value as typeof explanationLevel)}><option>Simple</option><option>Standard</option><option>Technical</option><option>Expert</option></select></div>
-              <div className="kv-row"><span>Efficiency mode</span><select className="select-pill" value={efficiencyMode} onChange={(e)=>setEfficiencyMode(e.target.value as typeof efficiencyMode)}><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Max</option></select></div>
-              <div className="kv-row"><span>Model</span><span className="kv-val">{selectedModel?.label}</span></div>
+              <div className="kv-row"><span>Model</span><span className="kv-val">{autoOn ? 'Automatic' : selectedModel?.label}</span></div>
               <div className="kv-row"><span>Cost rule</span><span className="kv-val">Free · internet + electricity + optional paid models</span></div>
             </div>
             <div className="control-group" style={{marginTop:14}}>

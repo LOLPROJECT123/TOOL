@@ -197,6 +197,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::model_downloads::routes())
         // Usage by actor and by chat (#48): owner only, read only.
         .merge(crate::usage_report::routes())
+        .merge(crate::notices::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
@@ -287,9 +288,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/channels/{id}/control", post(control_channel_handler))
         .route("/themes", get(list_themes_handler))
         .route("/host/state", get(host_state_handler))
-        // Basalt + Magnitude universal local engine router, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
+        // Local engine list, Mika loop guard & skills, Coder circuit breakers, OpenUU Link Check
         .route("/inference/engines", get(list_inference_engines_handler))
-        .route("/inference/route-model", post(route_local_model_handler))
         .route("/guard/loop-check", post(loop_guard_handler))
         .route("/skills/promote", post(promote_skill_handler))
         .route("/skills/promoted", get(list_promoted_skills_handler))
@@ -1298,6 +1298,7 @@ async fn answer_message(
 
 /// A spend refusal as an HTTP response (nothing was sent upstream).
 fn spend_refusal(e: &crate::spend::SpendError) -> axum::response::Response {
+    crate::trace_log::spend_refused();
     (e.status(), Json(e.to_json())).into_response()
 }
 
@@ -2418,14 +2419,18 @@ async fn teams_run(
         .unwrap()
         .as_ref()
         .map(|d| d.recommendations.usable_compute_gb)
-        .unwrap_or(12.0);
+        // 0: not known, also before the first scan.
+        .unwrap_or(0.0);
 
     // One spend run for the whole team (#71); max_budget_usd may only lower it.
     let run = match start_run(&principal.label(), req.max_budget_usd, None) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match run_team_project(&req, &state.vault, &state.db, &run, usable_gb).await {
+    // Trace (#48): one turn for the team, a model call for each member asked.
+    let call = run_team_project(&req, &state.vault, &state.db, &run, usable_gb);
+    let team = crate::trace_log::Origin::Team;
+    match crate::trace_log::traced(team, &state.db, "", None, &req.privacy_class, Result::is_ok, call).await {
         Ok(res) => {
             let payload = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
             let _ = state.db.save_team_run(
@@ -3000,6 +3005,20 @@ async fn openai_v1_chat_completions(
         &state.db,
         &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
     );
+    // Trace (#48): one turn, ended on every way out.
+    let (db, class, named, model) = (state.db.clone(), privacy_class.clone(), provider.clone(), req.model.clone());
+    let call = v1_call(state, principal, req, provider, privacy_class);
+    let (v1, asked) = (crate::trace_log::Origin::V1, Some((named.as_str(), model.as_str())));
+    crate::trace_log::traced(v1, &db, "", asked, &class, crate::trace_log::answered, call).await
+}
+
+async fn v1_call(
+    state: AppState,
+    principal: crate::principal::Principal,
+    req: OpenAiV1ChatReq,
+    provider: String,
+    privacy_class: String,
+) -> axum::response::Response {
     let (was_warm, cold_load_ms) = state.warm_pool.ensure_warm(&provider, &req.model);
     let gen_req = GenerationRequest {
         provider: provider.clone(),
@@ -3026,6 +3045,7 @@ async fn openai_v1_chat_completions(
     {
         Ok(p) => p,
         Err(e) => {
+            crate::trace_log::spend_refused();
             return (
                 e.status(),
                 Json(serde_json::json!({
@@ -3997,7 +4017,15 @@ async fn execute_bot_turn(
         return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("{HELD_BACK} {HELD_BACK_NEXT}")));
     }
     let mut turn = BotTurn::start(state, &bot.id, &bot.name);
-    let out = run_bot_turn(state, bot, user_text, simulate_only).await;
+    let call = run_bot_turn(state, bot, user_text, simulate_only);
+    // Trace (#48). A simulated reply asks no model.
+    let out = if simulate_only {
+        call.await
+    } else {
+        let (origin, class) = (crate::trace_log::Origin::Bot, crate::privacy::effective(&state.db, &[]));
+        let asked = Some((bot.provider.as_str(), bot.model.as_str()));
+        crate::trace_log::traced(origin, &state.db, "", asked, &class, Result::is_ok, call).await
+    };
     match &out {
         Ok((.., true)) => turn.end("done", Done, REPLY_CUT_OFF),
         Ok(_) => turn.end("done", Done, "Replied cleanly"),
@@ -4084,6 +4112,7 @@ async fn run_bot_turn(
     let principal = crate::spend::month_cap::bot_principal(&bot.id);
     let permit = crate::spend::RunLimits::from_env()
         .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&principal, l).with_month_cap(month), &gen_req))
+        .inspect_err(|_| crate::trace_log::spend_refused())
         .map_err(|e| (e.status(), e.to_string()))?;
     let gen = match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_ms).await {
         Ok(mut g) => {
@@ -4672,32 +4701,13 @@ async fn host_state_handler(State(state): State<AppState>) -> impl IntoResponse 
         .into_response()
 }
 
-// ---------- Basalt / Magnitude / Mika / Coder / OpenUU Handlers ----------
+// ---------- Engines / Mika / Coder / OpenUU Handlers ----------
 
 async fn list_inference_engines_handler() -> impl IntoResponse {
     match tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await {
         Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct RouteLocalModelReq {
-    model_name: String,
-    is_blackwell_gpu: Option<bool>,
-    exceeds_vram: Option<bool>,
-}
-
-async fn route_local_model_handler(Json(req): Json<RouteLocalModelReq>) -> impl IntoResponse {
-    let Ok(profile) = tokio::task::spawn_blocking(crate::local_engines::inspect_local_inference_engines).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let decision = crate::local_engines::route_local_model_to_engine(
-        &req.model_name,
-        req.is_blackwell_gpu.unwrap_or(profile.is_nvidia_blackwell),
-        req.exceeds_vram.unwrap_or(false),
-    );
-    (StatusCode::OK, Json(decision)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -5118,6 +5128,22 @@ mod security_tests {
         }
     }
 
+    /// Before a scan has answered, no memory figure is assumed for a team.
+    #[tokio::test]
+    async fn a_team_run_before_any_scan_queues_local_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        let local = |id: &str| {
+            serde_json::json!({ "id": id, "display_name": id, "provider": "local_builtin",
+                "model_id": "qwen3-4b-local", "role": "implementer", "muted": false })
+        };
+        let body = serde_json::json!({ "task": "t", "strategy": "solo", "privacy_class": "local_only",
+            "participants": [local("a"), local("b")] });
+        let (st, v) = send(&app, authed_json("POST", "/api/teams/run", body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["admission"]["action"], "queue_sequential", "{v}");
+        assert_eq!(v["admission"]["note"], "The memory for models is not known, so turns run one after another.");
+    }
     /// A store that cannot keep a key, so that saving one logs a line.
     struct Refusing;
 

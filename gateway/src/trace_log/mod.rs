@@ -1,10 +1,10 @@
-//! Local tracing (#48): when each part of a chat turn ran, for how long, and
-//! how it ended.
+//! Local tracing (#48): when each part of a turn (a chat reply, or another
+//! request to a model) ran, for how long, and how it ended.
 //!
 //! Metadata only. A span holds the fields of [`Attrs`] and nothing else: no
 //! prompt, reply, reasoning, title, note, argument, output, path, address,
 //! account name, key or error text. Rows stay in the local database; nothing
-//! here makes a network request. Recording happens beside the chat: it is
+//! here makes a network request. Recording happens beside the request: it is
 //! queued with `try_send` and written on a separate database connection, and
 //! what cannot be queued or written is counted, not waited for.
 
@@ -12,6 +12,8 @@ pub mod export;
 pub mod routes;
 pub mod store;
 
+#[cfg(test)]
+mod origin_tests;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +58,36 @@ pub enum ErrorClass {
     Internal,
 }
 
+/// Where a turn came from. A fixed list: no caller can put words of its own
+/// into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Chat,
+    Bot,
+    SideQuestion,
+    ImprovePrompt,
+    Decision,
+    Team,
+    Cascade,
+    V1,
+    /// The owner's "compact now".
+    Compaction,
+}
+
+impl Origin {
+    pub const ALL: [Origin; 9] = [
+        Origin::Chat,
+        Origin::Bot,
+        Origin::SideQuestion,
+        Origin::ImprovePrompt,
+        Origin::Decision,
+        Origin::Team,
+        Origin::Cascade,
+        Origin::V1,
+        Origin::Compaction,
+    ];
+}
+
 macro_rules! labels {
     ($t:ty { $($v:ident => $s:literal),+ $(,)? }) => {
         impl $t {
@@ -66,6 +98,10 @@ macro_rules! labels {
     };
 }
 labels!(Kind { Turn => "turn", ModelCall => "model_call", Compaction => "compaction" });
+labels!(Origin {
+    Chat => "chat", Bot => "bot", SideQuestion => "side_question", ImprovePrompt => "improve_prompt",
+    Decision => "decision", Team => "team", Cascade => "cascade", V1 => "v1", Compaction => "compaction",
+});
 labels!(Status {
     Running => "running", Ok => "ok", Refused => "refused", Declined => "declined", Failed => "failed",
     Cancelled => "cancelled", Interrupted => "interrupted",
@@ -80,6 +116,7 @@ labels!(ErrorClass {
 /// reported" and is never turned into 0.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Attrs {
+    pub origin: Option<Origin>,
     pub provider: Option<&'static str>,
     pub model_asked: Option<String>,
     pub model_served: Option<String>,
@@ -200,10 +237,16 @@ struct State {
     unreachable: bool,
     /// The provider declined the request.
     declined: bool,
+    /// How the latest model call ended, or what kept the next one from being
+    /// made.
+    last: Option<(Status, Option<ErrorClass>)>,
+    /// Some request of this turn was sent.
+    sent: bool,
 }
 
-/// One chat turn. Spans' start times are one clock reading plus monotonic
-/// offsets, so children always fall inside their parent.
+/// One turn: a chat's, or one of another way of asking a model. Spans' start
+/// times are one clock reading plus monotonic offsets, so children always fall
+/// inside their parent.
 struct Inner {
     recorder: &'static store::Recorder,
     file: Arc<Path>,
@@ -227,7 +270,11 @@ impl Inner {
             status: Status::Running,
             start_ns: self.at(start),
             duration_ns: None,
-            attrs: Attrs { privacy_class: self.turn.attrs.privacy_class, ..Attrs::default() },
+            attrs: Attrs {
+                origin: self.turn.attrs.origin,
+                privacy_class: self.turn.attrs.privacy_class,
+                ..Attrs::default()
+            },
         }
     }
 
@@ -276,6 +323,19 @@ impl Turn {
     /// Call once the user's message is stored. A message refused for privacy is
     /// not stored: its turn is started and closed at once as refused.
     pub fn start(db: &Database, session_id: &str, provider: &str, model: &str, privacy_class: &str) -> Self {
+        Self::start_as(Origin::Chat, db, session_id, Some((provider, model)), privacy_class)
+    }
+
+    /// A turn of any origin. `session_id` is empty when the call belongs to no
+    /// chat. `asked`: the provider and model, when one was chosen for the turn
+    /// as a whole.
+    pub fn start_as(
+        origin: Origin,
+        db: &Database,
+        session_id: &str,
+        asked: Option<(&str, &str)>,
+        privacy_class: &str,
+    ) -> Self {
         let Some(file) = store::file_if_enabled(db) else { return Turn(None) };
         let start_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
         let turn = Span {
@@ -288,8 +348,9 @@ impl Turn {
             start_ns,
             duration_ns: None,
             attrs: Attrs {
-                provider: Some(known_provider(provider)),
-                model_asked: clean_model(model),
+                origin: Some(origin),
+                provider: asked.map(|(p, _)| known_provider(p)),
+                model_asked: asked.and_then(|(_, m)| clean_model(m)),
                 privacy_class: known_privacy(privacy_class),
                 ..Attrs::default()
             },
@@ -299,7 +360,7 @@ impl Turn {
             file,
             turn,
             started: Instant::now(),
-            state: Mutex::new(State { call: None, outcome: None, unreachable: false, declined: false }),
+            state: Mutex::new(State { call: None, outcome: None, unreachable: false, declined: false, last: None, sent: false }),
         };
         inner.send(inner.turn.clone());
         Turn(Some(Arc::new(inner)))
@@ -320,8 +381,32 @@ impl Turn {
 
     /// The turn stopped before a request was made.
     pub fn stopped_early(&self, status: Status, error: ErrorClass) {
+        self.ended(status, Some(error));
+    }
+
+    /// How the turn ended.
+    pub fn ended(&self, status: Status, error: Option<ErrorClass>) {
         let Some(t) = &self.0 else { return };
-        t.state.lock().unwrap_or_else(|e| e.into_inner()).outcome = Some((status, Some(error)));
+        t.state.lock().unwrap_or_else(|e| e.into_inner()).outcome = Some((status, error));
+    }
+
+    /// The call of a turn that is not a chat's has returned. `ok`: with what
+    /// was asked for. The status follows the request and the reason follows the
+    /// latest model call. A turn without an answer is refused only when nothing
+    /// was sent.
+    fn finish(&self, ok: bool) {
+        let Some(t) = &self.0 else { return };
+        let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
+        let end = match state.last {
+            // A reply arrived, but nothing could be made of it.
+            Some((Status::Ok, _)) if !ok => (Status::Failed, Some(ErrorClass::CallFailed)),
+            Some((_, why)) if ok => (Status::Ok, why),
+            Some((Status::Refused, why)) if state.sent => (Status::Failed, why),
+            Some(last) => last,
+            None if ok => (Status::Ok, None),
+            None => (Status::Refused, Some(ErrorClass::RefusedBeforeSending)),
+        };
+        state.outcome.get_or_insert(end);
     }
 
     /// The reply arrived but could not be saved.
@@ -366,6 +451,52 @@ impl Turn {
             hook();
         }
     }
+}
+
+/// Run `call`, one way of asking a model other than a chat, as one turn. The
+/// turn ends on every way out: when `call` returns (`ok` says whether it got
+/// what was asked for), and when it is dropped, which counts as stopped. Inside
+/// another traced turn no second one is made. Temporary chats never come here.
+pub async fn traced<F: std::future::Future>(
+    origin: Origin,
+    db: &Database,
+    session_id: &str,
+    asked: Option<(&str, &str)>,
+    privacy_class: &str,
+    ok: fn(&F::Output) -> bool,
+    call: F,
+) -> F::Output {
+    // Boxed, so that the wrapped call is held only once.
+    let call = Box::pin(call);
+    if CURRENT.try_with(|outer| outer.0.is_some()).unwrap_or(false) {
+        return call.await;
+    }
+    let turn = Turn::start_as(origin, db, session_id, asked, privacy_class);
+    let out = turn.clone().scope(call).await;
+    turn.finish(ok(&out));
+    out
+}
+
+/// [`traced`] for a handler's answer: a success status is what was asked for.
+pub fn answered(response: &axum::response::Response) -> bool {
+    response.status().is_success()
+}
+
+/// The spending limit refused the model call that was about to be made.
+pub fn spend_refused() {
+    stopped_before_call(Status::Refused, ErrorClass::SpendRefused);
+}
+
+/// The gateway itself failed before the model call could be made.
+pub fn faulted() {
+    stopped_before_call(Status::Failed, ErrorClass::Internal);
+}
+
+fn stopped_before_call(status: Status, error: ErrorClass) {
+    let _ = CURRENT.try_with(|turn| {
+        let Some(t) = &turn.0 else { return };
+        t.state.lock().unwrap_or_else(|e| e.into_inner()).last = Some((status, Some(error)));
+    });
 }
 
 /// Test seam: run something right after a chat's model part ends, before its
@@ -436,6 +567,7 @@ pub fn call_finished(reply: Option<&GenerationResponse>, sent: bool, unreachable
             let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
             state.unreachable = unreachable;
             state.declined = declined.is_some();
+            state.sent |= sent;
             let Some(open) = state.call.take() else { return };
             open
         };
@@ -453,6 +585,7 @@ pub fn call_finished(reply: Option<&GenerationResponse>, sent: bool, unreachable
             (None, false) => (Status::Refused, Some(ErrorClass::RefusedBeforeSending)),
             (None, true) => (Status::Failed, Some(ErrorClass::CallFailed)),
         };
+        t.state.lock().unwrap_or_else(|e| e.into_inner()).last = Some((status, error));
         t.close(open, status, error);
     });
 }

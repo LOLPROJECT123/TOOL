@@ -15,11 +15,16 @@
 //! link) unchanged, and one that would gain a hidden value's placeholder
 //! (`hidden_values`).
 //!
+//! Every write takes a `Turn`, so one file-tool write runs at a time, and
+//! `write_file` can be told to replace only what an agent read (`seen_files`).
+//! On Linux and macOS only an ordinary file is written.
+//!
 //! Reading is not affected.
 
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 pub const REFUSAL: &str = "TOOL keeps a repository's git settings and hooks read-only for its file tools, so this change was not saved. Run it in a normal terminal.";
 pub const LINKED_REFUSAL: &str = "This file is linked under more than one name, so TOOL's file tools don't change it in place. Edit it in a normal terminal, or make a copy first.";
@@ -54,12 +59,78 @@ pub fn check_write(as_written: &str, resolved: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Held from a check of a file to the end of its write, so one file-tool write
+/// runs at a time in this gateway. The guard cannot cross an `.await` in a
+/// request handler, and a writer that panicked does not stop later ones.
+pub struct Turn {
+    _held: MutexGuard<'static, ()>,
+}
+
+/// Wait for this writer's turn. Take the turn before the database, never after.
+pub fn turn() -> Turn {
+    static TURN: Mutex<()> = Mutex::new(());
+    Turn { _held: TURN.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+/// What `write_file` may replace.
+pub enum Over {
+    /// Whatever is there.
+    Any,
+    /// Nothing: the file must not exist yet.
+    OnlyNew,
+    /// A file whose bytes have this SHA-256, or nothing.
+    Only(String),
+}
+
 /// Write `bytes` to `path` (as returned by `resolve_for_write`), creating the
-/// file if it is missing. An existing file is changed only when it has one
-/// name: the count is read from the handle that is then written, and so is
-/// what `hidden_values` compares with.
-pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
-    write_over(path, bytes, None, super::hidden_values::must_read(bytes), &[])
+/// file if it is missing and `over` allows what is there. An existing file is
+/// changed only when it has one name: the count is read from the handle that is
+/// then written, and so is what `over` and `hidden_values` compare with.
+pub fn write_file(_turn: &Turn, path: &Path, bytes: &[u8], over: &Over) -> Result<(), NotWritten> {
+    write_over(path, bytes, over, None, super::hidden_values::must_read(bytes), &[])
+}
+
+/// SHA-256 of everything `from` still holds, read in pieces.
+pub(super) fn hash_of(mut from: impl Read) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut piece = [0u8; 8 * 1024];
+    loop {
+        match from.read(&mut piece) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&piece[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The hash of the file at `path` now; `None` when there is none.
+pub(super) fn hash_now(path: &Path) -> io::Result<Option<String>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    match open_plain(&mut options, path) {
+        Ok(file) => hash_of(file).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Open `path` without waiting for the other end of a named pipe, and hand back
+/// only an ordinary file.
+fn open_plain(options: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "This is not an ordinary file."));
+    }
+    Ok(file)
 }
 
 /// Whether `text` holds a placeholder for a hidden value.
@@ -71,28 +142,61 @@ pub fn holds_placeholder(text: &str) -> bool {
 /// the file must still hold. `typed_mark` says whether the text typed for it
 /// holds a placeholder, and `carried` where `bytes` holds hidden text copied
 /// from the old file.
-pub fn write_edit(path: &Path, bytes: &[u8], from: &str, typed_mark: bool, carried: &[(usize, usize)]) -> Result<(), NotWritten> {
-    write_over(path, bytes, Some(from), typed_mark, carried)
+pub fn write_edit(
+    _turn: &Turn,
+    path: &Path,
+    bytes: &[u8],
+    from: &str,
+    typed_mark: bool,
+    carried: &[(usize, usize)],
+) -> Result<(), NotWritten> {
+    write_over(path, bytes, &Over::Any, Some(from), typed_mark, carried)
 }
 
 fn write_over(
     path: &Path,
     bytes: &[u8],
+    over: &Over,
     from: Option<&str>,
     typed_mark: bool,
     carried: &[(usize, usize)],
 ) -> Result<(), NotWritten> {
     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let mut file = std::fs::OpenOptions::new()
-        .read(from.is_some() || typed_mark)
-        .write(true)
-        .create(from.is_none())
-        .truncate(false)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound if from.is_some() => NotWritten::Changed(name.clone()),
-            _ => NotWritten::Io(e),
-        })?;
+    let compares = matches!(over, Over::Only(_));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(from.is_some() || typed_mark || compares).write(true).truncate(false);
+    match over {
+        Over::Any => options.create(from.is_none()),
+        Over::OnlyNew => options.create_new(true),
+        Over::Only(_) => options.create(false),
+    };
+    // `made`: this call created the file, so there is nothing in it to compare.
+    let (mut file, made) = match open_plain(&mut options, path) {
+        Ok(file) => (file, false),
+        // The file that was read is gone, so there is nothing to lose.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && compares => {
+            let file = open_plain(options.create_new(true), path).map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => NotWritten::Changed(name.clone()),
+                _ => NotWritten::Io(e),
+            })?;
+            (file, true)
+        }
+        Err(e) => {
+            return Err(match e.kind() {
+                io::ErrorKind::NotFound if from.is_some() => NotWritten::Changed(name),
+                io::ErrorKind::AlreadyExists if matches!(over, Over::OnlyNew) => NotWritten::Unread(name),
+                _ => NotWritten::Io(e),
+            })
+        }
+    };
+    if let Over::Only(seen) = over {
+        if !made {
+            if hash_of(&mut file).map_err(NotWritten::Io)? != *seen {
+                return Err(NotWritten::Changed(name));
+            }
+            file.seek(SeekFrom::Start(0)).map_err(NotWritten::Io)?;
+        }
+    }
     // Not being able to read the count is a refusal too.
     if !matches!(link_count(&file), Ok(0 | 1)) {
         return Err(NotWritten::Linked);
@@ -100,7 +204,38 @@ fn write_over(
     if let Some(refused) = super::hidden_values::may_replace(&mut file, &name, bytes, from, typed_mark, carried).map_err(NotWritten::Io)? {
         return Err(refused);
     }
+    #[cfg(test)]
+    pause::here(path);
     file.set_len(0).and_then(|_| file.write_all(bytes)).map_err(NotWritten::Io)
+}
+
+/// Holds a writer between its compare and its write, for the tests of two
+/// writers at once. Only paths a test asked for are held.
+#[cfg(test)]
+pub(super) mod pause {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    static ARRIVED: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+    static ANOTHER: Condvar = Condvar::new();
+
+    pub fn watch(path: &Path) {
+        ARRIVED.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), 0);
+    }
+
+    /// Waits until a second writer of `path` is here too, or two seconds.
+    pub fn here(path: &Path) {
+        let mut arrived = ARRIVED.lock().unwrap();
+        match arrived.as_mut().and_then(|a| a.get_mut(path)) {
+            Some(n) => *n += 1,
+            None => return,
+        }
+        ANOTHER.notify_all();
+        let alone = |a: &mut Option<HashMap<PathBuf, usize>>| a.as_ref().and_then(|a| a.get(path)).is_some_and(|n| *n < 2);
+        drop(ANOTHER.wait_timeout_while(arrived, Duration::from_secs(2), alone).unwrap());
+    }
 }
 
 /// Why `write_file` did not write.
@@ -112,6 +247,8 @@ pub enum NotWritten {
     WouldShow,
     /// The file's name.
     Changed(String),
+    /// The file's name.
+    Unread(String),
     Io(io::Error),
 }
 
@@ -122,6 +259,7 @@ impl std::fmt::Display for NotWritten {
             NotWritten::HiddenValue(name) => f.write_str(&super::hidden_values::refusal(name)),
             NotWritten::WouldShow => f.write_str(super::hidden_values::WOULD_SHOW),
             NotWritten::Changed(name) => write!(f, "{name} changed while it was being edited. Read it again."),
+            NotWritten::Unread(name) => f.write_str(&super::seen_files::not_read(name)),
             NotWritten::Io(e) => e.fmt(f),
         }
     }
@@ -198,7 +336,11 @@ fn in_git_folder(target: &Path) -> io::Result<bool> {
         }
         let dot_git = dir.join(".git");
         let Some(meta) = found(std::fs::symlink_metadata(&dot_git))? else { continue };
-        // A link named `.git` must lead somewhere for this to be decided.
+        // A link named `.git` must lead somewhere for this to be decided, and
+        // one that names a network or device place is not looked through.
+        if !meta.is_dir() && super::git_map::link_leads_away(&dot_git) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let meta = if meta.is_dir() { meta } else { std::fs::metadata(&dot_git)? };
         if meta.is_dir() {
             continue;
@@ -268,13 +410,17 @@ fn read_pointer(file: &Path) -> io::Result<String> {
 
 /// The folder a pointer file names, relative to `base`, links followed for
 /// the part that exists.
-fn pointed_to(base: &Path, named: &str) -> io::Result<PathBuf> {
+pub(super) fn pointed_to(base: &Path, named: &str) -> io::Result<PathBuf> {
     let named = named.trim();
     // A network path is never contacted.
     if named.is_empty() || super::is_unc_like(named) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let joined = base.join(named);
+    // A link's own text is judged before the link is looked through.
+    if super::git_map::link_leads_away(&joined) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     if let Some(real) = found(std::fs::canonicalize(&joined))? {
         return Ok(real);
     }

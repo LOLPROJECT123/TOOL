@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 
-// Timing of chat turns (#48). Owner only. Times and counts, never content;
-// the file is downloaded to this computer and nothing is sent anywhere.
+// Timing of replies and other model requests (#48). Owner only. Times and
+// counts, never content; the file is downloaded to this computer and nothing is
+// sent anywhere.
 
 interface Span {
   span_id: string;
@@ -21,6 +22,7 @@ interface Span {
   ttft_source: string | null;
   error_class: string | null;
   left_computer: boolean | null;
+  origin: string | null;
 }
 
 interface Status {
@@ -53,13 +55,27 @@ const STATUS: Record<string, string> = {
 const REASONS: Record<string, string> = {
   refused_before_sending: 'a check refused it before it left',
   spend_refused: 'the spending limit refused it',
-  provider_declined: 'no other model was asked',
+  provider_declined: 'no other model was asked instead',
   engine_unreachable: 'the engine could not be reached',
   call_failed: 'the model did not return a reply',
   cancelled: 'it was stopped',
   interrupted: 'TOOL was restarted',
   internal: 'TOOL had a problem of its own',
 };
+
+// Where a turn came from. Rows from before it was kept are chat replies.
+const ORIGINS: Record<string, string> = {
+  chat: 'Chat reply',
+  bot: 'Bot',
+  side_question: 'Side question',
+  improve_prompt: 'Improve prompt',
+  decision: 'Decision helper',
+  team: 'Team',
+  cascade: 'Cascade',
+  v1: 'Outside app (/v1)',
+  compaction: 'Compact now',
+};
+const originName = (origin: string | null) => ORIGINS[origin ?? 'chat'] ?? 'Other';
 
 const n = (x: number) => x.toLocaleString();
 const reported = (x: number | null) => (x == null ? 'not reported' : n(x));
@@ -93,9 +109,16 @@ function steps(spans: Span[]): { steps: Step[]; total: number | null } {
   const total = turn.duration_ns == null ? null : turn.duration_ns / 1e6;
   const out: Step[] = [];
   const compaction = spans.find((s) => s.kind === 'compaction');
-  const call = spans.find((s) => s.kind === 'model_call');
+  const calls = spans.filter((s) => s.kind === 'model_call');
+  const call = calls.length === 1 ? calls[0] : undefined;
   if (compaction) {
     out.push({ name: 'Tucking older messages away', from: 0, length: compaction.duration_ns == null ? null : compaction.duration_ns / 1e6, color: '#9a7b1c' });
+  }
+  if (calls.length > 1) {
+    calls.forEach((c, i) => {
+      const length = c.duration_ns == null ? null : c.duration_ns / 1e6;
+      out.push({ name: `Model request ${i + 1}`, from: at(c), length, color: '#3b6fd1' });
+    });
   }
   if (call) {
     const start = at(call);
@@ -109,35 +132,61 @@ function steps(spans: Span[]): { steps: Step[]; total: number | null } {
     } else {
       out.push({ name: 'Waiting for the whole reply (first words not timed)', from: start, length, color: '#3b6fd1' });
     }
-    if (total != null && length != null && turn.status === 'ok') {
+    // Only a chat reply is saved as part of its turn.
+    if (total != null && length != null && turn.status === 'ok' && originName(turn.origin) === ORIGINS.chat) {
       out.push({ name: 'Saving', from: start + length, length: Math.max(total - start - length, 0), color: '#7a5bc2' });
     }
   }
   return { steps: out, total };
 }
 
-function TurnView({ spans, open }: { spans: Span[]; open: boolean }) {
+// What was asked and what answered, for one model request or for a turn that
+// made none.
+function described(asked: Span, call: Span | undefined): string {
+  let text = `${asked.provider ?? 'unknown provider'} · asked for ${asked.model_asked ?? 'a model whose name is not stored'}`;
+  if (call?.served_tracked && (call.status === 'ok' || call.status === 'declined')) {
+    text += ` · answered by ${call.model_served ?? 'a model that was not reported'}`;
+  } else if (call?.model_served) {
+    text += ` · the reply named ${call.model_served}`;
+  }
+  if (call?.decline_category) text += ` · category: ${call.decline_category}`;
+  return text;
+}
+
+const figures = (call: Span) =>
+  `Tokens in: ${reported(call.input_tokens)}. Tokens out: ${reported(call.output_tokens)}. ${
+    call.left_computer == null
+      ? 'Whether this request left this computer is not known.'
+      : call.left_computer
+        ? 'This request left this computer.'
+        : 'This request did not leave this computer.'
+  }`;
+
+export function TurnView({ spans, open }: { spans: Span[]; open: boolean }) {
   const turn = spans.find((s) => s.kind === 'turn');
   if (!turn) return null;
-  const call = spans.find((s) => s.kind === 'model_call');
+  const calls = spans.filter((s) => s.kind === 'model_call');
+  const call = calls.length === 1 ? calls[0] : undefined;
   const { steps: list, total } = steps(spans);
-  const why = turn.error_class ? REASONS[turn.error_class] : undefined;
+  // A finished turn keeps the reason of a request inside it that went wrong.
+  const why = !turn.error_class
+    ? undefined
+    : turn.status === 'ok'
+      ? turn.error_class === 'spend_refused'
+        ? 'a further request was not made: the spending limit refused it'
+        : 'a request inside it did not succeed'
+      : REASONS[turn.error_class];
+  // A turn without a model of its own shows its one request's.
+  const asked = turn.provider || turn.model_asked ? turn : call;
+  const several = calls.length > 1 ? `${calls.length} model requests` : '';
+  const about = [several || (asked ? described(asked, call) : 'No model was asked'), why].filter(Boolean).join(' · ');
   return (
     <details open={open}>
       <summary>
-        {new Date(turn.start_ns / 1e6).toLocaleString()} · {STATUS[turn.status] ?? turn.status} ·{' '}
-        {total == null ? 'length not known' : ms(total)}
+        {originName(turn.origin)} · {new Date(turn.start_ns / 1e6).toLocaleString()} ·{' '}
+        {STATUS[turn.status] ?? turn.status} · {total == null ? 'length not known' : ms(total)}
       </summary>
-      <p>
-        {turn.provider ?? 'unknown provider'} · asked for {turn.model_asked ?? 'a model whose name is not stored'}
-        {call?.served_tracked && (call.status === 'ok' || call.status === 'declined')
-          ? ` · answered by ${call.model_served ?? 'a model that was not reported'}`
-          : call?.model_served
-            ? ` · the reply named ${call.model_served}`
-            : ''}
-        {call?.decline_category ? ` · category: ${call.decline_category}` : ''}
-        {why ? ` · ${why}` : ''}
-      </p>
+      <p>{about}</p>
       {total != null && total > 0 && (
         <div aria-hidden="true" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           {list.map((s) => (
@@ -181,16 +230,12 @@ function TurnView({ spans, open }: { spans: Span[]; open: boolean }) {
           </tbody>
         </table>
       </div>
-      {call && (
-        <p>
-          Tokens in: {reported(call.input_tokens)}. Tokens out: {reported(call.output_tokens)}.{' '}
-          {call.left_computer == null
-            ? 'Whether this request left this computer is not known.'
-            : call.left_computer
-              ? 'This request left this computer.'
-              : 'This request did not leave this computer.'}
+      {calls.map((c, i) => (
+        <p key={c.span_id}>
+          {calls.length > 1 ? `Model request ${i + 1}: ${described(c, c)} · ${STATUS[c.status] ?? c.status}. ` : ''}
+          {figures(c)}
         </p>
-      )}
+      ))}
     </details>
   );
 }
@@ -253,8 +298,8 @@ function Export({ sessionId }: { sessionId: string | null }) {
       <h4>Save a copy</h4>
       <p>
         A file in the OpenTelemetry (OTLP) JSON format. It is saved on this computer; TOOL sends it nowhere. It holds
-        times, counts, model names, chat ID numbers and, where a provider declined a request, its category. It holds no
-        messages.
+        times, counts, model names, where each request came from, chat ID numbers and, where a provider declined a
+        request, its category. It holds no messages.
       </p>
       <fieldset style={{ border: 0, padding: 0, display: 'flex', flexWrap: 'wrap', gap: 12 }} onChange={() => setPreview(null)}>
         <legend>What to include</legend>
@@ -262,7 +307,7 @@ function Export({ sessionId }: { sessionId: string | null }) {
           <input type="radio" name="trace-scope" checked={choice === 'chat'} disabled={!sessionId} onChange={() => setChoice('chat')} /> This chat
         </label>
         <label>
-          <input type="radio" name="trace-scope" checked={choice === 'time'} onChange={() => setChoice('time')} /> All chats in a time range
+          <input type="radio" name="trace-scope" checked={choice === 'time'} onChange={() => setChoice('time')} /> Everything in a time range
         </label>
         {choice === 'time' && (
           <>
@@ -280,8 +325,8 @@ function Export({ sessionId }: { sessionId: string | null }) {
       {preview && (
         <div role="status">
           <p>
-            {n(preview.data.spans)} timed steps from {n(preview.data.turns)} replies in {n(preview.data.chats)} chat(s). Each
-            step carries some of these fields: {preview.data.fields.join(', ')}.
+            {n(preview.data.spans)} timed steps of {n(preview.data.turns)} replies and other requests. Chats named in it:{' '}
+            {n(preview.data.chats)}. Each step carries some of these fields: {preview.data.fields.join(', ')}.
           </p>
           <button className="btn sm" disabled={preview.data.spans === 0} onClick={() => void download(preview.query)}>
             Download file
@@ -292,19 +337,21 @@ function Export({ sessionId }: { sessionId: string | null }) {
   );
 }
 
-function Panel({ sessionId }: { sessionId: string | null }) {
+export function Panel({ sessionId }: { sessionId: string | null }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [turns, setTurns] = useState<Span[][]>([]);
+  // Requests that belong to no chat.
+  const [outside, setOutside] = useState<Span[][]>([]);
   const [error, setError] = useState('');
 
   const load = useCallback(async () => {
     setError('');
     try {
       setStatus(await getJson<Status>('/api/trace/status'));
-      if (sessionId) {
-        const page = await getJson<{ turns: Span[][] }>(`/api/trace/turns?session_id=${encodeURIComponent(sessionId)}`);
-        setTurns(page.turns);
-      }
+      const list = (chat: string) => getJson<{ turns: Span[][] }>(`/api/trace/turns?session_id=${encodeURIComponent(chat)}`);
+      if (sessionId) setTurns((await list(sessionId)).turns);
+      // An empty chat id lists the requests that belong to no chat.
+      setOutside((await list('')).turns);
     } catch (e) {
       setError(message(e));
     }
@@ -330,10 +377,11 @@ function Panel({ sessionId }: { sessionId: string | null }) {
 
   return (
     <div className="card">
-      <h3 className="card-title">How long did each reply take?</h3>
+      <h3 className="card-title">How long did each reply and request take?</h3>
       <p>
-        TOOL notes the times and token counts of chat replies and keeps them on this computer. Nothing is sent anywhere,
-        which is why this is on unless you switch it off. Messages, replies and file names are not recorded.
+        TOOL notes the times and token counts of chat replies and other model requests, such as side questions, bots and
+        teams, and keeps them on this computer. Nothing is sent anywhere, which is why this is on unless you switch it
+        off. Messages, replies and file names are not recorded, and temporary chats are never noted.
       </p>
       {status && (
         <>
@@ -341,7 +389,7 @@ function Panel({ sessionId }: { sessionId: string | null }) {
             <input type="checkbox" checked={status.enabled} onChange={(e) => void change(e.target.checked)} /> Record timing
           </label>
           <p>
-            {n(status.spans)} timed steps kept (the newest {n(status.max_spans)}).
+            {n(status.spans)} timed steps kept (at most {n(status.max_spans)}).
             {status.dropped > 0 ? ` ${n(status.dropped)} could not be recorded since TOOL started.` : ''}
             {status.declined > 0 ? ` Declined by a provider: ${n(status.declined)} (not counted as errors).` : ''}
           </p>
@@ -351,9 +399,19 @@ function Panel({ sessionId }: { sessionId: string | null }) {
       {error && <p role="alert">{error}</p>}
       {!sessionId && <p>Open a chat to see the timing of its replies.</p>}
       {sessionId && status && turns.length === 0 && <p>Nothing recorded for this chat yet.</p>}
+      {turns.length > 0 && <p>Up to 20 are shown, newest first.</p>}
       {turns.map((spans, i) => (
         <TurnView key={spans[0]?.trace_id ?? i} spans={spans} open={i === 0} />
       ))}
+      {outside.length > 0 && (
+        <>
+          <h4>Outside any chat</h4>
+          <p>Up to 20 are shown, newest first.</p>
+          {outside.map((spans, i) => (
+            <TurnView key={spans[0]?.trace_id ?? i} spans={spans} open={false} />
+          ))}
+        </>
+      )}
       <Export key={sessionId ?? ''} sessionId={sessionId} />
     </div>
   );

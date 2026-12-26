@@ -30,13 +30,17 @@ esac
 failed=0
 evidence=""
 python_verdict=""
+errors="$(mktemp)"
+trap 'rm -f "$errors"' EXIT
 run_group() {
   local name="$1" filter="$2" min="$3" out rc passed
   echo "::group::$name ($filter)"
   set +e
-  out="$(cargo test --locked -- "$filter" --nocapture 2>&1)"
+  # Two streams: in one, a panic's backtrace can cut into an evidence line.
+  out="$(cargo test --locked -- "$filter" --nocapture 2>"$errors")"
   rc=$?
   set -e
+  out+=$'\n'"$(cat "$errors")"
   printf '%s\n' "$out"
   echo "::endgroup::"
   passed="$(printf '%s\n' "$out" | grep -oE 'test result: [a-zA-Z]+\. [0-9]+ passed' | awk '{s += $4} END {print s + 0}')"

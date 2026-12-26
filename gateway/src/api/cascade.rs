@@ -181,6 +181,10 @@ pub(super) async fn cascade_solve(
         return refusal;
     }
 
+    // Trace (#48): one turn for the draft and any escalation.
+    let (db, class) = (state.db.clone(), privacy_class.clone());
+    let (provider, model) = (fast_prov.clone(), fast_model.clone());
+    let call = async move {
     let run = match start_run(&principal.label(), req.max_budget_usd, req.max_steps) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -263,6 +267,7 @@ pub(super) async fn cascade_solve(
             };
             match crate::spend::reserve(&state.db, &run, &repair_req) {
                 Err(e) => {
+                    crate::trace_log::spend_refused();
                     escalation_error = Some(e.to_string());
                     spend_refused = Some(e.code());
                     "spend_refused"
@@ -339,6 +344,9 @@ pub(super) async fn cascade_solve(
         })),
     )
         .into_response()
+    };
+    let (cascade, asked) = (crate::trace_log::Origin::Cascade, Some((provider.as_str(), model.as_str())));
+    crate::trace_log::traced(cascade, &db, "", asked, &class, crate::trace_log::answered, call).await
 }
 
 #[cfg(test)]

@@ -166,6 +166,11 @@ its settings and hooks first, or remove it.
 
 The message says which and why.
 
+The built-in file tools refuse a path through a link to a share, a mapped
+network drive, a WSL folder, a folder inside a volume named by number or a
+device, and through more links than TOOL follows. Links to folders on this
+computer's own drives, and volumes mounted at a folder, work.
+
 Git settings are read from your own settings files, from the usual places Git
 for Windows is installed, and from each git on `PATH` as TOOL was started, so a
 `core.hooksPath` set in any of them counts. A git somewhere else is not looked

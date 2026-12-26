@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { NoticesSection } from './notices/NoticesSection';
 
 interface InboxCard {
   id: string;
@@ -382,6 +383,8 @@ export const NeedsYouInboxPanel: React.FC = () => {
           </button>
         </div>
       </div>
+
+      <NoticesSection />
 
       {lanes.length > 0 && <LanesView lanes={lanes} />}
 

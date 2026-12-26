@@ -2,6 +2,7 @@ pub mod device_probe;
 pub mod git_guard;
 mod hidden_values;
 pub mod lifecycle;
+pub(crate) mod seen_files;
 /// Private git folders for sandboxed runs. Nothing calls it yet.
 mod git_private;
 /// Taking over what a run wrote there. Nothing calls it yet.
@@ -477,8 +478,8 @@ fn effect_err(status: &str, reason: String) -> EffectOut {
     (status.to_string(), None, String::new(), reason.clone(), reason)
 }
 
-fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> EffectOut {
-    let Ok(e) = serde_json::from_str::<EditCommand>(command) else {
+fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxTier) -> EffectOut {
+    let Ok(e) = serde_json::from_str::<EditCommand>(&req.command) else {
         return effect_err("error", "Malformed edit request; nothing was changed.".into());
     };
     if e.old_string.is_empty() {
@@ -505,14 +506,19 @@ fn file_edit_effect(workspace_dir: &Path, command: &str, tier: &SandboxTier) -> 
             format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
         );
     }
-    match git_guard::write_edit(&target, updated.as_bytes(), &src, git_guard::holds_placeholder(&e.new_string), &carried) {
-        Ok(()) => (
-            "executed".into(),
-            Some(0),
-            String::new(),
-            String::new(),
-            format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
-        ),
+    let turn = git_guard::turn();
+    let typed_mark = git_guard::holds_placeholder(&e.new_string);
+    match git_guard::write_edit(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried) {
+        Ok(()) => {
+            seen_files::note_edit(req, &target, src.as_bytes(), updated.as_bytes());
+            (
+                "executed".into(),
+                Some(0),
+                String::new(),
+                String::new(),
+                format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
+            )
+        }
         Err(e @ git_guard::NotWritten::Linked) => effect_err("blocked_confinement", e.to_string()),
         Err(err) => effect_err("error", format!("Failed to write file: {}", err)),
     }
@@ -882,6 +888,14 @@ pub fn resolve_confined_path(workspace_dir: &Path, raw: &str) -> std::result::Re
             }
             Component::Normal(c) => normalized.push(c),
         }
+    }
+
+    // Windows: a link is judged by its own text first.
+    if git_map::link_leads_away(&normalized) {
+        return Err(format!(
+            "Path '{}' goes through a link to a network or device place, or through too many links: the file tools work only on this computer's own disks.",
+            trimmed
+        ));
     }
 
     // Canonicalize the deepest component that exists (as anything, including
@@ -1680,15 +1694,18 @@ pub(crate) async fn run_isolated_opts(
         return Err("Not run: this computer has no OS sandbox for commands, and this command is never run without one.".into());
     }
     validate_run_env(&opts.env).map_err(|e| format!("Not run: {}", e))?;
+    // Taken before the folder is looked at: a run that ends from here on still
+    // counts for this one.
+    let listing = git_rules::listing();
     // The workspace (or agent fork) must still be the folder it was: not a
     // link put in its place by an earlier command.
-    pin_dir(workspace_dir).map_err(|e| whole_line_or(e, |e| format!("Not run: workspace {}", e)))?;
+    let pinned = pin_dir(workspace_dir).map_err(|e| whole_line_or(e, |e| format!("Not run: workspace {}", e)))?;
     let home = match &opts.home {
         Some(h) => Some(validate_home(h).map_err(|e| whole_line_or(e, |e| format!("Not run: {}", e)))?),
         None => None,
     };
     let mut guard = CancelOnDrop { flag: opts.cancel.clone(), armed: true };
-    let res = git_look::watch(tier, sandbox_mode, workspace_dir, opts.tail.as_ref(), run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home)).await;
+    let res = git_look::watch(tier, sandbox_mode, workspace_dir, opts.tail.as_ref(), run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home, (listing, pinned))).await;
     guard.armed = false;
     res
 }
@@ -1700,6 +1717,8 @@ async fn run_isolated_inner(
     parts: &[&str],
     opts: &RunOptions,
     home: Option<PathBuf>,
+    // For the registration of a run, and the project folder as `pin_dir` gave it.
+    (listing, pinned): (git_rules::Listing, PathBuf),
 ) -> std::result::Result<LaunchOutput, String> {
     // Before anything is mounted or granted.
     let given = PROTECTED_GIVEN.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
@@ -1763,9 +1782,11 @@ async fn run_isolated_inner(
             let follows = matches!(runs, Some(Ok(_))) && (stand_in_launcher() || launcher_reports());
             #[cfg(not(target_os = "linux"))]
             let follows = true;
-            git = tokio::task::spawn_blocking(move || keep_git_settings(&tier, &ws, home.as_deref(), runs.as_ref(), follows))
+            git = tokio::task::spawn_blocking(move || keep_listed_git_settings(&tier, &ws, home.as_deref(), runs.as_ref(), follows, (listing, &pinned)))
                 .await
                 .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
+        } else if *tier == SandboxTier::LinuxBubblewrap {
+            git._launched = Some(listing.launch_reading(&pinned)?);
         }
     }
     #[cfg(target_os = "linux")]
@@ -1862,6 +1883,8 @@ async fn run_isolated_inner(
     let err_task = child.stderr.take().map(|s| tokio::spawn(drain_async(s, tail.stderr.clone())));
     let deadline = tokio::time::Instant::now() + opts.timeout;
     let (mut timed_out, mut cancelled) = (false, false);
+    #[cfg(target_os = "linux")]
+    let mut first = None;
     let status = loop {
         tokio::select! {
             r = child.wait() => break r.ok(),
@@ -1872,6 +1895,10 @@ async fn run_isolated_inner(
                     timed_out = true;
                 } else {
                     continue;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    first = first_process(pid);
                 }
                 #[cfg(unix)]
                 unix_group::kill_group(pid);
@@ -1907,6 +1934,16 @@ async fn run_isolated_inner(
         let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
     }
     let ended_early = timed_out || cancelled;
+    // The processes of a run that was ended get their signal a moment after
+    // the launcher: one that may write stays registered until the first one is
+    // seen gone, 2 seconds at most. The answer does not wait.
+    #[cfg(target_os = "linux")]
+    if ended_early && *sandbox_mode != SandboxMode::ReadOnly {
+        if let Some(held) = git._launched.take() {
+            held.ending();
+            std::thread::spawn(move || git_rules::hold_until_gone(held, first, Duration::from_secs(2)));
+        }
+    }
     let (stdout, mut stderr) = (tail.stdout_bytes(), tail.stderr_bytes());
     if let Some(map) = git.map.as_ref() {
         let macos = *tier == SandboxTier::MacosSeatbelt;
@@ -2698,7 +2735,7 @@ fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     let left = git_rules::unfinished_runs(&runs);
     Some(std::thread::spawn(move || {
         for line in git_rules::end_unfinished_runs(&runs, left) {
-            tracing::info!(detail = %line, "Sandbox: ended a run of an earlier gateway");
+            git_rules::log_start_line(&line);
         }
     }))
 }
@@ -2896,6 +2933,15 @@ fn stand_in_launcher() -> bool {
     false
 }
 
+/// A handle on the first process that the launcher `launcher` started.
+#[cfg(target_os = "linux")]
+fn first_process(launcher: Option<u32>) -> Option<run_first::First> {
+    let launcher = launcher?;
+    let children = std::fs::read_to_string(format!("/proc/{launcher}/task/{launcher}/children")).ok()?;
+    let child = children.split_ascii_whitespace().next()?.parse().ok()?;
+    run_first::First::open(&run_first::proc_root()?, child).ok().flatten()
+}
+
 /// For a run with a private folder: what lets its first process be followed.
 #[cfg(target_os = "linux")]
 fn follow_run(git: &mut GitKept) -> std::result::Result<Option<run_first::Report>, String> {
@@ -2916,9 +2962,17 @@ fn follow_run(git: &mut GitKept) -> std::result::Result<Option<run_first::Report
     }
 }
 
+/// For a test's run of the step before the start, listed here.
+#[cfg(test)]
+fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&GitRuns>, follows: bool) -> std::result::Result<GitKept, String> {
+    keep_listed_git_settings(tier, workspace_dir, home, runs, follows, (git_rules::listing(), workspace_dir))
+}
+
 /// `Err` means the command is not to be started. `runs` holds the private git
 /// folders of runs; `follows` says whether the launcher can report on a run.
-fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&GitRuns>, follows: bool) -> std::result::Result<GitKept, String> {
+/// `registration`: the listing this run is registered with, and the project
+/// folder as `pin_dir` gave it.
+fn keep_listed_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&GitRuns>, follows: bool, registration: (git_rules::Listing, &Path)) -> std::result::Result<GitKept, String> {
     #[cfg(target_os = "macos")]
     git_rules::seatbelt_rules_known()?;
     let map = git_rules::prepare(workspace_dir, home)?;
@@ -2926,7 +2980,8 @@ fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Pat
     if *tier == SandboxTier::LinuxBubblewrap {
         // What would stop the command stops it before a folder is made.
         kept.bwrap = git_rules::bwrap_args(&map, workspace_dir)?;
-        kept._launched = Some(git_rules::launched(&map));
+        let (listing, folder) = registration;
+        kept._launched = Some(listing.launch(folder, &map)?);
         let root = match runs {
             Some(Ok(root)) => Some(root),
             // Said where a run would have had one: the project has its own
@@ -3491,6 +3546,31 @@ pub(crate) fn authorize(
     let expected_summary = expected_action_summary(req, &audit_cmd, head);
 
     if needs_approval {
+        // An agent's write that cannot happen is refused here: the owner is not
+        // asked, and an approval already given is not used up.
+        if let Some((status, reason)) = seen_files::before_asking(workspace_dir, req) {
+            let audit_id = db.record_audit(
+                &req.session_id,
+                &req.actor,
+                &req.tool_name,
+                &audit_cmd,
+                &mode_str,
+                None,
+                None,
+                status,
+                &reason,
+            )?;
+            return Ok(Authz::Refused(ToolExecResult {
+                status: status.into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                audit_id,
+                approval: None,
+                reason,
+                sandbox_tier: tier_info,
+            }));
+        }
         if let Some(grant_id) = approval_id {
             use crate::db::GrantOutcome;
             match db.consume_granted_approval(grant_id, &req.session_id, &action_hash)? {
@@ -3773,7 +3853,7 @@ async fn perform_effect(
     // 6a. Canonical edit / search (in-process, workspace-confined).
     if req.tool_name == "file_edit" || req.tool_name == "file_search" {
         let (status, exit_code, stdout, stderr, reason) = if req.tool_name == "file_edit" {
-            file_edit_effect(workspace_dir, &req.command, &tier_info.tier)
+            file_edit_effect(workspace_dir, req, &tier_info.tier)
         } else {
             file_search_effect(workspace_dir, &req.command, &tier_info.tier)
         };
@@ -3806,6 +3886,8 @@ async fn perform_effect(
             Ok(target) => {
                 let (status, exit_code, stdout, stderr, reason) = match std::fs::read_to_string(&target) {
                     Ok(content) => {
+                        // The file's own bytes, not the redacted text.
+                        seen_files::note(req, &target, content.as_bytes());
                         let clean = redact_persisted(&content);
                         (
                             "executed".to_string(),
@@ -3879,13 +3961,30 @@ async fn perform_effect(
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let (status, exit_code, stderr, reason) = match git_guard::write_file(&target, content.as_bytes()) {
+                // The turn ends with this block, after the new text is noted.
+                let written = {
+                    let turn = git_guard::turn();
+                    let over = seen_files::may_replace(req, &target);
+                    let written = git_guard::write_file(&turn, &target, content.as_bytes(), &over);
+                    if written.is_ok() {
+                        seen_files::note(req, &target, content.as_bytes());
+                    }
+                    written
+                };
+                let (status, exit_code, stderr, reason) = match written {
                     Ok(()) => (
                         "executed".to_string(),
                         Some(0),
                         String::new(),
                         format!("Wrote confined workspace file under tier {:?}.", tier_info.tier),
                     ),
+                    Err(e @ git_guard::NotWritten::Unread(_)) => {
+                        ("blocked_not_read".to_string(), None, e.to_string(), e.to_string())
+                    }
+                    Err(git_guard::NotWritten::Changed(name)) => {
+                        let why = seen_files::changed(&name);
+                        ("blocked_file_changed".to_string(), None, why.clone(), why)
+                    }
                     Err(e @ git_guard::NotWritten::Linked) => (
                         "blocked_confinement".to_string(),
                         None,

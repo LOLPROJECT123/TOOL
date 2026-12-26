@@ -18,7 +18,7 @@
 //! `git status` afterwards reads every file again.
 
 use super::git_private::{self, Record};
-use crate::worktrees::{hardened_git, GitAt};
+use crate::worktrees::{hardened_git, hardened_git_listed, FilterList, GitAt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +41,39 @@ const GIT_LIMIT: Duration = Duration::from_secs(120);
 const RECEIVE_LIMIT: Duration = Duration::from_secs(600);
 /// Most bytes of packs fed to git over all rounds.
 const MAX_FED: u64 = 4 << 30;
+/// Fewer objects than this come into the repository loose, from this many on
+/// as one pack: git's own fetch does the same below its unpack limit. A pack
+/// for every take-over would soon have the owner's git repack.
+const UNPACK_BELOW: u32 = 100;
+/// Largest pack that comes in loose. A few very large objects come in as a
+/// pack: loose, each would lie there on its own until the owner's git packed it.
+const UNPACK_MAX_BYTES: u64 = 32 << 20;
+/// The lines for objects that did not come into the repository. The first is
+/// for a pack that git's check did not pass, and advises nothing.
+const CHECK_REFUSED: &str = "git's check of the command's objects did not pass, so they were not brought into this repository";
+/// After a check that passed, where the working folder shows what the command
+/// committed.
+const NOT_WRITTEN_COMMIT: &str = "the command's objects were not brought into this repository. The files are as the command left them: commit them in a normal terminal, or run the command again";
+const NOT_WRITTEN: &str = "the command's objects were not brought into this repository: run the command again";
+
+/// For a part that was in the repository already and is not there any more.
+const NOT_ALL_THERE: &str = "a part of the command's commits is not in this repository: run the command again";
+
+/// Why the objects of the pack did not come in.
+enum NotIn {
+    /// git's check of the pack ran and did not pass.
+    Refused,
+    /// The pack was not checked: the check, or what comes before it, could not
+    /// be made.
+    Unchecked(String),
+    /// The check passed, and the objects could not be written.
+    Unwritten(String),
+}
+
+/// What is said of a git call that ran and ended with a failure.
+fn git_failed(verb: &str) -> String {
+    format!("git {verb} failed")
+}
 /// Most bytes of the run's index file.
 const MAX_INDEX: u64 = 256 << 20;
 /// Most bytes read from one git call.
@@ -163,6 +196,12 @@ pub(crate) struct Outcome {
     pub index_before: Option<String>,
     /// The private folder, when it is kept for a while.
     pub folder_kept: Option<PathBuf>,
+    /// Set when what an earlier attempt had begun could not be settled: the
+    /// run stays unfinished, and this is all that is said of it.
+    pub unfinished: Option<&'static str>,
+    /// The journal is left for a later gateway start to finish: the folder is
+    /// not marked as kept.
+    pub for_next_start: bool,
 }
 
 impl Outcome {
@@ -186,6 +225,9 @@ impl Outcome {
             || !self.left_behind.is_empty()
     }
 }
+
+/// Said of a run whose unfinished change could not be settled.
+const UNFINISHED: &str = "an unfinished change could not be checked; a branch may hold the command's commit while your staging area is from before: check `git status` before the next commit";
 
 /// The steps that change the owner's repository, in order. Each one is written
 /// into the run's folder before it is taken.
@@ -248,6 +290,8 @@ thread_local! {
     /// Every git subcommand that was run.
     static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static GIT_VERSION: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// In place of `UNPACK_BELOW`, for the tests that are about the pack.
+    static UNPACK_BELOW_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static LINKS_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static UNLOCK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// HEAD's log shows nothing of a call that was just made.
@@ -258,6 +302,14 @@ thread_local! {
     static LIMITS: std::cell::Cell<Option<Limits>> = const { std::cell::Cell::new(None) };
     static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_SWITCH: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    /// Done once, between the unpack and the look for each object.
+    static AFTER_UNPACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// The arguments git was handed to unpack with.
+    static UNPACK_ARGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For each call made, the filters it is told to leave alone.
+    static CARRIED: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What the check of the pack ends with, in place of what git says.
+    static CHECK_ENDS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Calls that fail, each once: what names the call, and whether it is made
     /// all the same before the failure is reported.
     static FAILING: std::cell::RefCell<Vec<(String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -274,6 +326,37 @@ fn test_failure(args: &[&str], input: &[u8]) -> Option<bool> {
         let at = all.iter().position(|(needle, _)| args.contains(&needle.as_str()) || fed(needle))?;
         Some(all.remove(at).1)
     })
+}
+
+fn unpack_below() -> u32 {
+    #[cfg(test)]
+    if let Some(below) = UNPACK_BELOW_TEST.get() {
+        return below;
+    }
+    UNPACK_BELOW
+}
+
+/// How many objects the pack `file` holds, as its header says.
+fn objects_in_pack(file: &mut std::fs::File) -> Result<u32, String> {
+    let mut header = [0; 12];
+    let read = file.read_exact(&mut header).map_err(|e| e.to_string());
+    read.map_err(|e| format!("the pack of the command's objects could not be read: {e}"))?;
+    let [b'P', b'A', b'C', b'K', _, _, _, _, a, b, c, d] = header else {
+        return Err("the pack of the command's objects is not one".into());
+    };
+    Ok(u32::from_be_bytes([a, b, c, d]))
+}
+
+/// Whether a pack of this many objects and bytes comes in loose.
+fn goes_loose(objects: u32, bytes: u64) -> bool {
+    objects < unpack_below() && bytes <= UNPACK_MAX_BYTES
+}
+
+/// The open file, to be read from its start again.
+fn rewound(file: &std::fs::File) -> Result<std::fs::File, String> {
+    let mut again = file.try_clone().map_err(|e| e.to_string())?;
+    again.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    Ok(again)
 }
 
 /// The line for a staging area that stays because it could not be held.
@@ -319,13 +402,18 @@ pub(crate) fn recover(run_dir: &Path, git_dir: &Path) -> Outcome {
 
 fn run(run_dir: &Path, git_dir: &Path, mode: Mode) -> Outcome {
     let mut out = Outcome::default();
-    let taken = Taking::open(run_dir, git_dir, mode).and_then(|mut t| {
-        let all = t.all(&mut out);
-        t.mark_rewound(&mut out);
-        all
-    });
+    let taken = Taking::open(run_dir, git_dir, mode)
+        // A run that was begun and cannot be opened now is looked at again.
+        .inspect_err(|_| out.unfinished = may_have_begun(run_dir).then_some(UNFINISHED))
+        .and_then(|mut t| {
+            let all = t.all(&mut out);
+            t.mark_rewound(&mut out);
+            all
+        });
     match taken {
         Ok(()) => {}
+        // What was taken and what was not is not known.
+        Err(Stop::Nothing(why)) if out.unfinished.is_some() => tracing::warn!(why, "An unfinished change could not be settled"),
         // Never "nothing" once something was applied.
         Err(Stop::Nothing(why)) if out.anything_applied() => {
             out.left_behind.push(format!("the rest of the take-over, which stopped: {why}"))
@@ -336,6 +424,17 @@ fn run(run_dir: &Path, git_dir: &Path, mode: Mode) -> Outcome {
     }
     finish_folder(run_dir, &mut out);
     out
+}
+
+/// Whether a take-over of this run has begun, or it cannot be told that none
+/// has.
+pub(crate) fn may_have_begun(run_dir: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(run_dir.join("takeover.json")), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+/// What is said of a run that was begun and whose record cannot be read.
+pub(crate) fn unopened() -> Outcome {
+    Outcome { unfinished: Some(UNFINISHED), ..Default::default() }
 }
 
 /// Asked before a command is started: the sentence to show when this git can
@@ -398,8 +497,15 @@ fn list_included(mut command: std::process::Command, tree: &Path, limit: Duratio
 }
 
 /// Keep the run's folder for a while when something in it was not taken,
-/// otherwise delete it.
+/// otherwise delete it. An unfinished one is left as it is, for the next start.
 fn finish_folder(run_dir: &Path, out: &mut Outcome) {
+    if out.unfinished.is_some() {
+        return;
+    }
+    if out.for_next_start {
+        out.folder_kept = Some(run_dir.to_path_buf());
+        return;
+    }
     let (Some(root), Some(run)) = (run_dir.parent(), run_dir.file_name().and_then(|n| n.to_str())) else { return };
     if out.anything_left() {
         match git_private::keep(root, run) {
@@ -432,6 +538,8 @@ struct Taking<'a> {
     unsettled: bool,
     /// Until when objects may be received.
     deadline: Option<Instant>,
+    /// The repository's filter names, for the calls of this take-over.
+    filters: FilterList,
 }
 
 /// What the command left in the private folder.
@@ -481,7 +589,7 @@ impl<'a> Taking<'a> {
         };
         let mode = if earlier.is_some() { Mode::Recover } else { mode };
         let journal = earlier.clone().unwrap_or(Journal { step: Step::Objects, lock: None, plan: None, unsettled: false });
-        Ok(Taking { run_dir, git_dir, tree, private, work, name, record, mode, journal, earlier, deadline: None, unchecked: Default::default(), unsettled: false })
+        Ok(Taking { run_dir, git_dir, tree, private, work, name, record, mode, journal, earlier, deadline: None, unchecked: Default::default(), unsettled: false, filters: Default::default() })
     }
 
     fn empty_work(&self) -> Result<(), Stop> {
@@ -565,11 +673,33 @@ impl<'a> Taking<'a> {
         let ours = earlier.lock.as_ref().is_some_and(|l| lock_id(&lock_file).as_ref() == Some(l));
         let index = self.git_dir.join("index");
         // By its bytes, or by what it lists when git has rewritten it since.
+        // `untold`: git could not list it and TOOL's lock is not there, so it
+        // is not known whether the new staging area is in.
+        let mut untold = None;
         let mut installed = plan.install
             && (earlier.lock.as_ref().is_some_and(|l| file_sha(&index).as_ref() == Some(&l.sha256))
-                || self.owners_listing().ok().flatten().map(|l| sha(&l)) == plan.listing);
-        let refs = self.owners_refs()?;
-        let head = self.owners_head()?;
+                || match self.owners_listing() {
+                    Ok(listed) => listed.map(|l| sha(&l)) == plan.listing,
+                    Err(why) => {
+                        untold = (!ours).then_some(why);
+                        false
+                    }
+                });
+        let (refs, head) = match (self.owners_refs(), self.owners_head()) {
+            (Ok(refs), Ok(head)) => (refs, head),
+            (Err(why), _) | (_, Err(why)) => {
+                // Nothing can be compared. TOOL's lock goes all the same, and
+                // the refs go back if git answers by now.
+                if let Some(lock) = &earlier.lock {
+                    remove_own_lock(&lock_file, lock);
+                }
+                if earlier.step == Step::Refs && plan.install && !installed && untold.is_none() && self.move_back(plan, out).is_ok() {
+                    out.left_behind.push("an unfinished change: it could not be checked, so it was not finished".into());
+                    return self.report(plan, installed, out);
+                }
+                return Err(why);
+            }
+        };
         let mut finishing = earlier.step == Step::Refs && (ours || installed);
         let odd = plan.refs.iter().find(|(n, old, new)| refs.get(n) != Some(new) && refs.get(n) != old.as_ref());
         let odd_head = plan.head.as_ref().is_some_and(|(old, new)| head != *old && head != *new);
@@ -583,7 +713,27 @@ impl<'a> Taking<'a> {
             || plan.head.as_ref().is_some_and(|(_, new)| head != *new);
         let mut refused = false;
         if finishing && (pending || plan.install && !installed) {
-            if let Some(why) = self.in_the_way(plan)? {
+            // A question git cannot be asked counts as a no, so that the lock
+            // and the refs are settled all the same.
+            let not_asked = |stop: Stop| {
+                match stop {
+                    Stop::Nothing(why) => tracing::warn!(why, "An unfinished change could not be checked"),
+                    #[cfg(test)]
+                    Stop::Here => {}
+                }
+                "it could not be checked"
+            };
+            let head = plan.head.iter().map(|(_, new)| new).filter(|new| is_id(new));
+            let new: BTreeSet<&str> = plan.refs.iter().map(|(_, _, new)| new).chain(head).map(String::as_str).collect();
+            let no = match self.in_the_way(plan) {
+                Ok(None) => match self.all_there(&new) {
+                    Ok(there) => (!there).then_some("a part of it is not in the repository"),
+                    Err(stop) => Some(not_asked(stop)),
+                },
+                Ok(said) => said,
+                Err(stop) => Some(not_asked(stop)),
+            };
+            if let Some(why) = no {
                 let then = if installed { "check `git status`" } else { "it was not finished" };
                 out.left_behind.push(format!("an unfinished change: {why}, so {then}"));
                 (finishing, refused) = (false, true);
@@ -634,8 +784,17 @@ impl<'a> Taking<'a> {
         // Never the branch moved with the staging area from before: the next
         // commit would take the run's changes out again.
         if earlier.step == Step::Refs && (plan.install || refused) && !installed {
-            self.move_back(plan, out);
+            // Nor moved back under a staging area that may be the new one.
+            if let Some(why) = untold {
+                return Err(why);
+            }
+            self.move_back(plan, out)?;
         }
+        self.report(plan, installed, out)
+    }
+
+    /// Say what of `plan` is in the owner's repository.
+    fn report(&self, plan: &Plan, installed: bool, out: &mut Outcome) -> Result<(), Stop> {
         let (refs, head) = (self.owners_refs()?, self.owners_head()?);
         for (name, old, new) in plan.refs.iter().filter(|(n, _, new)| refs.get(n) == Some(new)) {
             self.applied(name, old.as_deref(), new, out);
@@ -696,59 +855,72 @@ impl<'a> Taking<'a> {
         }
     }
     /// Move HEAD and the refs of `plan` that are at their new values back,
-    /// each only while it still is. A branch that a rebase or bisect has, or
-    /// another worktree than this one, stays and is named.
-    fn move_back(&self, plan: &Plan, out: &mut Outcome) {
-        let done = match (self.owners_refs(), self.owners_head()) {
-            (Ok(refs), Ok(head)) => {
-                let back = plan.head.as_ref().filter(|(_, new)| head == *new);
-                // Only a switch that HEAD's log shows to be TOOL's, and to be
-                // the last thing that happened to HEAD, is undone.
-                let ours = back.filter(|(old, _)| self.head_logged_last(old));
-                if let (Some((_, new)), None) = (back, ours) {
-                    out.left_behind.push(head_left(new));
-                }
-                let head_back = ours.map_or(back.is_none(), |(old, new)| self.switch_head(new, old).is_ok());
-                match (self.elsewhere_now(), self.owners_head()) {
-                    (Ok(elsewhere), Ok(head)) => {
-                        let mut lines = String::new();
-                        let mut stood_on = false;
-                        // A branch HEAD has come to stand on is not moved.
-                        let stands_on = target(&head).filter(|name| target(&self.record.head) != Some(*name));
-                        for (n, old, new) in plan.refs.iter().filter(|(n, _, new)| refs.get(n) == Some(new)) {
-                            let held = if self.in_use(n) {
-                                Some("a rebase or bisect has it")
-                            } else if stands_on == Some(n.as_str()) {
-                                stood_on = true;
-                                Some("HEAD stands on it")
-                            } else if elsewhere.contains(n) && target(&head) != Some(n.as_str()) {
-                                Some("it is checked out in another worktree")
-                            } else {
-                                None
-                            };
-                            if let Some(why) = held {
-                                out.left_behind.push(format!(
-                                    "an unfinished change: {} was left where the run put it, because {why}",
-                                    shown(n)
-                                ));
-                                continue;
-                            }
-                            lines.push_str(&match old {
-                                Some(old) => format!("update {n} {old} {new}\n"),
-                                None => format!("delete {n} {new}\n"),
-                            });
-                        }
-                        let moved = lines.is_empty() || self.update_refs(&lines).is_ok();
-                        head_back && !stood_on && moved
-                    }
-                    _ => false,
-                }
+    /// each only while it still is. What the owner's own state holds in place
+    /// (a rebase or bisect, another worktree, HEAD standing on it, or what
+    /// HEAD's log shows) stays and is named, and that settles it. `Err` when
+    /// git could not be asked or did not take a change.
+    fn move_back(&self, plan: &Plan, out: &mut Outcome) -> Result<(), Stop> {
+        let back = self.try_move_back(plan, out);
+        if !matches!(back, Ok(true)) {
+            out.left_behind.push("an unfinished change: check `git status` before the next commit".into());
+        }
+        back.map(|_| ())
+    }
+
+    /// `move_back`; `Ok(true)` when all of it is back.
+    fn try_move_back(&self, plan: &Plan, out: &mut Outcome) -> Result<bool, Stop> {
+        let (refs, head) = (self.owners_refs()?, self.owners_head()?);
+        let back = plan.head.as_ref().filter(|(_, new)| head == *new);
+        // Only a switch that HEAD's log shows to be TOOL's, and to be the last
+        // thing that happened to HEAD, is undone. Not between branches of
+        // which one is gone.
+        let logged = match back {
+            Some((old, new)) if [old, new].iter().all(|at| target(at).is_none_or(|b| refs.contains_key(b))) => {
+                self.head_logged_last(old)?
             }
             _ => false,
         };
-        if !done {
-            out.left_behind.push("an unfinished change: check `git status` before the next commit".into());
+        let ours = back.filter(|_| logged);
+        if let (Some((_, new)), None) = (back, ours) {
+            out.left_behind.push(head_left(new));
         }
+        // A switch git does not take is reported after the branches.
+        let switched = ours.map_or(Ok(()), |(old, new)| self.switch_head(new, old));
+        let head_back = back.is_none() || ours.is_some();
+        let elsewhere = self.elsewhere_now()?;
+        let head = self.owners_head()?;
+        let Some(worked_on) = self.being_worked_on() else {
+            return Err(Stop::Nothing("it cannot be told what a rebase or bisect works on".into()));
+        };
+        let mut lines = String::new();
+        let mut stood_on = false;
+        // A branch HEAD has come to stand on is not moved.
+        let stands_on = target(&head).filter(|name| target(&self.record.head) != Some(*name));
+        for (n, old, new) in plan.refs.iter().filter(|(n, _, new)| refs.get(n) == Some(new)) {
+            let held = if worked_on.contains(n) {
+                Some("a rebase or bisect has it")
+            } else if stands_on == Some(n.as_str()) {
+                stood_on = true;
+                Some("HEAD stands on it")
+            } else if elsewhere.contains(n) && target(&head) != Some(n.as_str()) {
+                Some("it is checked out in another worktree")
+            } else {
+                None
+            };
+            if let Some(why) = held {
+                out.left_behind.push(format!("an unfinished change: {} was left where the run put it, because {why}", shown(n)));
+                continue;
+            }
+            lines.push_str(&match old {
+                Some(old) => format!("update {n} {old} {new}\n"),
+                None => format!("delete {n} {new}\n"),
+            });
+        }
+        if !lines.is_empty() {
+            self.update_refs(&lines)?;
+        }
+        switched?;
+        Ok(head_back && !stood_on)
     }
 
     /// Hold the tree of the owner's staging area: the ref's name, or `None`
@@ -804,7 +976,7 @@ impl<'a> Taking<'a> {
             self.remove_left_probe();
         }
         if let Some(earlier) = self.earlier.clone() {
-            self.finish(&earlier, out)?;
+            self.finish(&earlier, out).inspect_err(|_| out.unfinished = Some(UNFINISHED))?;
         }
         // What these hold is not in git, so nothing that refers to it is taken.
         if ["lfs", "annex"].iter().any(|d| std::fs::symlink_metadata(self.private.join(d)).is_ok()) {
@@ -831,6 +1003,11 @@ impl<'a> Taking<'a> {
         let (submodules, mut objects) = self.receive(&left, &look, out)?;
 
         self.step(Step::Kept)?;
+        // What was in the repository already may have gone since it was asked
+        // for. Asked once more before the first ref moves.
+        if !self.all_there(&self.tips(&left))? {
+            return Err(Stop::Nothing(NOT_ALL_THERE.into()));
+        }
         for (n, id) in left.stashes.iter().enumerate() {
             let command = (!submodules.contains(id)).then(|| format!("git stash store {id}"));
             self.hold(&format!("stash-{}", n + 1), id, Why::Stash, command, out)?;
@@ -1199,6 +1376,22 @@ impl<'a> Taking<'a> {
         tips
     }
 
+    /// Whether all that `tips` reach and no ref reaches is in the repository
+    /// itself, without the run's folder. git asks for each object. `Err` when
+    /// git could not be asked.
+    fn all_there(&self, tips: &BTreeSet<&str>) -> Result<bool, Stop> {
+        if tips.is_empty() {
+            return Ok(true);
+        }
+        let input: String = tips.iter().map(|tip| format!("{tip}\n")).collect();
+        let args = ["rev-list", "--objects", "--quiet", "--stdin", "--not", "--all"];
+        match self.git(&[], &args, input.as_bytes()) {
+            Ok(_) => Ok(true),
+            Err(why) if why == git_failed("rev-list") => Ok(false),
+            Err(why) => Err(why.into()),
+        }
+    }
+
     /// Why a commit among those is held.
     fn why_held(&self, id: &str) -> Why {
         match self.unchecked.borrow().contains(id) {
@@ -1240,9 +1433,10 @@ impl<'a> Taking<'a> {
         Ok(found)
     }
 
-    /// Bring into the repository one pack of exactly what is needed: of what
-    /// the tips reach and what only the command's staging area names, the
-    /// objects the repository does not have.
+    /// Bring into the repository exactly what is needed: of what the tips reach
+    /// and what only the command's staging area names, the objects the
+    /// repository does not have. They are put into one pack first, which comes
+    /// in loose or as it is by its number of objects and its size.
     fn bring_in(&mut self, left: &Left, listed: String, incoming: &mut Objects) -> Result<(), Stop> {
         let mut owner = self.objects(&[])?;
         let mut names = String::new();
@@ -1269,14 +1463,97 @@ impl<'a> Taking<'a> {
         let env: Vec<(&str, &Path)> = env.iter().map(|(k, v)| (*k, v.as_path())).collect();
         let pack = self.work.join("final.pack");
         self.pack_up(&env, names.as_bytes(), &pack)?;
+        self.put_objects(&pack, &names).map_err(|why| {
+            let (line, why) = match why {
+                // git's own words are in the log already.
+                NotIn::Refused => (CHECK_REFUSED, git_failed("index-pack")),
+                NotIn::Unchecked(why) => (NOT_WRITTEN, why),
+                NotIn::Unwritten(why) => (self.not_written(left), why),
+            };
+            tracing::warn!(why, "A take-over's objects did not come into the repository");
+            Stop::Nothing(line.into())
+        })
+    }
+
+    /// The objects of the pack into the repository. The file is opened once:
+    /// what is counted, checked and written is read through that one handle.
+    fn put_objects(&self, pack: &Path, names: &str) -> Result<(), NotIn> {
+        let mut file = open_plain(pack).map_err(NotIn::Unchecked)?;
+        let size = file.metadata().map_err(|e| NotIn::Unchecked(e.to_string()))?.len();
+        let count = objects_in_pack(&mut file).map_err(NotIn::Unchecked)?;
+        // All of it is checked before the first object is written there.
+        self.check_pack(rewound(&file).map_err(NotIn::Unchecked)?)?;
+        let again = rewound(&file).map_err(NotIn::Unwritten)?;
+        let written = if goes_loose(count, size) { self.write_loose(again, names) } else { self.write_pack(again) };
+        written.map_err(NotIn::Unwritten)
+    }
+
+    /// git's check of the whole pack, as `write_pack` has it, in TOOL's own
+    /// folder. For objects that arrive loose this is the only check of
+    /// `.gitmodules` and `.gitattributes` content that is made before they are
+    /// in the repository (`unpack-objects` ends its own after writing): it
+    /// stays.
+    fn check_pack(&self, pack: std::fs::File) -> Result<(), NotIn> {
+        let folder = self.work.join("checked");
+        std::fs::create_dir_all(folder.join("pack")).map_err(|e| NotIn::Unchecked(e.to_string()))?;
+        let into = folder.join("pack").join("pack-checked.pack").to_string_lossy().into_owned();
+        let objects = self.git_dir.join("objects");
+        let env = [("GIT_OBJECT_DIRECTORY", folder.as_path()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects.as_path())];
+        let done = self.git_streamed(&env, &["index-pack", "--strict", "--stdin", &into], pack, None);
+        #[cfg(test)]
+        let done = match CHECK_ENDS.take() {
+            Some(why) => Err(why),
+            None => done,
+        };
+        done.map_err(|why| if why == git_failed("index-pack") { NotIn::Refused } else { NotIn::Unchecked(why) })
+    }
+
+    /// The pack's objects as loose objects of the repository, flushed to disk
+    /// as a pack is, and each of `names` asked for afterwards. git writes what
+    /// an object names before the object, so a write that stops leaves nothing
+    /// that lacks a part; what nothing points at is git's own to prune.
+    fn write_loose(&self, pack: std::fs::File, names: &str) -> Result<(), String> {
+        let args = ["-c", "core.fsync=loose-object", "unpack-objects", "--strict", "-q"];
+        self.git_streamed(&[], &args, pack, None)?;
+        #[cfg(test)]
+        if let Some(meanwhile) = AFTER_UNPACK.take() {
+            meanwhile();
+        }
+        let mut owner = self.objects(&[])?;
+        for line in names.lines() {
+            if owner.info(line.split(' ').next().unwrap_or_default())?.is_none() {
+                return Err("an object is not there after it was written".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The pack as one of the repository's.
+    fn write_pack(&self, pack: std::fs::File) -> Result<(), String> {
         let into = self.pack_file();
         std::fs::create_dir_all(into.parent().unwrap_or(self.git_dir)).map_err(|e| e.to_string())?;
         let into = into.to_string_lossy().into_owned();
-        if let Err(why) = self.git_streamed(&[], &["index-pack", "--strict", "--stdin", &into], open_plain(&pack)?, None) {
+        let done = self.git_streamed(&[], &["index-pack", "--strict", "--stdin", &into], pack, None);
+        if done.is_err() {
             self.remove_unfinished_pack();
-            return Err(why.into());
         }
-        Ok(())
+        done
+    }
+
+    /// What the owner is told when the objects did not come in. A commit
+    /// in a terminal is named only when the working folder shows the command's
+    /// work on the branch it would go to.
+    fn not_written(&self, left: &Left) -> &'static str {
+        let here = target(&self.record.head);
+        let committable = self.mode == Mode::Apply
+            && left.head == self.record.head
+            && left.stashes.is_empty()
+            && left.changed.iter().all(|name| here == Some(name.as_str()));
+        if committable {
+            NOT_WRITTEN_COMMIT
+        } else {
+            NOT_WRITTEN
+        }
     }
 
     /// Count the new commits without a signature, from their headers.
@@ -1520,8 +1797,9 @@ impl<'a> Taking<'a> {
 
     /// After a try that changed nothing, the journal no longer says that a
     /// change had begun. After a change that could not be undone it stays.
-    fn forget_try(&mut self, out: &Outcome) -> Result<(), Stop> {
+    fn forget_try(&mut self, out: &mut Outcome) -> Result<(), Stop> {
         if self.unsettled {
+            out.for_next_start = true;
             self.journal.unsettled = true;
             return self.step(self.journal.step);
         }
@@ -1531,6 +1809,7 @@ impl<'a> Taking<'a> {
         // Its lock could not be removed: recovery needs the id to remove it.
         let lock_file = self.git_dir.join("index.lock");
         if self.journal.lock.as_ref().is_some_and(|lock| lock_id(&lock_file).as_ref() == Some(lock)) {
+            out.for_next_start = true;
             return Ok(());
         }
         (self.journal.lock, self.journal.plan) = (None, None);
@@ -1842,19 +2121,19 @@ impl<'a> Taking<'a> {
     /// Whether the last line of HEAD's log is of this run's calls, starts at
     /// the commit `old` (HEAD before the switch) is at now and ends at the one
     /// HEAD is at now.
-    fn head_logged_last(&self, old: &str) -> bool {
-        let Some(tail) = self.head_log_from(self.head_log_len().saturating_sub(4096)) else { return false };
-        let Some(line) = tail.split(|b| *b == b'\n').rfind(|line| !line.is_empty()) else { return false };
-        let commit = |name: &str| self.git(&[], &["rev-parse", "--verify", name], &[]).ok();
+    fn head_logged_last(&self, old: &str) -> Result<bool, Stop> {
+        let Some(tail) = self.head_log_from(self.head_log_len().saturating_sub(4096)) else { return Ok(false) };
+        let Some(line) = tail.split(|b| *b == b'\n').rfind(|line| !line.is_empty()) else { return Ok(false) };
+        let commit = |name: &str| self.git(&[], &["rev-parse", "--verify", name], &[]);
         let was = match target(old) {
-            Some(branch) => commit(branch),
-            None => Some(old.as_bytes().to_vec()),
+            Some(branch) => commit(branch)?,
+            None => old.as_bytes().to_vec(),
         };
-        let (Some(was), Some(at)) = (was, commit("HEAD")) else { return false };
+        let at = commit("HEAD")?;
         let mut ids = line.split(|b| *b == b' ');
         let (first, second) = (ids.next(), ids.next());
         let ours = line.ends_with(format!("\t{}", self.reason()).as_bytes());
-        ours && first == Some(was.trim_ascii()) && second == Some(at.trim_ascii())
+        Ok(ours && first == Some(was.trim_ascii()) && second == Some(at.trim_ascii()))
     }
 
     /// HEAD's log after its first `from` bytes; `None` when it cannot be read.
@@ -2143,7 +2422,7 @@ impl<'a> Taking<'a> {
     fn command(&self, env: &[(&str, &Path)], args: &[&str]) -> Result<std::process::Command, String> {
         #[cfg(test)]
         CALLS.with_borrow_mut(|c| c.push(verb(args).to_string()));
-        let mut command = hardened_git(&GitAt::repo(self.tree)).map_err(|e| e.to_string())?;
+        let mut command = hardened_git_listed(&GitAt::repo(self.tree), &self.filters).map_err(|e| e.to_string())?;
         let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
         command
             .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -2152,6 +2431,12 @@ impl<'a> Taking<'a> {
             .env("GIT_COMMITTER_EMAIL", "tool@localhost")
             .envs(env.iter().copied())
             .args(args);
+        #[cfg(test)]
+        CARRIED.with_borrow_mut(|all| all.push(command.get_args().map(|a| a.to_string_lossy().into_owned()).filter(|a| a.starts_with("filter.") && a.ends_with(".clean=")).collect()));
+        #[cfg(test)]
+        if verb(args) == "unpack-objects" {
+            UNPACK_ARGS.set(command.get_args().map(|a| a.to_string_lossy().into_owned()).collect());
+        }
         Ok(command)
     }
 
@@ -2307,7 +2592,7 @@ fn finish(
         // git repeats file content in some errors, so its text goes to the
         // log only.
         tracing::warn!(verb, error = %String::from_utf8_lossy(&err).trim(), "git failed");
-        return Err(format!("git {verb} failed"));
+        return Err(git_failed(verb));
     }
     if out.len() as u64 > most {
         return Err(format!("git {verb} answered more than is read"));

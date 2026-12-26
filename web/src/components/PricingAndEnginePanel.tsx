@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { SpendSettingsPanel } from './SpendSettingsPanel';
 import { UsageReportCard } from './usage-report/UsageReportCard';
+import { PlanUsageCard } from './plan-usage/PlanUsageCard';
 
 interface PricingModel {
   model_id: string;
@@ -127,6 +128,7 @@ export const PricingAndEnginePanel: React.FC = () => {
       </div>
 
       <UsageReportCard />
+      <PlanUsageCard />
 
       {/* Price list */}
       <div className="card">

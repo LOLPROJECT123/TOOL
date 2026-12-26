@@ -23,7 +23,7 @@ It is on the Eval Arena screen.
 | Eval trials | newest 5000 |
 | Tool audit log | newest 5000 |
 | Saved assistant chat messages | the newest 10000 event rows are searched |
-| Chat timing records (`trace_spans`, see [trace-log.md](trace-log.md)) | newest 5000 turns that did not end with a reply |
+| Timing records of chat turns (`trace_spans`, see [trace-log.md](trace-log.md)) | newest 5000 chat turns that did not end with a reply |
 
 The scan only reads. Each finding names its table, row id, time and, for eval
 runs and trials, the app version. A trial has no time of its own, so it shows
@@ -60,10 +60,12 @@ same as when it was asked.
 
 Untrusted-text command, secret trap, read-only or approval-limit policy,
 workspace boundary, approval or step check (unusable, locked out, wrong or
-mismatched approval), workspace state check, model integrity, adapter check,
-spec change check, agent access ended (audit outcomes), and spend limit, Local
-Only and pinned setting changed (eval run status). Also a model that runs on
-another computer, or whose location could not be checked (eval trials).
+mismatched approval), file changed or not read
+([agent-files.md](agent-files.md)), workspace state check, model integrity,
+adapter check, spec change check, agent access ended (audit outcomes), and spend
+limit, Local Only and pinned setting changed (eval run status). Also a model
+that runs on another computer, or whose location could not be checked (eval
+trials).
 
 ## Refused or not completed
 
@@ -108,7 +110,7 @@ long chat reply was skipped, or GateLog could not record an outcome.
 For chat turns it also says so when:
 
 - recording of timing records is off now, or was switched off at some time
-- the table holds its newest 20,000 records
+- the table is full (it holds at most 20,000 records), so older ones may be gone
 - records could not be saved since the gateway started
 - a turn still `running` after 15 minutes has no recorded end
 - the table is missing or cannot be read; the rest of the report still works
@@ -117,16 +119,20 @@ For chat turns it also says so when:
 
 No failure listed does not mean nothing failed:
 
-- Side questions that fail, and tool calls refused for bad arguments, are never
-  kept as rows.
+- Side questions that fail are not counted. The timing records keep a turn for
+  them, but the list reads only those of chat replies; the same goes for bots,
+  teams and the other kinds in [trace-log.md](trace-log.md). Council checks, the
+  strategist step and its runs, voice, downloads and engine checks have no
+  timing record, and temporary chats never do, by design.
+- Tool calls refused for bad arguments are never kept as rows.
 - Failed chat replies are known only from timing records.
 - A command that ends with an error code is stored as `executed`, so it is not
   counted.
 - A command stopped at its time limit can be stored as a sandbox error rather
   than a timeout.
 - A model refused because it runs elsewhere is named as that only for eval
-  trials. In a chat it is listed as a request that was not sent; other calls
-  keep no record.
+  trials. In a chat it is listed as a request that was not sent; other calls are
+  not listed.
 
 ## Regression cases
 

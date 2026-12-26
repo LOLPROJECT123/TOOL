@@ -15,16 +15,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tower::ServiceExt;
 
-const ROOT: &str = "test-token-0123456789abcdef0123456789";
+pub(super) const ROOT: &str = "test-token-0123456789abcdef0123456789";
 
-struct Env {
+pub(super) struct Env {
     _dir: tempfile::TempDir,
-    db: Database,
-    state: AppState,
-    app: Router,
+    pub(super) db: Database,
+    pub(super) state: AppState,
+    pub(super) app: Router,
 }
 
-fn env() -> Env {
+pub(super) fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = crate::config::GatewayConfig::default();
     cfg.data_dir = dir.path().to_path_buf();
@@ -55,7 +55,7 @@ fn env() -> Env {
     Env { _dir: dir, db: state.db.clone(), app: crate::api::build_router(state.clone()), state }
 }
 
-fn request(method: &str, uri: &str, token: &str, body: Option<Value>) -> Request<Body> {
+pub(super) fn request(method: &str, uri: &str, token: &str, body: Option<Value>) -> Request<Body> {
     let b = Request::builder()
         .method(method)
         .uri(uri)
@@ -67,7 +67,7 @@ fn request(method: &str, uri: &str, token: &str, body: Option<Value>) -> Request
     }
 }
 
-async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, String) {
+pub(super) async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, String) {
     let res = app.clone().oneshot(request(method, uri, token, body)).await.unwrap();
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024).await.unwrap();
@@ -75,17 +75,19 @@ async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<V
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Engine {
+pub(super) enum Engine {
     /// Answers; reports usage only for a whole reply.
     Replies,
     /// Sends one piece of the reply, then holds the connection open.
     Hangs,
     /// HTTP 500 with the given text.
     Fails,
+    /// The provider's filter declines the request.
+    Declines,
 }
 
 /// Reply text, reasoning and error text all carry `marker`.
-async fn engine(kind: Engine, marker: &'static str) -> String {
+pub(super) async fn engine(kind: Engine, marker: &'static str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -117,12 +119,23 @@ async fn engine(kind: Engine, marker: &'static str) -> String {
                 let piece = json!({ "choices": [ { "delta": { "content": text } } ] });
                 let out = match kind {
                     // The "where does this model run" check is answered, so the call itself fails.
-                    Engine::Fails if String::from_utf8_lossy(&req).contains("/api/show ") => {
+                    Engine::Fails | Engine::Declines if String::from_utf8_lossy(&req).contains("/api/show ") => {
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
                     }
                     Engine::Fails => {
                         let body = format!("{{\"error\":{{\"message\":\"{marker} error\"}}}}");
                         format!("HTTP/1.1 500 Oops\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    Engine::Declines => {
+                        let (ct, body) = if streaming {
+                            let last = json!({ "choices": [ { "delta": {}, "finish_reason": "content_filter" } ] });
+                            ("text/event-stream", format!("data: {last}\n\ndata: [DONE]\n\n"))
+                        } else {
+                            let whole = json!({ "choices": [
+                                { "message": { "content": "" }, "finish_reason": "content_filter" } ] });
+                            ("application/json", whole.to_string())
+                        };
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     }
                     Engine::Hangs => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {piece}\n\n"
@@ -152,7 +165,7 @@ async fn engine(kind: Engine, marker: &'static str) -> String {
     format!("http://{addr}")
 }
 
-fn chat(e: &Env, title: &str) -> String {
+pub(super) fn chat(e: &Env, title: &str) -> String {
     e.db.create_session(title, "local_only", "qwen3", "ollama", "Auto", "Standard", "native").unwrap().id
 }
 
@@ -257,7 +270,7 @@ async fn compaction_is_a_span_inside_the_turn() {
 }
 
 /// Every text column of the table, for searching.
-fn table_text(db: &Database) -> String {
+pub(super) fn table_text(db: &Database) -> String {
     db.with_conn(|c| {
         let mut st = c.prepare("SELECT * FROM trace_spans")?;
         let n = st.column_count();
@@ -694,6 +707,7 @@ fn the_preview_list_names_every_field_a_span_can_write() {
         left_computer: Some(true),
         decline_category: Some("other".into()),
         served_tracked: true,
+        origin: Some("team".into()),
     };
     // Some fields are written for one kind of span only.
     let rows = [row("turn"), row("model_call"), row("compaction")];

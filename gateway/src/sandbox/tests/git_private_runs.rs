@@ -133,6 +133,16 @@ fn a_dropped_run_is_kept() {
 }
 
 #[test]
+fn a_dropped_run_with_a_begun_take_over_is_left_for_the_next_start() {
+    let p = project();
+    let run = p.start();
+    let folder = run.folder();
+    std::fs::write(folder.join("takeover.json"), "{}").unwrap();
+    drop(run);
+    assert!(!folder.join("kept").exists() && unfinished_runs(&p.root).contains(&folder));
+}
+
+#[test]
 fn a_run_that_was_never_started_is_deleted() {
     let p = project();
     let run = p.start();

@@ -124,13 +124,16 @@ pub fn check_team_admission(
     let mult = ((active.len() as f64) * (rounds as f64) * 0.85).max(1.0);
 
     let (action, note) = if est_mem > usable_local_gb && local_count > 1 {
-        (
-            "queue_sequential".to_string(),
+        // 0: not known. It is not said as a size.
+        let why = if usable_local_gb <= 0.0 {
+            "The memory for models is not known, so turns run one after another.".to_string()
+        } else {
             format!(
                 "Estimated {:.1} GB for {} local participants exceeds {:.1} GB usable compute — serializing turns instead of failing.",
                 est_mem, local_count, usable_local_gb
-            ),
-        )
+            )
+        };
+        ("queue_sequential".to_string(), why)
     } else {
         (
             "admit_parallel".to_string(),
@@ -201,7 +204,9 @@ async fn run_participant_turn(
     }
 
     // Spend gate (#71): every turn reserves within the team's run.
-    let permit = crate::spend::reserve(db, run, &gen_req).map_err(|e| anyhow!(e.to_string()))?;
+    let permit = crate::spend::reserve(db, run, &gen_req)
+        .inspect_err(|_| crate::trace_log::spend_refused())
+        .map_err(|e| anyhow!(e.to_string()))?;
     let mut resp = generate_completion(&gen_req, &permit, vault, true, 0.0).await?;
     let cost = permit.settle(&mut resp.metrics);
     Ok((
@@ -427,6 +432,32 @@ pub fn majority_vote(samples: &[String]) -> (String, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_that_was_not_read_queues_turns_without_naming_a_size() {
+        let local = |id: &str| TeamParticipant {
+            id: id.into(),
+            display_name: id.into(),
+            provider: "local_builtin".into(),
+            model_id: "qwen3-4b-local".into(),
+            endpoint: None,
+            role: "implementer".into(),
+            muted: false,
+            max_cost_usd: None,
+        };
+        let req = TeamProjectRequest {
+            task: "t".into(),
+            strategy: "solo".into(),
+            privacy_class: "local_only".into(),
+            max_budget_usd: None,
+            max_rounds: None,
+            participants: vec![local("a"), local("b")],
+            human_steering: None,
+        };
+        let admission = check_team_admission(&req, 0.0).unwrap();
+        assert_eq!(admission.action, "queue_sequential");
+        assert_eq!(admission.note, "The memory for models is not known, so turns run one after another.");
+    }
 
     /// Phase 2 Acceptance Test: Mixed team (local + paid) completes a project task with roles,
     /// challenge round, and decision log; and a local_only workspace refuses a paid participant.

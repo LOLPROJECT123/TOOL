@@ -66,10 +66,13 @@ export function Messages({ chat }: { chat: Chat }) {
   const follow = useRef(true);
   const { events, streamingText, metrics, sending } = chat;
 
+  // What Automatic picked, said once the reply is complete.
+  const picked = sending ? undefined : chat.picked?.line;
+
   // Follow new text only while the reader is at the bottom.
   useEffect(() => {
     if (follow.current) end.current?.scrollIntoView({ block: 'end' });
-  }, [events.length, streamingText]);
+  }, [events.length, streamingText, picked]);
 
   return (
     <div
@@ -101,6 +104,10 @@ export function Messages({ chat }: { chat: Chat }) {
           </li>
         )}
       </ol>
+      {/* Always there, so a screen reader hears what appears in it. */}
+      <div className="m-picked" role="status">
+        {picked && <p>{picked}</p>}
+      </div>
       <div ref={end} />
     </div>
   );
