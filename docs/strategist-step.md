@@ -1,8 +1,7 @@
 # The strategist step
 
 One question to a small model, checked, with a suggestion for what to do next.
-TOOL takes one step when you ask for it. It does not repeat it or act on the
-suggestion by itself.
+TOOL takes one step when you ask for it, or repeats it in a run you start.
 
 Only the owner can use it.
 
@@ -23,6 +22,37 @@ Only the owner can use it.
 
 A step can be stopped like a chat reply: send an `x-run-id` header and call
 `POST /api/stops/{id}`.
+
+## Repeat until done
+
+`POST /api/router/strategist/run` repeats the step on the gateway. It takes a
+`goal` instead of a `prompt`, the step's other fields, and optionally
+`stronger` (`provider`, `model_id`, `endpoint`) and `max_minutes` (default 60,
+at most 240).
+
+- One run goes at a time. A second start is told which one is going.
+- A start may carry a `start_id` (8 to 64 letters, digits or dashes). Sent
+  again, it gives back that run with `"repeated": true` and starts nothing, as
+  long as the run is still kept (the last 200 are). The same id with another
+  request is refused (409). `GET` takes `session_id` or `start_id`.
+- At the time limit the run ends, and so does the step being asked.
+- Going on in a session can only keep or lower its limits. Each time you go on,
+  the new run gets its own run time.
+- The run's result is the `answer` of the last answered step. A reply without
+  one has no answer. With `test_code`, the answer is the reply that was tested.
+  A score without tests is the model's own estimate.
+- Stop also ends a test run that is going on in the sandbox.
+
+- It ends when the session stops (below), when a step is refused or its call
+  fails (nothing is retried by itself), or when you press Stop.
+- The next question holds the goal, the last answer cut short and what its check
+  found, marked as material and not as instructions.
+- The stronger model is asked once per session, when the score stops rising. A
+  paid one needs `allow_paid` and the Settings switch.
+- The run goes on when the caller goes away. `GET /api/router/strategist/run`
+  shows it; `POST /api/router/strategist/run/stop` with `session_id` stops it.
+- A run that was going when the gateway stopped is shown as interrupted. Going
+  on with it counts against the same session limits.
 
 ## Limits
 
@@ -54,7 +84,11 @@ sandbox), `halt_declined` (the provider declined). After a stop, use a new
 A score is `null` when there is none: the step is running, failed, was
 declined, gave an unreadable reply, or could not be checked.
 
+A step's `answer` is the answer its reply held, and `null` when it held none.
+With `test_code` it is the reply that was tested.
+
 ## Past steps
 
 `GET /api/router/strategist/ledger?session_id=…` lists steps, newest first,
-with state, score, tokens and cost.
+with state, score, tokens and cost. `answer` is filled in when `session_id` is
+given, and `null` without it.
