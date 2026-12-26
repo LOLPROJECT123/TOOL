@@ -782,32 +782,53 @@ mod searching {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "{:?}", std::io::Error::last_os_error());
     }
 
+    /// The moments at which a listed name can change: before it is opened, and
+    /// on unix also between the look at it and its opening.
+    fn before_the_opening() -> &'static [Step] {
+        if cfg!(unix) {
+            &[Step::Listed, Step::Looked]
+        } else {
+            &[Step::Listed]
+        }
+    }
+
     #[test]
     fn a_search_reads_only_what_it_listed_in_place() {
         in_time(60, || {
-            // A file becomes a link between its listing and its opening.
-            let e = project();
-            let (file, outside) = (e.ws.join("sub").join("a.txt"), e.outside.clone());
-            let file_link = Rc::new(Cell::new(false));
-            let made = file_link.clone();
-            let (hook, ran) = once(Step::Listed, "a.txt", move || made.set(link_at_a_file(&file, &outside)));
-            let result = found(&run(&e, None, 50));
-            assert!(ran.get());
-            let case = if file_link.get() { "a file link" } else { "a junction (no right to make a file link)" };
-            println!("a_search_reads_only_what_it_listed_in_place: {case}");
-            assert_eq!(hits(&result), Vec::<String>::new());
-            drop(hook);
+            for &step in before_the_opening() {
+                // A file becomes a link between its listing and its opening.
+                let e = project();
+                let (file, outside) = (e.ws.join("sub").join("a.txt"), e.outside.clone());
+                let file_link = Rc::new(Cell::new(false));
+                let made = file_link.clone();
+                let (hook, ran) = once(step, "a.txt", move || made.set(link_at_a_file(&file, &outside)));
+                let result = found(&run(&e, None, 50));
+                assert!(ran.get(), "{step:?}");
+                let case = if file_link.get() { "a file link" } else { "a junction (no right to make a file link)" };
+                println!("a_search_reads_only_what_it_listed_in_place: {step:?}: {case}");
+                assert_eq!(hits(&result), Vec::<String>::new(), "{step:?}");
+                drop(hook);
 
-            // A folder becomes a link to a folder outside.
-            let e = project();
-            let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("target"));
-            let (_hook, ran) = once(Step::Listed, "sub", move || {
-                std::fs::rename(&sub, moved).unwrap();
-                make_dir_link(&sub, &outside);
-            });
-            assert_eq!(hits(&found(&run(&e, None, 50))), Vec::<String>::new());
-            assert!(ran.get());
+                // A folder becomes a link to a folder outside.
+                let e = project();
+                let (sub, outside, moved) = (e.ws.join("sub"), e.outside.clone(), e.ws.join("target"));
+                let (_hook, ran) = once(step, "sub", move || {
+                    std::fs::rename(&sub, moved).unwrap();
+                    make_dir_link(&sub, &outside);
+                });
+                assert_eq!(hits(&found(&run(&e, None, 50))), Vec::<String>::new(), "{step:?}");
+                assert!(ran.get(), "{step:?}");
+            }
         });
+    }
+
+    #[test]
+    fn a_held_folder_opens_only_a_name_in_it() {
+        let e = project();
+        let top = open_folder(&e.ws, ".").unwrap();
+        for path in ["..", "../outside"] {
+            assert!(top.child(std::ffi::OsStr::new(path)).is_err(), "{path}");
+        }
     }
 
     #[cfg(unix)]
@@ -1228,15 +1249,17 @@ mod searching {
     #[test]
     fn a_search_takes_what_a_name_is_from_what_it_opened() {
         // A file when listed, a folder when opened.
-        let e = project();
-        let file = e.ws.join("sub").join("a.txt");
-        let (_hook, ran) = once(Step::Listed, "a.txt", move || {
-            std::fs::remove_file(&file).unwrap();
-            std::fs::create_dir(&file).unwrap();
-            std::fs::write(file.join("in.txt"), "needle deeper\n").unwrap();
-        });
-        assert_eq!(hits(&found(&run(&e, None, 50))), ["sub/a.txt/in.txt:1"]);
-        assert!(ran.get());
+        for &step in before_the_opening() {
+            let e = project();
+            let file = e.ws.join("sub").join("a.txt");
+            let (_hook, ran) = once(step, "a.txt", move || {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                std::fs::write(file.join("in.txt"), "needle deeper\n").unwrap();
+            });
+            assert_eq!(hits(&found(&run(&e, None, 50))), ["sub/a.txt/in.txt:1"], "{step:?}");
+            assert!(ran.get(), "{step:?}");
+        }
     }
 
     #[test]
