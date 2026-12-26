@@ -23,6 +23,7 @@ mod engine_measure;
 mod ensemble;
 mod failure_mining;
 mod fleet;
+mod hands;
 mod harness_engine;
 mod images;
 mod inbox;

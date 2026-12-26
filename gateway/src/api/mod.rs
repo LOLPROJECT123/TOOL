@@ -205,6 +205,7 @@ pub fn build_router(state: AppState) -> Router {
         // Usage by actor and by chat (#48): owner only, read only.
         .merge(crate::usage_report::routes())
         .merge(crate::notices::routes())
+        .merge(crate::hands::routes())
         // Phase 2: Cross-provider teams
         .route("/teams/run", post(teams_run).layer(axum::middleware::from_fn(crate::stops::stoppable)))
         .route("/teams/runs", get(list_teams_runs))
