@@ -869,3 +869,236 @@ fn the_kept_listings_are_limited() {
     trim(&mut bases, 0, 0);
     assert_eq!(bases.keys().next().unwrap(), Path::new("b"));
 }
+
+/// The lines of a look in which `change` is made at the moment the look is
+/// about to open `name` for the `nth` time, the listings already taken.
+fn after_changing_at(ws: &Path, make: impl FnOnce(), name: &str, nth: usize, change: impl FnOnce() + 'static) -> Vec<String> {
+    use crate::sandbox::project_files::{at_step, Step};
+    let before = Listing::take(ws);
+    make();
+    let after = Listing::take(ws);
+    let wanted = ws.join(name);
+    let step = if cfg!(windows) { Step::Opening } else { Step::Looked };
+    let left = std::rc::Rc::new(std::cell::Cell::new(nth));
+    let seen = left.clone();
+    let mut change = Some(change);
+    let _hook = at_step(move |at, path| {
+        if at == step && seen.get() > 0 && path.ends_with(wanted.file_name().unwrap()) && same_end(path, &wanted) {
+            seen.set(seen.get() - 1);
+            if seen.get() == 0 {
+                (change.take().unwrap())();
+            }
+        }
+    });
+    let lines = compare(&before, &after, true).lines();
+    assert_eq!(left.get(), 0, "{name} was not opened {nth} times: {lines:?}");
+    lines
+}
+
+/// Whether two paths of the project end in the same two names. The held path
+/// may be spelled unlike the one the test made.
+fn same_end(a: &Path, b: &Path) -> bool {
+    let end = |p: &Path| p.components().rev().take(2).map(|c| c.as_os_str().to_ascii_lowercase()).collect::<Vec<_>>();
+    end(a) == end(b)
+}
+
+/// A link at `link` to `target`; where no file link can be made, a junction to
+/// the folder of `target`.
+fn link_to_file(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(target, link) {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no file link can be made on this runner: {e}");
+        println!("no file link here, a junction instead");
+        folder_link(link, target.parent().unwrap());
+    }
+}
+
+#[test]
+fn a_settings_file_that_became_a_link_is_not_read() {
+    let (t, ws) = project();
+    let outside = t.path().join("outside/config");
+    write(&outside, "[core]\n\tpager = x\n");
+    let config = ws.join("sub/.git/config");
+    let lines = after_changing_at(&ws, || git_folder(&ws.join("sub/.git"), ""), ".git/config", 1, move || {
+        std::fs::remove_file(&config).unwrap();
+        link_to_file(&config, &outside);
+    });
+    one(&lines, "sub/.git", "settings that could not be read");
+    assert!(!lines[0].contains("pager"), "{lines:?}");
+}
+
+#[test]
+fn a_git_file_that_became_a_link_names_no_folder() {
+    let (t, ws) = project();
+    git_folder(&ws.join("plain"), "");
+    git_folder(&ws.join("store"), PROGRAM);
+    let outside = t.path().join("outside/pointer");
+    write(&outside, "gitdir: ../store\n");
+    let pointer = ws.join("a/.git");
+    let lines = after_changing_at(&ws, || write(&ws.join("a/.git"), "gitdir: ../plain\n"), "a/.git", 1, move || {
+        std::fs::remove_file(&pointer).unwrap();
+        link_to_file(&pointer, &outside);
+    });
+    one(&lines, "a/.git", "a .git file that could not be read");
+}
+
+/// A folder on the way to a settings file.
+#[test]
+fn a_folder_on_the_way_that_became_a_link_is_not_entered() {
+    let (t, ws) = project();
+    let outside = t.path().join("outside");
+    git_folder(&outside.join(".git"), "[core]\n\tpager = x\n");
+    let (sub, aside) = (ws.join("sub"), ws.join("aside"));
+    let lines = after_changing_at(&ws, || git_folder(&ws.join("sub/.git"), ""), "project/sub", 1, move || {
+        std::fs::rename(&sub, &aside).unwrap();
+        folder_link(&sub, &outside);
+    });
+    one(&lines, "sub/.git", "settings that could not be read");
+    assert!(!lines[0].contains("pager"), "{lines:?}");
+}
+
+/// The same for a part of what a `.git` file names: at the look for it, and at
+/// the judgement of what it names.
+#[test]
+fn a_folder_a_git_file_leads_through_that_became_a_link_is_not_entered() {
+    for nth in [1, 2] {
+        let (t, ws) = project();
+        let outside = t.path().join("outside");
+        write(&outside.join("store/config"), "[core]\n\tpager = x\n");
+        write(&ws.join("way/store/config"), PROGRAM);
+        let (way, aside) = (ws.join("way"), ws.join("aside"));
+        let lines = after_changing_at(&ws, || write(&ws.join("c/.git"), "gitdir: ../way/store\n"), "project/way", nth, move || {
+            std::fs::rename(&way, &aside).unwrap();
+            folder_link(&way, &outside);
+        });
+        let why = if nth == 1 { "a .git file whose folder is reached through a link" } else { "settings that could not be read" };
+        one(&lines, "c/.git", why);
+        assert!(!lines[0].contains("pager"), "{lines:?}");
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_opened_is_said_as_that() {
+    let (_t, ws) = project();
+    // Longer than any file system takes, so asking for it fails.
+    let name = "n".repeat(300);
+    let lines = after(&ws, || write(&ws.join("a/.git"), &format!("gitdir: ../{name}\n")));
+    one(&lines, "a/.git", "a .git file whose folder could not be read");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_git_file_with_a_trailing_dot_names_no_folder() {
+    let (_t, ws) = project();
+    let lines = after(&ws, || {
+        git_folder(&ws.join("store"), PROGRAM);
+        write(&ws.join("a/.git"), "gitdir: ../store.\n");
+    });
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("repository at \"store\"") && l.contains("core.fsmonitor")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("repository at \"a/.git\"") && l.contains("a .git file that names no folder")), "{lines:?}");
+}
+
+/// Two listed folders can be one and the same, as with a folder mounted twice.
+#[test]
+fn of_two_listed_folders_that_are_one_the_path_as_written_is_taken() {
+    let (_t, ws) = project();
+    let before = Listing::take(&ws);
+    git_folder(&ws.join("store"), "");
+    write(&ws.join("a/.git"), "gitdir: ../store\n");
+    let mut after = Listing::take(&ws);
+    let store = after.found.iter().find(|f| f.1 == Kind::Folder).unwrap().clone();
+    after.found.push((ws.join("other"), Kind::Folder, store.2));
+    let report = compare(&before, &after, true);
+    let pointer = report.findings.iter().find(|f| f.path == ws.join("a/.git")).unwrap();
+    assert_eq!(pointer.git_folder, Some(ws.join("store")));
+}
+
+#[test]
+fn a_change_inside_a_file_the_fingerprint_reads_changes_it() {
+    let (_t, ws) = project();
+    let folder = ws.join("g");
+    git_folder(&folder, "");
+    for part in ["config", "hooks/pre-commit"] {
+        write(&folder.join(part), "one\n");
+        let before = fingerprint(&folder);
+        write(&folder.join(part), "two\n");
+        assert!(before.is_some() && before != fingerprint(&folder), "{part}");
+    }
+}
+
+#[test]
+fn without_the_project_folder_held_nothing_is_read() {
+    let (_t, ws) = project();
+    git_folder(&ws.join("store"), "");
+    write(&ws.join("a/.git"), "gitdir: ../store\n");
+    let reads = Reads { path: ws.clone(), held: None };
+    assert!(reads.small(&ws.join("store/config")).is_none());
+    assert_eq!(pointed_to(&reads, &ws.join("a/.git"), &ws).err(), Some("a .git file that could not be read"));
+    let verdict = judge_in(&reads, &ws.join("store"), &Listing::take(&ws), &Default::default(), MAX_ITEMS);
+    assert_eq!(verdict, Verdict::CouldStart("settings that could not be read".into()));
+    assert!(fingerprint_in(&reads, &ws.join("store")).is_none());
+}
+
+#[test]
+fn a_name_listed_as_a_file_that_is_a_folder_counts_as_not_read() {
+    let (_t, ws) = project();
+    let config = ws.join("sub/.git/config");
+    let lines = after_changing_at(&ws, || git_folder(&ws.join("sub/.git"), ""), ".git/config", 1, move || {
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+    });
+    one(&lines, "sub/.git", "settings that could not be read");
+}
+
+/// Nothing waits for the other end of a pipe.
+#[cfg(unix)]
+#[test]
+fn a_settings_file_that_became_a_pipe_counts_as_not_read() {
+    let (_t, ws) = project();
+    let config = ws.join("sub/.git/config");
+    let lines = after_changing_at(&ws, || git_folder(&ws.join("sub/.git"), ""), ".git/config", 1, move || {
+        std::fs::remove_file(&config).unwrap();
+        let name = std::ffi::CString::new(config.into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: `name` ends in zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    });
+    one(&lines, "sub/.git", "settings that could not be read");
+}
+
+/// A git folder is known by which folder it is: a submodule's work tree stays
+/// the usual layout when its `.git` file writes other letters.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_git_file_naming_its_folder_in_other_case_is_judged_as_before() {
+    let (_t, ws) = project();
+    let lines = after(&ws, || {
+        git_folder(&ws.join("modules/store"), "[core]\n\tworktree = ../../dep\n");
+        write(&ws.join("dep/.git"), "gitdir: ../Modules/STORE\n");
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_git_file_with_a_colon_in_a_part_names_no_folder() {
+    let (_t, ws) = project();
+    git_folder(&ws.join("store"), "");
+    let lines = after(&ws, || write(&ws.join("a/.git"), "gitdir: ../store::$INDEX_ALLOCATION\n"));
+    one(&lines, "a/.git", "a .git file that names a folder outside the project");
+}
+
+#[test]
+fn a_repository_deeper_than_the_walk_goes_is_still_judged() {
+    let (_t, ws) = project();
+    let deep = "d/".repeat(70);
+    let lines = after(&ws, || {
+        git_folder(&ws.join(&deep).join("sub/.git"), PROGRAM);
+        git_folder(&ws.join(&deep).join("store"), "");
+        write(&ws.join(&deep).join("a/.git"), "gitdir: ../store\n");
+    });
+    // The path is shortened in the line.
+    assert!(lines.len() == 1 && lines[0].starts_with("TOOL: the new repository at \"d/d/d/") && lines[0].contains("core.fsmonitor"), "{lines:?}");
+}

@@ -13,12 +13,17 @@
 //!
 //! TOOL's data folder, when the workspace holds it, is not listed. A new
 //! `.git` file that points into it is judged and named like any other.
+//!
+//! The text of a settings or `.git` file is read through the folders that lead
+//! to it: each name is opened from the one held before, from the project folder
+//! on, and links are not followed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -26,6 +31,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::git_map::{each_setting, holds_a_git_folder, is_dot_git, root_is_a_git_folder};
+use super::project_files::{open_folder, Child, Held};
 use super::{LaunchOutput, OutputTail, SandboxMode, SandboxTier};
 
 /// Directory entries one listing may look at, as for the scan before a run.
@@ -179,6 +185,7 @@ impl Listing {
             .unwrap_or_else(|_| workspace.to_path_buf());
         let mut out = Listing { workspace: workspace.clone(), ..Default::default() };
         let own = own_folders_below(&workspace);
+        let reads = Reads::of(&workspace);
         let mut left = max;
         let mut todo = vec![workspace.clone()];
         // Folders below which nothing is taken as a repository of its own when
@@ -219,7 +226,7 @@ impl Listing {
                 } else if named(name, ".git") {
                     let id = identity(&path);
                     let what = if kind.is_symlink() { Kind::Link } else { Kind::File };
-                    if let Some(text) = (what == Kind::File).then(|| read_small(&path)).flatten() {
+                    if let Some(text) = (what == Kind::File).then(|| reads.small(&path)).flatten() {
                         out.texts.insert(path.clone(), Sha256::digest(text).into());
                     }
                     out.found.push((path, what, id));
@@ -231,8 +238,8 @@ impl Listing {
             .found
             .iter()
             .filter(|(p, kind, _)| *kind == Kind::File && p.file_name().is_some_and(is_dot_git) && !inside_one(p))
-            .filter_map(|(p, _, _)| pointed_to(p, &workspace).ok())
-            .filter_map(|target| identity(&target))
+            .filter_map(|(p, _, _)| pointed_to(&reads, p, &workspace).ok())
+            .map(|(_, id)| id)
             .collect();
         for (dir, id) in folders {
             let kept = if dir == workspace {
@@ -240,7 +247,7 @@ impl Listing {
             } else {
                 !inside_one(&dir) && (stops.contains(&dir) || id.is_some_and(|id| pointed.contains(&id)))
             };
-            let seen = Seen { kept, settings: if kept { None } else { fingerprint(&dir) } };
+            let seen = Seen { kept, settings: if kept { None } else { fingerprint_in(&reads, &dir) } };
             if let Some(id) = id {
                 out.known.insert(id, seen);
             }
@@ -279,9 +286,15 @@ impl Listing {
     }
 }
 
+/// `fingerprint_in` for a folder by itself.
+#[cfg(test)]
+fn fingerprint(root: &Path) -> Option<[u8; 32]> {
+    fingerprint_in(&Reads::of(root), root)
+}
+
 /// What the judgement of a git folder rests on: its settings, hooks, pointers
 /// and unfinished work. `None` when a part of it could not be read.
-fn fingerprint(root: &Path) -> Option<[u8; 32]> {
+fn fingerprint_in(reads: &Reads, root: &Path) -> Option<[u8; 32]> {
     let mut hash = Sha256::new();
     let mut add = |part: &[u8]| {
         hash.update((part.len() as u64).to_le_bytes());
@@ -293,7 +306,10 @@ fn fingerprint(root: &Path) -> Option<[u8; 32]> {
         Some(list)
     };
     let watched = ["config", "config.worktree", "commondir", "hooks", "remotes", "branches", "rebase-merge", "rebase-apply", "sequencer"];
-    for (name, kind) in sorted(root)? {
+    let list = sorted(root)?;
+    // Held once for this folder; its files are read by name from it.
+    let held = reads.hold(root);
+    for (name, kind) in list {
         if !kind.is_symlink() && !watched.iter().any(|w| named(&name, w)) {
             continue;
         }
@@ -303,8 +319,12 @@ fn fingerprint(root: &Path) -> Option<[u8; 32]> {
         if kind.is_symlink() {
             add(std::fs::read_link(&path).ok()?.to_string_lossy().as_bytes());
         } else if kind.is_file() {
-            add(&read_small(&path)?);
+            add(&read_small(held.as_deref()?, &name)?);
         } else if ["hooks", "remotes", "branches"].iter().any(|w| named(&name, w)) {
+            let inside = held.as_deref().and_then(|h| match open_next(h, &name) {
+                Ok(At::Folder(folder)) => Some(folder),
+                _ => None,
+            });
             for (inner, kind) in sorted(&path)? {
                 if named(&name, "hooks") && kind.is_file() && inner.to_string_lossy().ends_with(".sample") {
                     continue;
@@ -312,7 +332,7 @@ fn fingerprint(root: &Path) -> Option<[u8; 32]> {
                 add(inner.to_string_lossy().as_bytes());
                 add(&[u8::from(kind.is_dir()), u8::from(kind.is_symlink())]);
                 if kind.is_file() {
-                    add(&read_small(&path.join(&inner))?);
+                    add(&read_small(inside.as_ref()?, &inner)?);
                 }
             }
         }
@@ -361,16 +381,33 @@ pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report 
     }
     report.unread = after.unread.difference(&before.unread).cloned().collect();
     let old: HashSet<(&Path, Kind, Option<Id>)> = before.found.iter().map(|(p, k, i)| (p.as_path(), *k, *i)).collect();
+    let reads = Reads::of(&after.workspace);
+    // The git folders of the listing by identity: what a `.git` file names is
+    // known by the path the listing has, however the file spells it.
+    let listed: HashMap<Id, &PathBuf> = after.found.iter().filter(|f| f.1 == Kind::Folder).filter_map(|(p, _, id)| Some(((*id)?, p))).collect();
+    let spelled: HashSet<&Path> = after.found.iter().filter(|f| f.1 == Kind::Folder).map(|f| f.0.as_path()).collect();
+    // What each `.git` file leads to, asked once for this comparison. The path
+    // as the file spells it, when that is one of the listing's.
+    let targets: HashMap<&Path, Result<PathBuf, &str>> = after
+        .found
+        .iter()
+        .filter(|f| f.1 == Kind::File)
+        .map(|(pointer, _, _)| {
+            let target = pointed_to(&reads, pointer, &after.workspace).map(|(path, id)| match listed.get(&id) {
+                Some(known) if !spelled.contains(path.as_path()) => (*known).clone(),
+                _ => path,
+            });
+            (pointer.as_path(), target)
+        })
+        .collect();
     // The folders whose `.git` file leads to each git folder.
     let mut trees: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    for (path, kind, _) in &after.found {
-        if *kind == Kind::File {
-            if let (Ok(target), Some(dir)) = (pointed_to(path, &after.workspace), path.parent()) {
-                trees.entry(target).or_default().push(dir.to_path_buf());
-            }
+    for (path, target) in &targets {
+        if let (Ok(target), Some(dir)) = (target, path.parent()) {
+            trees.entry(target.clone()).or_default().push(dir.to_path_buf());
         }
     }
-    let judge = |folder: &Path| judge_folder(folder, before, &trees, MAX_ITEMS);
+    let judge = |folder: &Path| judge_in(&reads, folder, before, &trees, MAX_ITEMS);
     for (path, kind, id) in &after.found {
         let mut new = true;
         let (git_folder, verdict) = match kind {
@@ -378,7 +415,7 @@ pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report 
                 Some(seen) if !keeps || seen.kept => continue,
                 Some(seen) => {
                     let verdict = judge(path);
-                    if verdict == Verdict::Ordinary || (seen.settings.is_some() && seen.settings == fingerprint(path)) {
+                    if verdict == Verdict::Ordinary || (seen.settings.is_some() && seen.settings == fingerprint_in(&reads, path)) {
                         continue;
                     }
                     new = false;
@@ -388,7 +425,7 @@ pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report 
             },
             _ if old.contains(&(path.as_path(), *kind, *id)) && before.texts.get(path) == after.texts.get(path) => continue,
             Kind::Link => (None, Verdict::CouldStart("a link named .git".into())),
-            Kind::File => match pointed_to(path, &after.workspace) {
+            Kind::File => match targets[path.as_path()].clone() {
                 // Judged also when it was there before: git will now read it
                 // from here.
                 Ok(target) => {
@@ -485,15 +522,85 @@ fn shown(text: &str, max: usize) -> String {
     out
 }
 
-/// A small plain file's bytes; a link is not followed.
-fn read_small(path: &Path) -> Option<Vec<u8>> {
+/// A small plain file's bytes, of one that was opened from a held folder.
+fn read_small(folder: &Held, name: &OsStr) -> Option<Vec<u8>> {
     use std::io::Read;
-    if !std::fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
-    }
+    let Ok(Child::File(file)) = folder.child(name) else { return None };
     let mut out = Vec::new();
-    std::fs::File::open(path).ok()?.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut out).ok()?;
+    file.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut out).ok()?;
     (out.len() as u64 <= MAX_SETTINGS_BYTES).then_some(out)
+}
+
+/// What is at a path below the project folder.
+enum At {
+    Folder(Held),
+    /// Something that is no folder.
+    File,
+    /// Nothing that can be opened.
+    Nothing,
+}
+
+const LINKED: &str = "a .git file whose folder is reached through a link";
+/// Something is there, or may be, and it could not be opened.
+const UNOPENED: &str = "a .git file whose folder could not be read";
+
+/// What `name` in a held folder is; a link is refused.
+fn open_next(folder: &Held, name: &OsStr) -> Result<At, &'static str> {
+    Ok(match folder.child(name) {
+        Ok(Child::Folder(folder)) => At::Folder(folder),
+        Ok(Child::File(_) | Child::Other) => At::File,
+        Ok(Child::Link) => return Err(LINKED),
+        Err(e) if e.kind() == ErrorKind::NotFound => At::Nothing,
+        Err(_) => return Err(UNOPENED),
+    })
+}
+
+/// The project folder, held for one listing or look. What is read is reached
+/// from it one name at a time. Any other folder is held only while one thing is
+/// read or judged, not for the whole look.
+struct Reads {
+    path: PathBuf,
+    held: Option<Rc<Held>>,
+}
+
+impl Reads {
+    /// When the project folder cannot be held, every read counts as one that
+    /// could not be read.
+    fn of(workspace: &Path) -> Reads {
+        Reads { path: workspace.to_path_buf(), held: open_folder(workspace, ".").ok().map(Rc::new) }
+    }
+
+    /// The folder at `path`, held; `None` when it cannot be opened.
+    fn hold(&self, path: &Path) -> Option<Rc<Held>> {
+        if path == self.path {
+            return self.held.clone();
+        }
+        match self.at(path) {
+            Ok(At::Folder(folder)) => Some(Rc::new(folder)),
+            _ => None,
+        }
+    }
+
+    /// What is at `path`, the project folder or a path below it.
+    fn at(&self, path: &Path) -> Result<At, &'static str> {
+        let Some(top) = &self.held else { return Ok(At::Nothing) };
+        let mut names = path.components().skip(self.path.components().count()).map(Component::as_os_str);
+        let Some(first) = names.next() else { return Ok(At::Nothing) };
+        let mut at = open_next(top, first)?;
+        for name in names {
+            at = match at {
+                At::Folder(folder) => open_next(&folder, name)?,
+                _ => At::Nothing,
+            };
+        }
+        Ok(at)
+    }
+
+    /// `read_small` of the file at `path`, below the project folder.
+    fn small(&self, path: &Path) -> Option<Vec<u8>> {
+        let (folder, name) = (path.parent()?, path.file_name()?);
+        read_small(&*self.hold(folder)?, name)
+    }
 }
 
 /// Whether `path` is inside `folder`, by their text.
@@ -504,12 +611,14 @@ fn below(path: &Path, folder: &Path) -> bool {
         && parts.next().is_some()
 }
 
-/// The git folder a `.git` file names, when it is one inside the workspace
-/// that can be reached without a link.
-fn pointed_to(pointer: &Path, workspace: &Path) -> Result<PathBuf, &'static str> {
+/// The git folder a `.git` file names, and which folder that is, when it is one
+/// inside the workspace that can be reached without a link. The path is as the
+/// file spells it.
+fn pointed_to(reads: &Reads, pointer: &Path, workspace: &Path) -> Result<(PathBuf, Id), &'static str> {
     const UNREAD: &str = "a .git file that could not be read";
     const OUTSIDE: &str = "a .git file that names a folder outside the project";
-    let text = read_small(pointer).ok_or(UNREAD)?;
+    const NO_FOLDER: &str = "a .git file that names no folder";
+    let text = reads.small(pointer).ok_or(UNREAD)?;
     let text = std::str::from_utf8(&text).ok().and_then(|t| t.strip_prefix("gitdir: ")).ok_or(UNREAD)?;
     let text = text.trim_end_matches(['\r', '\n']);
     if text.is_empty() || text.contains(['\n', '\0']) {
@@ -520,18 +629,31 @@ fn pointed_to(pointer: &Path, workspace: &Path) -> Result<PathBuf, &'static str>
         return Err(OUTSIDE);
     }
     let mut path = PathBuf::new();
+    // What is at `path`, once it is below the project folder; `None` after a
+    // step up, until it is opened again.
+    let mut at = None;
     for part in pointer.parent().ok_or(UNREAD)?.join(text).components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
                 path.pop();
+                at = None;
             }
             other => {
-                path.push(other.as_os_str());
+                let name = other.as_os_str();
+                // Windows reads more than a name in one with a colon.
+                if cfg!(windows) && matches!(other, Component::Normal(_)) && name.to_string_lossy().contains(':') {
+                    return Err(OUTSIDE);
+                }
+                path.push(name);
                 // Nothing outside the project is looked at: it may be a
                 // network drive.
-                if below(&path, workspace) && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err("a .git file whose folder is reached through a link");
+                if below(&path, workspace) {
+                    at = Some(match at.take() {
+                        None => reads.at(&path)?,
+                        Some(At::Folder(folder)) => open_next(&folder, name)?,
+                        Some(_) => At::Nothing,
+                    });
                 }
             }
         }
@@ -539,17 +661,22 @@ fn pointed_to(pointer: &Path, workspace: &Path) -> Result<PathBuf, &'static str>
     if !below(&path, workspace) {
         return Err(OUTSIDE);
     }
-    let target = std::fs::canonicalize(&path).map(|c| super::strip_verbatim_prefix(&c)).map_err(|_| "a .git file that names no folder")?;
-    if !target.starts_with(workspace) || !target.is_dir() {
-        return Err(OUTSIDE);
+    let at = match at {
+        Some(at) => at,
+        None => reads.at(&path)?,
+    };
+    match at {
+        At::Folder(folder) => Ok((path, folder.identity().map_err(|_| UNOPENED)?)),
+        At::File => Err(OUTSIDE),
+        At::Nothing => Err(NO_FOLDER),
     }
-    Ok(target)
 }
 
 /// The folder a linked worktree's git folder shares, when it names it the way
 /// git does: two folders up.
-fn common_of(git_folder: &Path) -> Option<PathBuf> {
-    let usual = read_small(&git_folder.join("commondir")).is_some_and(|t| t.trim_ascii_end() == b"../..");
+fn common_of(held: Option<&Held>, git_folder: &Path) -> Option<PathBuf> {
+    let text = held.and_then(|h| read_small(h, OsStr::new("commondir")));
+    let usual = text.is_some_and(|t| t.trim_ascii_end() == b"../..");
     usual.then(|| git_folder.parent().and_then(Path::parent).map(Path::to_path_buf)).flatten()
 }
 
@@ -578,16 +705,22 @@ fn leads_to(root: &Path, value: &[u8], trees: &[PathBuf]) -> bool {
 /// The folders whose `.git` file leads to each git folder.
 type Trees = HashMap<PathBuf, Vec<PathBuf>>;
 
+/// `judge_in` for a folder by itself.
+#[cfg(test)]
+fn judge_folder(root: &Path, before: &Listing, trees: &Trees, max_items: usize) -> Verdict {
+    judge_in(&Reads::of(root), root, before, trees, max_items)
+}
+
 /// Judge the folder git reads settings and hooks from: `root`, and the folder
 /// its `commondir` names. A git folder inside it is judged by itself. Whatever cannot be read
 /// counts as able to start programs.
-fn judge_folder(root: &Path, before: &Listing, trees: &Trees, max_items: usize) -> Verdict {
-    judge_one(root, before, trees, max_items, false)
+fn judge_in(reads: &Reads, root: &Path, before: &Listing, trees: &Trees, max_items: usize) -> Verdict {
+    judge_one(reads, root, before, trees, max_items, false)
 }
 
 /// `shared`: `root` is judged as the folder another one's `commondir` names,
 /// so only its settings and hooks count.
-fn judge_one(root: &Path, before: &Listing, trees: &Trees, max_items: usize, shared: bool) -> Verdict {
+fn judge_one(reads: &Reads, root: &Path, before: &Listing, trees: &Trees, max_items: usize, shared: bool) -> Verdict {
     let could = |why: &str| Verdict::CouldStart(why.to_string());
     let mut left = max_items;
     // The entries of one folder, counted; a link among them ends the look.
@@ -606,10 +739,12 @@ fn judge_one(root: &Path, before: &Listing, trees: &Trees, max_items: usize, sha
     if !shared && has(&list, "config.worktree") {
         return could("config.worktree");
     }
+    // Held once for this judgement; its files are read by name from it.
+    let held = reads.hold(root);
     // Only as a linked worktree has it, naming a git folder in the project,
     // which is judged here whether or not it was there before.
     let common = if has(&list, "commondir") {
-        let known = common_of(root).filter(|c| {
+        let known = common_of(held.as_deref(), root).filter(|c| {
             c.starts_with(&before.workspace)
                 && (before.seen(c, identity(c)).is_some() || entries(c).is_ok_and(|l| laid_out_as_git_folder(&l)))
         });
@@ -645,7 +780,7 @@ fn judge_one(root: &Path, before: &Listing, trees: &Trees, max_items: usize, sha
         if !named(name, "config") {
             continue;
         }
-        let Some(text) = read_small(&root.join(name)) else {
+        let Some(text) = held.as_deref().and_then(|h| read_small(h, name)) else {
             return could("settings that could not be read");
         };
         match not_allowed(&text, &|value| leads_to(root, value, trees.get(root).map(Vec::as_slice).unwrap_or_default())) {
@@ -658,8 +793,10 @@ fn judge_one(root: &Path, before: &Listing, trees: &Trees, max_items: usize, sha
     if !shared && ["rebase-merge", "rebase-apply", "sequencer"].iter().any(|n| has(&list, n)) {
         return could("an unfinished rebase");
     }
+    // Not held while the folder it shares is judged.
+    drop(held);
     let own = unknown.map_or(Verdict::Ordinary, Verdict::Unknown);
-    match common.map(|c| judge_one(&c, before, trees, max_items, true)) {
+    match common.map(|c| judge_one(reads, &c, before, trees, max_items, true)) {
         Some(Verdict::CouldStart(why)) => Verdict::CouldStart(why),
         Some(of_common) if own == Verdict::Ordinary => of_common,
         _ => own,

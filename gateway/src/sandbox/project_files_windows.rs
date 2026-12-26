@@ -11,10 +11,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 
-use super::{Child, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
+use super::{Child, End, Identity, Listing, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
-use crate::sandbox::git_map::{link_says, link_text_of, LinkText};
+use crate::sandbox::git_map::{file_id, link_says, link_text_of, LinkText};
 use crate::sandbox::{
     is_unc_like, pin_dir_with_id, refused_folder, strip_verbatim_prefix, whole_line_or, DirId, NOT_THE_SAME_FOLDER,
 };
@@ -437,8 +437,10 @@ fn listed_names(entries: &[u8], names: &mut Vec<OsString>) {
 }
 
 impl Held {
-    /// The names in the folder, without `.` and `..`, in the system's order.
-    pub(crate) fn names(&self) -> io::Result<Vec<OsString>> {
+    /// The names in the folder, without `.` and `..`, in the system's order:
+    /// at most `limit` of them, and how the list ended. `Err` when nothing
+    /// could be listed.
+    pub(crate) fn list(&self, limit: usize) -> io::Result<Listing> {
         const ID_BOTH_DIRECTORY_INFO: i32 = 10;
         const ID_BOTH_DIRECTORY_RESTART_INFO: i32 = 11;
         const NO_MORE_FILES: i32 = 18;
@@ -454,18 +456,31 @@ impl Held {
             };
             if ok == 0 {
                 let e = io::Error::last_os_error();
-                // The end; after the first part, any error ends the list with
-                // what was read.
-                let end = matches!(e.raw_os_error(), Some(NO_MORE_FILES | FILE_NOT_FOUND));
-                return match end || class == ID_BOTH_DIRECTORY_INFO {
-                    true => Ok(names),
+                if matches!(e.raw_os_error(), Some(NO_MORE_FILES | FILE_NOT_FOUND)) {
+                    return Ok(Listing::new(names, limit, End::Whole));
+                }
+                return match class == ID_BOTH_DIRECTORY_INFO {
+                    true => Ok(Listing::new(names, limit, End::Failed(e))),
                     false => Err(e),
                 };
             }
             // SAFETY: the buffer is `size` bytes, all of them set.
             listed_names(unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size) }, &mut names);
             class = ID_BOTH_DIRECTORY_INFO;
+            #[cfg(test)]
+            if let Some(e) = super::listing_fails(&self.real) {
+                return Ok(Listing::new(names, limit, End::Failed(e)));
+            }
+            if names.len() > limit {
+                return Ok(Listing::new(names, limit, End::Whole));
+            }
         }
+    }
+
+    /// Which folder this is: its disk and number, both kept over a rename.
+    pub(crate) fn identity(&self) -> io::Result<Identity> {
+        let id = file_id(&self.folder)?;
+        Ok((id.volume.into(), id.index, 0))
     }
 
     /// Open `name` in the folder, without following a link there.
@@ -474,6 +489,8 @@ impl Held {
         // Files and folders alike open without backup intent.
         let options = FILE_OPEN_REPARSE_POINT;
         let name = one_name(name)?;
+        #[cfg(test)]
+        at(Step::Opening, &self.real.join(name));
         let file = open_at(&self.folder, name, access, FILE_OPEN, options)?;
         let (file, attributes) = past_reparse(&self.folder, name, file, access, options)?;
         Ok(if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {

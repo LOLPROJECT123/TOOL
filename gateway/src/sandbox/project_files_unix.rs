@@ -10,7 +10,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Child, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
+use super::{Child, End, Identity, Listing, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
 use crate::sandbox::{dir_id_of, is_unc_like, pin_dir_with_id, refused_folder, whole_line_or, NOT_THE_SAME_FOLDER};
@@ -360,9 +360,9 @@ fn open_folder_at(folder: &File, name: &OsStr) -> io::Result<File> {
 }
 
 /// An open directory stream, closed when dropped.
-struct Listing(*mut libc::DIR);
+struct Stream(*mut libc::DIR);
 
-impl Drop for Listing {
+impl Drop for Stream {
     fn drop(&mut self) {
         // SAFETY: the stream is open and closed only here.
         unsafe { libc::closedir(self.0) };
@@ -370,8 +370,10 @@ impl Drop for Listing {
 }
 
 impl Held {
-    /// The names in the folder, without `.` and `..`, in the system's order.
-    pub(crate) fn names(&self) -> io::Result<Vec<OsString>> {
+    /// The names in the folder, without `.` and `..`, in the system's order:
+    /// at most `limit` of them, and how the list ended. `Err` when nothing
+    /// could be listed.
+    pub(crate) fn list(&self, limit: usize) -> io::Result<Listing> {
         // A descriptor of its own: a listing moves its place in the folder.
         let again = OwnedFd::from(open_folder_at(&self.folder, OsStr::new("."))?).into_raw_fd();
         // SAFETY: `again` is an open folder that nothing else owns.
@@ -382,18 +384,33 @@ impl Held {
             unsafe { libc::close(again) };
             return Err(e);
         }
-        let stream = Listing(stream);
+        let stream = Stream(stream);
         let mut names = Vec::new();
         loop {
+            #[cfg(test)]
+            if !names.is_empty() {
+                if let Some(e) = super::listing_fails(&self.real) {
+                    return Ok(Listing::new(names, limit, End::Failed(e)));
+                }
+            }
+            if names.len() > limit {
+                return Ok(Listing::new(names, limit, End::Whole));
+            }
+            // A null answer is the end unless an error was set.
+            clear_error();
             // SAFETY: the stream is open and used by this thread only.
             #[cfg(target_os = "linux")]
             let entry = unsafe { libc::readdir64(stream.0) };
             // SAFETY: the stream is open and used by this thread only.
             #[cfg(not(target_os = "linux"))]
             let entry = unsafe { libc::readdir(stream.0) };
-            // The end, or an error: what was read so far is what there is.
             if entry.is_null() {
-                return Ok(names);
+                let e = io::Error::last_os_error();
+                let end = match e.raw_os_error() {
+                    Some(0) => End::Whole,
+                    _ => End::Failed(e),
+                };
+                return Ok(Listing::new(names, limit, end));
             }
             // SAFETY: the entry is valid until the next call, and its name ends
             // in zero.
@@ -402,6 +419,15 @@ impl Held {
                 names.push(OsString::from_vec(name.to_vec()));
             }
         }
+    }
+
+    /// Which folder this is: its disk, number and, where the system keeps it,
+    /// the time it was made. A rename keeps all three.
+    pub(crate) fn identity(&self) -> io::Result<Identity> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.folder.metadata()?;
+        let made = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Ok((m.dev(), m.ino(), made.map_or(0, |d| d.as_nanos())))
     }
 
     /// Open `name` in the folder, without following a link there and without
@@ -450,6 +476,25 @@ impl Held {
             None => Seen::Other,
         })
     }
+}
+
+/// Set the system's last error to "none".
+fn clear_error() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: the address of this thread's own error number.
+    unsafe {
+        *libc::__errno_location() = 0
+    };
+    #[cfg(any(target_os = "android", target_os = "openbsd", target_os = "netbsd"))]
+    // SAFETY: as above.
+    unsafe {
+        *libc::__errno() = 0
+    };
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    // SAFETY: as above.
+    unsafe {
+        *libc::__error() = 0
+    };
 }
 
 /// `name`, when it is one name and not a path.
