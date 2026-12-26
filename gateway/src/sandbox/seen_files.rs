@@ -19,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use super::git_guard::{self, Over};
+use super::project_files::{self, Missing};
 use super::{redact_persisted, split_file_write, ToolExecRequest};
 
 /// Records kept for one agent; the oldest is forgotten and the file is read again.
@@ -47,8 +48,8 @@ pub(super) fn is_agent(req: &ToolExecRequest) -> bool {
     req.actor.starts_with("agent:")
 }
 
-/// One name for one file. `resolved` comes from `resolve_confined_path`, which
-/// has settled `..` and links. Windows also reads a stream suffix and trailing
+/// One name for one file. `resolved` is the real path the file was reached by
+/// (`project_files`), with `..` and links settled. Windows also reads a stream suffix and trailing
 /// dots and spaces as the same file, and Windows and macOS ignore letter case.
 pub(crate) fn file_key(resolved: &Path) -> String {
     let mut plain = PathBuf::new();
@@ -145,10 +146,14 @@ pub(super) fn before_asking(workspace: &Path, req: &ToolExecRequest) -> Option<(
         return None;
     }
     let (raw_path, _) = split_file_write(&req.command);
-    let target = git_guard::resolve_for_write(workspace, raw_path).ok()?;
+    if git_guard::names_git_data(raw_path) {
+        return None;
+    }
+    let allowed = |real: &Path| git_guard::check_write(raw_path, real);
+    let target = project_files::place(workspace, raw_path, Missing::Leave, &allowed).ok()?;
     let now = git_guard::hash_now(&target).ok()??;
-    let name = target.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    match record(req, &target) {
+    let name = target.real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    match record(req, &target.real) {
         None => Some(("blocked_not_read", not_read(&name))),
         Some(seen) if seen != now => Some(("blocked_file_changed", changed(&name))),
         Some(_) => None,

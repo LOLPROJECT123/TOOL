@@ -2,6 +2,7 @@ pub mod device_probe;
 pub mod git_guard;
 mod hidden_values;
 pub mod lifecycle;
+pub(crate) mod project_files;
 pub(crate) mod seen_files;
 /// Private git folders for sandboxed runs. Nothing calls it yet.
 mod git_private;
@@ -14,6 +15,7 @@ mod descriptors;
 #[cfg(target_os = "windows")]
 mod git_hooks_hold;
 
+use self::project_files::{Missing, NotOpened};
 use crate::db::{ApprovalOutcome, Database};
 use crate::egress::{contains_canary, redact_secrets_and_pii, WORKSPACE_CANARY_TOKEN};
 use anyhow::Result;
@@ -485,13 +487,19 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
     if e.old_string.is_empty() {
         return effect_err("error", "old_string is empty; nothing was changed.".into());
     }
-    let target = match git_guard::resolve_for_write(workspace_dir, &e.path) {
-        Ok(t) => t,
-        Err(r) => return effect_err("blocked_confinement", r),
+    if git_guard::names_git_data(&e.path) {
+        return effect_err("blocked_confinement", git_guard::REFUSAL.into());
+    }
+    let allowed = |real: &Path| git_guard::check_write(&e.path, real);
+    let first = match project_files::place(workspace_dir, &e.path, Missing::Leave, &allowed) {
+        Ok(p) => p,
+        Err(NotOpened::Refused(r)) => return effect_err("blocked_confinement", r),
+        Err(NotOpened::Failed(err)) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
-    let src = match std::fs::read_to_string(&target) {
+    let src = match first.reader().and_then(std::io::read_to_string).map_err(NotOpened::from_open) {
         Ok(s) => s,
-        Err(err) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
+        Err(NotOpened::Refused(r)) => return effect_err("blocked_confinement", r),
+        Err(NotOpened::Failed(err)) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
     let (n, updated, carried) = crate::egress::replace_visible(&src, &e.old_string, &e.new_string, e.replace_all);
     if n == 0 && git_guard::holds_placeholder(&e.old_string) {
@@ -506,11 +514,23 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
             format!("old_string appears {} times; add surrounding text to make it unique or set replace_all. Nothing was changed.", n),
         );
     }
+    #[cfg(test)]
+    project_files::at(project_files::Step::Checked, &first.real);
     let turn = git_guard::turn();
     let typed_mark = git_guard::holds_placeholder(&e.new_string);
-    match git_guard::write_edit(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried) {
+    let name = first.real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let target = match project_files::place_again(first, workspace_dir, &e.path, &allowed) {
+        Ok(p) => p,
+        Err(NotOpened::Refused(r)) => return effect_err("blocked_confinement", r),
+        // A folder on the way went away since the file was read.
+        Err(NotOpened::Failed(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return effect_err("error", format!("Failed to write file: {}", git_guard::NotWritten::Changed(name)));
+        }
+        Err(NotOpened::Failed(err)) => return effect_err("error", format!("Failed to write file: {}", err)),
+    };
+    match git_guard::write_edit_at(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried) {
         Ok(()) => {
-            seen_files::note_edit(req, &target, src.as_bytes(), updated.as_bytes());
+            seen_files::note_edit(req, &target.real, src.as_bytes(), updated.as_bytes());
             (
                 "executed".into(),
                 Some(0),
@@ -519,9 +539,38 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
                 format!("Edited confined workspace file ({} replacement(s)) under tier {:?}.", n, tier),
             )
         }
-        Err(e @ git_guard::NotWritten::Linked) => effect_err("blocked_confinement", e.to_string()),
+        Err(e @ (git_guard::NotWritten::Linked | git_guard::NotWritten::Refused(_))) => {
+            effect_err("blocked_confinement", e.to_string())
+        }
         Err(err) => effect_err("error", format!("Failed to write file: {}", err)),
     }
+}
+
+/// `file_write`'s work on the project: `Err` is a refusal of the path. The
+/// turn is held from before the first folder is made until the new text is
+/// noted.
+fn file_write_effect(
+    workspace_dir: &Path,
+    req: &ToolExecRequest,
+    raw_path: &str,
+    content: &str,
+) -> std::result::Result<std::result::Result<(), git_guard::NotWritten>, String> {
+    if git_guard::names_git_data(raw_path) {
+        return Err(git_guard::REFUSAL.into());
+    }
+    let allowed = |real: &Path| git_guard::check_write(raw_path, real);
+    let turn = git_guard::turn();
+    let target = match project_files::place(workspace_dir, raw_path, Missing::MakeFolders, &allowed) {
+        Ok(p) => p,
+        Err(NotOpened::Refused(r)) => return Err(r),
+        Err(NotOpened::Failed(e)) => return Ok(Err(git_guard::NotWritten::Io(e))),
+    };
+    let over = seen_files::may_replace(req, &target.real);
+    let written = git_guard::write_file(&turn, &target, content.as_bytes(), &over);
+    if written.is_ok() {
+        seen_files::note(req, &target.real, content.as_bytes());
+    }
+    Ok(written)
 }
 
 fn redact_text(s: &str) -> String {
@@ -1532,6 +1581,14 @@ fn dir_id(path: &Path) -> std::result::Result<DirId, String> {
     Ok(DirId { dev: m.dev(), ino: m.ino() })
 }
 
+/// `dir_id` of a folder that is already open.
+#[cfg(unix)]
+fn dir_id_of(folder: &std::fs::File) -> std::io::Result<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = folder.metadata()?;
+    Ok(DirId { dev: m.dev(), ino: m.ino() })
+}
+
 /// Opens the folder itself (FILE_FLAG_OPEN_REPARSE_POINT: a junction or
 /// other reparse point is opened, not followed) and reads its attributes and
 /// file id from that one handle.
@@ -1598,8 +1655,22 @@ static PINNED_DIRS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf,
 /// The identity is kept in memory: a folder deleted and made again is
 /// refused until the gateway restarts (fail closed).
 pub(crate) fn pin_dir(path: &Path) -> std::result::Result<PathBuf, String> {
+    pin_dir_with_id(path).map(|(canon, _)| canon)
+}
+
+/// What `pin_dir` says of a folder that is not the one first used.
+const NOT_THE_SAME_FOLDER: &str =
+    "it is not the same folder as when this gateway first used it (it was removed and made again, or replaced). Restart the gateway to accept the new folder";
+
+fn refused_folder(given: &Path, why: &str) -> String {
+    format!("{} refused: {}. Nothing was run.", given.display(), why)
+}
+
+/// `pin_dir`, with the identity the folder is pinned to, for a caller that
+/// opens it and checks what it opened.
+fn pin_dir_with_id(path: &Path) -> std::result::Result<(PathBuf, DirId), String> {
     let given = std::path::absolute(path).map_err(|e| format!("{} is not usable: {}", path.display(), e))?;
-    let refuse = |why: String| Err(format!("{} refused: {}. Nothing was run.", given.display(), why));
+    let refuse = |why: String| Err(refused_folder(&given, &why));
     // Windows: a share, or a drive that is one, is told by its text, before
     // the folder is looked at.
     if git_map::on_the_network(&given) {
@@ -1628,18 +1699,16 @@ pub(crate) fn pin_dir(path: &Path) -> std::result::Result<PathBuf, String> {
     }
     let mut pins = PINNED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
     match pins.get(&given) {
-        Some((c, i)) if same_path(c, &canon) && *i == id => Ok(canon),
+        Some((c, i)) if same_path(c, &canon) && *i == id => Ok((canon, id)),
         Some((c, _)) if !same_path(c, &canon) => refuse(format!(
             "it now resolves to {} instead of {} (it was replaced by a link)",
             canon.display(),
             c.display()
         )),
-        Some(_) => refuse(
-            "it is not the same folder as when this gateway first used it (it was removed and made again, or replaced). Restart the gateway to accept the new folder".into(),
-        ),
+        Some(_) => refuse(NOT_THE_SAME_FOLDER.into()),
         None => {
             pins.insert(given.clone(), (canon.clone(), id));
-            Ok(canon)
+            Ok((canon, id))
         }
     }
 }
@@ -3882,10 +3951,16 @@ async fn perform_effect(
     }
     // 6. Direct workspace-confined file_read / file_write tools
     if req.tool_name == "file_read" {
-        match resolve_confined_path(workspace_dir, &req.command) {
-            Ok(target) => {
-                let (status, exit_code, stdout, stderr, reason) = match std::fs::read_to_string(&target) {
-                    Ok(content) => {
+        let opened = match project_files::open_to_read(workspace_dir, &req.command) {
+            Ok(opened) => Ok(Ok(opened)),
+            Err(NotOpened::Failed(e)) => Ok(Err(e)),
+            Err(NotOpened::Refused(reason)) => Err(reason),
+        };
+        match opened {
+            Ok(opened) => {
+                let read = opened.and_then(|(file, target)| std::io::read_to_string(file).map(|content| (content, target)));
+                let (status, exit_code, stdout, stderr, reason) = match read {
+                    Ok((content, target)) => {
                         // The file's own bytes, not the redacted text.
                         seen_files::note(req, &target, content.as_bytes());
                         let clean = redact_persisted(&content);
@@ -3956,21 +4031,8 @@ async fn perform_effect(
     if req.tool_name == "file_write" {
         // Format: "<path>\n<content>" or "<path> <content>"
         let (raw_path, content) = split_file_write(&req.command);
-        match git_guard::resolve_for_write(workspace_dir, raw_path) {
-            Ok(target) => {
-                if let Some(parent) = target.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                // The turn ends with this block, after the new text is noted.
-                let written = {
-                    let turn = git_guard::turn();
-                    let over = seen_files::may_replace(req, &target);
-                    let written = git_guard::write_file(&turn, &target, content.as_bytes(), &over);
-                    if written.is_ok() {
-                        seen_files::note(req, &target, content.as_bytes());
-                    }
-                    written
-                };
+        match file_write_effect(workspace_dir, req, raw_path, content) {
+            Ok(written) => {
                 let (status, exit_code, stderr, reason) = match written {
                     Ok(()) => (
                         "executed".to_string(),
@@ -3985,7 +4047,7 @@ async fn perform_effect(
                         let why = seen_files::changed(&name);
                         ("blocked_file_changed".to_string(), None, why.clone(), why)
                     }
-                    Err(e @ git_guard::NotWritten::Linked) => (
+                    Err(e @ (git_guard::NotWritten::Linked | git_guard::NotWritten::Refused(_))) => (
                         "blocked_confinement".to_string(),
                         None,
                         e.to_string(),
@@ -4172,6 +4234,7 @@ mod tests {
     mod git_rules_unix;
     mod data_folder;
     mod git_private_runs;
+    mod project_files;
 
     /// Create an approval bound (SHA-256) to exactly this action.
     pub(super) fn approve_for(db: &Database, ws: &Path, session: &str, tool: &str, mode: SandboxMode, cmd: &str, code: &str) {
