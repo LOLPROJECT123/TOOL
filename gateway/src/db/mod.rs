@@ -669,6 +669,7 @@ impl Database {
         crate::model_downloads::migrate(&conn)?;
         crate::notices::migrate(&conn)?;
         crate::engine_host::settings::migrate(&conn)?;
+        crate::engine_conformance::migrate(&conn)?;
         crate::engine_measure::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).

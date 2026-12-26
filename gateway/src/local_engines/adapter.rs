@@ -20,36 +20,6 @@ use std::time::{Duration, Instant};
 /// Deadline for `<bin> --version`.
 pub const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Honest capability state: never hardcode `true` when an engine has not been probed.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum CapabilityState {
-    VerifiedTrue,
-    VerifiedFalse,
-    Unprobed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CapabilityMatrix {
-    pub tool_calling: CapabilityState,
-    pub structured_output: CapabilityState,
-    pub vision: CapabilityState,
-    pub speculative_decoding: CapabilityState,
-    pub streaming: CapabilityState,
-}
-
-impl CapabilityMatrix {
-    pub fn unprobed() -> Self {
-        Self {
-            tool_calling: CapabilityState::Unprobed,
-            structured_output: CapabilityState::Unprobed,
-            vision: CapabilityState::Unprobed,
-            speculative_decoding: CapabilityState::Unprobed,
-            streaming: CapabilityState::Unprobed,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineAvailability {
@@ -73,7 +43,6 @@ pub struct EngineProbeResult {
     pub declared_ctx: Option<usize>,
     /// Actually loaded runtime context window (e.g. llama-server `/props` `n_ctx`), if probed.
     pub loaded_ctx: Option<usize>,
-    pub capabilities: CapabilityMatrix,
     pub notes: String,
 }
 
@@ -244,9 +213,8 @@ pub async fn probe_live_http_engine(engine_id: &str, base_url: &str) -> Result<E
         proxy_base_url: Some(format!("{}/v1", root_str)),
         declared_ctx,
         loaded_ctx,
-        capabilities: CapabilityMatrix::unprobed(),
         notes: format!(
-            "Live HTTP probe healthy on {} (loaded_ctx={:?}, declared_ctx={:?}). Capabilities not probed.",
+            "Live HTTP probe healthy on {} (loaded_ctx={:?}, declared_ctx={:?}).",
             root_str, loaded_ctx, declared_ctx
         ),
     })
@@ -269,7 +237,6 @@ fn static_probe(id: &str, candidates: &[&str], found_note: &str, missing_note: &
         proxy_base_url: None, // Never fabricate a proxy URL until a live server is probed.
         declared_ctx: None,
         loaded_ctx: None,
-        capabilities: CapabilityMatrix::unprobed(),
         notes: if ok { found_note.into() } else { missing_note.into() },
     }
 }
@@ -285,7 +252,7 @@ impl EngineAdapter for LlamaCppAdapter {
         static_probe(
             self.id(),
             &["llama-server", "llama-server.exe"],
-            "llama-server ran --version; capabilities and loaded_ctx stay unprobed until a live server is checked.",
+            "llama-server ran --version; loaded_ctx is not known until a live server is asked.",
             "llama-server not found on PATH, or --version failed or timed out.",
         )
     }
@@ -317,7 +284,6 @@ impl EngineAdapter for RapidMlxAdapter {
                 proxy_base_url: None,
                 declared_ctx: None,
                 loaded_ctx: None,
-                capabilities: CapabilityMatrix::unprobed(),
                 notes: "MLX runs on macOS only.".into(),
             }
         }
@@ -413,11 +379,12 @@ mod tests {
     async fn live_http_probe_reads_loaded_vs_declared_ctx_and_never_fabricates_proxy_url() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Static probe without running server must NEVER fabricate proxy_base_url or capabilities
+        // Static probe without running server must NEVER fabricate proxy_base_url or abilities
         let probed = probe_all_engines_async().await.unwrap();
         for p in &probed {
             assert!(p.proxy_base_url.is_none(), "static probe fabricated proxy_base_url for {}", p.engine_id);
-            assert_eq!(p.capabilities, CapabilityMatrix::unprobed());
+            let shown = serde_json::to_value(p).unwrap();
+            assert!(shown.get("capabilities").is_none(), "{shown}");
         }
         assert!(probed.iter().any(|e| e.engine_id == "strata"));
         assert!(probed.iter().any(|e| e.engine_id == "hermes"));
@@ -472,7 +439,7 @@ mod tests {
         assert_eq!(live.loaded_ctx, Some(8192));
         assert_eq!(live.declared_ctx, Some(131072));
         assert_eq!(live.proxy_base_url.as_deref(), Some(format!("http://{}/v1", addr).as_str()));
-        assert_eq!(live.capabilities, CapabilityMatrix::unprobed());
+        assert!(serde_json::to_value(&live).unwrap().get("capabilities").is_none());
     }
 
     #[test]

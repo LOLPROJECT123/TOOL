@@ -40,6 +40,7 @@ import { CuratedMemoryPanel } from './components/CuratedMemoryPanel';
 import { SkillPacksPanel } from './components/SkillPacksPanel';
 import { LoraAdaptersPanel } from './components/LoraAdaptersPanel';
 import { EngineHostPanel, HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from './components/EngineHostPanel';
+import { EngineCheckPanel } from './components/EngineCheckPanel';
 import { EngineMeasurePanel } from './components/EngineMeasurePanel';
 import { ModelDownloadsPanel } from './components/ModelDownloadsPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
@@ -1631,6 +1632,7 @@ export default function App() {
                 </>
               )}
               <EngineHostPanel />
+              <EngineCheckPanel />
               <EngineMeasurePanel />
               <ModelDownloadsPanel />
             </div>

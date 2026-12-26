@@ -6,7 +6,7 @@ use super::calls::{self, cancelled, Halt, Target};
 use super::report::{self, Figures, Round, ROUNDS};
 use super::{store, Measurer};
 use crate::api::AppState;
-use crate::engine_host::{self, Phase, StartRequest, Status, Swapped};
+use crate::engine_host::{self, ask, Phase, StartRequest, Status, Swapped};
 use chrono::Utc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
@@ -208,6 +208,7 @@ impl Ctx {
             None => *told = false,
         };
         let (mut busy, mut told, mut sent) = (false, true, 0);
+        let own = ask::asked(&self.measurer.host);
         // The short prompt has a tag of its own; the long one is sent twice.
         let mut prompts = vec![(format!("{tag}s"), calls::SHORT_PROMPT.to_string())];
         if let Some(chars) = long {
@@ -230,6 +231,8 @@ impl Ctx {
             Some((_, begun)) => busy |= begun > sent,
             None => told = false,
         }
+        // A check of the model asks the server without the ledger.
+        busy |= ask::asked_since(&self.measurer.host, own);
         let mut samples = samples.into_iter();
         let round = Round { short: samples.next().unwrap_or_default(), long: samples.next(), again: samples.next() };
         Ok((round, busy, told))
