@@ -309,6 +309,13 @@ pub enum Refusal {
     NotRecorded,
     RecordIncomplete,
     StoppedByNo,
+    NoStopKey,
+    NoSign,
+    EndedByStopKey,
+    EndedLocked,
+    EndedSlept,
+    EndedSwitched,
+    Administrator,
     FocusElsewhere(String),
     NotInFront(String),
     ClickToFront(String),
@@ -349,6 +356,21 @@ impl fmt::Display for Refusal {
             Refusal::NotRecorded => "TOOL could not write its record, so it did not act.",
             Refusal::RecordIncomplete => "TOOL could not write how the step ended. Stopped.",
             Refusal::StoppedByNo => "Stopped. The step that was under way may have been done.",
+            Refusal::NoStopKey => {
+                "TOOL could not set up a stop key, so computer control is off. Another program may be using \
+                 Ctrl+Alt+Esc and Ctrl+Alt+F12."
+            }
+            Refusal::NoSign => "TOOL could not show its sign, so computer control is off.",
+            Refusal::EndedByStopKey => "Ended by your stop key.",
+            Refusal::EndedLocked => "Ended: the screen was locked.",
+            Refusal::EndedSlept => "Ended: the computer went to sleep.",
+            Refusal::EndedSwitched => {
+                "Ended: Windows showed its own permission or sign-in screen, or another user took over."
+            }
+            Refusal::Administrator => {
+                "TOOL was started as administrator. Computer control stays off then, because Windows would \
+                 let it reach administrator windows. Start TOOL normally."
+            }
             Refusal::FocusElsewhere(app) => return write!(f, "The cursor is not in {app}'s window."),
             Refusal::NotInFront(app) => return write!(f, "{app} is not in front."),
             Refusal::ClickToFront(app) => {

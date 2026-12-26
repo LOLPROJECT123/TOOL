@@ -8,6 +8,7 @@ use super::session::Session;
 use super::state::*;
 use super::types::*;
 use super::watch::stand_in::FakeWatch;
+use super::watch::Answered;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -25,6 +26,7 @@ pub struct Rig {
     pub watch: Arc<FakeWatch>,
     pub record: Arc<MemoryRecord>,
     pub desk: FakeDesk,
+    pub sign: FakeSign,
     pub s: Session,
 }
 
@@ -50,7 +52,7 @@ pub fn rig() -> Rig {
         w.focus = Some(w.elements[2].clone());
     });
     let s = Session::new(clock.clone(), record.clone());
-    Rig { clock, watch, record, desk, s }
+    Rig { clock, watch, record, desk, sign: FakeSign::default(), s }
 }
 
 /// A session that is On, with a look taken.
@@ -95,14 +97,23 @@ pub fn in_state(name: &str) -> Rig {
 }
 
 impl Rig {
+    /// A real answer, given once the sign has shown what there is to answer.
     pub fn sign(&mut self, answer: SignAnswer) -> Result<(), Refusal> {
-        self.s.on_sign(answer, FakeWatch::real(), &self.desk, &*self.watch)
+        self.draw();
+        let proof = FakeWatch::real(answer, self.s.now());
+        self.answered(Answered::Real(proof))
     }
     pub fn sign_without_hand(&mut self, answer: SignAnswer) -> Result<(), Refusal> {
-        self.s.on_sign(answer, None, &self.desk, &*self.watch)
+        self.answered(Answered::Unproven(answer))
+    }
+    pub fn answered(&mut self, input: Answered) -> Result<(), Refusal> {
+        self.s.on_sign(input, &self.desk, &*self.watch, &self.sign)
+    }
+    pub fn draw(&mut self) {
+        self.s.draw(&self.sign, &*self.watch);
     }
     pub fn tick(&mut self) {
-        self.s.tick(&self.desk, &*self.watch);
+        self.s.tick(&self.desk, &*self.watch, &self.sign);
     }
     /// The owner lets go and the quiet time passes.
     pub fn go(&mut self) {

@@ -13,6 +13,7 @@ mod desk;
 mod gate;
 mod run;
 mod session;
+mod sign;
 mod state;
 mod watch;
 
@@ -20,11 +21,15 @@ mod watch;
 mod cards;
 
 #[cfg(test)]
+mod answer_tests;
+#[cfg(test)]
 mod cards_tests;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod rig;
 #[cfg(test)]

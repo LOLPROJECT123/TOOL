@@ -253,7 +253,7 @@ fn owner_input_stops_the_gate_and_the_stop_key_ends_the_session() {
     let scroll = r.scroll();
     r.watch.owner_touches();
     assert_eq!(r.clear(&scroll), Err(Refusal::UsingComputer));
-    for halt in [Halt::StopKey, Halt::System] {
+    for halt in [Halt::StopKey, Halt::Locked, Halt::Slept, Halt::Switched] {
         let mut r = on();
         let scroll = r.scroll();
         r.watch.set(|w| w.halt = Some(halt));
@@ -379,7 +379,7 @@ fn a_waiting_step_is_refused_after_a_newer_look() {
 #[test]
 fn cleared_the_real_hand_on_the_run_and_the_act_each_have_one_place() {
     let making = concat!("Cleared", " {");
-    let proofs = [concat!("RealInput", "("), concat!("RealInput", "::new(")];
+    let proofs = [concat!("RealInput", "("), concat!("RealInput", "::new("), concat!("RealInput", " {")];
     // A yes is given in one method and turned into running steps in one call:
     // each of those two names has its definition and one caller.
     let counted = [
@@ -436,5 +436,6 @@ fn cleared_the_real_hand_on_the_run_and_the_act_each_have_one_place() {
     let session = include_str!("session.rs");
     assert!(session.lines().any(|l| l.starts_with("    fn hand_back(")));
     let watch = include_str!("watch.rs");
-    assert!(watch.lines().any(|l| l.trim_end() == "    fn new() -> Self {"), "the maker is private");
+    let maker = "    fn new(answer: SignAnswer, at: Instant) -> Self {";
+    assert!(watch.lines().any(|l| l.trim_end() == maker), "the maker is private");
 }

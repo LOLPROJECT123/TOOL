@@ -1,10 +1,8 @@
-use super::desk::Sign;
 use super::rig::*;
 use super::samples::*;
 use super::state::*;
 use super::types::*;
-use super::watch::{Halt, Watch};
-use std::cell::RefCell;
+use super::watch::{Halt, StopKey, Watch};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -293,20 +291,14 @@ fn three_unconfirmed_acts_end_the_session() {
 
 #[test]
 fn the_sign_follows_the_session() {
-    struct Shown(RefCell<Option<SignView>>);
-    impl Sign for Shown {
-        fn show(&self, view: &SignView) {
-            *self.0.borrow_mut() = Some(view.clone());
-        }
-        fn hide(&self) {
-            *self.0.borrow_mut() = None;
-        }
-    }
-    let sign = Shown(RefCell::new(None));
     let mut r = in_state("hand-back");
-    r.s.draw(&sign);
-    assert_eq!(sign.0.borrow().as_ref().unwrap().status, GOES_ON);
+    let last = |r: &Rig| r.sign.shown().unwrap().lines.last().cloned().unwrap();
+    assert_eq!(r.sign.status().as_deref(), Some(GOES_ON));
+    assert_eq!(last(&r), "Stop: Ctrl+Alt+Esc.");
+    r.watch.set(|w| w.stop_key = Some(StopKey::CtrlAltF12));
+    r.draw();
+    assert_eq!(last(&r), "Stop: Ctrl+Alt+F12.");
     r.s.end(None);
-    r.s.draw(&sign);
-    assert!(sign.0.borrow().is_none());
+    r.draw();
+    assert!(r.sign.shown().is_none());
 }

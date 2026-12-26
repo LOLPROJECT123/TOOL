@@ -196,6 +196,11 @@ impl Gate {
             State::Off => return Err(Refusal::Off),
             _ => return Err(Refusal::Waiting),
         };
+        // A stop, a lock or sleep is the reason, whatever else is wrong.
+        if let Some(halt) = watch.halted().filter(|h| h.ending().is_some()) {
+            session.halted(halt);
+            return Err(Refusal::Off);
+        }
         session.check_time()?;
         if session.acts_used_up() {
             session.end(Some(Refusal::StepLimit));
@@ -205,13 +210,8 @@ impl Gate {
             session.end(Some(Refusal::NotSeen));
             return Err(Refusal::NotSeen);
         }
-        match watch.halted() {
-            Some(halt @ (Halt::StopKey | Halt::System)) => {
-                session.halted(halt);
-                return Err(Refusal::Off);
-            }
-            Some(Halt::OwnerInput) if !front_in_hand_back => return Err(Refusal::UsingComputer),
-            _ => {}
+        if !front_in_hand_back && watch.halted() == Some(Halt::OwnerInput) {
+            return Err(Refusal::UsingComputer);
         }
         let (window, element) = resolve(session.newest_look(), desk, step)?;
         may_touch(session, &window)?;
@@ -298,7 +298,7 @@ impl Gate {
             session.halted(halt);
             return Some(Err(match halt {
                 Halt::OwnerInput => Refusal::UsingComputer,
-                Halt::StopKey | Halt::System => Refusal::Off,
+                _ => Refusal::Off,
             }));
         }
         let acted = self.next_step(session, desk).and_then(|step| self.step(session, desk, watch, &step));
