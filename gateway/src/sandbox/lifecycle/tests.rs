@@ -549,6 +549,30 @@ async fn shutdown_stops_everything() {
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// The same for a command that is stopped before it is started.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stop_before_the_start_ends_the_command_as_stopped() {
+    use crate::sandbox::start_check::{STOPPED, TEST_CHECK, TEST_NEVER_READY};
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    // The look never says ready, so the command cannot have started.
+    TEST_CHECK.set(Some(true));
+    TEST_NEVER_READY.set(Some(Duration::from_secs(60)));
+    let v = owner_spawn(&e, &s, &long_argv(marker())).await;
+    let id = v["command"]["id"].as_str().unwrap().to_string();
+    e.mgr.shutdown(Duration::from_secs(30)).await;
+    TEST_NEVER_READY.set(None);
+    TEST_CHECK.set(None);
+    let c = e.mgr.list(None).into_iter().find(|c| c.id == id).unwrap();
+    assert_eq!(c.state, BgState::Stopped, "{}", c.reason);
+    assert_eq!(c.stderr, STOPPED);
+    assert_eq!(e.db.list_journal().unwrap().iter().filter(|r| r["state"] == "intent").count(), 0);
+}
+
 /// The finish guard closes the GateLog row when the runner is dropped
 /// without finishing (panic/abort): no `intent` row and no `running` job
 /// are left behind.

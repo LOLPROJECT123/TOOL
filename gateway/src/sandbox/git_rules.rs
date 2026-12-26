@@ -11,6 +11,7 @@
 use super::git_map::{self, GitMap};
 use super::git_private::{self, Seen, Settings};
 use super::run_first;
+use super::start_check::FOLDER_CHANGED;
 use super::git_takeover::{self, Outcome, Why};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -402,7 +403,7 @@ impl Listing {
     /// the project folder as `pin_dir` gave it.
     pub(crate) fn launch(self, folder: &Path, map: &GitMap) -> Result<Launched, String> {
         if map.workspace != folder {
-            return Err("Not run: the project folder changed while this command was being started. Try again.".into());
+            return Err(FOLDER_CHANGED.into());
         }
         self.register(Run::writing(map))
     }
@@ -411,6 +412,31 @@ impl Listing {
     /// again here.
     pub(crate) fn launch_reading(self, folder: &Path) -> Result<Launched, String> {
         self.register(Run::new(folder, false, []))
+    }
+
+    /// Registers a run whose start is looked at, without the waiting rule: a
+    /// writing one with its `map`, a reading one without. The listing stays
+    /// open for `check`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn register_only(&self, folder: &Path, map: Option<&GitMap>) -> Result<Launched, String> {
+        let run = match map {
+            Some(map) if map.workspace != folder => return Err(FOLDER_CHANGED.into()),
+            Some(map) => Run::writing(map),
+            None => Run::new(folder, false, []),
+        };
+        Ok(Launched(self.0, lock(self.0).register(run)))
+    }
+
+    /// The waiting rule for a run that `register_only` took, when its start
+    /// cannot be looked at after all.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn check(&self, launched: &Launched) -> Result<(), String> {
+        let all = lock(self.0);
+        let run = all.alive.iter().find(|run| run.id == launched.1);
+        match run.and_then(|run| all.in_the_way(self.1, run)) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
     }
 
     fn register(self, run: Run) -> Result<Launched, String> {
@@ -594,19 +620,23 @@ impl PrivateRun {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn launched(&mut self, pid: u32, launcher: u32) {
         let Some(proc) = run_first::proc_root() else { return };
-        let first = match run_first::First::open(&proc, pid) {
-            Ok(Some(first)) => first,
-            _ => return tracing::warn!(pid, "The first process of a sandboxed run could not be opened"),
+        let (first, stat) = match run_first::first_of_launcher(&proc, pid, launcher) {
+            Ok(found) => found,
+            Err(why) => return tracing::warn!(pid, "{why}"),
         };
-        match first.stat() {
-            Ok(Some(stat)) if stat.parent == launcher => {
-                let line = format!("{} {}\n", first.pid, stat.start);
-                if let Err(e) = git_private::note(&self.folder(), run_first::PROCESS, &line) {
-                    tracing::warn!(error = %e, "The first process of a sandboxed run was not recorded");
-                }
-                self.followed = Followed::First(first);
-            }
-            _ => tracing::warn!(pid, "That process is not the sandbox launcher's"),
+        let line = format!("{} {}\n", first.pid, stat.start);
+        if let Err(e) = git_private::note(&self.folder(), run_first::PROCESS, &line) {
+            tracing::warn!(error = %e, "The first process of a sandboxed run was not recorded");
+        }
+        self.followed = Followed::First(first);
+    }
+
+    /// The first process's number, once it is recorded.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn first_pid(&self) -> Option<u32> {
+        match &self.followed {
+            Followed::First(first) => Some(first.pid),
+            _ => None,
         }
     }
 
@@ -1271,6 +1301,22 @@ mod tests {
         std::fs::rename(ws.join("sub"), ws.join("aside")).unwrap();
         std::fs::create_dir(ws.join("sub")).unwrap();
         assert_eq!(not_started(Listing::of(all), &map), waits_for("sub"));
+    }
+
+    #[test]
+    fn a_run_whose_start_is_looked_at_waits_only_when_asked() {
+        let all = own();
+        let _running = started(all, &listed("/w", &[".git"], &[], &[]));
+        let after = listed("/w", &[".git", "new/.git"], &[], &["new"]);
+        let listing = Listing::of(all);
+        let second = listing.register_only(&after.workspace, Some(&after)).expect("started");
+        assert_eq!(listing.check(&second).err(), Some(waits_for("new")));
+        // Itself is not in its own way.
+        drop(second);
+        let same = listed("/w", &[".git"], &[], &[]);
+        let again = listing.register_only(&same.workspace, Some(&same)).expect("started");
+        assert_eq!(listing.check(&again), Ok(()));
+        assert!(listing.register_only(Path::new("/elsewhere"), Some(&same)).is_err());
     }
 
     #[test]

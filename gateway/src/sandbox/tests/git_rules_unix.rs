@@ -240,6 +240,8 @@ async fn going(tier: &SandboxTier, mode: SandboxMode, ws: &Path) -> tokio::task:
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_repository_waits_until_the_running_command_has_ended() {
     let Some(tier) = tier("a_new_repository_waits_until_the_running_command_has_ended") else { return };
+    // The rule for starts that can't be checked.
+    crate::sandbox::start_check::TEST_CHECK.set(Some(false));
     let (_t, ws) = workspace();
     let opts = RunOptions::new(Duration::from_secs(60));
     let running = going(&tier, SandboxMode::WorkspaceWrite, &ws).await;
@@ -259,6 +261,8 @@ async fn a_new_repository_waits_until_the_running_command_has_ended() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_run_does_not_make_others_wait() {
     let Some(tier) = tier("a_read_only_run_does_not_make_others_wait") else { return };
+    // The rule for starts that can't be checked.
+    crate::sandbox::start_check::TEST_CHECK.set(Some(false));
     let (_t, ws) = workspace();
     let running = going(&tier, SandboxMode::ReadOnly, &ws).await;
     host_git(&ws, &["init", "-q", "new"]);

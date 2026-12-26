@@ -10,6 +10,7 @@ mod git_private;
 mod git_takeover;
 /// The first process of such a run, seen from outside.
 mod run_first;
+mod start_check;
 #[cfg(unix)]
 mod descriptors;
 #[cfg(target_os = "windows")]
@@ -1838,6 +1839,14 @@ async fn run_isolated_inner(
         Vec::new()
     };
     let mut git = GitKept::default();
+    // Whether the sandbox is looked at before its command starts; where it
+    // cannot be, a run may have to wait for another one.
+    #[cfg(target_os = "linux")]
+    let looked = *tier == SandboxTier::LinuxBubblewrap && !stand_in_launcher() && start_check::wanted().await;
+    #[cfg(not(target_os = "linux"))]
+    let looked = false;
+    #[cfg(target_os = "linux")]
+    let project = pinned.clone();
     if matches!(tier, SandboxTier::LinuxBubblewrap | SandboxTier::MacosSeatbelt) {
         for (name, value) in git_map::HOOK_INSTALLER_ENV {
             if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
@@ -1851,15 +1860,20 @@ async fn run_isolated_inner(
             let follows = matches!(runs, Some(Ok(_))) && (stand_in_launcher() || launcher_reports());
             #[cfg(not(target_os = "linux"))]
             let follows = true;
-            git = tokio::task::spawn_blocking(move || keep_listed_git_settings(&tier, &ws, home.as_deref(), runs.as_ref(), follows, (listing, &pinned)))
+            git = tokio::task::spawn_blocking(move || keep_listed_git_settings(&tier, &ws, home.as_deref(), runs.as_ref(), follows, (listing, &pinned, looked)))
                 .await
                 .map_err(|e| format!("Sandbox launcher task failed: {}", e))??;
         } else if *tier == SandboxTier::LinuxBubblewrap {
-            git._launched = Some(listing.launch_reading(&pinned)?);
+            if looked {
+                git._launched = Some(listing.register_only(&pinned, None)?);
+                git._listing = Some(listing);
+            } else {
+                git._launched = Some(listing.launch_reading(&pinned)?);
+            }
         }
     }
     #[cfg(target_os = "linux")]
-    let report = follow_run(&mut git)?;
+    let report = follow_run(&mut git, looked)?;
     let Some(mut cmd) = build_isolated_command(tier, sandbox_mode, workspace_dir, parts, &env, home.as_deref(), &git, &hidden)? else {
         return Err(format!("Sandbox tier {:?} is not available on this platform; refusing to run.", tier));
     };
@@ -1871,6 +1885,41 @@ async fn run_isolated_inner(
         cmd = stand_in(workspace_dir, git.private.as_ref().map(|run| run.private_git_folder()));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
+    // What the mounts are made from is looked at before the start.
+    #[cfg(target_os = "linux")]
+    let mut remembered = None;
+    #[cfg(target_os = "linux")]
+    if looked {
+        let runs = git.private.as_ref().map(|run| run.folder());
+        let homes = opts.home.as_deref().zip(home.as_deref());
+        let bases = start_check::bases(workspace_dir, &project, homes, runs.as_deref().and_then(Path::parent));
+        let why = match start_check::remember_for(cmd.as_std(), &bases) {
+            Ok(Ok(Some(found))) => {
+                remembered = Some(found);
+                None
+            }
+            // A mount of this computer would be taken for the sandbox's own:
+            // this run goes by the waiting rule.
+            // Without that rule either there is no start.
+            Ok(Ok(None)) => match git._listing.as_ref().zip(git._launched.as_ref()) {
+                Some((listing, run)) => listing.check(run).err(),
+                None => Some(start_check::NOT_CHECKED.into()),
+            },
+            Ok(Err(source)) => Some(start_check::changed(Some(&source), &source, &[workspace_dir, &project])),
+            Err(why) => Some(why),
+        };
+        if let Some(why) = why {
+            if let Some(run) = git.private.take() {
+                run.discard();
+            }
+            return Err(why);
+        }
+        #[cfg(test)]
+        if let Some(step) = start_check::TEST_REMEMBERED.with_borrow_mut(Option::take) {
+            step();
+        }
+    }
+    git._listing = None;
     // Own process group, so a stop or timeout can end everything the
     // command started (not only the direct child).
     #[cfg(unix)]
@@ -1905,40 +1954,84 @@ async fn run_isolated_inner(
             return Err(format!("Failed to launch binary '{}': {}", parts[0], e));
         }
     };
+    // What a launcher without a private folder reports to, held until the end.
     #[cfg(target_os = "linux")]
-    if let Some((report, mut run)) = _report.and_then(|report| Some((report, git.private.take()?))) {
+    let mut _reported_to = None;
+    #[cfg(target_os = "linux")]
+    if let Some(report) = _report {
+        let mut private = git.private.take();
         let (cancel, launcher) = (opts.cancel.clone(), child.id());
+        let folders = [workspace_dir.to_path_buf(), project.clone()];
         #[cfg(test)]
         let test = TEST_FOLLOW.with(std::cell::Cell::get);
+        #[cfg(test)]
+        let never = start_check::TEST_NEVER_READY.get().map(|limit| (limit, start_check::TEST_STOP_IN_LOOK.with_borrow(Clone::clone)));
+        #[cfg(not(test))]
+        let never = None;
         let followed = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if test == FollowTest::Panic {
                 panic!("a follow step of a test");
             }
-            let release = run.follow(report, launcher, &|| cancel.load(Ordering::SeqCst));
-            (run, release)
+            let stop = || cancel.load(Ordering::SeqCst);
+            let followed = start_check::follow(report, private.as_mut(), remembered.as_ref(), launcher, &folders, &stop, never);
+            (private, remembered.is_some(), followed)
         });
         // Returning ends the launcher.
-        let Ok((mut run, release)) = followed.await else {
+        let Ok((private, looking, followed)) = followed.await else {
             return Err("Not run: the run could not be followed".into());
         };
         #[cfg(test)]
         if test == FollowTest::HoldRelease {
             std::future::pending::<()>().await;
         }
-        match release {
-            Some(release) => {
-                run.hold(release.release());
-                git.private = Some(run);
+        #[cfg(test)]
+        if let Some(step) = start_check::TEST_FOLLOWED.with_borrow_mut(Option::take) {
+            step();
+        }
+        let stopped = opts.cancel.load(Ordering::SeqCst);
+        match followed {
+            // Never let go after a stop.
+            start_check::Followed::Go(release) if !stopped => {
+                let status = release.release();
+                match private {
+                    Some(mut run) => {
+                        run.hold(status);
+                        git.private = Some(run);
+                    }
+                    None => _reported_to = Some(status),
+                }
             }
             // The launcher has ended by itself; its output says why.
-            None if matches!(child.try_wait(), Ok(Some(_))) => run.discard(),
-            None => {
-                run.discard();
-                return Err(match opts.cancel.load(Ordering::SeqCst) {
-                    true => "Not run: the command was stopped before it started".into(),
-                    false => "Not run: the run could not be followed".into(),
-                });
+            start_check::Followed::Unfollowed if !looking && matches!(child.try_wait(), Ok(Some(_))) => {
+                if let Some(run) = private {
+                    run.discard();
+                }
+            }
+            not_started => {
+                if let Some(run) = private {
+                    run.discard();
+                }
+                let (line, why) = match not_started {
+                    // The look found this before it saw any stop.
+                    start_check::Followed::Differs(line) => (line, "a mount is not what was looked at"),
+                    // A stopped run is said to be that, however the look ended.
+                    _ if stopped => (start_check::STOPPED.to_string(), "stopped"),
+                    start_check::Followed::NotChecked(why) => (start_check::NOT_CHECKED.to_string(), why),
+                    _ if looking => (start_check::NOT_CHECKED.to_string(), "the start could not be followed"),
+                    _ => ("Not run: the run could not be followed".into(), "the start could not be followed"),
+                };
+                // bubblewrap's own words go to the log only.
+                if looking {
+                    let _ = child.start_kill();
+                    let mut words = Vec::new();
+                    if let Some(errors) = child.stderr.take() {
+                        use tokio::io::AsyncReadExt;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), errors.take(4096).read_to_end(&mut words)).await;
+                    }
+                    tracing::warn!(why, words = %String::from_utf8_lossy(&words).trim(), "Sandbox: a command was not started");
+                }
+                return Err(line);
             }
         }
     }
@@ -2662,6 +2755,8 @@ struct GitKept {
     report: Vec<String>,
     /// Kept as long as the run is not over.
     _launched: Option<git_rules::Launched>,
+    /// Open until it is known that the start can be looked at.
+    _listing: Option<git_rules::Listing>,
 }
 
 /// Held by the one gateway of a data folder that ends unfinished runs and makes
@@ -3011,13 +3106,21 @@ fn first_process(launcher: Option<u32>) -> Option<run_first::First> {
     run_first::First::open(&run_first::proc_root()?, child).ok().flatten()
 }
 
-/// For a run with a private folder: what lets its first process be followed.
+/// What lets the first process of a run be followed: for a run with a private
+/// folder, and for every run whose start is looked at (`looked`).
 #[cfg(target_os = "linux")]
-fn follow_run(git: &mut GitKept) -> std::result::Result<Option<run_first::Report>, String> {
+fn follow_run(git: &mut GitKept, looked: bool) -> std::result::Result<Option<run_first::Report>, String> {
     if stand_in_launcher() {
         return Ok(None);
     }
-    let Some(mut run) = git.private.take() else { return Ok(None) };
+    let Some(mut run) = git.private.take() else {
+        if !looked {
+            return Ok(None);
+        }
+        let report = run_first::Report::new().map_err(|e| format!("Not run: the run could not be followed: {e}"))?;
+        git.report = report.options().to_vec();
+        return Ok(Some(report));
+    };
     match run_first::Report::new().map_err(|e| e.to_string()).and_then(|report| run.launching().map(|()| report)) {
         Ok(report) => {
             git.report = report.options().to_vec();
@@ -3034,14 +3137,14 @@ fn follow_run(git: &mut GitKept) -> std::result::Result<Option<run_first::Report
 /// For a test's run of the step before the start, listed here.
 #[cfg(test)]
 fn keep_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&GitRuns>, follows: bool) -> std::result::Result<GitKept, String> {
-    keep_listed_git_settings(tier, workspace_dir, home, runs, follows, (git_rules::listing(), workspace_dir))
+    keep_listed_git_settings(tier, workspace_dir, home, runs, follows, (git_rules::listing(), workspace_dir, false))
 }
 
 /// `Err` means the command is not to be started. `runs` holds the private git
 /// folders of runs; `follows` says whether the launcher can report on a run.
-/// `registration`: the listing this run is registered with, and the project
-/// folder as `pin_dir` gave it.
-fn keep_listed_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&GitRuns>, follows: bool, registration: (git_rules::Listing, &Path)) -> std::result::Result<GitKept, String> {
+/// `registration`: the listing this run is registered with, the project folder
+/// as `pin_dir` gave it, and whether the start is looked at.
+fn keep_listed_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Option<&Path>, runs: Option<&GitRuns>, follows: bool, registration: (git_rules::Listing, &Path, bool)) -> std::result::Result<GitKept, String> {
     #[cfg(target_os = "macos")]
     git_rules::seatbelt_rules_known()?;
     let map = git_rules::prepare(workspace_dir, home)?;
@@ -3049,8 +3152,13 @@ fn keep_listed_git_settings(tier: &SandboxTier, workspace_dir: &Path, home: Opti
     if *tier == SandboxTier::LinuxBubblewrap {
         // What would stop the command stops it before a folder is made.
         kept.bwrap = git_rules::bwrap_args(&map, workspace_dir)?;
-        let (listing, folder) = registration;
-        kept._launched = Some(listing.launch(folder, &map)?);
+        let (listing, folder, looked) = registration;
+        if looked {
+            kept._launched = Some(listing.register_only(folder, Some(&map))?);
+            kept._listing = Some(listing);
+        } else {
+            kept._launched = Some(listing.launch(folder, &map)?);
+        }
         let root = match runs {
             Some(Ok(root)) => Some(root),
             // Said where a run would have had one: the project has its own
@@ -4232,6 +4340,7 @@ mod tests {
     mod os_confinement;
     mod workspace_swap;
     mod git_rules_unix;
+    mod start_check_linux;
     mod data_folder;
     mod git_private_runs;
     mod project_files;
