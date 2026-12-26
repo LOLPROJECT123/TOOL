@@ -33,7 +33,7 @@ use crate::db::Database;
 use crate::sandbox::SandboxMode;
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State},
     http::{request::Parts, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -579,75 +579,115 @@ pub fn chain_state(db: &Database, ids: &[String]) -> Result<ChainState> {
     })
 }
 
-/// Issued phones, newest first. Never includes the token or its hash.
-pub fn list_devices(db: &Database) -> Result<Vec<Value>> {
+/// Most ended (expired or revoked) rows in one list answer, of all kinds
+/// together. Rows that can still act are all in it, however many there are.
+pub const MAX_ENDED_LISTED: usize = 200;
+
+/// Phones: every one that can still act and the newest ended ones. Never
+/// includes the token or its hash.
+fn device_rows(c: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = c.prepare(
+        "SELECT id, name, scopes_json, created_at, expires_at, revoked_at
+         FROM device_tokens WHERE revoked_at IS NULL AND expires_at > ?1
+         UNION ALL
+         SELECT * FROM (
+             SELECT id, name, scopes_json, created_at, expires_at, revoked_at
+             FROM device_tokens WHERE revoked_at IS NOT NULL OR expires_at <= ?1
+             ORDER BY created_at DESC LIMIT ?2)",
+    )?;
+    let rows = stmt
+        .query_map(params![now, MAX_ENDED_LISTED as i64], |r| {
+            let scopes: String = r.get(2)?;
+            let expires_at: i64 = r.get(4)?;
+            let revoked_at: Option<i64> = r.get(5)?;
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "kind": "device",
+                "name": r.get::<_, String>(1)?,
+                "scopes": serde_json::from_str::<Value>(&scopes).unwrap_or(Value::Null),
+                "created_at": r.get::<_, i64>(3)?,
+                "expires_at": expires_at,
+                "revoked_at": revoked_at,
+                "active": revoked_at.is_none() && expires_at > now,
+            }))
+        })?
+        .collect();
+    rows
+}
+
+/// Agents and owner sessions, chosen as in `device_rows`.
+fn principal_rows(c: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = c.prepare(
+        "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at, revoked_at,
+                parent_id, depth_left, max_calls, used_calls
+         FROM principals WHERE revoked_at IS NULL AND expires_at > ?1
+         UNION ALL
+         SELECT * FROM (
+             SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at, revoked_at,
+                    parent_id, depth_left, max_calls, used_calls
+             FROM principals WHERE revoked_at IS NOT NULL OR expires_at <= ?1
+             ORDER BY created_at DESC LIMIT ?2)",
+    )?;
+    let rows = stmt
+        .query_map(params![now, MAX_ENDED_LISTED as i64], |r| {
+            let caps: String = r.get(4)?;
+            let expires_at: i64 = r.get(7)?;
+            let revoked_at: Option<i64> = r.get(8)?;
+            Ok(json!({
+                "parent_id": r.get::<_, Option<String>>(9)?,
+                "depth_left": r.get::<_, i64>(10)?,
+                "max_calls": r.get::<_, Option<i64>>(11)?,
+                "used_calls": r.get::<_, i64>(12)?,
+                "id": r.get::<_, String>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "agent_id": r.get::<_, Option<String>>(2)?,
+                "session_id": r.get::<_, Option<String>>(3)?,
+                "caps": serde_json::from_str::<Value>(&caps).unwrap_or(Value::Null),
+                "max_sandbox_mode": r.get::<_, Option<String>>(5)?,
+                "created_at": r.get::<_, i64>(6)?,
+                "expires_at": expires_at,
+                "revoked_at": revoked_at,
+                "active": revoked_at.is_none() && expires_at > now,
+            }))
+        })?
+        .collect();
+    rows
+}
+
+/// Issued principals (agents, owner sessions, phones), without any token
+/// material: every one that can still act, newest first, then the newest ended
+/// ones up to `MAX_ENDED_LISTED`. Also how many ended ones are not in it.
+pub fn list_counted(db: &Database) -> Result<(Vec<Value>, i64)> {
     let now = now_unix();
+    // Read under one lock, so the rows and the count are of the same moment.
     db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT id, name, scopes_json, created_at, expires_at, revoked_at
-             FROM device_tokens ORDER BY created_at DESC LIMIT 200",
+        let mut all = principal_rows(c, now)?;
+        all.extend(device_rows(c, now)?);
+        let ended: i64 = c.query_row(
+            "SELECT (SELECT COUNT(*) FROM principals WHERE revoked_at IS NOT NULL OR expires_at <= ?1)
+                  + (SELECT COUNT(*) FROM device_tokens WHERE revoked_at IS NOT NULL OR expires_at <= ?1)",
+            params![now],
+            |r| r.get(0),
         )?;
-        let rows = stmt
-            .query_map([], |r| {
-                let scopes: String = r.get(2)?;
-                let expires_at: i64 = r.get(4)?;
-                let revoked_at: Option<i64> = r.get(5)?;
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "kind": "device",
-                    "name": r.get::<_, String>(1)?,
-                    "scopes": serde_json::from_str::<Value>(&scopes).unwrap_or(Value::Null),
-                    "created_at": r.get::<_, i64>(3)?,
-                    "expires_at": expires_at,
-                    "revoked_at": revoked_at,
-                    "active": revoked_at.is_none() && expires_at > now,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        all.sort_by_key(|v| std::cmp::Reverse((v["active"] == true, v["created_at"].as_i64().unwrap_or(0))));
+        let live = all.iter().take_while(|v| v["active"] == true).count();
+        all.truncate(live + MAX_ENDED_LISTED);
+        let shown = (all.len() - live) as i64;
+        Ok((all, ended - shown))
     })
 }
 
-/// Issued principals (agents, owner sessions, phones), newest first,
-/// without any token material.
+#[cfg(test)]
 pub fn list(db: &Database) -> Result<Vec<Value>> {
-    let mut all = list_principal_rows(db)?;
-    all.extend(list_devices(db)?);
-    all.sort_by_key(|v| std::cmp::Reverse(v["created_at"].as_i64().unwrap_or(0)));
-    Ok(all)
+    list_counted(db).map(|(rows, _)| rows)
 }
 
-fn list_principal_rows(db: &Database) -> Result<Vec<Value>> {
+#[cfg(test)]
+pub fn list_devices(db: &Database) -> Result<Vec<Value>> {
     let now = now_unix();
     db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT id, kind, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at, revoked_at,
-                    parent_id, depth_left, max_calls, used_calls
-             FROM principals ORDER BY created_at DESC LIMIT 200",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                let caps: String = r.get(4)?;
-                let expires_at: i64 = r.get(7)?;
-                let revoked_at: Option<i64> = r.get(8)?;
-                Ok(json!({
-                    "parent_id": r.get::<_, Option<String>>(9)?,
-                    "depth_left": r.get::<_, i64>(10)?,
-                    "max_calls": r.get::<_, Option<i64>>(11)?,
-                    "used_calls": r.get::<_, i64>(12)?,
-                    "id": r.get::<_, String>(0)?,
-                    "kind": r.get::<_, String>(1)?,
-                    "agent_id": r.get::<_, Option<String>>(2)?,
-                    "session_id": r.get::<_, Option<String>>(3)?,
-                    "caps": serde_json::from_str::<Value>(&caps).unwrap_or(Value::Null),
-                    "max_sandbox_mode": r.get::<_, Option<String>>(5)?,
-                    "created_at": r.get::<_, i64>(6)?,
-                    "expires_at": expires_at,
-                    "revoked_at": revoked_at,
-                    "active": revoked_at.is_none() && expires_at > now,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = device_rows(c, now)?;
+        rows.sort_by_key(|v| std::cmp::Reverse(v["created_at"].as_i64().unwrap_or(0)));
         Ok(rows)
     })
 }
@@ -1150,9 +1190,20 @@ pub fn peer_is_loopback(req: &axum::extract::Request) -> bool {
         .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback())
 }
 
-async fn list_handler(_o: OwnerOnly, State(state): State<crate::api::AppState>) -> Response {
-    match list(&state.db) {
-        Ok(rows) => Json(rows).into_response(),
+#[derive(Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    with_counts: bool,
+}
+
+/// `GET /api/principals` answers with the rows; with `?with_counts=true`, with
+/// `{principals, ended_not_shown}`.
+async fn list_handler(_o: OwnerOnly, State(state): State<crate::api::AppState>, Query(q): Query<ListQuery>) -> Response {
+    match list_counted(&state.db) {
+        Ok((rows, ended_not_shown)) if q.with_counts => {
+            Json(json!({ "principals": rows, "ended_not_shown": ended_not_shown })).into_response()
+        }
+        Ok((rows, _)) => Json(rows).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }

@@ -103,6 +103,9 @@ async function errorText(res: Response): Promise<string> {
 
 export function AgentWorktreesPanel() {
   const [agents, setAgents] = useState<AgentRow[]>([]);
+  // Ended rows of every kind that TOOL's answer leaves out; null if it did not
+  // say how many.
+  const [endedNotShown, setEndedNotShown] = useState<number | null>(0);
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [claims, setClaims] = useState<Claim[]>([]);
   const [sessions, setSessions] = useState<SessionOption[]>([]);
@@ -149,13 +152,15 @@ export function AgentWorktreesPanel() {
   const load = useCallback(async () => {
     const readAgents = async () => {
       try {
-        const [p, w] = await Promise.all([fetch('/api/principals'), fetch('/api/worktrees/agents')]);
+        const [p, w] = await Promise.all([fetch('/api/principals?with_counts=true'), fetch('/api/worktrees/agents')]);
         if (!p.ok || !w.ok) throw new Error(await errorText(p.ok ? w : p));
-        const rows = (await p.json()) as AgentRow[];
+        // Every row that still works is in the answer, listed first.
+        const listed = (await p.json()) as { principals: AgentRow[]; ended_not_shown: number };
         const d = await w.json();
-        const active = rows.filter((r) => r.kind === 'agent' && r.active);
+        const active = listed.principals.filter((r) => r.kind === 'agent' && r.active);
         if (!mountedRef.current) return;
         setAgents(active);
+        setEndedNotShown(Number.isFinite(listed.ended_not_shown) ? listed.ended_not_shown : null);
         setWorktrees(d.worktrees ?? []);
         setClaims(d.device_claims ?? []);
         setLoadError('');
@@ -715,6 +720,14 @@ export function AgentWorktreesPanel() {
           </div>
         );
       })}
+      {listState === 'ready' && endedNotShown !== 0 && (
+        <p style={{ fontSize: 12 }}>
+          Every agent token that still works is shown here.{' '}
+          {endedNotShown === null
+            ? 'TOOL could not tell how many ended ones are not shown.'
+            : `Older ended tokens, sign-ins and phones that TOOL's list leaves out: ${endedNotShown}.`}
+        </p>
+      )}
       {live
         .filter((w) => !agents.some((a) => a.id === w.principal_id))
         .map((w) => (
