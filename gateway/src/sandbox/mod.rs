@@ -2804,7 +2804,7 @@ fn start_git_runs(data_dir: &Path) -> Option<std::thread::JoinHandle<()>> {
     let left = git_rules::unfinished_runs(&runs);
     Some(std::thread::spawn(move || {
         for line in git_rules::end_unfinished_runs(&runs, left) {
-            tracing::info!(detail = %line, "Sandbox: ended a run of an earlier gateway");
+            git_rules::log_start_line(&line);
         }
     }))
 }
