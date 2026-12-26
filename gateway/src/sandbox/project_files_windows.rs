@@ -11,7 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 
-use super::{Child, Missing, NotOpened, Refusal, MAX_DEPTH};
+use super::{Child, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
 use crate::sandbox::git_map::{link_says, link_text_of, LinkText};
@@ -485,10 +485,15 @@ impl Held {
         })
     }
 
-    /// Whether `name` is a folder, for one that could not be opened.
-    pub(super) fn is_folder(&self, name: &OsStr) -> bool {
-        matches!(look(&self.folder, name), Ok(Some((_, attributes)))
-            if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == FILE_ATTRIBUTE_DIRECTORY)
+    /// What `name` is, for one that could not be opened: told by a handle
+    /// that can read its attributes and nothing else.
+    pub(super) fn look_at(&self, name: &OsStr) -> io::Result<Seen> {
+        Ok(match look(&self.folder, one_name(name)?)? {
+            Some((_, attributes)) if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Seen::Other,
+            Some((_, attributes)) if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 => Seen::Folder,
+            Some((file, _)) => Seen::File(file.metadata()?.len()),
+            None => Seen::Other,
+        })
     }
 }
 

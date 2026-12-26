@@ -10,7 +10,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Child, Missing, NotOpened, Refusal, MAX_DEPTH};
+use super::{Child, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
 use crate::sandbox::{dir_id_of, is_unc_like, pin_dir_with_id, refused_folder, whole_line_or, NOT_THE_SAME_FOLDER};
@@ -438,9 +438,17 @@ impl Held {
         })
     }
 
-    /// Whether `name` is a folder, for one that could not be opened.
-    pub(super) fn is_folder(&self, name: &OsStr) -> bool {
-        matches!(look(&self.folder, name), Ok(Some(Kind::Folder)))
+    /// What `name` is, for one that could not be opened: looked at in the held
+    /// folder, without following a link there. Nothing of it is read.
+    pub(super) fn look_at(&self, name: &OsStr) -> io::Result<Seen> {
+        Ok(match stat_at(&self.folder, one_name(name)?)? {
+            Some(stat) => match kind_of(&stat) {
+                Kind::Folder => Seen::Folder,
+                Kind::File => Seen::File(u64::try_from(stat.st_size).unwrap_or(0)),
+                Kind::Link | Kind::Other => Seen::Other,
+            },
+            None => Seen::Other,
+        })
     }
 }
 
@@ -464,6 +472,11 @@ fn make_folder(folder: &File, name: &OsStr) -> io::Result<()> {
 
 /// What `name` is in `folder`; `None` when nothing has that name.
 fn look(folder: &File, name: &OsStr) -> io::Result<Option<Kind>> {
+    Ok(stat_at(folder, name)?.map(|stat| kind_of(&stat)))
+}
+
+/// `fstatat` of `name` in `folder`, not following a link there.
+fn stat_at(folder: &File, name: &OsStr) -> io::Result<Option<libc::stat>> {
     let name = c_name(name)?;
     // SAFETY: `stat` is plain numbers, for which zero is a value.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -475,9 +488,13 @@ fn look(folder: &File, name: &OsStr) -> io::Result<Option<Kind>> {
             _ => Err(e),
         };
     }
+    Ok(Some(stat))
+}
+
+fn kind_of(stat: &libc::stat) -> Kind {
     // The width of a mode differs between systems.
     let kind = u32::from(stat.st_mode) & u32::from(libc::S_IFMT);
-    Ok(Some(if kind == u32::from(libc::S_IFDIR) {
+    if kind == u32::from(libc::S_IFDIR) {
         Kind::Folder
     } else if kind == u32::from(libc::S_IFREG) {
         Kind::File
@@ -485,7 +502,7 @@ fn look(folder: &File, name: &OsStr) -> io::Result<Option<Kind>> {
         Kind::Link
     } else {
         Kind::Other
-    }))
+    }
 }
 
 /// The text of the link `name` in `folder`.

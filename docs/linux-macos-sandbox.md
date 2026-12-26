@@ -113,7 +113,8 @@ tool opens it, the tool says "changed while TOOL was opening it": try again.
 Search (`file_search`, and Search in Code Mode) lists a folder and opens each
 name from that folder. It passes over links, pipes, devices, sockets, files
 over 2 MiB, and folders more than 64 below the project folder. Reading and
-editing lines in Code Mode work as the read and edit tools do.
+editing lines in Code Mode work as the read and edit tools do. The pages'
+searches (cited search, the Library, the Codex page) open files the same way.
 
 ## Linux (bubblewrap)
 
