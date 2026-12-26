@@ -30,6 +30,7 @@ const bot = {
 function gateway(turn, stop) {
   globalThis.fetch = async (url, init) => {
     if (url.startsWith('/api/stops/')) return stop();
+    if (url === '/api/model-picker') return new Response(JSON.stringify({ entries: [] }));
     if (init?.method === 'POST') return turn.promise;
     if (url === '/api/bots') return json(200, { bots: [bot] });
     if (url === '/api/channels') return json(200, { channels: [{ id: 'c1', name: 'general', member_bot_ids: ['b1'] }] });

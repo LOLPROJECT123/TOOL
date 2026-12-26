@@ -37,6 +37,7 @@ function gateway({ post, slow = {}, stores, unreadable } = {}) {
   const stored = {};
   const turn = held();
   globalThis.fetch = async (url, init) => {
+    if (url === '/api/model-picker') return json(200, { entries: [] });
     if (init?.method === 'POST') {
       const body = JSON.parse(init.body);
       seen.posts.push({ url, body });
