@@ -186,6 +186,8 @@ async fn agent_is_denied_owner_and_unlisted_routes() {
     let denied: &[(&str, &str)] = &[
         ("GET", "/api/approvals"),
         ("POST", "/api/approvals/ABCDEF123456/decide"),
+        ("GET", "/api/messaging/channels"),
+        ("POST", "/api/messaging/inbound"),
         ("GET", "/api/inbox"),
         ("POST", "/api/inbox/cards/x/secret"),
         ("POST", "/api/inbox/cards/x/answer"),

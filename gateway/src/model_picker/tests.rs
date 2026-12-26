@@ -295,7 +295,7 @@ fn discovery(files: &[&Path], api: &[&str]) -> serde_json::Value {
         .collect();
     json!({
         "detected_at": "t", "probe_duration_ms": 0,
-        "os": field(json!({"family":"linux","name":"l","version":"1","kernel":"1","arch":"x86_64","is_wsl2":false,"recommended_channel":"","topology_note":""})),
+        "os": field(json!({"family":"linux","name":"l","version":"1","kernel":"1","arch":"x86_64","is_wsl2":false,"topology_note":""})),
         "cpu": field(json!({"brand":"c","physical_cores":4,"logical_cores":8,"simd_features":[],"recommended_decode_threads":4,"recommended_prefill_threads":8})),
         "memory": field(json!({"total_gb":16.0,"available_gb":8.0,"swap_total_gb":0.0,"swap_used_gb":0.0,"unified_memory":false,"usable_for_models_gb":8.0})),
         "gpus": field(json!([])),

@@ -1329,14 +1329,12 @@ export default function App() {
                           <span className="kv-key">Kernel</span>
                           <span className="kv-val">{discovery.os.value.kernel}</span>
                         </div>
-                        <div className="kv-row">
-                          <span className="kv-key">Recommended channel</span>
-                          <span className="kv-val">{discovery.os.value.recommended_channel}</span>
-                        </div>
                       </div>
-                      <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 10, marginBottom: 0 }}>
-                        {discovery.os.value.topology_note}
-                      </p>
+                      {discovery.os.value.topology_note && (
+                        <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 10, marginBottom: 0 }}>
+                          {discovery.os.value.topology_note}
+                        </p>
+                      )}
                     </div>
 
                     <div className="card">

@@ -11,7 +11,7 @@ use crate::egress::{check_egress, run_egress_red_team_suite, EgressCheckRequest}
 use crate::ensemble::{run_team_project, TeamProjectRequest};
 use crate::fleet::FleetState;
 use crate::messaging::{
-    channel_wizard_options, handle_inbound_message, InboundTextRequest, MessagingState,
+    channel_list, handle_inbound_message, InboundTextRequest, MessagingState,
 };
 use crate::offline::OfflineState;
 use crate::packages::run_security_audit;
@@ -218,7 +218,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/policy/high-stakes/check", post(high_stakes_check))
         // Other computers: none can be linked yet, owner only.
         .nest("/fleet", crate::fleet::routes())
-        // Phase 6: Messaging Mode 2 & Group Chats
+        // Text commands for approvals, owner only. No messaging app is connected.
         .route("/messaging/channels", get(messaging_channels))
         .route("/messaging/inbound", post(messaging_inbound))
         // Phase 7: Blackboard & Shared Workspace Invites
@@ -2740,15 +2740,18 @@ async fn high_stakes_check(Json(req): Json<HighStakesCheckRequest>) -> impl Into
     (status, Json(res)).into_response()
 }
 
-async fn messaging_channels() -> impl IntoResponse {
-    Json(channel_wizard_options())
+async fn messaging_channels(_: crate::principal::OwnerOnly) -> impl IntoResponse {
+    Json(channel_list())
 }
 
+// A future messaging bridge checks its senders itself before it calls this.
 async fn messaging_inbound(
+    crate::principal::OwnerOnly(owner): crate::principal::OwnerOnly,
     State(state): State<AppState>,
     Json(req): Json<InboundTextRequest>,
 ) -> impl IntoResponse {
-    match handle_inbound_message(&state.db, &state.messaging, &req) {
+    // Server-derived, as in `decide_approval`: a sender in the body is ignored.
+    match handle_inbound_message(&state.db, &state.messaging, &owner.label(), &req) {
         Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -5334,6 +5337,55 @@ mod security_tests {
     }
 
     // ---------- Issue #13: approval code hardening ----------
+
+    /// A decision by text records the signed-in owner. A `sender_id` in the
+    /// body, whatever it says, changes neither who decides nor the outcome.
+    async fn decide_by_text(word: &str, status: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let exp = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        let senders = [None, Some("owner_phone"), Some("someone_else"), Some("")];
+        for (n, sender) in senders.into_iter().enumerate() {
+            let code = format!("C0DE000{n}");
+            let id = db.create_approval("s1", "shell_exec: mkdir x", "medium", &code, &exp).unwrap()["id"].clone();
+            let mut body = serde_json::json!({
+                "channel": "imessage",
+                "message_id": format!("m{n}"),
+                "is_group": false,
+                "text": format!("{word} {code}"),
+            });
+            if let Some(s) = sender {
+                body["sender_id"] = s.into();
+            }
+            let (st, res) = send(&app, authed_json("POST", "/api/messaging/inbound", body)).await;
+            assert_eq!(st, StatusCode::OK, "{sender:?} {res}");
+            assert_eq!(res["approval_result"]["id"], id, "{sender:?} {res}");
+            assert_eq!(res["approval_result"]["status"], status, "{sender:?} {res}");
+            assert_eq!(res["approval_result"]["decided_by"], "owner", "{sender:?} {res}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sender_in_the_body_changes_nothing_when_approving_by_text() {
+        decide_by_text("approve", "approved").await;
+    }
+
+    #[tokio::test]
+    async fn a_sender_in_the_body_changes_nothing_when_denying_by_text() {
+        decide_by_text("deny", "denied").await;
+    }
+
+    #[tokio::test]
+    async fn no_messaging_app_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+        let (st, v) = send(&app, authed_json("GET", "/api/messaging/channels", serde_json::Value::Null)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["channels"], serde_json::json!([]));
+        assert!(v["note"].as_str().unwrap().contains("No messaging app is connected"), "{v}");
+    }
 
     /// The playbook, screen and agents overview addresses are gone. The outer
     /// fallback stands in for the static file service, so a POST that fell

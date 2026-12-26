@@ -12,7 +12,6 @@ export interface OsInfo {
   kernel: string;
   arch: string;
   is_wsl2: boolean;
-  recommended_channel: string;
   topology_note: string;
 }
 
