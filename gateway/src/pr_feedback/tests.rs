@@ -657,6 +657,17 @@ async fn local_only_blocks_fetch_and_fetch_uses_the_egress_proxy() {
     assert!(!all_text(&e).contains(EGRESS_KEY));
 }
 
+#[test]
+fn git_is_not_run_where_the_workspaces_git_is_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir(&ws).unwrap();
+    let apart = format!("--separate-git-dir={}", dir.path().join("store").display());
+    git(&ws, &["init", "-q", &apart]);
+    let e = super::git(&ws, &ws, &["rev-parse", "--git-dir"]).unwrap_err().to_string();
+    assert!(e.starts_with("Not run: the workspace's .git is a file"), "{e}");
+}
+
 /// Read-only git on the exact commits: conflict found, clean merge not,
 /// unknown commit and a repository merge driver refused.
 #[tokio::test]

@@ -1269,7 +1269,7 @@ pub fn create_worktree(
     let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
     // Checked once the lock is held, and before anything is created, so a
     // refusal leaves no folder.
-    let repo_at = GitAt::repo(repo_path);
+    let repo_at = folder_git_at(repo_path)?;
     let (mut add, _) = hardened_git_ctx(&repo_at, &[&repo_at])?;
     if discover(&repo_at).map_err(|e| anyhow!("Not run: {e}."))?.is_none() {
         return Err(anyhow!("This folder is not a git repository, so no worktree was made. Run `git init` in it first."));
@@ -1376,25 +1376,32 @@ impl HeadState {
     }
 }
 
-/// Read the workspace's HEAD with the same hardened host git the worktree
-/// code uses (no hooks, filters, fsmonitor, global config or transports).
-/// `Err` (the caller refuses to run) when the workspace is a repository but
-/// HEAD cannot be read, or its `.git` is a link or a `.git` file this
-/// gateway did not make.
-pub fn workspace_head(ws: &Path) -> std::result::Result<HeadState, String> {
+/// Why a workspace whose `.git` is a file is not used.
+pub(crate) const GIT_FILE: &str = "the workspace's .git is a file, as in a linked worktree or a submodule, which TOOL does not use yet (open a normal clone instead)";
+
+/// What a workspace's own `.git` is.
+enum OwnGit {
+    /// The workspace has no `.git` of its own.
+    None,
+    /// An ordinary `.git` folder.
+    Folder,
+    /// An agent worktree made here, with its checked git dir.
+    AgentWorktree(GitAt),
+}
+
+/// Which git folder belongs to the workspace `ws`: the one place that
+/// decides it. `Err` says why the workspace's git is not used.
+fn own_git(ws: &Path) -> std::result::Result<OwnGit, String> {
     local_path(ws)?;
-    let dotgit = ws.join(".git");
-    let meta = match std::fs::symlink_metadata(&dotgit) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HeadState::NotARepo),
+    let meta = match std::fs::symlink_metadata(ws.join(".git")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OwnGit::None),
         Err(e) => return Err(format!("the workspace's .git could not be checked ({})", e)),
         Ok(m) => m,
     };
-    let at = if meta.file_type().is_symlink() {
-        return Err("the workspace's .git is a link".into());
+    if meta.file_type().is_symlink() {
+        Err("the workspace's .git is a link".into())
     } else if meta.is_dir() {
-        // Explicit git dir: a broken `.git` must fail here, not make git
-        // search the parent folders and read some other repository's HEAD.
-        GitAt { dir: ws.to_path_buf(), git_dir: Some(dotgit.clone()) }
+        Ok(OwnGit::Folder)
     } else if meta.is_file() {
         // Only agent worktrees made here (`<repo>/.harness-worktrees/<id>`),
         // read through their trusted git dir.
@@ -1402,10 +1409,68 @@ pub fn workspace_head(ws: &Path) -> std::result::Result<HeadState, String> {
             .parent()
             .filter(|p| p.file_name().is_some_and(|n| n == ".harness-worktrees"))
             .and_then(|p| p.parent())
-            .ok_or_else(|| "the workspace's .git is a file this gateway did not make".to_string())?;
-        worktree_git_at(repo, ws).map_err(|e| e.to_string())?
+            .ok_or_else(|| GIT_FILE.to_string())?;
+        worktree_git_at(repo, ws).map(OwnGit::AgentWorktree).map_err(|e| e.to_string())
     } else {
-        return Err("the workspace's .git is neither a folder nor a file".into());
+        Err("the workspace's .git is neither a folder nor a file".into())
+    }
+}
+
+/// The nearest folder, from `ws` upward, that holds a `.git` git would stop
+/// at: the one whose git `ws` is part of. `ws` itself when there is none.
+fn git_holder(ws: &Path) -> std::result::Result<PathBuf, String> {
+    local_path(ws)?;
+    let Ok(start) = local_canonical(ws) else { return Ok(ws.to_path_buf()) };
+    let holds = |folder: &Path| {
+        let dotgit = folder.join(".git");
+        match std::fs::symlink_metadata(&dotgit) {
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            // Git looks past a folder without a HEAD.
+            Ok(m) => !m.is_dir() || has_head(&dotgit),
+        }
+    };
+    Ok(start.ancestors().find(|a| holds(a)).unwrap_or(&start).to_path_buf())
+}
+
+/// Where host git runs for `dir`, a folder in or around the workspace `ws`.
+/// For a folder in the workspace, the `.git` the workspace is part of
+/// (`git_holder`) must be one that is used (`own_git`); git then finds the
+/// repository from `dir` as usual.
+pub(crate) fn host_git_at(ws: &Path, dir: &Path) -> std::result::Result<GitAt, String> {
+    local_path(dir)?;
+    let holder = git_holder(ws)?;
+    if let Err(why) = own_git(&holder) {
+        let outside = matches!((local_canonical(ws), local_canonical(dir)), (Ok(ws), Ok(dir)) if !dir.starts_with(&ws));
+        if !outside {
+            // The `.git` in question may be a folder above's: say which.
+            return Err(match local_canonical(ws) {
+                Ok(ws) if ws != holder => {
+                    why.replace("the workspace's .git", &format!("the .git in {} (a folder above)", holder.display()))
+                }
+                _ => why,
+            });
+        }
+    }
+    Ok(GitAt::repo(dir))
+}
+
+/// `host_git_at` for a folder named in a request, which need not be the
+/// gateway's workspace.
+fn folder_git_at(folder: &Path) -> Result<GitAt> {
+    host_git_at(folder, folder).map_err(|why| anyhow!("Not run: {}.", why.replace("the workspace's .git", "this folder's .git")))
+}
+
+/// Read the workspace's HEAD with the same hardened host git the worktree
+/// code uses (no hooks, filters, fsmonitor, global config or transports).
+/// `Err` (the caller refuses to run) when the workspace is a repository but
+/// HEAD cannot be read, or its git is not used (`own_git`).
+pub fn workspace_head(ws: &Path) -> std::result::Result<HeadState, String> {
+    let at = match own_git(ws)? {
+        OwnGit::None => return Ok(HeadState::NotARepo),
+        // Explicit git dir: a broken `.git` must fail here, not make git
+        // search the parent folders and read some other repository's HEAD.
+        OwnGit::Folder => GitAt { dir: ws.to_path_buf(), git_dir: Some(ws.join(".git")) },
+        OwnGit::AgentWorktree(at) => at,
     };
     let run = |args: &[&str]| -> std::result::Result<std::process::Output, String> {
         hardened_git(&at)
@@ -1459,7 +1524,8 @@ fn git_dirty_count(at: &GitAt) -> std::result::Result<(usize, Option<String>), S
 
 /// List all active git worktrees for `repo_path`.
 pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
-    let out = hardened_git(&GitAt::repo(repo_path))?
+    let repo_at = folder_git_at(repo_path)?;
+    let out = hardened_git(&repo_at)?
         .args(["worktree", "list", "--porcelain"])
         .output()
         .context("failed to execute git worktree list")?;
@@ -1492,7 +1558,7 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
             // if it is a harness worktree whose .git file checks out, and then
             // with its trusted git dir (never its own .git).
             let at = if is_main {
-                Ok(GitAt::repo(repo_path))
+                Ok(GitAt { dir: repo_at.dir.clone(), git_dir: repo_at.git_dir.clone() })
             } else {
                 let candidate = worktrees_root(repo_path).join(&task_id);
                 let same = matches!((std::fs::canonicalize(&pb), std::fs::canonicalize(&candidate)), (Ok(a), Ok(b)) if a == b);
@@ -1780,7 +1846,7 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<O
     }
     let wt_path = worktrees_root(repo_path).join(&safe_id);
     refuse_network(&wt_path)?;
-    let repo_at = GitAt::repo(repo_path);
+    let repo_at = folder_git_at(repo_path)?;
     let admin = repo_path.join(".git").join("worktrees").join(&safe_id);
     let lock = repo_lock(repo_path);
     let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -2655,3 +2721,7 @@ mod git_guard_tests;
 #[cfg(test)]
 #[path = "followup_tests.rs"]
 mod followup_tests;
+
+#[cfg(test)]
+#[path = "one_git_place_tests.rs"]
+mod one_git_place_tests;

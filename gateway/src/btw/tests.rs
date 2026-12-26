@@ -576,6 +576,19 @@ fn command_of(session_id: &str, word: &str) -> BgView {
 }
 
 #[test]
+fn changed_files_are_not_read_where_the_workspaces_git_is_a_file() {
+    let e = env();
+    let workspace = e.state.config.data_dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let apart = format!("--separate-git-dir={}", e.state.config.data_dir.join("store").display());
+    let done = std::process::Command::new("git").arg("-C").arg(&workspace).args(["init", "-q", &apart]).output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let sid = chat(&e, "local_only");
+    let text = snapshot_text(&e, &sid, &Live { run: None, background: vec![] });
+    assert!(text.contains("the workspace's .git is a file"), "{text}");
+}
+
+#[test]
 fn a_snapshot_holds_only_its_own_chat() {
     let e = env();
     let expires = (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();

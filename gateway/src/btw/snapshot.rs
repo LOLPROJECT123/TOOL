@@ -282,7 +282,8 @@ fn changed_files(workspace: &Path, b: &mut Builder) {
         return b.missing(SOURCE, "the workspace is not a git repository");
     }
     let run = || -> Result<Vec<String>> {
-        let out = crate::worktrees::hardened_git(&crate::worktrees::GitAt::repo(workspace))?
+        let at = crate::worktrees::host_git_at(workspace, workspace).map_err(anyhow::Error::msg)?;
+        let out = crate::worktrees::hardened_git(&at)?
             // `status` must not rewrite the index.
             .args(["--no-optional-locks", "status", "--porcelain", "--ignore-submodules=all"])
             .output()?;

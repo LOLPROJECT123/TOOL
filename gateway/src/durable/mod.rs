@@ -3,7 +3,7 @@ use crate::harness_engine::{
     build_edit_diff_feedback, evaluate_permission, hashline_apply, DiffTruncationContract, HashlineApplyResult,
     HashlineEdit, PermissionMode,
 };
-use crate::worktrees::{fast_search_no_links, hardened_git, GitAt};
+use crate::worktrees::{fast_search_no_links, hardened_git, host_git_at, GitAt};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -46,10 +46,10 @@ impl Drop for ScratchDir {
     }
 }
 
-/// One hardened git command in `dir`, against `index` when given. Returns
+/// One hardened git command at `at`, against `index` when given. Returns
 /// stdout; any failure or oversized output is an error.
-fn checkpoint_git(dir: &Path, index: Option<&Path>, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>> {
-    let mut cmd = hardened_git(&GitAt::repo(dir))?;
+fn checkpoint_git(at: &GitAt, index: Option<&Path>, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>> {
+    let mut cmd = hardened_git(at)?;
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
@@ -102,17 +102,27 @@ fn checkpoint_git(dir: &Path, index: Option<&Path>, args: &[&str], stdin: &[u8])
 }
 
 /// `checkpoint_git` for a command that prints one line.
-fn checkpoint_git_line(dir: &Path, index: Option<&Path>, args: &[&str], stdin: &[u8]) -> Result<String> {
-    let out = String::from_utf8(checkpoint_git(dir, index, args, stdin)?)
+fn checkpoint_git_line(at: &GitAt, index: Option<&Path>, args: &[&str], stdin: &[u8]) -> Result<String> {
+    let out = String::from_utf8(checkpoint_git(at, index, args, stdin)?)
         .map_err(|_| anyhow!("git printed a name that is not valid UTF-8"))?;
     Ok(out.trim_end_matches(['\n', '\r']).to_string())
 }
 
+/// Where checkpoint git runs for `dir`; `main` is the gateway's workspace.
+fn checkpoint_at(main: &Path, dir: &Path) -> Result<GitAt> {
+    // Without the workspace there is nothing to judge `dir` against.
+    if !main.is_dir() {
+        return Err(anyhow!("the gateway's workspace folder was not found"));
+    }
+    host_git_at(main, dir).map_err(anyhow::Error::msg)
+}
+
 /// `(full, short)` commit id of HEAD. `None` when there is none to record
 /// (not a repository, or no commits yet).
-fn checkpoint_head(workspace: &Path) -> Result<Option<(String, String)>> {
+fn checkpoint_head(main: &Path, workspace: &Path) -> Result<Option<(String, String)>> {
+    let at = checkpoint_at(main, workspace)?;
     let read = |args: &[&str]| -> Result<Option<String>> {
-        let out = hardened_git(&GitAt::repo(workspace))?.args(args).output()?;
+        let out = hardened_git(&at)?.args(args).output()?;
         Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
     };
     let Some(full) = read(&["rev-parse", "--verify", "--quiet", "HEAD"])? else {
@@ -123,8 +133,9 @@ fn checkpoint_head(workspace: &Path) -> Result<Option<(String, String)>> {
 
 /// The top folder of the repository around `workspace`. It must be the
 /// folder that holds the `.git`.
-fn checkpoint_top(workspace: &Path) -> Result<PathBuf> {
-    let top = PathBuf::from(checkpoint_git_line(workspace, None, &["rev-parse", "--show-toplevel"], &[])?);
+fn checkpoint_top(main: &Path, workspace: &Path) -> Result<PathBuf> {
+    let at = checkpoint_at(main, workspace)?;
+    let top = PathBuf::from(checkpoint_git_line(&at, None, &["rev-parse", "--show-toplevel"], &[])?);
     let workspace = std::fs::canonicalize(workspace)?;
     let holds_dotgit = workspace.ancestors().find(|a| a.join(".git").exists());
     if holds_dotgit != Some(std::fs::canonicalize(&top)?.as_path()) {
@@ -152,9 +163,10 @@ fn refuse_linked_parents(top: &Path, names: &[u8]) -> Result<()> {
 /// A stash-shaped commit of the tracked files' current state, built with
 /// plumbing commands against a private copy of the index. `Ok(None)` for a
 /// clean tree. Writes objects only: no ref, no index, no working file.
-fn checkpoint_snapshot(workspace: &Path, head: &str, label: &str, scratch_parent: &Path) -> Result<Option<String>> {
-    let top = checkpoint_top(workspace)?;
-    let index = top.join(checkpoint_git_line(&top, None, &["rev-parse", "--git-path", "index"], &[])?);
+fn checkpoint_snapshot(main: &Path, workspace: &Path, head: &str, label: &str, scratch_parent: &Path) -> Result<Option<String>> {
+    let top = checkpoint_top(main, workspace)?;
+    let at = checkpoint_at(main, &top)?;
+    let index = top.join(checkpoint_git_line(&at, None, &["rev-parse", "--git-path", "index"], &[])?);
     let meta = std::fs::metadata(&index)?;
     if !meta.is_file() {
         return Err(anyhow!("the repository's index is not a file"));
@@ -170,27 +182,27 @@ fn checkpoint_snapshot(workspace: &Path, head: &str, label: &str, scratch_parent
     std::fs::File::options().write(true).open(&copy)?.set_modified(meta.modified()?)?;
     let copy = Some(copy.as_path());
 
-    let index_tree = checkpoint_git_line(&top, copy, &["write-tree"], &[])?;
+    let index_tree = checkpoint_git_line(&at, copy, &["write-tree"], &[])?;
     // Nested repositories are not inspected, whatever the settings say.
-    let changed = checkpoint_git(&top, copy, &["diff-files", "--ignore-submodules=all", "--name-only", "-z"], &[])?;
+    let changed = checkpoint_git(&at, copy, &["diff-files", "--ignore-submodules=all", "--name-only", "-z"], &[])?;
     refuse_linked_parents(&top, &changed)?;
     if !changed.is_empty() {
-        checkpoint_git(&top, copy, &["update-index", "--add", "--remove", "-z", "--stdin"], &changed)?;
+        checkpoint_git(&at, copy, &["update-index", "--add", "--remove", "-z", "--stdin"], &changed)?;
     }
-    let work_tree = checkpoint_git_line(&top, copy, &["write-tree"], &[])?;
-    let head_tree = checkpoint_git_line(&top, None, &["rev-parse", "--verify", &format!("{head}^{{tree}}")], &[])?;
+    let work_tree = checkpoint_git_line(&at, copy, &["write-tree"], &[])?;
+    let head_tree = checkpoint_git_line(&at, None, &["rev-parse", "--verify", &format!("{head}^{{tree}}")], &[])?;
     if index_tree == head_tree && work_tree == head_tree {
         return Ok(None);
     }
     // Messages go through stdin.
     let staged = checkpoint_git_line(
-        &top,
+        &at,
         None,
         &["commit-tree", &index_tree, "-p", head, "-F", "-"],
         b"checkpoint index",
     )?;
     let commit = checkpoint_git_line(
-        &top,
+        &at,
         None,
         &["commit-tree", &work_tree, "-p", head, "-p", &staged, "-F", "-"],
         label.as_bytes(),
@@ -201,8 +213,8 @@ fn checkpoint_snapshot(workspace: &Path, head: &str, label: &str, scratch_parent
 /// `(git_head, git_tree_ref)` for a checkpoint, using only the hardened git
 /// settings. Failures are logged and leave the reference at HEAD, or empty
 /// when HEAD itself cannot be read.
-fn checkpoint_git_refs(workspace: &Path, label: &str, scratch_parent: &Path) -> (Option<String>, Option<String>) {
-    let (full, short) = match checkpoint_head(workspace) {
+fn checkpoint_git_refs(main: &Path, workspace: &Path, label: &str, scratch_parent: &Path) -> (Option<String>, Option<String>) {
+    let (full, short) = match checkpoint_head(main, workspace) {
         Ok(Some(head)) => head,
         Ok(None) => return (None, None),
         Err(e) => {
@@ -210,7 +222,7 @@ fn checkpoint_git_refs(workspace: &Path, label: &str, scratch_parent: &Path) -> 
             return (None, None);
         }
     };
-    let tree_ref = match checkpoint_snapshot(workspace, &full, label, scratch_parent) {
+    let tree_ref = match checkpoint_snapshot(main, workspace, &full, label, scratch_parent) {
         Ok(Some(commit)) => commit,
         Ok(None) => short.clone(),
         Err(e) => {
@@ -975,14 +987,18 @@ impl DurableStore {
     /// files are captured; untracked files are not. Repository filters are not
     /// applied, so with Git LFS or another filter the commit holds the working
     /// file's real content. Nested repositories stay as the index records them.
+    ///
+    /// `main_workspace` is the gateway's workspace: for a folder in it, its
+    /// `.git` must be one that is used, and without it no git is read.
     pub fn create_checkpoint(
         &self,
         session_id: &str,
         label: &str,
         event_count: usize,
         workspace_path: &Path,
+        main_workspace: &Path,
     ) -> Result<RewindCheckpoint> {
-        let (git_head, git_tree_ref) = checkpoint_git_refs(workspace_path, label, &std::env::temp_dir());
+        let (git_head, git_tree_ref) = checkpoint_git_refs(main_workspace, workspace_path, label, &std::env::temp_dir());
 
         let cp = RewindCheckpoint {
             id: Uuid::new_v4().to_string(),

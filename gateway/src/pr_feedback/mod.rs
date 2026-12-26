@@ -218,8 +218,10 @@ fn validate(s: &Snapshot) -> Result<(), E> {
 // Local git (read-only on exact commits)
 // ---------------------------------------------------------------------------
 
-fn git(repo: &FsPath, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let out = crate::worktrees::hardened_git(&crate::worktrees::GitAt::repo(repo))?.args(args).output()?;
+/// git in `repo`, a folder of the workspace `ws`.
+fn git(ws: &FsPath, repo: &FsPath, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    let at = crate::worktrees::host_git_at(ws, repo).map_err(|why| anyhow::anyhow!("Not run: {why}."))?;
+    let out = crate::worktrees::hardened_git(&at)?.args(args).output()?;
     Ok(out)
 }
 
@@ -229,17 +231,17 @@ fn git(repo: &FsPath, args: &[&str]) -> anyhow::Result<std::process::Output> {
 pub fn merge_tree_conflict(ws: &FsPath, repo_path: &str, base: &str, head: &str) -> anyhow::Result<bool> {
     let repo = crate::egress::cred_proxy::handoff::confine_repo(ws, repo_path)?;
     // Hardened git empties filters and hooks, not merge drivers: refuse.
-    let drivers = git(&repo, &["config", "--get-regexp", r"^merge\..*\.driver$"])?;
+    let drivers = git(ws, &repo, &["config", "--get-regexp", r"^merge\..*\.driver$"])?;
     if drivers.status.code() != Some(1) {
         anyhow::bail!("Not run: the repository's git config defines a merge driver (or could not be read).");
     }
     for sha in [base, head] {
-        let out = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", sha)])?;
+        let out = git(ws, &repo, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", sha)])?;
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != sha {
             anyhow::bail!("{} is not a commit in this repository.", sha);
         }
     }
-    let out = git(&repo, &["merge-tree", "--write-tree", "--no-messages", "--name-only", base, head])?;
+    let out = git(ws, &repo, &["merge-tree", "--write-tree", "--no-messages", "--name-only", base, head])?;
     match out.status.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
