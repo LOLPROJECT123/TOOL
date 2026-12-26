@@ -44,6 +44,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -103,6 +104,10 @@ pub struct RunInfo {
     pub settings: StartRequest,
     /// Prompt cache in RAM the server was told to use, MiB.
     pub cache_ram_mib: Option<u32>,
+    /// SHA-256 of the model file, as the check before this start saw it. Not
+    /// part of the status answer.
+    #[serde(skip)]
+    file_sha256: String,
 }
 
 struct Live {
@@ -143,6 +148,11 @@ struct Shared {
     /// Holds a start just before its model check until the test says go.
     #[cfg(test)]
     pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Holds a `swap` between its stop and its start until the test says go.
+    #[cfg(test)]
+    between: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    panic_between: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_end: std::sync::atomic::AtomicBool,
     /// Ports the next starts use, before any free one.
@@ -325,8 +335,9 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 struct Attempt {
     /// A repeat spawns nothing after this.
     by: Option<Instant>,
-    /// The model file as it was when it was last hashed and found usable.
-    checked: Option<Stamp>,
+    /// The model file as it was when it was last hashed and found usable, and
+    /// the hash it had then.
+    checked: Option<(Stamp, String)>,
 }
 
 /// Did the server say that it could not have its port?
@@ -458,6 +469,10 @@ impl Host {
             #[cfg(test)]
             pause: Mutex::default(),
             #[cfg(test)]
+            between: Mutex::default(),
+            #[cfg(test)]
+            panic_between: Default::default(),
+            #[cfg(test)]
             fail_end: Default::default(),
             #[cfg(test)]
             ports: Mutex::default(),
@@ -543,13 +558,16 @@ impl Host {
     }
 
     /// The integrity check of the model file. A repeat does not hash it again
-    /// while the system says it is the same file, untouched.
-    fn check_model(&self, db: &Database, path: &Path, checked: &mut Option<Stamp>) -> Result<(), Refusal> {
+    /// while the system says it is the same file, untouched. Returns the hash
+    /// the check saw.
+    fn check_model(&self, db: &Database, path: &Path, checked: &mut Option<(Stamp, String)>) -> Result<String, Refusal> {
         for _ in 0..3 {
             // Taken before the hash, so a change during it shows.
             let now = stamp_of(path);
-            if now.is_some() && *checked == now {
-                return Ok(());
+            if let Some((stamp, sha256)) = checked.as_ref() {
+                if now.as_ref() == Some(stamp) {
+                    return Ok(sha256.clone());
+                }
             }
             #[cfg(test)]
             self.shared.hashed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -558,10 +576,8 @@ impl Host {
             if model_integrity::is_blocking(&seen.status) {
                 return Err(blocked(&seen.status, &seen.detail));
             }
-            if now.is_none() {
-                return Ok(());
-            }
-            *checked = now;
+            let Some(now) = now else { return Ok(seen.sha256) };
+            *checked = Some((now, seen.sha256));
         }
         Err(refuse(StatusCode::CONFLICT, "The model file kept changing while it was checked, so it was not started."))
     }
@@ -627,7 +643,7 @@ impl Host {
 
         // Last, so as little time as possible passes before the start.
         let path = Path::new(&record.path);
-        self.check_model(db, path, &mut attempt.checked)?;
+        let file_sha256 = self.check_model(db, path, &mut attempt.checked)?;
         if let Some(seen) = &req.sha256 {
             let now = db
                 .get_model_file(&record.path)
@@ -689,6 +705,7 @@ impl Host {
             model_name: record.file_name,
             settings: req.clone(),
             cache_ram_mib: arguments.cache_ram_mib,
+            file_sha256,
         });
         Ok(())
     }
@@ -696,18 +713,44 @@ impl Host {
     /// Start a server. Returns once the process is running; `status` then
     /// says when it is ready.
     pub async fn start(&self, db: Database, data_dir: PathBuf, actor: String, req: StartRequest) -> Result<(), Refusal> {
-        program::check_ranges(&req).map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
+        match self.start_if(None, "start", db, data_dir, actor, req).await {
+            Some((_, started)) => started,
+            None => Err(refuse(StatusCode::CONFLICT, STOPPED_EARLY)),
+        }
+    }
+
+    /// `start`, only while the count of starts and stops is still `only`.
+    /// `None`: it is not, and nothing was done. Otherwise the count as this
+    /// call left it, and how the start went.
+    async fn start_if(
+        &self,
+        only: Option<u64>,
+        action: &'static str,
+        db: Database,
+        data_dir: PathBuf,
+        actor: String,
+        req: StartRequest,
+    ) -> Option<(u64, Result<(), Refusal>)> {
+        let ranges = program::check_ranges(&req).map_err(|e| refuse(StatusCode::BAD_REQUEST, e));
         let (generation, ended) = {
             let mut inner = self.shared.inner.lock().unwrap();
+            if only.is_some_and(|n| n != inner.generation) {
+                return None;
+            }
+            let at = inner.generation;
+            if let Err(r) = ranges {
+                return Some((at, Err(r)));
+            }
             if matches!(inner.phase, Phase::Starting | Phase::Ready) {
-                return Err(refuse(StatusCode::CONFLICT, "A server is already running or starting. Stop it first."));
+                let why = "A server is already running or starting. Stop it first.";
+                return Some((at, Err(refuse(StatusCode::CONFLICT, why))));
             }
             if inner.busy > 0 {
-                return Err(refuse(StatusCode::CONFLICT, BUSY));
+                return Some((at, Err(refuse(StatusCode::CONFLICT, BUSY))));
             }
             // Everything it started, not only the process we hold.
             if inner.stuck.as_mut().is_some_and(|p| !p.all_gone()) {
-                return Err(refuse(StatusCode::CONFLICT, STUCK));
+                return Some((at, Err(refuse(StatusCode::CONFLICT, STUCK))));
             }
             let ended = inner.stuck.take();
             inner.generation += 1;
@@ -729,18 +772,19 @@ impl Host {
             let info = host.shared.inner.lock().unwrap().info.clone();
             match launched {
                 Ok(()) => {
-                    audit(&db, &actor, "start", info.as_ref(), "ok", "");
+                    audit(&db, &actor, action, info.as_ref(), "ok", "");
                     let choices = (data_dir, req, attempt);
                     tokio::spawn(watch(Arc::downgrade(&host.shared), generation, db, actor, choices));
                     Ok(())
                 }
                 Err((code, why)) => {
-                    host.refused(generation, &db, &actor, &why);
+                    host.refused(generation, &db, &actor, action, &why);
                     Err((code, why))
                 }
             }
         });
-        task.await.unwrap_or_else(|_| Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "The start failed.")))
+        let started = task.await.unwrap_or_else(|_| Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "The start failed.")));
+        Some((generation, started))
     }
 
     async fn launch_off_thread(
@@ -761,7 +805,7 @@ impl Host {
     }
 
     /// A start that came to no process.
-    fn refused(&self, generation: u64, db: &Database, actor: &str, why: &str) {
+    fn refused(&self, generation: u64, db: &Database, actor: &str, action: &str, why: &str) {
         let mut inner = self.shared.inner.lock().unwrap();
         // `stuck` keeps its own, more urgent, message.
         if current(&inner, generation) && inner.stuck.is_none() {
@@ -769,7 +813,7 @@ impl Host {
             inner.reason = Some(why.to_string());
         }
         drop(inner);
-        audit(db, actor, "start", None, "refused", why);
+        audit(db, actor, action, None, "refused", why);
     }
 
     /// End a process taken out of `inner`, where `busy` already counts it.
@@ -801,8 +845,19 @@ impl Host {
     /// Stop whatever is running or starting. Returns what there was to stop,
     /// and whether it ended.
     async fn halt(&self) -> (bool, Option<RunInfo>, bool) {
+        // With no condition it always stops.
+        self.halt_if(None).await.unwrap_or((false, None, true))
+    }
+
+    /// `halt`, only while the count of starts and stops is still `only`.
+    /// `None`: it is not, and nothing was stopped. Every other halt raises the
+    /// count, also with no server running.
+    async fn halt_if(&self, only: Option<u64>) -> Option<(bool, Option<RunInfo>, bool)> {
         let (active, info, process) = {
             let mut inner = self.shared.inner.lock().unwrap();
+            if only.is_some_and(|n| n != inner.generation) {
+                return None;
+            }
             let active = matches!(inner.phase, Phase::Starting | Phase::Ready) || inner.stuck.is_some();
             inner.generation += 1;
             inner.phase = Phase::Stopped;
@@ -818,7 +873,7 @@ impl Host {
             Some(p) => self.end_process(p).await,
             None => true,
         };
-        (active, info, ended)
+        Some((active, info, ended))
     }
 
     pub async fn stop(&self, db: &Database, actor: &str) {
@@ -927,6 +982,101 @@ pub(crate) fn running(host: Option<&Host>) -> Option<Running> {
         base_url,
         ready: true,
     })
+}
+
+/// The hash of the model file the running server was started with, under the
+/// same conditions as `running`.
+pub(crate) fn file_sha256(host: Option<&Host>) -> Option<String> {
+    let mut inner = host.unwrap_or_else(|| global()).shared.inner.lock().unwrap();
+    if inner.phase != Phase::Ready || !inner.live.as_mut()?.process.is_running() {
+        return None;
+    }
+    inner.info.as_ref().map(|i| i.file_sha256.clone())
+}
+
+/// How many starts and stops were asked of the server. It changes with each
+/// one, also with a stop while nothing runs and with TOOL's own end (#118).
+pub(crate) fn start_count(host: Option<&Host>) -> u64 {
+    host.unwrap_or_else(|| global()).shared.inner.lock().unwrap().generation
+}
+
+/// Choices a start would refuse for their values alone.
+pub(crate) fn check_choices(req: &StartRequest) -> Result<(), String> {
+    program::check_ranges(req)
+}
+
+/// How a `swap` went.
+pub(crate) enum Swapped {
+    /// The new server's process is running.
+    Done,
+    /// The start was refused. With choices `check_choices` refuses, nothing
+    /// was stopped.
+    Refused(String),
+    /// Someone else started or stopped the server, or TOOL is ending. That
+    /// stands: nothing more was done.
+    Changed,
+}
+
+/// Stop the server and start it with other choices, only while the count of
+/// starts and stops is `counter`. It is checked again, in the same lock as the
+/// start, after the old process has ended. `counter` follows each of the two
+/// steps as it is taken.
+pub(crate) async fn swap(
+    host: Option<&Host>,
+    db: Database,
+    data_dir: PathBuf,
+    actor: String,
+    counter: &AtomicU64,
+    req: StartRequest,
+) -> Swapped {
+    if let Err(why) = check_choices(&req) {
+        return Swapped::Refused(why);
+    }
+    let host = handle(host);
+    let count = counter.load(Ordering::SeqCst);
+    let Some((active, info, ended)) = host.halt_if(Some(count)).await else { return Swapped::Changed };
+    counter.store(count + 1, Ordering::SeqCst);
+    if active {
+        let (outcome, why) = if ended { ("ok", "") } else { ("failed", STUCK) };
+        audit(&db, &actor, "stop_for_comparison", info.as_ref(), outcome, why);
+    }
+    #[cfg(test)]
+    {
+        let held = host.shared.between.lock().unwrap().take();
+        if let Some((reached, go)) = held {
+            let _ = reached.send(());
+            let _ = go.await;
+        }
+        if host.shared.panic_between.swap(false, Ordering::SeqCst) {
+            panic!("a test ends this swap between its stop and its start");
+        }
+    }
+    let Some((now, started)) = host.start_if(Some(count + 1), "start_for_comparison", db, data_dir, actor, req).await
+    else {
+        return Swapped::Changed;
+    };
+    counter.store(now, Ordering::SeqCst);
+    match started {
+        Ok(()) => Swapped::Done,
+        Err((_, why)) => Swapped::Refused(why),
+    }
+}
+
+#[cfg(test)]
+impl Host {
+    /// The next `swap` panics once it has stopped the server.
+    pub(crate) fn panic_in_next_swap(&self) {
+        self.shared.panic_between.store(true, Ordering::SeqCst);
+    }
+
+    /// Holds the next start before its model check: the receiver says it got
+    /// there, the sender lets it go on.
+    pub(crate) fn hold_next_check(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        *self.shared.pause.lock().unwrap() = Some((reached_tx, go_rx));
+        (reached, go)
+    }
 }
 
 async fn read_metrics(port: u16, has_metrics: bool) -> Metrics {

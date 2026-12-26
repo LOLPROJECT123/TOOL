@@ -2686,7 +2686,6 @@ mod security_tests {
             ("providers/mod.rs", include_str!("mod.rs")),
             ("api/mod.rs", include_str!("../api/mod.rs")),
             ("detect/mod.rs", include_str!("../detect/mod.rs")),
-            ("detect/autotuner.rs", include_str!("../detect/autotuner.rs")),
             ("runtime/residency.rs", include_str!("../runtime/residency.rs")),
             ("local_engines/adapter.rs", include_str!("../local_engines/adapter.rs")),
             ("search/mod.rs", include_str!("../search/mod.rs")),

@@ -18,6 +18,7 @@ mod detect;
 mod durable;
 mod egress;
 mod engine_host;
+mod engine_measure;
 mod ensemble;
 mod failure_mining;
 mod fleet;

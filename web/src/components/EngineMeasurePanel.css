@@ -1,0 +1,53 @@
+/* Readable and usable down to 320 px: everything wraps, nothing has a fixed width. */
+.engine-measure {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.engine-measure .em-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-end;
+  margin: 8px 0;
+}
+
+.engine-measure .em-controls label {
+  display: flex;
+  flex: 1 1 9rem;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.engine-measure select,
+.engine-measure input {
+  max-width: 100%;
+  width: 100%;
+}
+
+.engine-measure .em-result {
+  border-top: 1px solid var(--border, #ccc);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+
+.engine-measure dl {
+  margin: 4px 0;
+}
+
+.engine-measure dt {
+  font-weight: 600;
+}
+
+.engine-measure dd {
+  margin: 0 0 4px 0;
+}
+
+.engine-measure .em-note {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.engine-measure .em-error {
+  color: var(--danger, #b42318);
+}

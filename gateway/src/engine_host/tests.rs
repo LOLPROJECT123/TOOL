@@ -196,6 +196,19 @@ async fn start_reaches_ready_on_loopback_and_stop_ends_it() {
     assert!(audit.contains("\\\"start\\\"") && audit.contains("\\\"stop\\\""), "{audit}");
 }
 
+#[tokio::test]
+async fn a_start_without_a_hash_keeps_the_hash_the_check_saw() {
+    let t = setup("ok");
+    let recorded = t.db.get_model_file(&t.model.to_string_lossy()).unwrap().unwrap().sha256;
+    assert!(t.request().sha256.is_none());
+    t.ready().await;
+    assert_eq!(file_sha256(Some(&t.host)).as_deref(), Some(recorded.as_str()));
+    let shown = serde_json::to_string(&t.host.status().await).unwrap();
+    assert!(!shown.contains(&recorded) && !shown.contains("file_sha256"), "{shown}");
+    t.host.stop(&t.db, "owner").await;
+    assert_eq!(file_sha256(Some(&t.host)), None);
+}
+
 #[test]
 fn the_environment_keeps_gpu_variables_and_drops_secrets_and_server_options() {
     let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
@@ -1786,4 +1799,161 @@ fn ending_after_the_watcher_was_waited_for_signals_nothing() {
     let left = unsafe { libc::killpg(group, 0) };
     assert_eq!((left, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::ESRCH)));
     assert_eq!(process.signals, 0);
+}
+
+// --- Stop and start for a comparison (#118) ---
+
+impl T {
+    fn count(&self) -> u64 {
+        start_count(Some(&self.host))
+    }
+
+    /// `swap` on a task of its own, with other choices than the start had.
+    fn swapping(&self, count: u64) -> tokio::task::JoinHandle<Swapped> {
+        let mut req = self.request();
+        req.parallel = Some(2);
+        self.swapping_with(Arc::new(AtomicU64::new(count)), req)
+    }
+
+    fn swapping_with(&self, counter: Arc<AtomicU64>, req: StartRequest) -> tokio::task::JoinHandle<Swapped> {
+        let (host, db, data) = (self.host.clone(), self.db.clone(), self.data.clone());
+        tokio::spawn(async move { swap(Some(&host), db, data, "owner".into(), &counter, req).await })
+    }
+
+    /// Holds the next `swap` between its stop and its start.
+    fn hold_between(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (go, go_rx) = tokio::sync::oneshot::channel();
+        *self.host.shared.between.lock().unwrap() = Some((reached_tx, go_rx));
+        (reached, go)
+    }
+}
+
+fn done(swapped: Swapped) {
+    match swapped {
+        Swapped::Done => {}
+        Swapped::Refused(why) => panic!("refused: {why}"),
+        Swapped::Changed => panic!("someone else acted"),
+    }
+}
+
+#[tokio::test]
+async fn a_swap_with_an_old_count_touches_nothing_after_the_owner_started_again() {
+    let t = setup("ok");
+    t.ready().await;
+    let old = t.count();
+    t.host.stop(&t.db, "owner").await;
+    t.ready().await;
+    assert!(matches!(t.swapping(old).await.unwrap(), Swapped::Changed));
+    assert_eq!(t.host.status().await.state, Phase::Ready);
+    assert_eq!(t.spawned().len(), 2);
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_swap_with_values_out_of_range_stops_nothing() {
+    let t = setup("ok");
+    t.ready().await;
+    let count = t.count();
+    let mut req = t.request();
+    req.parallel = Some(99);
+    let swapped = t.swapping_with(Arc::new(AtomicU64::new(count)), req).await.unwrap();
+    assert!(matches!(swapped, Swapped::Refused(_)));
+    assert_eq!(t.count(), count, "the server was stopped or started");
+    assert_eq!(t.host.status().await.state, Phase::Ready);
+    assert_eq!(t.spawned().len(), 1);
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_swap_stops_and_starts_with_the_new_choices_and_says_so_in_the_audit() {
+    let t = setup("ok");
+    t.ready().await;
+    let counter = Arc::new(AtomicU64::new(t.count()));
+    let mut req = t.request();
+    req.parallel = Some(2);
+    done(t.swapping_with(counter.clone(), req).await.unwrap());
+    assert_eq!(counter.load(Ordering::SeqCst), t.count());
+    let status = t.until(Phase::Ready).await;
+    assert_eq!(status.run.unwrap().settings.parallel, Some(2));
+    let audit = t.audit();
+    assert!(audit.contains("stop_for_comparison") && audit.contains("start_for_comparison"), "{audit}");
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_stop_between_the_stop_and_the_start_of_a_swap_stands() {
+    let t = setup("ok");
+    t.ready().await;
+    let (reached, go) = t.hold_between();
+    let task = t.swapping(t.count());
+    reached.await.unwrap();
+    t.host.stop(&t.db, "owner").await;
+    go.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(), Swapped::Changed));
+    assert_eq!(t.host.status().await.state, Phase::Stopped);
+    assert_eq!(t.spawned().len(), 1, "a server was started after the stop");
+}
+
+#[tokio::test]
+async fn a_start_between_the_stop_and_the_start_of_a_swap_stands() {
+    let t = setup("ok");
+    t.ready().await;
+    let (reached, go) = t.hold_between();
+    let task = t.swapping(t.count());
+    reached.await.unwrap();
+    let mut own = t.request();
+    own.parallel = Some(3);
+    t.start_with(own).await.unwrap();
+    go.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(), Swapped::Changed));
+    let status = t.until(Phase::Ready).await;
+    assert_eq!(status.run.unwrap().settings.parallel, Some(3));
+    assert_eq!(t.spawned().len(), 2);
+    t.host.stop(&t.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_stop_while_the_new_server_is_not_ready_stands() {
+    let t = setup("ok");
+    t.ready().await;
+    // The next process never says it is ready.
+    std::fs::write(t.bin.join("mode"), "hang").unwrap();
+    done(t.swapping(t.count()).await.unwrap());
+    let next = t.count();
+    assert_eq!(t.host.status().await.state, Phase::Starting);
+    t.host.stop(&t.db, "owner").await;
+    assert!(matches!(t.swapping(next).await.unwrap(), Swapped::Changed));
+    assert_eq!(t.host.status().await.state, Phase::Stopped);
+    assert_eq!(t.spawned().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stop_while_a_second_swap_goes_back_stands() {
+    let t = setup("ok");
+    t.ready().await;
+    done(t.swapping(t.count()).await.unwrap());
+    let next = t.count();
+    t.until(Phase::Ready).await;
+    let (reached, go) = t.hold_between();
+    let task = t.swapping(next);
+    reached.await.unwrap();
+    t.host.stop(&t.db, "owner").await;
+    go.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(), Swapped::Changed));
+    assert_eq!(t.host.status().await.state, Phase::Stopped);
+    assert_eq!(t.spawned().len(), 2);
+}
+
+#[tokio::test]
+async fn the_end_of_tool_counts_like_a_stop_also_with_nothing_running() {
+    let t = setup("ok");
+    let before = t.count();
+    // What `shutdown` does.
+    t.host.halt().await;
+    assert_ne!(t.count(), before);
+    assert!(matches!(t.swapping(before).await.unwrap(), Swapped::Changed));
+    t.host.stop(&t.db, "owner").await;
+    assert_ne!(t.count(), before + 1);
+    assert!(t.spawned().is_empty());
 }

@@ -1,4 +1,3 @@
-pub mod autotuner;
 pub mod fit;
 #[cfg(test)]
 pub(crate) mod probe_tests;
