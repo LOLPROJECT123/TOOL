@@ -12,7 +12,7 @@ use super::git_map::{self, GitMap};
 use super::git_private::{self, Seen, Settings};
 use super::run_first;
 use super::git_takeover::{self, Outcome, Why};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
@@ -210,55 +210,289 @@ const KEPT_CAP: u64 = 2 << 30;
 /// private folder, in place of `git_map::NOT_SAVED_NOTE`.
 pub(crate) const PRIVATE_RUN_NOTE: &str = "Sandboxed commands cannot change a repository's settings or hooks, or another repository in this folder. Use a normal terminal for those.";
 
-/// Which git folders can get a private folder, over the runs of this gateway.
-/// A git folder gets one only when no command that is still running could have
-/// made it: it was there at the launch of every such run that may write it.
+/// The bubblewrap runs of this gateway: which of them has to wait, and which
+/// git folders can get a private folder.
+///
+/// A run's paths are its project folder and everything it keeps, each with
+/// which folder or file it was. A run is not started while a writing run is
+/// going whose project holds one of its paths and does not keep it. A writing
+/// run also waits for a run in a folder inside its project that it does not
+/// keep. A git folder gets a private folder only when no command that is still
+/// running could have made it: it was there at the launch of every such run
+/// that may write it.
 #[derive(Default)]
 pub(crate) struct Launches {
+    /// Numbers listings, runs and ends in the order they happen.
     next: u64,
-    /// The runs that are not over: workspace, and its git folders at launch.
-    alive: Vec<(u64, PathBuf, BTreeSet<PathBuf>)>,
+    /// The runs that are not over.
+    alive: Vec<Run>,
+    /// Runs that ended after an open listing began, and when.
+    ended: Vec<(u64, Run)>,
+    /// The listings that are open, by their number.
+    open: BTreeSet<u64>,
     /// Git folders that the look after a run has named.
     named: BTreeSet<PathBuf>,
 }
 
+/// Which folder or file a path is: device, file number and time of making.
+/// `None` when it cannot be told.
+type Which = Option<(u64, u64, u128)>;
+
+#[cfg(unix)]
+fn which(path: &Path) -> Which {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let made = meta.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+    Some((meta.dev(), meta.ino(), made.map_or(0, |d| d.as_nanos())))
+}
+
+/// Elsewhere no run is registered; folders only, for the tests.
+#[cfg(not(unix))]
+fn which(path: &Path) -> Which {
+    super::dir_id(path).ok().map(|id| (id.dev, id.ino, 0))
+}
+
+/// One bubblewrap run, as its project was listed for it.
+struct Run {
+    id: u64,
+    writes: bool,
+    /// Over, or stopped or out of time with processes not yet seen gone.
+    ending: bool,
+    workspace: PathBuf,
+    git_dirs: BTreeSet<PathBuf>,
+    /// The project folder and every project path that bubblewrap is given to
+    /// keep.
+    paths: BTreeMap<PathBuf, Which>,
+}
+
+impl Run {
+    fn new<'a>(workspace: &Path, writes: bool, kept: impl IntoIterator<Item = &'a PathBuf>) -> Run {
+        let folder = workspace.to_path_buf();
+        let all = kept.into_iter().cloned().chain([folder.clone()]);
+        let paths = all
+            .map(|path| {
+                let is = which(&path);
+                (path, is)
+            })
+            .collect();
+        Run { id: 0, writes, ending: false, workspace: folder, git_dirs: BTreeSet::new(), paths }
+    }
+
+    fn writing(map: &GitMap) -> Run {
+        let kept = kept(map);
+        let mut run = Run::new(&map.workspace, true, kept.names.into_iter().chain(kept.folders).chain(kept.files));
+        run.git_dirs = map.git_dirs.iter().cloned().collect();
+        run
+    }
+
+    /// Whether `path` lies in this run's project and this run does not keep
+    /// what is there.
+    fn lacks(&self, path: &Path, is: &Which) -> bool {
+        path != self.workspace && path.starts_with(&self.workspace) && self.paths.get(path) != Some(is)
+    }
+
+    fn first_lacking<'a>(&self, other: &'a Run) -> Option<&'a Path> {
+        other.paths.iter().find(|(path, is)| self.lacks(path, is)).map(|(path, _)| path.as_path())
+    }
+}
+
 impl Launches {
-    fn start(&mut self, workspace: &Path, git_dirs: &[PathBuf]) -> u64 {
+    fn open_listing(&mut self) -> u64 {
         self.next += 1;
-        self.alive.push((self.next, workspace.to_path_buf(), git_dirs.iter().cloned().collect()));
+        self.open.insert(self.next);
+        self.next
+    }
+
+    /// Ended runs are kept only while a listing older than their end is open.
+    fn close_listing(&mut self, listing: u64) {
+        self.open.remove(&listing);
+        let oldest = self.open.first().copied();
+        self.ended.retain(|(at, _)| oldest.is_some_and(|oldest| *at > oldest));
+    }
+
+    /// Why `run`, listed since `listing`, is not started.
+    fn in_the_way(&self, listing: u64, run: &Run) -> Option<String> {
+        let ended = self.ended.iter().filter(|(at, _)| *at > listing).map(|(_, run)| run);
+        let mut writers = self.alive.iter().chain(ended).filter(|other| other.writes);
+        // A path of `run`, not kept in the project of another one.
+        let theirs = writers.find_map(|other| Some((other, other.first_lacking(run)?, other.workspace.as_path())));
+        let (other, path, project) = theirs.or_else(|| {
+            let mut others = self.alive.iter().filter(|_| run.writes);
+            others.find_map(|other| {
+                // One that started while this one was being listed may keep
+                // what this listing did not see yet. Of an older one only the
+                // folder it is in counts.
+                let path = if other.id > listing {
+                    run.first_lacking(other)
+                } else {
+                    let folder = other.workspace.as_path();
+                    other.paths.get(folder).filter(|is| run.lacks(folder, is)).map(|_| folder)
+                };
+                Some((other, path?, run.workspace.as_path()))
+            })
+        })?;
+        Some(match other.ending {
+            true => "Not run: a command here has only just ended. Try again in a moment.".into(),
+            false => wait_line(path, project, &run.workspace, &other.workspace),
+        })
+    }
+
+    fn mark_ending(&mut self, run: u64) {
+        if let Some(run) = self.alive.iter_mut().find(|r| r.id == run) {
+            run.ending = true;
+        }
+    }
+
+    fn register(&mut self, mut run: Run) -> u64 {
+        self.next += 1;
+        run.id = self.next;
+        self.alive.push(run);
         self.next
     }
 
     fn end(&mut self, run: u64) {
-        self.alive.retain(|(id, ..)| *id != run);
+        let Some(at) = self.alive.iter().position(|r| r.id == run) else { return };
+        let mut run = self.alive.remove(at);
+        if run.writes && !self.open.is_empty() {
+            run.ending = true;
+            self.next += 1;
+            self.ended.push((self.next, run));
+        }
     }
 
     fn refusal(&self, git_dir: &Path) -> Option<&'static str> {
         if self.named.contains(git_dir) {
             return Some("the look after an earlier run named its git folder");
         }
-        let newer = self.alive.iter().any(|(_, ws, had)| git_dir.starts_with(ws) && !had.contains(git_dir));
+        let mut writers = self.alive.iter().filter(|r| r.writes);
+        let newer = writers.any(|r| git_dir.starts_with(&r.workspace) && !r.git_dirs.contains(git_dir));
         newer.then_some("its git folder was made while a command that is still running could write there")
     }
 }
 
 static LAUNCHES: LazyLock<Mutex<Launches>> = LazyLock::new(Mutex::default);
 
-fn launches() -> std::sync::MutexGuard<'static, Launches> {
-    LAUNCHES.lock().unwrap_or_else(|e| e.into_inner())
+fn lock(all: &Mutex<Launches>) -> std::sync::MutexGuard<'_, Launches> {
+    all.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A run that may write, from its launch until it is dropped.
-pub(crate) struct Launched(u64);
+fn launches() -> std::sync::MutexGuard<'static, Launches> {
+    lock(&LAUNCHES)
+}
 
-/// Call for every run that may write, before it is started.
+#[cfg(test)]
+thread_local! {
+    /// How long a test has this thread stay between the check and the
+    /// registration of a run.
+    static TEST_BEFORE_REGISTER: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// A listing of a project for a run, from before it begins until the run is
+/// registered or given up.
+pub(crate) struct Listing(&'static Mutex<Launches>, u64);
+
+impl Listing {
+    fn of(all: &'static Mutex<Launches>) -> Listing {
+        let number = lock(all).open_listing();
+        Listing(all, number)
+    }
+
+    /// Registers the writing run that `map` was listed for, or says why it is
+    /// not started. The check and the registration are one step. `folder` is
+    /// the project folder as `pin_dir` gave it.
+    pub(crate) fn launch(self, folder: &Path, map: &GitMap) -> Result<Launched, String> {
+        if map.workspace != folder {
+            return Err("Not run: the project folder changed while this command was being started. Try again.".into());
+        }
+        self.register(Run::writing(map))
+    }
+
+    /// The same for a run that only reads `folder`, which is not resolved
+    /// again here.
+    pub(crate) fn launch_reading(self, folder: &Path) -> Result<Launched, String> {
+        self.register(Run::new(folder, false, []))
+    }
+
+    fn register(self, run: Run) -> Result<Launched, String> {
+        let mut all = lock(self.0);
+        if let Some(why) = all.in_the_way(self.1, &run) {
+            return Err(why);
+        }
+        #[cfg(test)]
+        std::thread::sleep(TEST_BEFORE_REGISTER.get());
+        let id = all.register(run);
+        Ok(Launched(self.0, id))
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        lock(self.0).close_listing(self.1);
+    }
+}
+
+/// The sentence for `path`, which is not kept in `project`. `own` and `others`
+/// are the folders of the run that asks and of the one in its way.
+fn wait_line(path: &Path, project: &Path, own: &Path, others: &Path) -> String {
+    const THEN: &str = "Wait until that command has ended, or stop it, then run this again.";
+    let below = path.strip_prefix(project).unwrap_or(path);
+    let shown = one_line(&short(&below.display().to_string()));
+    if path == others {
+        format!("Not run: a command is still running in a folder inside this project (`{shown}`). {THEN}")
+    } else if agent_copy(below) {
+        format!("Not run: a copy of this project for an agent was made while another command is still running here. {THEN}")
+    } else if path == own {
+        format!("Not run: another command is still running in the project around this folder. {THEN}")
+    } else {
+        format!("Not run: a repository or hooks folder appeared in this project while another command is still running there (`{shown}`). {THEN}")
+    }
+}
+
+/// Whether `below` is where TOOL puts its own copies of a project for agents,
+/// one such copy, or that copy's `.git`.
+fn agent_copy(below: &Path) -> bool {
+    let parts: Vec<_> = below.iter().collect();
+    parts.first().is_some_and(|first| *first == ".harness-worktrees")
+        && (parts.len() <= 2 || (parts.len() == 3 && parts[2] == ".git"))
+}
+
+/// Call before the project is listed for a run.
+pub(crate) fn listing() -> Listing {
+    Listing::of(&LAUNCHES)
+}
+
+/// A run, from its launch until it is dropped.
+pub(crate) struct Launched(&'static Mutex<Launches>, u64);
+
+impl Launched {
+    /// Call when the run was stopped or ran out of time.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn ending(&self) {
+        lock(self.0).mark_ending(self.1);
+    }
+}
+
+/// Keeps a run that was ended registered until its first process is seen gone,
+/// for `limit` at most. Where that cannot be seen, for `limit`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn hold_until_gone(held: Launched, first: Option<run_first::First>, limit: Duration) {
+    let end = std::time::Instant::now() + limit;
+    if !first.is_some_and(|first| first.wait_end(limit).is_ok()) {
+        std::thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
+    }
+    drop(held);
+}
+
+/// For a test's run that is registered without the check.
+#[cfg(test)]
 pub(crate) fn launched(map: &GitMap) -> Launched {
-    Launched(launches().start(&map.workspace, &map.git_dirs))
+    let id = launches().register(Run::writing(map));
+    Launched(&LAUNCHES, id)
 }
 
 impl Drop for Launched {
     fn drop(&mut self) {
-        launches().end(self.0);
+        lock(self.0).end(self.1);
     }
 }
 
@@ -885,5 +1119,286 @@ mod tests {
         let said = check_hooks_folders(&m).unwrap_err();
         assert!(said.starts_with("Not run:") && said.contains("tools") && said.contains("create it") && said.contains("install"), "{said}");
         assert!(!ws.join("tools").exists());
+    }
+
+    /// The runs of one test.
+    fn own() -> &'static Mutex<Launches> {
+        Box::leak(Box::default())
+    }
+
+    /// A project at `at` as listed: git folders, hooks folders and the folders
+    /// that keep their names.
+    fn listed(at: &str, git: &[&str], hooks: &[&str], names: &[&str]) -> GitMap {
+        let under = |all: &[&str]| -> Vec<PathBuf> { all.iter().map(|rel| Path::new(at).join(rel)).collect() };
+        GitMap { workspace: at.into(), git_dirs: under(git), hooks_dirs: under(hooks), names: under(names), ..Default::default() }
+    }
+
+    fn started(all: &'static Mutex<Launches>, map: &GitMap) -> Launched {
+        Listing::of(all).launch(&map.workspace, map).expect("started")
+    }
+
+    fn not_started(listing: Listing, map: &GitMap) -> String {
+        listing.launch(&map.workspace, map).err().expect("not started")
+    }
+
+    const THEN: &str = "Wait until that command has ended, or stop it, then run this again.";
+    const JUST_ENDED: &str = "Not run: a command here has only just ended. Try again in a moment.";
+
+    fn waits_for(path: &str) -> String {
+        format!("Not run: a repository or hooks folder appeared in this project while another command is still running there (`{path}`). {THEN}")
+    }
+
+    fn around() -> String {
+        format!("Not run: another command is still running in the project around this folder. {THEN}")
+    }
+
+    fn inside(path: &str) -> String {
+        format!("Not run: a command is still running in a folder inside this project (`{path}`). {THEN}")
+    }
+
+    #[test]
+    fn a_repository_that_appeared_during_a_run_waits_for_that_run() {
+        let all = own();
+        let running = started(all, &listed("/w", &[".git"], &[], &[]));
+        let after = listed("/w", &[".git", "new/.git"], &[], &["new"]);
+        assert_eq!(not_started(Listing::of(all), &after), waits_for("new"));
+        // A `.git` file that is kept counts too.
+        let mut pointer = listed("/w", &[".git"], &[], &[]);
+        pointer.files.push("/w/.gitfile".into());
+        assert_eq!(not_started(Listing::of(all), &pointer), waits_for(".gitfile"));
+        drop(running);
+        started(all, &after);
+    }
+
+    #[test]
+    fn a_hooks_folder_that_appeared_during_a_run_waits_too() {
+        let all = own();
+        let running = started(all, &listed("/w", &[".git"], &[], &[]));
+        let hooks = listed("/w", &[".git"], &["tools"], &[]);
+        assert_eq!(not_started(Listing::of(all), &hooks), waits_for("tools"));
+        // So does a folder that only keeps its name.
+        let name = listed("/w", &[".git"], &[], &["later"]);
+        assert_eq!(not_started(Listing::of(all), &name), waits_for("later"));
+        drop(running);
+        started(all, &hooks);
+    }
+
+    #[test]
+    fn a_repository_that_was_there_does_not_wait() {
+        let all = own();
+        let map = listed("/w", &[".git", "sub/.git"], &["tools/hooks"], &["sub", "tools"]);
+        let _running = started(all, &map);
+        let _again = started(all, &map);
+        // Fewer than before. It ends again: it does not keep `sub`.
+        drop(started(all, &listed("/w", &[".git"], &[], &[])));
+        // A project elsewhere, and one inside this one.
+        let _elsewhere = started(all, &listed("/other", &["new/.git"], &[], &["new"]));
+        let _inside = started(all, &listed("/w/sub", &[".git"], &[], &[]));
+    }
+
+    /// A run in `at`, writing or reading, that keeps nothing of its own.
+    fn opened(all: &'static Mutex<Launches>, at: &str, writes: bool) -> Result<Launched, String> {
+        match writes {
+            true => Listing::of(all).launch(Path::new(at), &listed(at, &[], &[], &[])),
+            false => Listing::of(all).launch_reading(Path::new(at)),
+        }
+    }
+
+    #[test]
+    fn a_run_in_a_folder_inside_waits_unless_it_is_kept() {
+        let project = listed("/w", &["kept/.git"], &[], &["kept"]);
+        for writes in [true, false] {
+            // The project's run is going.
+            let all = own();
+            let _outer = started(all, &project);
+            assert!(opened(all, "/w/kept", writes).is_ok());
+            assert_eq!(opened(all, "/w/plain", writes).err(), Some(around()));
+            // The run inside is going.
+            let all = own();
+            let _inside = opened(all, "/w/plain", writes).expect("started");
+            assert_eq!(not_started(Listing::of(all), &project), inside("plain"));
+            started(all, &listed("/w", &[], &[], &["plain"]));
+        }
+    }
+
+    #[test]
+    fn a_copy_for_an_agent_waits_with_its_own_words() {
+        let without = listed("/w", &[".git"], &[], &[]);
+        let with = listed("/w", &[".git"], &[], &[".harness-worktrees", ".harness-worktrees/a"]);
+        let said = "Not run: a copy of this project for an agent was made while another command is still running here. Wait until that command has ended, or stop it, then run this again.";
+        let all = own();
+        let _running = started(all, &without);
+        assert_eq!(not_started(Listing::of(all), &with), said);
+        for writes in [true, false] {
+            assert_eq!(opened(all, "/w/.harness-worktrees/a", writes).err().as_deref(), Some(said));
+        }
+        // A copy that was there.
+        let all = own();
+        let _running = started(all, &with);
+        assert!(opened(all, "/w/.harness-worktrees/a", true).is_ok());
+        // What appears deeper in a copy is a repository like any other.
+        let deeper = listed("/w", &[".git"], &[], &[".harness-worktrees", ".harness-worktrees/a", ".harness-worktrees/a/n"]);
+        assert_eq!(not_started(Listing::of(all), &deeper), waits_for(".harness-worktrees/a/n"));
+    }
+
+    #[test]
+    fn a_reading_run_registers_and_is_forgotten() {
+        let all = own();
+        let listing = Listing::of(all);
+        let reading = opened(all, "/w", false).expect("started");
+        assert_eq!(lock(all).alive.len(), 1);
+        // It writes nothing: nobody waits for it in the same folder, and it
+        // takes no private folder from anyone.
+        started(all, &listed("/w", &["new/.git"], &[], &["new"]));
+        assert_eq!(lock(all).refusal(Path::new("/w/.git")), None);
+        let kept_before = lock(all).ended.len();
+        drop(reading);
+        assert!(lock(all).alive.is_empty() && lock(all).ended.len() == kept_before);
+        drop(listing);
+        assert!(lock(all).ended.is_empty());
+    }
+
+    #[test]
+    fn a_folder_made_again_at_the_same_place_is_new() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = crate::sandbox::strip_verbatim_prefix(&std::fs::canonicalize(t.path()).unwrap());
+        std::fs::create_dir(ws.join("sub")).unwrap();
+        let map = GitMap { names: vec![ws.join("sub")], workspace: ws.clone(), ..Default::default() };
+        let all = own();
+        let _running = started(all, &map);
+        // The control: the same folder.
+        drop(started(all, &map));
+        std::fs::rename(ws.join("sub"), ws.join("aside")).unwrap();
+        std::fs::create_dir(ws.join("sub")).unwrap();
+        assert_eq!(not_started(Listing::of(all), &map), waits_for("sub"));
+    }
+
+    #[test]
+    fn two_runs_starting_together_agree() {
+        let without = listed("/w", &[".git"], &[], &[]);
+        let with = listed("/w", &[".git", "new/.git"], &[], &["new"]);
+        // Both listings open, registered one after the other, in both orders.
+        for (first, second) in [(&without, &with), (&with, &without)] {
+            let all = own();
+            let (a, b) = (Listing::of(all), Listing::of(all));
+            let _running = a.launch(&first.workspace, first).expect("the first");
+            assert_eq!(not_started(b, second), waits_for("new"));
+        }
+        // At the same moment.
+        for pair in [[&without, &with], [&with, &without]] {
+            let all = own();
+            let ready = std::sync::Barrier::new(2);
+            let done = std::thread::scope(|scope| {
+                pair.map(|map| {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        let listing = Listing::of(all);
+                        TEST_BEFORE_REGISTER.set(Duration::from_millis(200));
+                        ready.wait();
+                        listing.launch(&map.workspace, map)
+                    })
+                })
+                .map(|run| run.join().unwrap())
+            });
+            assert_eq!(done.iter().filter(|run| run.is_ok()).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_run_that_ended_during_the_listing_still_counts() {
+        let all = own();
+        let running = started(all, &listed("/w", &[".git"], &[], &[]));
+        let after = listed("/w", &[".git", "new/.git"], &[], &["new"]);
+        let listing = Listing::of(all);
+        drop(running);
+        assert_eq!(not_started(listing, &after), JUST_ENDED);
+        // A listing that began after the end.
+        started(all, &after);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_judged_by_the_path_it_was_pinned_at() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let (w, out) = (base.join("w"), base.join("out"));
+        let pinned = w.join("inner");
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        let all = own();
+        let _running = started(all, &GitMap { workspace: w.clone(), ..Default::default() });
+        std::fs::remove_dir(&pinned).unwrap();
+        std::os::unix::fs::symlink(&out, &pinned).unwrap();
+
+        assert_eq!(Listing::of(all).launch_reading(&pinned).err(), Some(around()));
+        let map = crate::sandbox::git_map::scan(&pinned).unwrap();
+        assert_eq!(map.workspace, out, "the listing follows the link");
+        let why = Listing::of(all).launch(&pinned, &map).err().expect("not started");
+        assert!(why.starts_with("Not run: the project folder changed"), "{why}");
+    }
+
+    #[test]
+    fn a_run_that_was_stopped_is_said_to_be_ending() {
+        let all = own();
+        let running = started(all, &listed("/w", &[".git"], &[], &[]));
+        running.ending();
+        let after = listed("/w", &[".git", "new/.git"], &[], &["new"]);
+        assert_eq!(not_started(Listing::of(all), &after), JUST_ENDED);
+    }
+
+    #[test]
+    fn a_run_that_was_stopped_is_held_until_its_first_process_is_gone() {
+        let limit = Duration::from_millis(500);
+        for (case, holds) in [("going", true), ("zombie", false), ("gone", false), ("unreadable", true), ("not held", true)] {
+            let proc = tempfile::tempdir().unwrap();
+            let stat = proc.path().join("41").join("stat");
+            std::fs::create_dir_all(proc.path().join("41")).unwrap();
+            let line = |state: &str| format!("41 (x) {state} 7 {}900\n", "0 ".repeat(17));
+            std::fs::write(&stat, line("S")).unwrap();
+            let first = run_first::First::open(proc.path(), 41).unwrap().expect("a process");
+            match case {
+                "zombie" => std::fs::write(&stat, line("Z")).unwrap(),
+                "gone" => std::fs::remove_file(&stat).unwrap(),
+                "unreadable" => {
+                    std::fs::remove_file(&stat).unwrap();
+                    std::fs::create_dir(&stat).unwrap();
+                }
+                _ => {}
+            }
+            let all = own();
+            let held = started(all, &listed("/w", &[], &[], &[]));
+            let began = std::time::Instant::now();
+            hold_until_gone(held, Some(first).filter(|_| case != "not held"), limit);
+            assert_eq!(began.elapsed() >= limit, holds, "{case}");
+            assert!(lock(all).alive.is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn ended_runs_are_forgotten() {
+        let all = own();
+        let map = listed("/w", &[".git"], &[], &[]);
+        let ended = || lock(all).ended.len();
+        drop(started(all, &map));
+        assert_eq!(ended(), 0, "no listing is open");
+
+        let older = Listing::of(all);
+        drop(started(all, &map));
+        let newer = Listing::of(all);
+        drop(started(all, &map));
+        assert_eq!(ended(), 2);
+        drop(older);
+        assert_eq!(ended(), 1);
+        drop(newer);
+        assert_eq!(ended(), 0);
+
+        // A listing is given back when the run is refused, and on a panic.
+        let _running = started(all, &map);
+        not_started(Listing::of(all), &listed("/w", &["new/.git"], &[], &["new"]));
+        let unwound: std::thread::Result<()> = std::panic::catch_unwind(|| {
+            let _listing = Listing::of(all);
+            panic!("a test's own panic");
+        });
+        assert!(unwound.is_err() && lock(all).open.is_empty());
     }
 }

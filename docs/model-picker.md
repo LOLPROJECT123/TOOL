@@ -30,6 +30,15 @@ too long to tell, the picker says so and does not suggest that model.
 
 No linked device reports models yet, so the Fleet group is empty.
 
+A paid model also shows its provider's balance, from what TOOL already has
+stored: the last answer of a balance check that is switched on
+([provider balances](provider-balances.md)), with its age, or otherwise the
+amount you typed on the usage meter, marked as yours, with spending since then
+not taken off. The typed amount is also shown when TOOL has stopped asking the
+provider and you typed it after the last answer. With neither it says "Balance: unknown." Opening or refreshing
+the picker asks no provider, and a balance never changes the choice, the order
+or which models can be chosen. Only the owner can read it.
+
 ## How the memory is split
 
 Each model on this computer shows: the model file (measured, or reported by

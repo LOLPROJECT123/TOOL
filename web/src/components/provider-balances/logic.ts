@@ -130,7 +130,7 @@ export function clockWords(at: Date, now: Date): string {
 }
 
 /** How old the answer shown is. `null`: there is none. */
-export function answerWords(e: Entry, now: Date): string | null {
+export function answerWords(e: Pick<Entry, 'measured_at' | 'age_seconds' | 'old'>, now: Date): string | null {
   if (e.measured_at === undefined || e.age_seconds === undefined) return null;
   const age = ageWords(e.age_seconds);
   return e.old ? `Old answer from ${clockWords(new Date(e.measured_at), now)}. ${age}` : age;

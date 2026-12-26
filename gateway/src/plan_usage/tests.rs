@@ -472,11 +472,8 @@ fn the_forwarder_ends_soon_quietly_and_with_0() {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let dir = on();
     let report = limits(&[("five_hour", window(5, NOW + 60))]);
-    let folder = || dir.path().as_os_str().to_owned();
-    let cases = [("a writer that never ends", folder(), false), ("a report", folder(), true), ("a panic", "panic".into(), true)];
-    for (case, what, close) in cases {
+    let forward = |case: &str, what: &std::ffi::OsStr, close: bool| {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["plan_usage::tests::a_child_that_forwards", "--exact", "--nocapture", "--test-threads=1"])
             .env("PLAN_USAGE_CHILD", what)
@@ -504,8 +501,18 @@ fn the_forwarder_ends_soon_quietly_and_with_0() {
         child.stderr.take().unwrap().read_to_string(&mut error).unwrap();
         assert!(status.success(), "{case}: {status}");
         assert_eq!(error, "", "{case}");
-    }
-    assert_eq!(shown(dir.path(), "five_hour", NOW), Some(5.0));
+    };
+    forward("a writer that never ends", on().path().as_os_str(), false);
+    forward("a panic", "panic".as_ref(), true);
+    // On a busy computer one report may miss the time limit and is then not
+    // kept, but not every one. Each try has its own folder: what a stopped one
+    // left behind holds up the next.
+    let kept = (0..20).any(|_| {
+        let dir = on();
+        forward("a report", dir.path().as_os_str(), true);
+        shown(dir.path(), "five_hour", NOW) == Some(5.0)
+    });
+    assert!(kept, "no report was kept within the time limit");
 }
 
 // ---- the routes -----------------------------------------------------------

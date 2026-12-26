@@ -457,6 +457,22 @@ pub async fn run(state: &AppState, caller: &str, source: &str, input: &str, sche
         }
         Err(e) => return Err(LaneError::refused(StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
     };
+    // Trace (#48): one turn, ended on every way out.
+    let (provider, model) = (slot.provider.clone(), slot.model_id.clone());
+    let call = ask_slot(state, caller, source, input, schema, slot);
+    let (origin, asked) = (crate::trace_log::Origin::Decision, Some((provider.as_str(), model.as_str())));
+    let level = crate::privacy::LOCAL_ONLY;
+    crate::trace_log::traced(origin, &state.db, "", asked, level, Result::is_ok, call).await
+}
+
+async fn ask_slot(
+    state: &AppState,
+    caller: &str,
+    source: &str,
+    input: &str,
+    schema: &Schema,
+    slot: crate::spend::slots::UtilitySlot,
+) -> Result<Decision, LaneError> {
     // Re-checked on every use, not only when the slot was saved.
     let endpoint = crate::spend::slots::local_only_target_for(FEATURE, &slot.provider, slot.endpoint.as_deref())
         .map_err(|e| LaneError::refused(StatusCode::CONFLICT, format!("{} Nothing was sent.", e)))?;
@@ -468,9 +484,13 @@ pub async fn run(state: &AppState, caller: &str, source: &str, input: &str, sche
     if crate::spend::is_paid(&req.provider, req.endpoint.as_deref()) {
         return Err(LaneError::refused(StatusCode::CONFLICT, "The decision helper never uses a paid provider. Nothing was sent."));
     }
-    let limits = crate::spend::RunLimits::from_env().map_err(|e| LaneError::Refused(e.status(), e.to_json()))?;
+    let limits = crate::spend::RunLimits::from_env()
+        .inspect_err(|_| crate::trace_log::spend_refused())
+        .map_err(|e| LaneError::Refused(e.status(), e.to_json()))?;
     let run = crate::spend::Run::start(caller, limits);
-    let permit = crate::spend::reserve(&state.db, &run, &req).map_err(|e| LaneError::Refused(e.status(), e.to_json()))?;
+    let permit = crate::spend::reserve(&state.db, &run, &req)
+        .inspect_err(|_| crate::trace_log::spend_refused())
+        .map_err(|e| LaneError::Refused(e.status(), e.to_json()))?;
     let started = std::time::Instant::now();
     let mut resp = match crate::providers::generate_completion(&req, &permit, &state.vault, true, 0.0).await {
         Ok(r) => r,

@@ -79,6 +79,7 @@ fn no_chat() -> Refusal {
 }
 
 fn internal(e: impl std::fmt::Display) -> Refusal {
+    crate::trace_log::faulted();
     Refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
 }
 
@@ -316,6 +317,7 @@ async fn quote(state: &AppState, req: &AskReq) -> Result<Value, Refusal> {
 }
 
 fn spend_refusal(e: crate::spend::SpendError) -> Refusal {
+    crate::trace_log::spend_refused();
     let message = e.to_json()["error"].as_str().unwrap_or("The spend limit refused this call.").to_string();
     Refusal(e.status(), "spend", message)
 }
@@ -330,6 +332,24 @@ async fn ask_handler(OwnerOnly(owner): OwnerOnly, State(state): State<AppState>,
 async fn ask(state: &AppState, principal: &str, req: &AskReq) -> Result<Value, Refusal> {
     let question = check_question(&req.question)?;
     let (session, class) = session_and_class(state, req)?;
+    // Trace (#48): one turn, ended on every way out. The model named here is
+    // the request's; its call records the one that was used.
+    let named = req.provider.as_deref().zip(req.model_id.as_deref());
+    let asked = named.filter(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty());
+    let (sid, level) = (session.id.clone(), class.clone());
+    let call = ask_model(state, principal, req, question, session, class);
+    let side = crate::trace_log::Origin::SideQuestion;
+    crate::trace_log::traced(side, &state.db, &sid, asked, &level, Result::is_ok, call).await
+}
+
+async fn ask_model(
+    state: &AppState,
+    principal: &str,
+    req: &AskReq,
+    question: &str,
+    session: SessionRecord,
+    class: String,
+) -> Result<Value, Refusal> {
     let choice = choose(state, &session, req, &class)?;
     if choice.paid && !req.allow_paid {
         return Err(Refusal(
