@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 // LoRA adapters (#41). Owner-only screen.
 // You register an adapter file the gateway has already seen on this machine. It
@@ -90,19 +91,20 @@ const small = { fontSize: 12, opacity: 0.8, wordBreak: 'break-all' as const };
 const column = { display: 'flex', flexDirection: 'column' as const, gap: 6, margin: '8px 0' };
 
 export function LoraAdaptersPanel() {
-  const [adapters, setAdapters] = useState<Summary[]>([]);
+  const listed = useRead<{ adapters: Summary[] }>('/api/lora-adapters', (b) => lists(b, 'adapters'));
+  const seen = useRead<{ files: ModelFile[] }>('/api/models/integrity', (b) => lists(b, 'files'));
+  // Null while not known: not read yet, or the read failed.
+  const adapters = listed.problem ? null : (listed.data?.adapters ?? null);
+  const found = seen.problem ? null : (seen.data?.files ?? null);
+  const files = found ?? [];
+  const load = listed.again;
+  const loadFiles = seen.again;
   const [open, setOpen] = useState<Detail | null>(null);
   const [form, setForm] = useState(EMPTY);
   const [chain, setChain] = useState<LinkForm[]>([emptyLink('base'), emptyLink('adapter')]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [files, setFiles] = useState<ModelFile[]>([]);
-
-  const loadFiles = useCallback(async () => {
-    const res = await fetch('/api/models/integrity');
-    if (res.ok) setFiles((await res.json()).files ?? []);
-  }, []);
 
   const rescan = async () => {
     setBusy(true);
@@ -119,20 +121,6 @@ export function LoraAdaptersPanel() {
       await loadFiles();
     }
   };
-
-  const load = useCallback(async () => {
-    const res = await fetch('/api/lora-adapters');
-    if (!res.ok) {
-      setError(`Could not load adapters: ${await errorText(res)}`);
-      return;
-    }
-    setAdapters((await res.json()).adapters ?? []);
-  }, []);
-
-  useEffect(() => {
-    void load();
-    void loadFiles();
-  }, [load, loadFiles]);
 
   const show = async (name: string) => {
     const res = await fetch(`/api/lora-adapters/${encodeURIComponent(name)}`);
@@ -282,6 +270,7 @@ export function LoraAdaptersPanel() {
       <p>Not evaluated on TOOL.</p>
       {changedFile(d.manifest?.adapter_path, () => show(d.name))}
       {changedFile(d.manifest?.base.path, () => show(d.name))}
+      {!found && <p>Whether its files have changed since they were recorded is not known.</p>}
       <div style={small}>
         Adapter file SHA-256: {d.adapter_sha256}
         <br />
@@ -365,6 +354,7 @@ export function LoraAdaptersPanel() {
       </p>
       {error && <div style={danger}>{error}</div>}
       {notice && <div>{notice}</div>}
+      {readNote([['the list of adapters', listed], ['the list of model files', seen]])}
 
       <details>
         <summary>Register an adapter</summary>
@@ -439,8 +429,8 @@ export function LoraAdaptersPanel() {
         </div>
       </details>
 
-      {adapters.length === 0 && <p>No adapters yet.</p>}
-      {adapters.map((a) => (
+      {adapters?.length === 0 && <p>No adapters yet.</p>}
+      {adapters?.map((a) => (
         <div key={a.row_id} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
           {a.damaged ? (
             <div style={danger}>
