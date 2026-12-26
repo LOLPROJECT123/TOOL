@@ -262,6 +262,11 @@ impl T {
         panic!("only {:?}", self.starts());
     }
 
+    /// The chat requests the stand-ins got, one line each.
+    fn chats_text(&self) -> String {
+        std::fs::read_to_string(self.bin.join("chats")).unwrap_or_default()
+    }
+
     /// Every chat request the stand-ins got: system message and user message.
     fn chats(&self) -> Vec<(String, String)> {
         let text = std::fs::read_to_string(self.bin.join("chats")).unwrap_or_default();
@@ -421,6 +426,59 @@ async fn a_chat_turn_to_the_server_disturbs_the_round() {
     assert_eq!(result["sides"][0]["figures"]["disturbed"], true, "{result}");
     drop(permit);
     t.host.stop(&t.state.db, "owner").await;
+}
+
+/// Start a check of the model on the same server, held at its first request.
+async fn held_check(t: &T) -> Router {
+    t.file("hold-others", "");
+    let owner = crate::principal::resolve(&t.state.db, ROOT, ROOT).unwrap();
+    let checks = crate::engine_conformance::test_routes(t.host.clone()).layer(Extension(owner)).with_state(t.state.clone());
+    let body = json!({ "sha256": t.sha() }).to_string();
+    let (code, reply) = call(&checks, "POST", "/engine-check", ROOT, Some(body)).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{reply}");
+    for _ in 0..600 {
+        if !t.chats_text().is_empty() {
+            return checks;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the check asked nothing");
+}
+
+#[tokio::test]
+async fn a_check_of_the_model_disturbs_the_round() {
+    let t = setup().await;
+    // The server does not say how busy it is, and a check writes no ledger row.
+    t.file("no-load", "");
+    let checks = held_check(&t).await;
+    t.begin(None).await;
+    let result = t.finished().await;
+    assert_eq!(result["sides"][0]["figures"]["disturbed"], true, "{result}");
+    let (_, _) = call(&checks, "POST", "/engine-check/cancel", ROOT, None).await;
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_comparison_that_restarts_the_server_ends_a_check_early() {
+    let t = setup().await;
+    let checks = held_check(&t).await;
+    t.begin(Some(json!({ "parallel": 2 }))).await;
+    t.finished().await;
+    for _ in 0..600 {
+        let (_, view) = call(&checks, "GET", "/engine-check", ROOT, None).await;
+        if view["running"].is_null() {
+            let run = &view["runs"][0];
+            assert_eq!(run["state"], "ended_early", "{view}");
+            assert_eq!(run["results"][0]["outcome"], "not_tested", "{view}");
+            assert_eq!(run["results"][0]["note"], "The server stopped during this check.", "{view}");
+            // Kept with the settings it began under, never those of B.
+            assert!(run["settings"]["parallel"].is_null(), "{view}");
+            t.host.stop(&t.state.db, "owner").await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the check did not end");
 }
 
 #[tokio::test]

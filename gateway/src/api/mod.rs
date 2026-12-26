@@ -136,6 +136,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::chat_queue::routes())
         // Start and stop an installed llama.cpp server (#118): owner only.
         .merge(crate::engine_host::routes())
+        // Check what the running model can do (#118): owner only.
+        .merge(crate::engine_conformance::routes())
         // Measure that server, and compare one changed setting (#118): owner only.
         .merge(crate::engine_measure::routes())
         // Model picker (#117): owner only.

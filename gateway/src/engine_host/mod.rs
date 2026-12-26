@@ -18,6 +18,7 @@
 //!
 //! Every route is owner only.
 
+pub(crate) mod ask;
 mod process;
 mod program;
 mod server_log;
@@ -145,6 +146,8 @@ struct Shared {
     /// each as it was then. Their next start gets a port chosen here. Held in
     /// memory only.
     named_none: Mutex<HashMap<PathBuf, Stamp>>,
+    /// TOOL's own requests through `ask`: how many began and how many are over.
+    asked: [AtomicU64; 2],
     /// Holds a start just before its model check until the test says go.
     #[cfg(test)]
     pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -466,6 +469,7 @@ impl Host {
             inner: Mutex::default(),
             config,
             named_none: Mutex::default(),
+            asked: Default::default(),
             #[cfg(test)]
             pause: Mutex::default(),
             #[cfg(test)]

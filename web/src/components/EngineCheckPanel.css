@@ -1,0 +1,47 @@
+/* Fits a 320 px screen: nothing has a fixed width and long names break. */
+.engine-check {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.engine-check p {
+  margin: 0 0 8px;
+}
+
+.engine-check-small {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.engine-check-old {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.engine-check-error {
+  color: var(--danger-text, #b42318);
+}
+
+.engine-check-runs,
+.engine-check-results {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+}
+
+.engine-check-run {
+  border-top: 1px solid var(--border);
+  padding: 8px 0;
+}
+
+.engine-check-results li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  padding: 4px 0;
+}
+
+.engine-check-name {
+  flex: 0 1 200px;
+  min-width: 0;
+}

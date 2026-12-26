@@ -136,8 +136,10 @@ fn chat(server: &Server, body: &str) -> String {
         }
         server.working.fetch_sub(1, SeqCst);
     }
-    // Held while the file is there; `hold-b` only holds a changed start.
+    // Held while the file is there; `hold-b` only holds a changed start, and
+    // `hold-others` only what a measurement did not send.
     while server.dir.join("hold").exists()
+        || (server.dir.join("hold-others").exists() && !body.contains("Note "))
         || (server.dir.join("hold-b").exists() && server.value("--parallel").as_deref() == Some("2"))
     {
         std::thread::sleep(Duration::from_millis(20));

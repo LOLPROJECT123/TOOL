@@ -17,6 +17,7 @@ mod decide;
 mod detect;
 mod durable;
 mod egress;
+mod engine_conformance;
 mod engine_host;
 mod engine_measure;
 mod ensemble;
