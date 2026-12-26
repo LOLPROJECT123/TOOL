@@ -16,6 +16,11 @@ mod session;
 mod state;
 mod watch;
 
+// Cards and the owner's yes or no.
+mod cards;
+
+#[cfg(test)]
+mod cards_tests;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]

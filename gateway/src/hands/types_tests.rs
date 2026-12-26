@@ -47,6 +47,7 @@ fn the_sentences_are_exact() {
         (Refusal::FocusUnknown, "TOOL cannot tell where the cursor is, so it does not press the key."),
         (Refusal::NotRecorded, "TOOL could not write its record, so it did not act."),
         (Refusal::RecordIncomplete, "TOOL could not write how the step ended. Stopped."),
+        (Refusal::StoppedByNo, "Stopped. The step that was under way may have been done."),
         (Refusal::FocusElsewhere(app()), "The cursor is not in Notepad's window."),
         (Refusal::NotInFront(app()), "Notepad is not in front."),
         (
