@@ -225,9 +225,10 @@ mod macos {
             assert!(own("/usr/bin/defaults", &["delete", &domain]).status.success(), "control");
         }
         let out = asked(&ws, &["/usr/bin/defaults", "write", &domain, "k", "v"], None).await;
-        assert_ne!(out.exit_code, Some(0), "{out:?}");
         std::thread::sleep(Duration::from_secs(3));
+        // The real check: nothing was written. The exit code comes after it.
         assert!(!own("/usr/bin/defaults", &["read", &domain, "k"]).status.success(), "{out:?}");
+        assert_ne!(out.exit_code, Some(0), "{out:?}");
         drop(settings);
     }
 
@@ -247,7 +248,8 @@ mod macos {
             assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&control.stdout), "{shell:?}: {out:?}");
         }
         // A small C program is compiled and run, and python3 runs.
-        let script = "printf 'int main(){return 0;}' > t.c && cc t.c -o t && ./t && echo ran";
+        // A run gets no TMPDIR, and the compiler writes a file of its own.
+        let script = "export TMPDIR=\"$HOME\"; printf 'int main(){return 0;}' > t.c && cc t.c -o t && ./t && echo ran";
         let out = asked(&ws, &["/bin/sh", "-c", script], Some(&home)).await;
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n", "{out:?}");
         let out = asked(&ws, &["/bin/sh", "-c", "python3 -c 'print(1)'"], Some(&home)).await;
