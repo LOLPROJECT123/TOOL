@@ -878,6 +878,11 @@ pub(crate) async fn spawn(
                     (BgState::Exited, "exited", out.exit_code, so, se, "The command finished.".to_string())
                 }
             }
+            // Stopped before its command was started.
+            Err(e) if e == super::start_check::STOPPED => {
+                let why = cause.unwrap_or(StopCause::Request).reason().to_string();
+                (BgState::Stopped, "stopped", None, String::new(), e, why)
+            }
             Err(e) => (BgState::Failed, "failed", None, String::new(), redact_persisted(&e), redact_persisted(&e)),
         };
         let stopped_by = if state == BgState::Stopped { cause.or(Some(StopCause::Request)) } else { None };

@@ -113,6 +113,9 @@ pub(crate) fn judge(read_only: bool, expected: Option<Id>, look: &Look) -> Verdi
     }
 }
 
+/// The line for a run that was stopped before its command was started.
+pub(crate) const STOPPED: &str = "Not run: the command was stopped before it started";
+
 /// The line for a project folder that is not the one looked at.
 pub(crate) const FOLDER_CHANGED: &str = "Not run: the project folder changed while the command was being started. Nothing was run. Try again.";
 
@@ -151,7 +154,15 @@ thread_local! {
     pub(crate) static TEST_REMEMBERED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// The look never says ready, for this long.
     pub(crate) static TEST_NEVER_READY: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+    /// Set by such a look once it is under way: a run's stop.
+    pub(crate) static TEST_STOP_IN_LOOK: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    /// Done once the look has ended, before its answer is acted on.
+    pub(crate) static TEST_FOLLOWED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
+
+/// A test's look, which is not ready for that long, and what it sets once it is
+/// under way.
+pub(crate) type Never = (std::time::Duration, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
 
 /// What was looked at before the start, read through held descriptors.
 #[cfg(target_os = "linux")]
@@ -463,9 +474,9 @@ mod linux {
         ready.then_some(Looked::Ready)
     }
 
-    /// `never`: a test's look, which says "not yet" for that long.
-    fn look(root: &Path, remembered: &Remembered, stop: &dyn Fn() -> bool, never: Option<Duration>) -> Looked {
-        let limit = never.unwrap_or_else(run_first::limit);
+    /// `never`: a test's look, which says "not yet".
+    fn look(root: &Path, remembered: &Remembered, stop: &dyn Fn() -> bool, never: Option<super::Never>) -> Looked {
+        let limit = never.as_ref().map_or_else(run_first::limit, |never| never.0);
         let end = Instant::now() + limit;
         let Ok(own) = open_folder(Path::new("/"), 0).and_then(|root| id(&root)) else {
             return Looked::NotChecked("the gateway's own root could not be looked at");
@@ -476,6 +487,9 @@ mod linux {
             }
             if let Some(done) = look_once(root, own, remembered).filter(|_| never.is_none()) {
                 return done;
+            }
+            if let Some((_, Some(under_way))) = &never {
+                under_way.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             if Instant::now() >= end {
                 return Looked::NotChecked("the mounts were not all there in time");
@@ -501,7 +515,7 @@ mod linux {
     /// down for a private folder, and with `remembered` the sandbox is looked
     /// at before the launcher may go on. `project` are the paths the project
     /// folder goes by.
-    /// `never`: a test's look, which is not ready for that long.
+    /// `never`: a test's look, which is not ready.
     pub(crate) fn follow(
         report: run_first::Report,
         private: Option<&mut git_rules::PrivateRun>,
@@ -509,7 +523,7 @@ mod linux {
         launcher: Option<u32>,
         project: &[PathBuf],
         stop: &dyn Fn() -> bool,
-        never: Option<Duration>,
+        never: Option<super::Never>,
     ) -> Followed {
         let (pid, release) = match private {
             Some(run) => {

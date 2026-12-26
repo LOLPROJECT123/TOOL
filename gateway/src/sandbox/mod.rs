@@ -1965,7 +1965,7 @@ async fn run_isolated_inner(
         #[cfg(test)]
         let test = TEST_FOLLOW.with(std::cell::Cell::get);
         #[cfg(test)]
-        let never = start_check::TEST_NEVER_READY.get();
+        let never = start_check::TEST_NEVER_READY.get().map(|limit| (limit, start_check::TEST_STOP_IN_LOOK.with_borrow(Clone::clone)));
         #[cfg(not(test))]
         let never = None;
         let followed = tokio::task::spawn_blocking(move || {
@@ -1985,9 +1985,14 @@ async fn run_isolated_inner(
         if test == FollowTest::HoldRelease {
             std::future::pending::<()>().await;
         }
+        #[cfg(test)]
+        if let Some(step) = start_check::TEST_FOLLOWED.with_borrow_mut(Option::take) {
+            step();
+        }
         let stopped = opts.cancel.load(Ordering::SeqCst);
         match followed {
-            start_check::Followed::Go(release) => {
+            // Never let go after a stop.
+            start_check::Followed::Go(release) if !stopped => {
                 let status = release.release();
                 match private {
                     Some(mut run) => {
@@ -2008,9 +2013,11 @@ async fn run_isolated_inner(
                     run.discard();
                 }
                 let (line, why) = match not_started {
+                    // The look found this before it saw any stop.
                     start_check::Followed::Differs(line) => (line, "a mount is not what was looked at"),
+                    // A stopped run is said to be that, however the look ended.
+                    _ if stopped => (start_check::STOPPED.to_string(), "stopped"),
                     start_check::Followed::NotChecked(why) => (start_check::NOT_CHECKED.to_string(), why),
-                    _ if stopped => ("Not run: the command was stopped before it started".into(), "stopped"),
                     _ if looking => (start_check::NOT_CHECKED.to_string(), "the start could not be followed"),
                     _ => ("Not run: the run could not be followed".into(), "the start could not be followed"),
                 };

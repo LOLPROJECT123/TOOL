@@ -8,10 +8,11 @@
 #![cfg(target_os = "linux")]
 
 use crate::sandbox::git_map::tests::{git_dir, write};
-use crate::sandbox::start_check::{wanted, NOT_CHECKED, TEST_CHECK, TEST_NEVER_READY, TEST_REMEMBERED};
+use crate::sandbox::start_check::{wanted, NOT_CHECKED, STOPPED, TEST_CHECK, TEST_FOLLOWED, TEST_NEVER_READY, TEST_REMEMBERED, TEST_STOP_IN_LOOK};
 use crate::sandbox::*;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 fn tier(test: &str) -> Option<SandboxTier> {
@@ -185,6 +186,51 @@ async fn a_new_repository_makes_nobody_wait_when_the_start_is_checked() {
     assert!(ws.join("ran").exists() && !running.is_finished());
     write(&ws.join("go"), "");
     running.await.unwrap().expect("launch");
+}
+
+/// The look is held back, and the stop comes once it is under way.
+#[tokio::test]
+async fn a_stop_during_the_look_is_said_as_a_stop() {
+    let Some(tier) = tier("a_stop_during_the_look_is_said_as_a_stop") else { return };
+    for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+        let (_t, ws) = workspace();
+        let opts = RunOptions::new(Duration::from_secs(60));
+        TEST_CHECK.set(Some(true));
+        TEST_NEVER_READY.set(Some(Duration::from_secs(60)));
+        TEST_STOP_IN_LOOK.with_borrow_mut(|stop| *stop = Some(opts.cancel.clone()));
+        let why = run_isolated_opts(&tier, &mode, &ws, &["/bin/sh", "-c", "echo x > ran"], &opts).await;
+        TEST_NEVER_READY.set(None);
+        TEST_STOP_IN_LOOK.with_borrow_mut(|stop| *stop = None);
+        assert_eq!(why.expect_err("must not run"), STOPPED);
+        assert!(!ws.join("ran").exists());
+    }
+}
+
+/// A stop that comes as the look ends: a look that gave up and one that said go
+/// are both said as a stop. A folder that was found to differ stays that.
+#[tokio::test]
+async fn a_stop_as_the_look_ends_is_said_as_a_stop() {
+    let Some(tier) = tier("a_stop_as_the_look_ends_is_said_as_a_stop") else { return };
+    for case in ["gave up", "go", "differs"] {
+        let (_t, ws) = workspace();
+        let opts = RunOptions::new(Duration::from_secs(60));
+        TEST_CHECK.set(Some(true));
+        TEST_NEVER_READY.set((case == "gave up").then_some(Duration::from_millis(100)));
+        if case == "differs" {
+            let at = ws.clone();
+            then(move || {
+                std::fs::rename(at.join("new"), at.join("aside")).unwrap();
+                git_dir(&at.join("new/.git"), "");
+            });
+        }
+        let stop = opts.cancel.clone();
+        TEST_FOLLOWED.with_borrow_mut(|next| *next = Some(Box::new(move || stop.store(true, Ordering::SeqCst))));
+        let why = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &["/bin/sh", "-c", "echo x > ran"], &opts).await;
+        TEST_NEVER_READY.set(None);
+        let expected = if case == "differs" { differs("`new`") } else { STOPPED.to_string() };
+        assert_eq!(why.expect_err("must not run"), expected, "{case}");
+        assert!(!ws.join("ran").exists(), "{case}");
+    }
 }
 
 #[tokio::test]
