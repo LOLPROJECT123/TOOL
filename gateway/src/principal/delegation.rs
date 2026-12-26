@@ -13,6 +13,13 @@
 //! - Session: always the parent's. agent_id: always server-made
 //!   (`sub:<hex>`); owners cannot issue that prefix.
 //! - Live helpers per parent are capped (`MAX_LIVE_CHILDREN`).
+//! - Below one owner-issued agent, at every depth together: live helpers are
+//!   capped (`MAX_LIVE_TREE_HELPERS`), and so are helpers made in all
+//!   (`MAX_TREE_HELPERS_EVER`), ended ones included.
+//!
+//! Making a helper is not a metered call: the caps above bound it, with or
+//! without a call limit, and charging it would shrink the budgets of existing
+//! tokens.
 //!
 //! At every request the token's ancestors are walked (`walk_ancestors`): a
 //! missing, revoked or expired ancestor, a different session, or a cycle
@@ -28,12 +35,17 @@
 //! is `delegate` of `adapters/cli`, a command that is run, not an agent.
 
 use super::*;
+use rusqlite::{Transaction, TransactionBehavior};
 use std::collections::HashSet;
 
 /// Most delegation steps an owner can allow below one owner-issued agent.
 pub const MAX_DELEGATION_DEPTH: i64 = 3;
 /// Most live (unrevoked, unexpired) helpers one agent token may have at once.
 pub const MAX_LIVE_CHILDREN: i64 = 8;
+/// Most live helpers below one owner-issued agent, at every depth together.
+pub const MAX_LIVE_TREE_HELPERS: i64 = 32;
+/// Most helpers ever made below one owner-issued agent.
+pub const MAX_TREE_HELPERS_EVER: i64 = 500;
 /// Longest ancestor chain the walk follows before giving up (401). Above
 /// `MAX_DELEGATION_DEPTH`, so only corrupt rows reach it.
 pub const MAX_ANCESTOR_WALK: usize = 16;
@@ -121,7 +133,7 @@ pub enum DelegateError {
     Refused(String),
     /// Malformed numbers (400).
     Bad(String),
-    /// Too many live helpers (409).
+    /// A helper cap is reached (409).
     TooMany(String),
     Internal(String),
 }
@@ -142,9 +154,10 @@ fn cap_name(c: Cap) -> String {
 }
 
 /// Make a helper token for `parent`. Returns the helper and its raw token
-/// (shown once). The budget check, live-helper count and insert happen
-/// under one database lock, so two helpers made at once cannot both take
-/// the last of the parent's budget or the last helper slot.
+/// (shown once). The check that the parent's chain is still live, the budget
+/// check, the helper counts and the insert are one `IMMEDIATE` transaction,
+/// so two helpers made at once cannot both take the last of the parent's
+/// budget or the last helper place.
 pub fn delegate(db: &Database, parent: &AgentPrincipal, req: &DelegateReq) -> Result<(AgentPrincipal, String), DelegateError> {
     let now = now_unix();
     if parent.lineage.depth_left < 1 {
@@ -211,9 +224,21 @@ pub fn delegate(db: &Database, parent: &AgentPrincipal, req: &DelegateReq) -> Re
         NeedLimit(i64),
         OverLimit(i64),
         TooMany,
+        TooManyInTree,
+        TooManyEver,
+        ChainEnded,
     }
+    // The owner-issued agent at the top of this one's chain.
+    let top = parent.lineage.ancestors.last().unwrap_or(&parent.id);
     let step = db
-        .with_conn(|c| {
+        .with_conn(|conn| {
+            // The write lock is taken before anything is read, so the checks and
+            // the insert hold also with a second process on the same database.
+            let c = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            // Signing in was earlier: the parent and all above it must still be live now.
+            if walk_ancestors(&c, &id, &parent.session_id, &parent.id, now_unix()).is_none() {
+                return Ok(Step::ChainEnded);
+            }
             // Smallest remaining budget over the parent and its ancestors.
             let mut remaining: Option<i64> = None;
             for pid in &chain {
@@ -234,8 +259,27 @@ pub fn delegate(db: &Database, parent: &AgentPrincipal, req: &DelegateReq) -> Re
                 params![parent.id, now],
                 |r| r.get(0),
             )?;
+            // UNION stops at rows already seen, so a corrupt cycle cannot loop.
+            let (tree_ever, tree_live): (i64, i64) = c.query_row(
+                "WITH RECURSIVE below(id) AS (
+                     SELECT id FROM principals WHERE parent_id = ?1
+                     UNION
+                     SELECT p.id FROM principals p JOIN below b ON p.parent_id = b.id
+                 )
+                 SELECT COUNT(*), COUNT(CASE WHEN p.revoked_at IS NULL AND p.expires_at > ?2 THEN 1 END)
+                 FROM principals p JOIN below b ON p.id = b.id",
+                params![top, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            // The total first: revoking a helper does not help with that one.
+            if tree_ever >= MAX_TREE_HELPERS_EVER {
+                return Ok(Step::TooManyEver);
+            }
             if live >= MAX_LIVE_CHILDREN {
                 return Ok(Step::TooMany);
+            }
+            if tree_live >= MAX_LIVE_TREE_HELPERS {
+                return Ok(Step::TooManyInTree);
             }
             c.execute(
                 "INSERT INTO principals (id, kind, token_sha256, agent_id, session_id, caps_json, max_sandbox_mode, created_at, expires_at,
@@ -255,9 +299,16 @@ pub fn delegate(db: &Database, parent: &AgentPrincipal, req: &DelegateReq) -> Re
                     req.max_calls
                 ],
             )?;
+            c.commit()?;
             Ok(Step::Made)
         })
-        .map_err(|e| DelegateError::Internal(e.to_string()))?;
+        .map_err(|e| {
+            let busy = matches!(
+                e.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            );
+            DelegateError::Internal(if busy { "TOOL is busy. No helper was made. Try again.".into() } else { e.to_string() })
+        })?;
     match step {
         Step::Made => Ok((
             AgentPrincipal {
@@ -286,9 +337,20 @@ pub fn delegate(db: &Database, parent: &AgentPrincipal, req: &DelegateReq) -> Re
             r
         ))),
         Step::TooMany => Err(DelegateError::TooMany(format!(
-            "This agent already has {} live helpers. Revoke one first. No helper was made.",
+            "This agent already has {} live helpers. Ask the owner to revoke one, or wait for one to expire. No helper was made.",
             MAX_LIVE_CHILDREN
         ))),
+        Step::TooManyInTree => Err(DelegateError::TooMany(format!(
+            "The owner's agent and its helpers already have {} live helpers between them. Ask the owner to revoke one, or wait for one to expire. No helper was made.",
+            MAX_LIVE_TREE_HELPERS
+        ))),
+        Step::TooManyEver => Err(DelegateError::TooMany(format!(
+            "The owner's agent and its helpers have made {} helpers, the most for one token. Ask the owner for a new one. No helper was made.",
+            MAX_TREE_HELPERS_EVER
+        ))),
+        Step::ChainEnded => Err(DelegateError::Refused(
+            "This agent's token, or one above it, has been revoked or has expired. No helper was made.".into(),
+        )),
     }
 }
 

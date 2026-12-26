@@ -3,6 +3,7 @@
 //! each guard.
 
 use super::*;
+use crate::principal::delegation::{DelegateError, DelegateReq, MAX_LIVE_CHILDREN, MAX_LIVE_TREE_HELPERS, MAX_TREE_HELPERS_EVER};
 
 const DELEGATE: &str = "/api/principals/agents/delegate";
 
@@ -346,6 +347,276 @@ async fn live_helpers_are_capped() {
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert!(revoke(&e.db, &ids[0]).unwrap());
     helper(&e, &root, json!({"caps": []})).await;
+}
+
+/// `n` helper rows under `parent`, made later than everything already there,
+/// written straight to the database.
+fn add_helpers(e: &Env, parent: &str, n: i64, revoked: bool) {
+    e.db.with_conn(|c| {
+        for i in 0..n {
+            let id = format!("added-{parent}-{i}");
+            c.execute(
+                "INSERT INTO principals (id, kind, token_sha256, agent_id, session_id, created_at, expires_at, revoked_at, parent_id)
+                 VALUES (?1, 'agent', ?1, ?1, 's1', ?2, 4102444800, ?3, ?4)",
+                params![id, now_unix() + 10 + i, revoked.then_some(1), parent],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The owner's list with its count, as `token` sees it.
+async fn counted_list(e: &Env, token: &str) -> (Vec<Value>, i64) {
+    let (st, resp) = call(&e.app, "GET", "/api/principals?with_counts=true", Some(token), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let v = j(&resp);
+    (v["principals"].as_array().unwrap().clone(), v["ended_not_shown"].as_i64().unwrap())
+}
+
+/// Guard: every row that can still act is listed, ahead of the ended ones,
+/// which are newest first and bounded; the rest are counted. Only the owner
+/// reads the list.
+#[tokio::test]
+async fn rows_that_can_still_act_are_always_listed() {
+    let e = env();
+    let (agent_tok, lead) = issue(&e, "lead", &["agents.delegate"], "read_only", json!({"max_depth": 1})).await;
+    let (browser, browser_tok, _) = issue_owner_session(&e.db).unwrap();
+    let ask = |name: &str| IssueDevice { name: name.into(), scopes: vec![DeviceScope::ReadApprovals], ttl_days: None };
+    let (phone, phone_tok) = issue_device(&e.db, &ask("kept")).unwrap();
+    let (old_phone, _) = issue_device(&e.db, &ask("removed")).unwrap();
+    assert!(revoke(&e.db, &old_phone.id).unwrap());
+    add_helpers(&e, &lead, 250, true);
+
+    for owner in [ROOT, browser_tok.as_str()] {
+        let (rows, not_shown) = counted_list(&e, owner).await;
+        assert_eq!(rows.len(), 3 + MAX_ENDED_LISTED);
+        assert_eq!(not_shown, 251 - MAX_ENDED_LISTED as i64);
+        let mut first: Vec<&str> = rows[..3].iter().map(|r| r["id"].as_str().unwrap()).collect();
+        first.sort_unstable();
+        let mut can_act = [lead.as_str(), browser.as_str(), phone.id.as_str()];
+        can_act.sort_unstable();
+        assert_eq!(first, can_act);
+        assert!(rows[3..].iter().all(|r| r["active"] == false));
+        assert_eq!(rows[3]["id"], format!("added-{lead}-249").as_str());
+        let made: Vec<i64> = rows[3..].iter().map(|r| r["created_at"].as_i64().unwrap()).collect();
+        assert!(made.windows(2).all(|w| w[0] >= w[1]), "{made:?}");
+    }
+    // Without the query the answer is the rows alone, as before.
+    let (_, plain) = call(&e.app, "GET", "/api/principals", Some(ROOT), None).await;
+    assert_eq!(j(&plain).as_array().unwrap().len(), 3 + MAX_ENDED_LISTED);
+    // The query takes true or false only.
+    assert_eq!(call(&e.app, "GET", "/api/principals?with_counts=1", Some(ROOT), None).await.0, StatusCode::BAD_REQUEST);
+
+    for tok in [&agent_tok, &phone_tok] {
+        for uri in ["/api/principals", "/api/principals?with_counts=true"] {
+            assert_eq!(call(&e.app, "GET", uri, Some(tok), None).await.0, StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+}
+
+/// Guard: there is no limit on rows that can still act.
+#[tokio::test]
+async fn more_live_rows_than_the_ended_bound_are_all_listed() {
+    let e = env();
+    let (_, lead) = issue(&e, "lead", &[], "read_only", json!({})).await;
+    let n = MAX_ENDED_LISTED as i64 + 50;
+    add_helpers(&e, &lead, n, false);
+    let (rows, not_shown) = counted_list(&e, ROOT).await;
+    assert_eq!(rows.iter().filter(|r| r["active"] == true).count() as i64, n + 1);
+    assert_eq!(not_shown, 0);
+}
+
+/// (token, principal id)
+type Made = (String, String);
+
+/// An owner-issued agent with 8 helpers, each with 3 of its own: 32 in all.
+async fn full_tree(e: &Env) -> (Made, Vec<Made>, Vec<Made>) {
+    assert_eq!((MAX_LIVE_CHILDREN, MAX_LIVE_TREE_HELPERS), (8, 32), "the shape below assumes these");
+    let top = issue(e, "lead", &["agents.delegate"], "read_only", json!({"max_depth": 2})).await;
+    let (mut children, mut below) = (Vec::new(), Vec::new());
+    for _ in 0..8 {
+        let (tok, id, _) = helper(e, &top.0, json!({"caps": ["agents.delegate"]})).await;
+        children.push((tok, id));
+    }
+    for (child, _) in &children {
+        for _ in 0..3 {
+            let (tok, id, _) = helper(e, child, json!({"caps": []})).await;
+            below.push((tok, id));
+        }
+    }
+    (top, children, below)
+}
+
+/// Guard: live helpers are capped over all depths together.
+#[tokio::test]
+async fn live_helpers_are_capped_over_the_whole_tree() {
+    let e = env();
+    let (_, children, below) = full_tree(&e).await;
+    let (st, v) = delegate(&e, &children[0].0, json!({"caps": []})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("between them"), "{v}");
+    assert!(revoke(&e.db, &below[0].1).unwrap());
+    helper(&e, &children[0].0, json!({"caps": []})).await;
+}
+
+fn as_agent(e: &Env, token: &str) -> AgentPrincipal {
+    match resolve(&e.db, ROOT, token) {
+        Some(Principal::Agent(a)) => a,
+        other => panic!("not an agent: {other:?}"),
+    }
+}
+
+/// Every parent asks for a helper at the same moment. Exactly one gets one,
+/// which is then revoked, twenty times over.
+fn one_place_is_taken_once(e: &Env, parents: &[AgentPrincipal]) {
+    for round in 0..20 {
+        let start = Arc::new(std::sync::Barrier::new(parents.len()));
+        let asking: Vec<_> = parents
+            .iter()
+            .map(|parent| {
+                let (db, parent, start) = (e.db.clone(), parent.clone(), start.clone());
+                std::thread::spawn(move || {
+                    let req = DelegateReq { caps: Vec::new(), max_sandbox_mode: None, ttl_minutes: None, max_calls: None };
+                    start.wait();
+                    crate::principal::delegation::delegate(&db, &parent, &req)
+                })
+            })
+            .collect();
+        let answers: Vec<_> = asking.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(answers.iter().all(|a| matches!(a, Ok(_) | Err(DelegateError::TooMany(_)))), "{answers:?}");
+        let made: Vec<_> = answers.iter().filter_map(|a| a.as_ref().ok()).collect();
+        assert_eq!(made.len(), 1, "round {round}");
+        assert!(revoke(&e.db, &made[0].0.id).unwrap());
+    }
+}
+
+/// Guard: the check and the insert are one step, for the last place in the
+/// whole tree and for the last place under one parent.
+#[tokio::test]
+async fn the_last_place_is_taken_once() {
+    let e = env();
+    let (_, children, below) = full_tree(&e).await;
+    assert!(revoke(&e.db, &below[0].1).unwrap());
+    let parents: Vec<_> = children.iter().map(|(tok, _)| as_agent(&e, tok)).collect();
+    one_place_is_taken_once(&e, &parents);
+
+    let (top, _) = issue(&e, "second", &["agents.delegate"], "read_only", json!({"max_depth": 1})).await;
+    for _ in 0..MAX_LIVE_CHILDREN - 1 {
+        helper(&e, &top, json!({"caps": []})).await;
+    }
+    let same = vec![as_agent(&e, &top); 8];
+    one_place_is_taken_once(&e, &same);
+}
+
+/// Guard: the parent and everything above it must still be live when the
+/// helper is written, not only at sign-in.
+#[tokio::test]
+async fn no_helper_for_a_chain_that_ended_after_sign_in() {
+    let e = env();
+    let req = DelegateReq { caps: Vec::new(), max_sandbox_mode: None, ttl_minutes: None, max_calls: None };
+    let set = |sql: &str, id: &str| {
+        e.db.with_conn(|c| {
+            c.execute(sql, params![id])?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    for (ended, sql) in [
+        ("parent revoked", "UPDATE principals SET revoked_at = 1 WHERE id = ?1"),
+        ("parent expired", "UPDATE principals SET expires_at = 1 WHERE id = ?1"),
+        ("above revoked", "UPDATE principals SET revoked_at = 1 WHERE id = ?1"),
+        ("above expired", "UPDATE principals SET expires_at = 1 WHERE id = ?1"),
+    ] {
+        let (top, top_id) = issue(&e, "lead", &["agents.delegate"], "read_only", json!({"max_depth": 2})).await;
+        let (child, child_id, _) = helper(&e, &top, json!({"caps": ["agents.delegate"]})).await;
+        // Signed in while everything was live.
+        let signed_in = as_agent(&e, &child);
+        // One row only: a cascade would end the parent's own row too.
+        set(sql, if ended.starts_with("parent") { &child_id } else { &top_id });
+        let before = principal_count(&e);
+        let answer = crate::principal::delegation::delegate(&e.db, &signed_in, &req);
+        assert!(matches!(answer, Err(DelegateError::Refused(_))), "{ended}: {answer:?}");
+        assert_eq!(principal_count(&e), before, "{ended}: a helper was stored");
+    }
+}
+
+/// Guard: a database held by another writer is said in plain words.
+#[tokio::test]
+async fn a_busy_database_is_said_plainly() {
+    let e = env();
+    let req = DelegateReq { caps: Vec::new(), max_sandbox_mode: None, ttl_minutes: None, max_calls: None };
+    let (top, _) = issue(&e, "lead", &["agents.delegate"], "read_only", json!({"max_depth": 1})).await;
+    let signed_in = as_agent(&e, &top);
+    e.db.with_conn(|c| Ok(c.busy_timeout(std::time::Duration::from_millis(20))?)).unwrap();
+    let other = rusqlite::Connection::open(e.data_dir.join("harness.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let before = principal_count(&e);
+    let answer = crate::principal::delegation::delegate(&e.db, &signed_in, &req);
+    match answer {
+        Err(DelegateError::Internal(m)) => assert_eq!(m, "TOOL is busy. No helper was made. Try again."),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(principal_count(&e), before);
+    other.execute_batch("ROLLBACK").unwrap();
+    crate::principal::delegation::delegate(&e.db, &signed_in, &req).unwrap();
+}
+
+/// Guard: the checks wait for a writer that is not done, so a revocation that
+/// another process is just committing is seen.
+#[tokio::test]
+async fn a_revocation_still_being_written_is_seen() {
+    let e = env();
+    let req = DelegateReq { caps: Vec::new(), max_sandbox_mode: None, ttl_minutes: None, max_calls: None };
+    let (top, top_id) = issue(&e, "lead", &["agents.delegate"], "read_only", json!({"max_depth": 1})).await;
+    let signed_in = as_agent(&e, &top);
+    let other = rusqlite::Connection::open(e.data_dir.join("harness.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    other.execute("UPDATE principals SET revoked_at = 1 WHERE id = ?1", params![top_id]).unwrap();
+    let before = principal_count(&e);
+    let commit = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let answer = crate::principal::delegation::delegate(&e.db, &signed_in, &req);
+    commit.join().unwrap();
+    assert!(matches!(answer, Err(DelegateError::Refused(_))), "{answer:?}");
+    assert_eq!(principal_count(&e), before);
+}
+
+/// Guard: helpers made in all are capped for one owner-issued agent, ended
+/// ones and deeper ones included.
+#[tokio::test]
+async fn helpers_made_in_all_are_capped() {
+    let e = env();
+    let (top, top_id) = issue(&e, "lead", &["agents.delegate"], "read_only", json!({"max_depth": 2})).await;
+    let (child, child_id, _) = helper(&e, &top, json!({"caps": ["agents.delegate"]})).await;
+    add_helpers(&e, &child_id, 100, true);
+    add_helpers(&e, &top_id, MAX_TREE_HELPERS_EVER - 102, true);
+    helper(&e, &top, json!({"caps": []})).await;
+    for tok in [&top, &child] {
+        let (st, v) = delegate(&e, tok, json!({"caps": []})).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("the most for one token"), "{v}");
+    }
+    // Another owner-issued agent has its own count.
+    let (other, _) = issue(&e, "other", &["agents.delegate"], "read_only", json!({"max_depth": 1})).await;
+    helper(&e, &other, json!({"caps": []})).await;
+}
+
+/// Guard: revoking an agent revokes all of its helpers, however many.
+#[tokio::test]
+async fn revoking_an_agent_revokes_a_full_tree() {
+    let e = env();
+    let (top, children, below) = full_tree(&e).await;
+    let (st, resp) = call(&e.app, "DELETE", &format!("/api/principals/{}", top.1), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(j(&resp)["helpers_revoked"], 32, "{resp}");
+    for (tok, _) in children.iter().chain(&below) {
+        assert_eq!(call(&e.app, "GET", "/api/health", Some(tok), None).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (rows, _) = counted_list(&e, ROOT).await;
+    assert!(rows.iter().all(|r| r["active"] == false));
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
