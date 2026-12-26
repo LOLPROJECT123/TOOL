@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { OFFERED, ONLY_HERE, choiceName, levelName, type Level } from './privacyLevel';
 import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
+import { StrategistRunCard } from './StrategistRunCard';
 
 interface RouteDecision {
   id: string;
@@ -252,6 +253,7 @@ export function TeamsAndRouterView() {
   return (
     <div className="content-scroll">
       <div className="container-wide">
+        <StrategistRunCard />
         <div className="card" style={{ marginBottom: 20 }}>
           <div className="card-header">
             <h2 className="card-title">Auto-Router (Route-First + Cascade-on-Doubt)</h2>

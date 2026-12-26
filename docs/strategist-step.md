@@ -25,7 +25,8 @@ A step can be stopped like a chat reply: send an `x-run-id` header and call
 
 ## Repeat until done
 
-`POST /api/router/strategist/run` repeats the step on the gateway. It takes a
+The "Repeat until done" card on the router page, or
+`POST /api/router/strategist/run`, repeats the step on the gateway. It takes a
 `goal` instead of a `prompt`, the step's other fields, and optionally
 `stronger` (`provider`, `model_id`, `endpoint`) and `max_minutes` (default 60,
 at most 240).
@@ -49,7 +50,7 @@ at most 240).
   found, marked as material and not as instructions.
 - The stronger model is asked once per session, when the score stops rising. A
   paid one needs `allow_paid` and the Settings switch.
-- The run goes on when the caller goes away. `GET /api/router/strategist/run`
+- The run goes on when the page is closed. `GET /api/router/strategist/run`
   shows it; `POST /api/router/strategist/run/stop` with `session_id` stops it.
 - A run that was going when the gateway stopped is shown as interrupted. Going
   on with it counts against the same session limits.
