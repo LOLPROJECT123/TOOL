@@ -28,8 +28,6 @@ const BUILT_IN_LIST: &[(&str, &str)] = &[
     ("openai/gpt-4.1-mini", "openrouter"),
     ("opencode/deepseek-v4.1-flash-free", "opencode"),
     ("qwen/qwen3.8-max-prime", "openrouter"),
-    // Listed with the hint "ollama", but one of the built-in engine's names.
-    ("qwen3-4b-local", "local_builtin"),
     ("xiaomi/mimo-7b-rl", "openrouter"),
 ];
 
@@ -47,9 +45,10 @@ fn every_built_in_entry_has_its_provider() {
 fn an_unlisted_name_goes_to_its_provider_or_is_refused() {
     let listed = listed();
     let cases: &[(&str, Option<&str>)] = &[
-        // The built-in engine's other names.
-        ("qwen3-8b-local", Some("local_builtin")),
-        ("qwen3-30b-a3b-local", Some("local_builtin")),
+        // Names no real model has: they need a provider like any other.
+        ("qwen3-4b-local", None),
+        ("qwen3-8b-local", None),
+        ("qwen3-30b-a3b-local", None),
         // Well-known families.
         ("gemini-9-pro", Some("gemini")),
         ("claude-next", Some("claude")),

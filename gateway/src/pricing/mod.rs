@@ -404,18 +404,6 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
             context_length: 262_144,
             source: "local_zero_cost".into(),
         },
-        ModelPricing {
-            model_id: "qwen3-4b-local".into(),
-            name: "Local Built-in Qwen3-4B".into(),
-            provider_hint: "ollama".into(),
-            input_per_m: 0.0,
-            output_per_m: 0.0,
-            cache_read_per_m: Some(0.0),
-            cache_write_per_m: Some(0.0),
-            reasoning_per_m: 0.0,
-            context_length: 32_768,
-            source: "local_zero_cost".into(),
-        },
     ]
 }
 
