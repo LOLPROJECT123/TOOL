@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 import { reviewOf, reviewSentence, stopSentence, type Review } from './openSpecReview';
 
 // OpenSpec change folders (#40). Owner-only screen.
@@ -49,7 +50,10 @@ async function errorText(res: Response): Promise<string> {
 }
 
 export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | null }) {
-  const [items, setItems] = useState<ListItem[]>([]);
+  const listed = useRead<{ changes: ListItem[] }>('/api/openspec/changes', (b) => lists(b, 'changes'));
+  // Null while not known: not read yet, or the read failed.
+  const items = listed.problem ? null : (listed.data?.changes ?? null);
+  const load = listed.again;
   const [selected, setSelected] = useState<Detail | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -59,16 +63,6 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
   const [reviews, setReviews] = useState<{ id: string; list: Review[] | null } | null>(null);
   // The review the owner is about to go past.
   const [pastReview, setPastReview] = useState('');
-
-  const load = useCallback(async () => {
-    const res = await fetch('/api/openspec/changes');
-    if (!res.ok) {
-      setError(`Could not load changes: ${await errorText(res)}`);
-      return;
-    }
-    const d = await res.json();
-    setItems(d.changes ?? []);
-  }, []);
 
   const loadReviews = useCallback(async (id: string) => {
     let list: Review[] | null = null;
@@ -94,10 +88,6 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     },
     [loadReviews],
   );
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   // Returns true when the request succeeded.
   const run = async (what: () => Promise<Response>, done: string, id?: string): Promise<boolean> => {
@@ -255,8 +245,10 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
         </div>
       </details>
 
-      {items.length === 0 ? (
-        <p>No changes yet.</p>
+      {readNote([['the list of changes', listed]])}
+
+      {!items?.length ? (
+        items && <p>No changes yet.</p>
       ) : (
         <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: 12 }}>
           <thead>
