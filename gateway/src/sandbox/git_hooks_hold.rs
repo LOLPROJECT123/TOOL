@@ -16,11 +16,15 @@
 //! the workspace grants.
 
 use super::git_map::{self, GitMap, LINK_FIX, MORE, SECOND_NAME_FIX};
+use super::project_files::{final_path, make_folder};
 use super::win_appcontainer::{acl_lock, recover_stale_runs, run_is_live, AppContainer, RunScope};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{c_void, OsString};
+use std::fs::File;
+use std::mem::ManuallyDrop;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::FromRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
@@ -105,6 +109,7 @@ extern "system" {
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: Handle) -> Handle;
     fn OpenFileById(volume: Handle, id: *const FileId, access: u32, share: u32, sa: *const c_void, flags: u32) -> Handle;
     fn CloseHandle(h: Handle) -> Bool;
+    fn GetLongPathNameW(short: *const u16, long: *mut u16, length: u32) -> u32;
     fn GetFileInformationByHandleEx(h: Handle, class: i32, info: *mut c_void, len: u32) -> Bool;
     fn GetVolumeInformationByHandleW(h: Handle, name: *mut u16, name_len: u32, serial: *mut u32, component: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> Bool;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
@@ -239,6 +244,12 @@ impl Item {
             is_link: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0,
             names: standard[2] as u32,
         })
+    }
+
+    /// The same handle, to ask with; it stays this item's.
+    fn as_file(&self) -> ManuallyDrop<File> {
+        // SAFETY: the handle is open as long as `self`, and is not closed here.
+        ManuallyDrop::new(unsafe { File::from_raw_handle(self.0) })
     }
 
     fn keeps_permissions(&self) -> bool {
@@ -549,12 +560,42 @@ fn is_inside(path: &Path, folder: &Path) -> bool {
 }
 
 fn open_plain(ws: &Path, path: &Path) -> Result<(Item, About), String> {
-    let item = Item::open(path).map_err(|e| not_opened(&shown(ws, path), e))?;
+    open_in_place(ws, path, Item::open)
+}
+
+/// Opens `path`, which is not a link, and asks the handle where it is: a folder
+/// on the way must not have led anywhere else.
+fn open_in_place(ws: &Path, path: &Path, open: fn(&Path) -> Result<Item, u32>) -> Result<(Item, About), String> {
+    let item = open(path).map_err(|e| not_opened(&shown(ws, path), e))?;
     let about = item.about()?;
     if about.is_link {
         return Err(link_refusal(ws, path, LINK_FIX));
     }
+    let top = Item::open_to_read(ws).map_err(|e| not_opened(&ws.display().to_string(), e))?;
+    let asked = |item: &Item| {
+        final_path(&item.as_file()).map(|p| lower_parts(&p)).map_err(|e| format!("{} could not be checked: {}", shown(ws, path), e))
+    };
+    let mut wanted = asked(&top)?;
+    wanted.extend(as_windows_reads(path).components().skip(ws.components().count()).map(|c| c.as_os_str().to_string_lossy().to_lowercase()));
+    if asked(&item)? != wanted {
+        return Err(format!("{} was replaced just now: run the command again", shown(ws, path)));
+    }
     Ok((item, about))
+}
+
+/// `path` as Windows reads it when it opens it (no dots or spaces at the end of
+/// a name), with long names in place of short ones. It goes by names only: a
+/// link on the way is not replaced by where it leads.
+fn as_windows_reads(path: &Path) -> PathBuf {
+    let plain = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut long = vec![0u16; 1024];
+    // SAFETY: the path ends in zero and `long` is writable for the length given.
+    let n = unsafe { GetLongPathNameW(wide(plain.as_os_str()).as_ptr(), long.as_mut_ptr(), long.len() as u32) } as usize;
+    match n {
+        0 => plain,
+        n if n >= long.len() => plain,
+        n => PathBuf::from(OsString::from_wide(&long[..n])),
+    }
 }
 
 /// `path` as a path below the workspace, every step plain (never a link).
@@ -571,7 +612,13 @@ fn resolve(ws: &Path, path: &Path, make: bool) -> Result<PathBuf, String> {
         match std::fs::symlink_metadata(&at) {
             Ok(_) => {}
             Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&at).map_err(|e| format!("{} could not be made: {}", shown(ws, &at), e))?
+                // Made as a child of the folder that was checked, not by path.
+                let above = at.parent().ok_or_else(|| format!("{} is not a plain path", path.display()))?;
+                let (above, _) = open_in_place(ws, above, Item::open_to_read)?;
+                // Under the name Windows reads, which is the one looked for next.
+                let plain = as_windows_reads(&at);
+                let name = plain.file_name().unwrap_or(name);
+                make_folder(&above.as_file(), name).map_err(|e| format!("{} could not be made: {}", shown(ws, &at), e))?;
             }
             Err(e) => return Err(format!("{} could not be checked: {}", shown(ws, &at), e)),
         }
@@ -1219,6 +1266,73 @@ mod tests {
         put(&r.ws.join("vendor").join("lib").join(".git"), "gitdir: ../../.git/modules/lib\n");
         settle(&r);
         r
+    }
+
+    /// What is recorded and changed is where its path says it is. A folder on
+    /// the way that leads elsewhere is told by asking the open item.
+    #[test]
+    fn a_folder_reached_through_a_link_is_refused() {
+        let r = folder();
+        put(&r.ws.join("kept").join("hooks").join("pre-commit"), "H\n");
+        put(&r.ws.join("other").join("hooks").join("pre-commit"), "O\n");
+        let planned = r.ws.join("sub").join("hooks");
+        std::fs::rename(r.ws.join("kept"), r.ws.join("sub")).unwrap();
+        assert!(open_plain(&r.ws, &planned).is_ok());
+        // Letter case is not another place.
+        assert!(open_plain(&r.ws, &r.ws.join("SUB").join("Hooks")).is_ok());
+        std::fs::rename(r.ws.join("sub"), r.ws.join("kept")).unwrap();
+        let st = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .args([r.ws.join("sub"), r.ws.join("other")])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        let said = open_plain(&r.ws, &planned).map(|_| ()).unwrap_err();
+        assert!(said.ends_with("was replaced just now: run the command again"), "{said}");
+    }
+
+    /// Windows reads `hooks.` as `hooks`, and a short name as its long one: a
+    /// `core.hooksPath` written so names the same folder, and is kept.
+    #[test]
+    fn a_hooks_path_spelled_another_way_is_kept() {
+        extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, length: u32) -> u32;
+        }
+        let _serial = serial();
+        let long_name = "a long folder of hooks";
+        let mut cases = vec![("a dot at the end", "kept/hooks.".to_string()), ("a space at the end", "\"kept/hooks \"".to_string())];
+        cases.extend([("missing, a dot at the end", "made.".to_string()), ("below a dot", "kept./new".to_string())]);
+        let mut failed = Vec::new();
+        for short in [false, true].into_iter().take(cases.len()) {
+            let r = folder();
+            put(&r.ws.join("kept").join("hooks").join("pre-commit"), "H\n");
+            put(&r.ws.join(long_name).join("pre-commit"), "H\n");
+            git_folder(&r.ws.join(".git"), "");
+            settle(&r);
+            if short {
+                let mut name = vec![0u16; 1024];
+                // SAFETY: the path ends in zero and `name` is writable.
+                let n = unsafe { GetShortPathNameW(wide(r.ws.join(long_name).as_os_str()).as_ptr(), name.as_mut_ptr(), 1024) };
+                let name = PathBuf::from(String::from_utf16_lossy(&name[..n as usize]));
+                let name = name.file_name().unwrap().to_string_lossy().into_owned();
+                if !name.contains('~') {
+                    println!("HOOKS_PATH_PROBE a short name -> not tried: no short names on this drive");
+                    break;
+                }
+                cases = vec![("a short name", name)];
+            }
+            for (what, value) in &cases {
+                std::fs::write(r.ws.join(".git").join("config"), format!("[core]\n\thooksPath = {value}\n")).unwrap();
+                let mut scope = granted(&r, true);
+                let result = keep(&mut scope, &r, true);
+                println!("HOOKS_PATH_PROBE {what} {value:?} -> {result:?}");
+                if result.is_err() {
+                    failed.push(*what);
+                }
+                drop(scope);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// A run that keeps nothing: the workspace grant itself rewrites how

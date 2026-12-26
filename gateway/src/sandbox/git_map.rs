@@ -1728,6 +1728,76 @@ fn link_text(link: &Path) -> std::io::Result<PathBuf> {
     std::fs::read_link(link)
 }
 
+/// Windows: the text of the link that is open as `link` (opened as itself, not
+/// followed). Nothing the text names is looked at.
+#[cfg(windows)]
+pub(super) fn link_text_of(link: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn DeviceIoControl(
+            handle: *mut std::ffi::c_void,
+            code: u32,
+            input: *const std::ffi::c_void,
+            input_length: u32,
+            output: *mut std::ffi::c_void,
+            output_length: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const MOUNT_POINT: u32 = 0xA000_0003;
+    const SYMLINK: u32 = 0xA000_000C;
+    #[cfg(test)]
+    if TEXT_TOLD.with(|t| t.borrow().is_some()) {
+        let at = super::strip_verbatim_prefix(&super::project_files::final_path(link)?);
+        if let Some(text) = TEXT_TOLD.with(|t| t.borrow().as_ref().filter(|(told, _)| *told == at).map(|(_, text)| text.clone())) {
+            return Ok(text);
+        }
+    }
+    // The largest the system hands out.
+    let mut data = vec![0u8; 16 * 1024];
+    let mut returned = 0u32;
+    // SAFETY: the handle is open and `data` is writable for the length given.
+    let ok = unsafe {
+        DeviceIoControl(
+            link.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    data.truncate(returned as usize);
+    let unsupported = || std::io::Error::new(std::io::ErrorKind::Unsupported, "Unsupported reparse point type");
+    let half = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let tag = data.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    // The names start after the header and the four lengths; a symbolic link
+    // has its flags between them.
+    let (names, symlink) = match tag {
+        Some(MOUNT_POINT) => (16, false),
+        Some(SYMLINK) => (20, true),
+        _ => return Err(unsupported()),
+    };
+    let (Some(start), Some(length)) = (half(8), half(10)) else { return Err(unsupported()) };
+    let start = names + usize::from(start);
+    let text = data.get(start..start + usize::from(length)).ok_or_else(unsupported)?;
+    let mut text: Vec<u16> = text.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    // An absolute text begins with `\??\`, written here as `\\?\`.
+    let relative = symlink && data.get(16).is_some_and(|flags| flags & 1 != 0);
+    if !relative && text.starts_with(&[0x5c, 0x3f, 0x3f, 0x5c]) {
+        text[1] = 0x5c;
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&text)))
+}
+
 /// Windows: whether a link on the way to `path` names a network or device
 /// place, or starts more links than are followed. Each link's own text is read
 /// and judged before anything behind it is looked at.
