@@ -29,6 +29,7 @@ mod local_engines;
 mod memory;
 mod messaging;
 mod lora_adapters;
+mod model_downloads;
 mod model_integrity;
 mod model_picker;
 mod offline;
