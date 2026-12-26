@@ -33,6 +33,12 @@ export const NOT_SAVED = 'Could not save the Automatic setting for this chat.';
 export const NOT_PICKED = 'TOOL could not pick a model.';
 const NOTHING = 'Nothing was sent.';
 export const NO_LONGER_AUTOMATIC = 'This chat is no longer set to Automatic. Nothing was sent. Check the model and send again.';
+/** For a send from a screen that did not show Automatic. */
+export const NOW_AUTOMATIC =
+  'This chat is set to Automatic, but the screen did not show that when you pressed Send. Nothing was sent. Send again to let TOOL pick a model.';
+/** What to name as the model while it is not known whether Automatic is on. The
+ *  name comes last, so a narrow screen cuts it and not the rest. */
+export const notKnownModel = (label: string) => `not known: Automatic, or else ${label}`;
 export const PIN_REMOVED = "This chat's pin was removed. Nothing was sent. Check the model and send again.";
 export const TIGHTENED ='The privacy level was made stricter after you pressed Send. Nothing was sent. Send it again.';
 

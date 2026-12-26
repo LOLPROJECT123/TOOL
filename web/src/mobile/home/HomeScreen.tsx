@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AutoCompactNotices, AutoCompactPanel } from '../../components/autocompact/AutoCompactPanel';
 import { ModelPicker } from '../../components/ModelPicker';
-import { EFFORTS } from '../../components/autoModel';
+import { EFFORTS, notKnownModel } from '../../components/autoModel';
 import { Sheet } from '../shell/Sheet';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
@@ -83,7 +83,7 @@ export function HomeScreen(props: Props) {
         disabled={!chat.ready}
       >
         <span>
-          Model: {!chat.ready ? 'unknown' : autoOn ? `Automatic · ${effortWord}` : chat.selected.label}
+          Model: {!chat.ready ? 'unknown' : autoOn ? `Automatic · ${effortWord}` : auto.unknown && !chat.pinModel ? notKnownModel(chat.selected.label) : chat.selected.label}
           {chat.pinModel ? ' (pinned)' : ''}
         </span>
       </button>

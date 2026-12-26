@@ -5,6 +5,7 @@ import { cacheLabel, firstTokenLabel, prefixLabel, speedLabel } from '../../comp
 import type { EventRecord } from '../../types';
 import type { Chat } from './useChat';
 import { replyMarks } from './normalize';
+import { replyCost } from '../../components/meterText';
 
 function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: string) => Promise<void> }) {
   const [copied, setCopied] = useState(false);
@@ -15,7 +16,6 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
   if (!tucked && !text) return null;
   const metrics = p?.metrics && typeof p.metrics === 'object' ? p.metrics : null;
   const hasTok = metrics !== null && typeof metrics.tok_per_sec === 'number' && Number.isFinite(metrics.tok_per_sec);
-  const hasCost = metrics !== null && typeof metrics.est_cost_usd === 'number' && Number.isFinite(metrics.est_cost_usd);
   return (
     <li className={mine ? 'm-msg m-mine' : 'm-msg'}>
       <span className="m-hidden">{mine ? 'You:' : `${event.actor_kind}:`}</span>
@@ -38,7 +38,8 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
               {hasTok ? speedLabel(metrics.tok_per_sec, metrics.tok_per_sec_source) : '— tok/s'} · {firstTokenLabel(metrics.ttft_ms, metrics.ttft_source)} ·{' '}
               {cacheLabel(metrics)}
               {prefixLabel(metrics.prefix) && ` · ${prefixLabel(metrics.prefix)}`}
-              {hasCost ? ` · $${metrics.est_cost_usd.toFixed(5)}` : ''}
+              {' · '}
+              {replyCost(metrics)}
             </span>
           )}
           <button

@@ -16,12 +16,13 @@ import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
+import { readNote, useRead } from './components/readOrSay';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
-import { AUTOMATIC_WORDS, PINNED_NOTE, SIDE_NOTE, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from './components/autoModel';
+import { AUTOMATIC_WORDS, PINNED_NOTE, SIDE_NOTE, TIGHTENED, NOW_AUTOMATIC, autoChats, notKnownModel, pickAutomatic, until, type AutoChange } from './components/autoModel';
 import { EffortPicker } from './components/EffortPicker';
 import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
 import { ALLOW_PAID_FIRST, decidePaid } from './components/startModel';
@@ -102,6 +103,8 @@ const BUILTIN_MODELS = [
 const AUTOMATIC_KEY = 'automatic';
 const NO_LONGER_AUTOMATIC = 'This chat is no longer set to Automatic. Nothing was sent. Check the model and send again.';
 const PIN_REMOVED = "This chat's pin was removed. Nothing was sent. Check the model and send again.";
+/** The gateway lists this many usage records, the newest. */
+const USAGE_LIMIT = 200;
 /** For a side question while the chat is Automatic: the gateway takes a local model. */
 const NO_MODEL_NAMED = { provider: AUTOMATIC_KEY, model_id: '', label: '', residency: '' };
 
@@ -158,10 +161,13 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
-  const [usage, setUsage] = useState<UsageRecord[]>([]);
+  // What was read stays after a failed read, and is then marked as older.
+  const usageRead = useRead<UsageRecord[]>('/api/usage', Array.isArray);
+  const usage = usageRead.data ?? [];
   // undefined while it is being read, null when it could not be.
   const [adapters, setAdapters] = useState<RuntimeAdapterInfo[] | null>();
-  const [warmPool, setWarmPool] = useState<WarmModelEntry[]>([]);
+  const warmRead = useRead<WarmModelEntry[]>('/api/warm-pool', Array.isArray);
+  const warmPool = warmRead.data ?? [];
 
   // Composer controls
   const [prompt, setPrompt] = useState('');
@@ -376,12 +382,10 @@ export default function App() {
     });
     let scanned = false;
     try {
-      const [discRes, sessRes, adaptRes, warmRes, useRes] = await Promise.all([
+      const [discRes, sessRes, adaptRes] = await Promise.all([
         fetch('/api/discovery'),
         fetch('/api/sessions'),
         fetch('/api/runtime/adapters'),
-        fetch('/api/warm-pool'),
-        fetch('/api/usage'),
       ]);
       const lockData = await lockAnswer;
       const gatewayOff = lockData?.enabled === false;
@@ -431,8 +435,6 @@ export default function App() {
         }
       }
       setAdapters(adaptRes.ok ? await adaptRes.json() : null);
-      if (warmRes.ok) setWarmPool(await warmRes.json());
-      if (useRes.ok) setUsage(await useRes.json());
     } catch {
       // Gateway may still be booting
       if (!scanned) setScanFailed(true);
@@ -571,8 +573,8 @@ export default function App() {
     level: Level = sentAs,
     // `signal`: ends the waits, for a send that Stop can still end.
     // `wasAuto`, `wasPinned`: the screen showed Automatic, or a pin, when this
-    // message was sent off.
-    { signal, wasAuto = false, wasPinned = false }: { signal?: AbortSignal; wasAuto?: boolean; wasPinned?: boolean } = {},
+    // message was sent off. A side question gives neither.
+    { signal, wasAuto, wasPinned = false }: { signal?: AbortSignal; wasAuto?: boolean; wasPinned?: boolean } = {},
   ): Promise<Target> => {
     // The pin and the setting are read side by side.
     const setting = autos.forSend(sid, signal);
@@ -590,7 +592,8 @@ export default function App() {
     if (!pin) {
       const read = await setting;
       if ('error' in read) return read;
-      if (read.setting.mode === 'auto') return { automatic: true };
+      // A model is not picked for a screen that did not show Automatic. It does now.
+      if (read.setting.mode === 'auto') return wasAuto === false ? { error: NOW_AUTOMATIC } : { automatic: true };
       // The model that would be used now was not the one on screen.
       if (wasAuto) return { error: NO_LONGER_AUTOMATIC };
       if (wasPinned) return { error: PIN_REMOVED };
@@ -828,10 +831,8 @@ export default function App() {
       const evRes = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
       if (evRes.ok && sid === activeSessionRef.current) setEvents(await evRes.json());
     }
-    const useRes = await fetch('/api/usage');
-    if (useRes.ok) setUsage(await useRes.json());
-    const warmRes = await fetch('/api/warm-pool');
-    if (warmRes.ok) setWarmPool(await warmRes.json());
+    await usageRead.again();
+    await warmRead.again();
   };
 
   /** Read one run's SSE stream (fresh send or re-attach) into the chat view. */
@@ -1071,7 +1072,8 @@ export default function App() {
     // A chat whose running reply to watch once this send is done.
     let watch: string | null = null;
     // What this press of Send goes with, as the screen has it.
-    const modelForSend = (to: string, at: Level) => targetFor(to, at, { signal: controller.signal, wasAuto: autoOn, wasPinned: Boolean(pinModel) });
+    const modelForSend = (to: string, at: Level) =>
+      targetFor(to, at, { signal: controller.signal, wasAuto: autoOn, wasPinned: Boolean(pinModel) });
     try {
       const made = await oneChatAtATime(ensureSession);
       if (!made) {
@@ -1487,7 +1489,7 @@ export default function App() {
             ['discovery','⬢','Hardware & Models', discovery ? String(discovery.local_models.length) : '…'],
             ['providers','⬣','Providers · BYOK Vault','12+'],
             ['fleet','⬔','Other devices',''],
-            ['metrics','◍','Metrics & Usage', String(usage.length)],
+            ['metrics','◍','Metrics & Usage', !usageRead.data ? '?' : usage.length >= USAGE_LIMIT ? `latest ${USAGE_LIMIT}` : String(usage.length)],
             ['settings','⚙','Settings','Local'],
           ] as [Tab,string,string,string][]).map(([id,icon,label,pill]) => (
             <button key={id} id={`nav-${id}`} className={`nav-btn ${tab===id?'active':''}`} onClick={() => { setTab(id); if (window.innerWidth<=840) setSidebarOpen(false); }}>
@@ -1850,7 +1852,7 @@ export default function App() {
                   question={btw.question}
                   onAsked={() => setBtw((b) => b && { ...b, question: '' })}
                   models={modelOptions}
-                  current={autoOn ? NO_MODEL_NAMED : selectedModel}
+                  current={autoOn || (auto.unknown && !pinModel) ? NO_MODEL_NAMED : selectedModel}
                   checkCurrent={sideModel}
                   privacyClass={sentAs}
                   onClose={() => setBtw(null)}
@@ -1868,6 +1870,12 @@ export default function App() {
                 {problemLine && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{problemLine}</p>}
                 {pickHere && !sending && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{pickHere.line}</p>}
               </div>
+              {/* Outside the status region: it comes and goes with every chat. */}
+              {auto.unknown && !pinModel && (
+                <p className="muted-sm" style={{ width: '100%', maxWidth: 780, margin: '0 auto', overflowWrap: 'anywhere' }}>
+                  Model: {notKnownModel(selectedModel.label)}
+                </p>
+              )}
               <div className="composer-box" tabIndex={-1}>
                 <textarea
                   id="chat-composer"
@@ -2012,9 +2020,14 @@ export default function App() {
                   </div>
                   <ModelsInMemory />
                   <h4>Recent chat models</h4>
+                  {readNote([['the recent chat models', warmRead]], Boolean(warmRead.data))}
                   {warmPool.length === 0 ? (
                     <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-                      No reply has recorded a model since TOOL started.
+                      {warmRead.data
+                        ? 'No reply has recorded a model since TOOL started.'
+                        : warmRead.problem
+                          ? 'The recent chat models are not known.'
+                          : 'Reading the recent chat models…'}
                     </p>
                   ) : (
                     <table className="data-table">
@@ -2040,11 +2053,16 @@ export default function App() {
               <div className="card">
                 <div className="card-header">
                   <h3 className="card-title">Usage &amp; Performance Ledger</h3>
-                  <span className="badge">{usage.length} recorded run(s)</span>
+                  <span className="badge">{!usageRead.data ? 'runs not known' : usage.length >= USAGE_LIMIT ? `latest ${USAGE_LIMIT} runs` : `${usage.length} recorded run(s)`}</span>
                 </div>
+                {readNote([['the usage records', usageRead]], Boolean(usageRead.data))}
                 {usage.length === 0 ? (
                   <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                    Send a message in Chat to populate tok/s, TTFT, cache hit rate, and cost telemetry.
+                    {usageRead.data
+                      ? 'Send a message in Chat to populate tok/s, TTFT, cache hit rate, and cost telemetry.'
+                      : usageRead.problem
+                        ? 'The recorded runs and their costs are not known.'
+                        : 'Reading the usage records…'}
                   </p>
                 ) : (
                   <table className="data-table">
@@ -2147,7 +2165,7 @@ export default function App() {
               </div>
               <AirplaneSwitch className="kv-row" seen={airplane} failed={airplane === 'unreadable'} onChanged={() => void readLock()} />
               <div className="kv-row"><span>Explanation depth</span><select className="select-pill" value={explanationLevel} onChange={(e)=>setExplanationLevel(e.target.value as typeof explanationLevel)}><option>Simple</option><option>Standard</option><option>Technical</option><option>Expert</option></select></div>
-              <div className="kv-row"><span>Model</span><span className="kv-val">{autoOn ? 'Automatic' : selectedModel?.label}</span></div>
+              <div className="kv-row"><span>Model</span><span className="kv-val">{autoOn ? 'Automatic' : auto.unknown && !pinModel ? notKnownModel(selectedModel?.label) : selectedModel?.label}</span></div>
               <div className="kv-row"><span>Cost rule</span><span className="kv-val">Free · internet + electricity + optional paid models</span></div>
             </div>
             <div className="control-group" style={{marginTop:14}}>

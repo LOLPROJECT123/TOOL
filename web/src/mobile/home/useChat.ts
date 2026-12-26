@@ -4,7 +4,7 @@ import type { ChatOption, Key, PickedModel, Selected } from '../../components/Mo
 import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
-import { NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
+import { NOW_AUTOMATIC, NO_LONGER_AUTOMATIC, PIN_REMOVED,TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
 import { levelName, refusalHint } from '../../components/privacyLevel';
 import { envOnly } from '../../components/airplane';
 import { airplaneOf, type AirplaneState } from '../../components/airplane';
@@ -433,7 +433,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const modelForSend = async (
     sid: string | null,
     atPress = 'api_ok',
-    { signal, wasAuto = false, wasPinned = false }: Partial<Seen> & { signal?: AbortSignal } = {},
+    { signal, wasAuto, wasPinned = false }: Partial<Seen> & { signal?: AbortSignal } = {},
   ): Promise<Target> => {
     if (!sid && autos.drafted()) return { automatic: true };
     // The pin and the setting are read side by side.
@@ -451,7 +451,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     if (!pin) {
       const read = setting && (await setting);
       if (read && 'error' in read) return read;
-      if (read && read.setting.mode === 'auto') return { automatic: true };
+      // A model is not picked for a screen that did not show Automatic. It does now.
+      if (read && read.setting.mode === 'auto') return wasAuto === false ? { error: NOW_AUTOMATIC } : { automatic: true };
       // The model that would be used now was not the one on screen.
       if (wasAuto) return { error: NO_LONGER_AUTOMATIC };
       if (wasPinned) return { error: PIN_REMOVED };

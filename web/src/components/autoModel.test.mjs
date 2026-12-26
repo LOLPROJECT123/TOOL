@@ -105,6 +105,7 @@ async function open(options) {
     box: () => byId('chat-composer').props.value,
     type: (value) => press(() => byId('chat-composer').props.onChange({ target: { value } })),
     enter: () => press(() => byId('chat-composer').props.onKeyDown({ key: 'Enter', preventDefault: nothing, nativeEvent: {} })),
+    press,
     send: () => press(() => byId('send-btn').props.onClick()),
     stop: () => press(() => byId('stop-btn').props.onClick()),
     choose: (value) => press(() => byId('model-picker').props.onChange({ target: { value } })),
@@ -1169,5 +1170,110 @@ describe('the entry in the model picker', () => {
     assert.equal(find(tree, (e) => e.type === 'small').props.id, select.props['aria-describedby']);
     select.props.onChange({ target: { value: 'max' } });
     assert.deepEqual(chosen, ['max']);
+  });
+});
+describe('a setting the desktop did not know at Send', () => {
+  it('that turns out to be Automatic sends nothing the first time and keeps the words', async () => {
+    let readable = false;
+    const route = (r) => (r.method === 'GET' && r.path.endsWith('/model-picker/chat') && !readable ? reply(500, {}) : undefined);
+    await withApp({ settings: { a: AUTO }, route }, async (app) => {
+      assert.match(app.text(), /Model: not known: Automatic, or else ./);
+      readable = true;
+      await app.type('Hello');
+      await app.send();
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.resolves().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.match(app.text(), /set to Automatic, but the screen did not show that when you pressed Send\. Nothing was sent\./);
+      await app.send();
+      assert.equal(app.messages().length, 1);
+      assert.equal(app.resolves().length, 1);
+    });
+  });
+});
+
+describe('a pin removed from an Automatic chat before Send', () => {
+  it('sends nothing the first time, and then Automatic picks', async () => {
+    const pins = { a: { provider: 'opencode', model_id: 'deepseek-v4.1-flash-free' } };
+    await withApp({ settings: { a: AUTO }, pins }, async (app) => {
+      delete pins.a;
+      await app.type('Hello');
+      await app.send();
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.resolves().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.match(app.text(), /set to Automatic, but the screen did not show that when you pressed Send\. Nothing was sent\./);
+      await app.send();
+      assert.equal(app.resolves().length, 1);
+      assert.equal(app.messages().length, 1);
+    });
+  });
+});
+
+describe('a side question while Automatic is not known', () => {
+  it('names no model on the screen', async () => {
+    const route = (r) => {
+      if (r.path.endsWith('/commands/parse')) return reply(200, { kind: 'command', name: 'btw', args: '', available: true });
+      return r.method === 'GET' && r.path.endsWith('/model-picker/chat') ? reply(500, {}) : undefined;
+    };
+    await withApp({ route }, async (app) => {
+      await app.type('/btw');
+      await app.enter();
+      const panel = find(app.view.tree, (e) => typeof e.type === 'function' && e.props.checkCurrent);
+      assert.equal(panel.props.current.model_id, '');
+    });
+  });
+});
+
+describe('the usage records after a failed re-read', () => {
+  it('are still shown and marked as older', async () => {
+    let reads = 0;
+    const row = { id: '1', provider: 'ollama', model_id: 'small', residency: 'Local', input_tokens: 1, output_tokens: 1, cached_tokens: 0, tok_per_sec: 1, ttft_ms: 1, est_cost_usd: 0 };
+    const route = (r) => {
+      if (r.path !== '/api/usage') return undefined;
+      return reads++ === 0 ? reply(200, [row]) : reply(500, {});
+    };
+    await withApp({ route }, async (app) => {
+      await app.type('Hello');
+      await app.send();
+      assert.equal(reads, 2);
+      await app.press(() => find(app.view.tree, (e) => e.type === 'button' && words(e).includes('Metrics & Usage')).props.onClick());
+      assert.match(app.text(), /ollama:small/);
+      assert.match(app.text(), /The usage records could not be read\. What is shown is from the last time it was read\./);
+    });
+  });
+});
+
+describe('Automatic turned on elsewhere', () => {
+  it('is refused once: the screen showed a chosen model', async () => {
+    await withApp({}, async (app) => {
+      app.stored.set('a', AUTO);
+      await app.type('Hello');
+      await app.send();
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.resolves().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.match(app.text(), /set to Automatic, but the screen did not show that when you pressed Send\. Nothing was sent\./);
+      await app.send();
+      assert.equal(app.messages().length, 1);
+      assert.equal(app.resolves().length, 1);
+    });
+  });
+
+  it('is refused once for a queued message too', async () => {
+    const stream = held();
+    const route = (r) => (r.path.endsWith('/messages/stream') ? stream.promise : undefined);
+    await withApp({ route }, async (app) => {
+      await app.type('one');
+      await app.send();
+      app.stored.set('a', AUTO);
+      await app.type('two');
+      await app.enter();
+      assert.equal(app.queued().length, 0);
+      assert.equal(app.box(), 'two');
+      assert.match(app.text(), /set to Automatic, but the screen did not show that when you pressed Send\. Nothing was sent\./);
+      await app.enter();
+      assert.equal(app.queued().length, 1);
+    });
   });
 });

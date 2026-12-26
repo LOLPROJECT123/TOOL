@@ -101,7 +101,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
             question={btw.question}
             onAsked={() => chat.setBtw((b) => b && { ...b, question: '' })}
             models={chat.options}
-            current={chat.autoOn ? { provider: 'automatic', model_id: '', label: '', residency: '' } : chat.selected}
+            current={chat.autoOn || (chat.auto.unknown && !chat.pinModel) ? { provider: 'automatic', model_id: '', label: '', residency: '' } : chat.selected}
             checkCurrent={chat.sideModel}
             privacyClass={chat.privacy}
             onClose={() => chat.setBtw(null)}

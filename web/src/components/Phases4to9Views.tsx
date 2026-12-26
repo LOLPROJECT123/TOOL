@@ -95,7 +95,10 @@ export function BlackboardAndOfflineView() {
                 {history.map((h, i) => (
                   <div className="kv-row" key={i}>
                     <span>v{String(h.version)} · {String(h.actor_name)} ({String(h.actor_kind)})</span>
-                    <span className="kv-val">{String(h.model_id ?? 'human')} · ${Number(h.est_cost_usd ?? 0).toFixed(4)}</span>
+                    <span className="kv-val">
+                      {typeof h.model_id === 'string' ? h.model_id : h.actor_kind === 'human' ? 'human' : 'model not known'} ·{' '}
+                      {typeof h.est_cost_usd === 'number' ? `$${h.est_cost_usd.toFixed(4)}` : 'cost not known'}
+                    </span>
                   </div>
                 ))}
               </>
