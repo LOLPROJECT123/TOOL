@@ -187,6 +187,22 @@ test('the confirmation takes the focus, and it returns to a place that stays', a
   s.unmount();
 });
 
+test('after Measure and Use B the focus is on the heading, not lost with the button', async () => {
+  for (const name of ['Measure', 'Use B']) {
+    const focused = [];
+    const { s, tree } = await screen({
+      'GET /api/engine-measure': () => view({ results: [comparison()] }),
+      'POST /api/engine-measure': () => ({}),
+      'PUT /api/engine-host/settings/m1': () => ({}),
+    });
+    elements(tree).find((e) => e.type === 'h3').props.ref.current = { focus: () => focused.push(name) };
+    button(tree, name).props.onClick();
+    await s.settle();
+    assert.deepEqual(focused, [name]);
+    s.unmount();
+  }
+});
+
 test('a server left without the old settings reads as an error, with the figure notes', async () => {
   const left = result({
     state: 'not_restored', note: 'TOOL could not go back to your old settings.',

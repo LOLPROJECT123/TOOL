@@ -104,7 +104,7 @@ export function EngineMeasurePanel() {
   const chosen = SETTINGS.find((s) => s.key === setting)!;
   const server = view?.server ?? null;
   const measure = () =>
-    void send('/api/engine-measure', 'POST', NOT_CONFIRMED_START, { sha256: server?.sha256 });
+    thenFocus(() => send('/api/engine-measure', 'POST', NOT_CONFIRMED_START, { sha256: server?.sha256 }));
   const compare = () => {
     setConfirming(false);
     thenFocus(() =>
@@ -152,7 +152,7 @@ export function EngineMeasurePanel() {
         {unknown && <div>Could not confirm the state. It may be out of date.</div>}
         {running && (
           <div>
-            <strong>{running.cancelling ? 'Cancelling' : 'Measuring'}</strong>: {running.step}
+            <strong>{running.cancelling && 'Cancelling: '}{running.step}</strong>
           </div>
         )}
         {ended && <div>The measurement ended: {stateText(ended.state)}.</div>}
@@ -282,7 +282,7 @@ export function EngineMeasurePanel() {
           )}
           <div className="em-controls">
             {usable(result) && (
-              <button className="btn sm" disabled={busy} onClick={() => void saveB(result)}>
+              <button className="btn sm" disabled={busy} onClick={() => thenFocus(() => saveB(result))}>
                 Use B
               </button>
             )}
