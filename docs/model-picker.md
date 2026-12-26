@@ -110,7 +110,8 @@ model yourself turns Automatic off for the chat; that is saved first, and until
 it is, nothing is sent. The line about the picked model is shown for a message
 sent at once, not for a queued one, and is gone after a reload. If you make the
 privacy level stricter while a message is being prepared, it is not sent. The
-phone layout does not offer Automatic yet.
+phone layout offers Automatic in the same way: the Model button reads "Model:
+Automatic" with the effort, and the model list has Automatic and Effort.
 
 A waiting message keeps the model and the privacy level it was queued with.
 Choosing a stricter level or no longer allowing paid models does not change it;

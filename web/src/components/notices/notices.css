@@ -1,0 +1,100 @@
+.nt-section {
+  min-width: 0;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+}
+
+.nt-head,
+.nt-buttons,
+.nt-limit,
+.nt-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.nt-head {
+  justify-content: space-between;
+}
+
+.nt-head h4,
+.nt-text,
+.nt-notice p {
+  margin: 4px 0;
+}
+
+.nt-text:empty {
+  margin: 0;
+}
+
+.nt-quiet {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.nt-problem {
+  color: var(--danger-text);
+}
+
+.nt-list {
+  list-style: none;
+  margin: 6px 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.nt-notice {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+}
+
+.nt-details {
+  margin: 8px 0 0;
+  padding-left: 16px;
+}
+
+.nt-limit {
+  justify-content: space-between;
+}
+
+.nt-form {
+  align-items: flex-end;
+}
+
+.nt-form label {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.nt-currency {
+  width: 6em;
+}
+
+.nt-amount {
+  width: 10em;
+  max-width: 100%;
+}
+
+.nt-section summary {
+  cursor: pointer;
+}
+
+.nt-section [aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+@media (max-width: 700px) {
+  .nt-section .btn,
+  .nt-section .input,
+  .nt-section .select-pill,
+  .nt-section summary {
+    min-height: 44px;
+  }
+}

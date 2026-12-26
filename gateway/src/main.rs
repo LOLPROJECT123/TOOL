@@ -32,6 +32,7 @@ mod lora_adapters;
 mod model_downloads;
 mod model_integrity;
 mod model_picker;
+mod notices;
 mod offline;
 mod packages;
 mod plan_usage;

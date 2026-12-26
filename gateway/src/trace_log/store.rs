@@ -11,6 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
+/// The SQL condition for the rows of chat replies, for whoever means only
+/// those. Rows from before the origin was kept have none.
+pub const CHAT_ROWS: &str = "(origin IS NULL OR origin = 'chat')";
 /// At most this many spans are kept; the rest are removed.
 pub const MAX_SPANS: i64 = 20_000;
 /// Most rows removed in one go.

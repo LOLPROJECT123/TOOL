@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tower::ServiceExt;
 
+mod run;
+
 const ROOT: &str = "rootSTRATEGISTtoken0123456789abcdef01234";
 const STEP: &str = "/api/router/strategist/step";
 const LEDGER: &str = "/api/router/strategist/ledger";
@@ -131,6 +133,8 @@ struct Reply {
     delay_ms: u64,
     /// Never answer the engine's "where does this model run" question.
     hang_show: bool,
+    /// What the second and later calls say; the last one repeats.
+    later: Vec<String>,
 }
 
 fn reply(content: &str) -> Reply {
@@ -141,6 +145,7 @@ fn reply(content: &str) -> Reply {
         finish: None,
         delay_ms: 0,
         hang_show: false,
+        later: Vec::new(),
     }
 }
 
@@ -215,9 +220,13 @@ async fn stand_in(reply: Reply) -> Mock {
                         .lock()
                         .unwrap()
                         .push(serde_json::from_slice(&buf[split + 4..]).unwrap_or(Value::Null));
-                    hits.fetch_add(1, Ordering::SeqCst);
+                    let call = hits.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
-                    let mut choice = json!({ "message": { "role": "assistant", "content": reply.content } });
+                    let content = match call {
+                        0 => &reply.content,
+                        n => reply.later.get(n - 1).or(reply.later.last()).unwrap_or(&reply.content),
+                    };
+                    let mut choice = json!({ "message": { "role": "assistant", "content": content } });
                     if let Some(fr) = reply.finish {
                         choice["finish_reason"] = json!(fr);
                     }

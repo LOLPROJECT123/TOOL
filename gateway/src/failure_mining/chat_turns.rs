@@ -5,7 +5,7 @@
 use super::finder::{read_only, Finding, Limits};
 use super::taxonomy::{self, FailureType, Kind};
 use crate::db::Database;
-use crate::trace_log::store::{self, MAX_SPANS, SWITCH_KEY};
+use crate::trace_log::store::{self, CHAT_ROWS, MAX_SPANS, SWITCH_KEY};
 use crate::trace_log::{clean_model, ErrorClass};
 use chrono::{DateTime, Utc};
 use rusqlite::types::ValueRef;
@@ -154,7 +154,7 @@ pub(super) fn read(db: &Database, limits: Limits, dropped: u64) -> (Vec<Finding>
     let read = read_only(db, |c| {
         let kept: i64 = c.query_row("SELECT COUNT(*) FROM trace_spans", [], |r| r.get(0))?;
         let rows: Vec<Row> = c
-            .prepare(
+            .prepare(&format!(
                 "SELECT rowid,
                         CASE WHEN typeof(span_id) = 'text' AND length(span_id) = 16 THEN span_id END,
                         CASE WHEN typeof(status) = 'text' AND length(status) <= 40 THEN status END,
@@ -162,9 +162,9 @@ pub(super) fn read(db: &Database, limits: Limits, dropped: u64) -> (Vec<Finding>
                         CASE WHEN typeof(model_asked) = 'text' AND length(model_asked) <= 1024 THEN model_asked END,
                         CASE WHEN typeof(start_ns) = 'integer' THEN start_ns END
                  FROM trace_spans WHERE kind = 'turn' AND status IS NOT 'ok'
-                     AND (origin IS NULL OR origin = 'chat')
+                     AND {CHAT_ROWS}
                  ORDER BY rowid DESC LIMIT ?1",
-            )?
+            ))?
             .query_map([limits.rows as i64 + 1], |r| {
                 Ok((r.get(0)?, text(r, 1)?, text(r, 2)?, text(r, 3)?, text(r, 4)?, r.get(5)?))
             })?

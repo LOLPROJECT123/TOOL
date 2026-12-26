@@ -14,6 +14,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use parse::scaled;
 pub use routes::routes;
 
 use crate::db::Database;
@@ -98,13 +99,36 @@ pub struct Latest {
 
 /// The stored answer for `provider`, for the usage meter's `reported`. It
 /// never sends a request.
-#[allow(dead_code)] // the usage meter does not read it yet
 pub fn latest(db: &Database, provider: &str) -> Option<Latest> {
     let p = Provider::from_id(provider)?;
     let row = store::load(db, p).ok()?;
     let old = row.is_old(chrono::Utc::now().timestamp());
     let answer = row.answer?;
     Some(Latest { amounts: answer.amounts, measured_at: answer.measured_at, old })
+}
+
+/// Whether the owner switched the balance check on, and whether TOOL has
+/// stopped asking. It never sends a request.
+pub fn check_state(db: &Database, provider: &str) -> anyhow::Result<(bool, bool)> {
+    let Some(p) = Provider::from_id(provider) else { return Ok((false, false)) };
+    let row = store::load(db, p)?;
+    Ok((row.enabled, row.stopped.is_some()))
+}
+
+/// Records an answer as a round of asking does, for tests of its readers.
+/// `late`: the key or the switch changed while the round was under way.
+#[cfg(test)]
+pub(crate) fn record_for_test(db: &Database, p: Provider, amounts: Vec<Amount>, measured_at: i64, late: bool) -> anyhow::Result<()> {
+    store::set_enabled(db, p, true)?;
+    let answer = store::Answer { amounts, measured_at, note: Some("PROVIDER-NOTE-TEXT".into()) };
+    let generation = store::load(db, p)?.generation - i64::from(late);
+    store::record(db, p, generation, &store::Outcome { answer: Some(answer), ..Default::default() })
+}
+
+/// Forgets an answer as a new key does, for tests that need to see it succeed.
+#[cfg(test)]
+pub(crate) fn forget_for_test(db: &Database, p: Provider) -> anyhow::Result<()> {
+    store::forget_answer(db, p)
 }
 
 /// A key was stored (or removed) under `provider`. A provider TOOL stopped
