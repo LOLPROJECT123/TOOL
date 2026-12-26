@@ -1,0 +1,35 @@
+//! Computer control: the rules, ahead of any code that reads a screen or sends
+//! input. Nothing here can read or control anything; the one address says so.
+
+// Nothing outside the tests calls the rules until a real desktop is added.
+#![cfg_attr(not(test), allow(dead_code))]
+
+mod never;
+mod rules;
+mod types;
+
+#[cfg(test)]
+mod http_tests;
+#[cfg(test)]
+mod never_tests;
+#[cfg(test)]
+mod rules_tests;
+#[cfg(test)]
+mod samples;
+#[cfg(test)]
+mod types_tests;
+
+use crate::principal::OwnerOnly;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+
+const NOT_BUILT: &str = "Computer control is not built into this version yet.";
+
+pub fn routes() -> Router<crate::api::AppState> {
+    Router::new().route("/hands/status", get(status))
+}
+
+async fn status(_owner: OwnerOnly) -> Json<Value> {
+    Json(json!({ "available": false, "state": "off", "why": NOT_BUILT }))
+}

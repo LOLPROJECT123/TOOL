@@ -23,6 +23,7 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -305,7 +306,10 @@ fn fingerprint_in(reads: &Reads, root: &Path) -> Option<[u8; 32]> {
         Some(list)
     };
     let watched = ["config", "config.worktree", "commondir", "hooks", "remotes", "branches", "rebase-merge", "rebase-apply", "sequencer"];
-    for (name, kind) in sorted(root)? {
+    let list = sorted(root)?;
+    // Held once for this folder; its files are read by name from it.
+    let held = reads.hold(root);
+    for (name, kind) in list {
         if !kind.is_symlink() && !watched.iter().any(|w| named(&name, w)) {
             continue;
         }
@@ -315,8 +319,12 @@ fn fingerprint_in(reads: &Reads, root: &Path) -> Option<[u8; 32]> {
         if kind.is_symlink() {
             add(std::fs::read_link(&path).ok()?.to_string_lossy().as_bytes());
         } else if kind.is_file() {
-            add(&reads.small(&path)?);
+            add(&read_small(held.as_deref()?, &name)?);
         } else if ["hooks", "remotes", "branches"].iter().any(|w| named(&name, w)) {
+            let inside = held.as_deref().and_then(|h| match open_next(h, &name) {
+                Ok(At::Folder(folder)) => Some(folder),
+                _ => None,
+            });
             for (inner, kind) in sorted(&path)? {
                 if named(&name, "hooks") && kind.is_file() && inner.to_string_lossy().ends_with(".sample") {
                     continue;
@@ -324,7 +332,7 @@ fn fingerprint_in(reads: &Reads, root: &Path) -> Option<[u8; 32]> {
                 add(inner.to_string_lossy().as_bytes());
                 add(&[u8::from(kind.is_dir()), u8::from(kind.is_symlink())]);
                 if kind.is_file() {
-                    add(&reads.small(&path.join(&inner))?);
+                    add(&read_small(inside.as_ref()?, &inner)?);
                 }
             }
         }
@@ -377,14 +385,26 @@ pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report 
     // The git folders of the listing by identity: what a `.git` file names is
     // known by the path the listing has, however the file spells it.
     let listed: HashMap<Id, &PathBuf> = after.found.iter().filter(|f| f.1 == Kind::Folder).filter_map(|(p, _, id)| Some(((*id)?, p))).collect();
-    let target_of = |pointer: &Path| pointed_to(&reads, pointer, &after.workspace).map(|(path, id)| listed.get(&id).map_or(path, |p| (*p).clone()));
+    let spelled: HashSet<&Path> = after.found.iter().filter(|f| f.1 == Kind::Folder).map(|f| f.0.as_path()).collect();
+    // What each `.git` file leads to, asked once for this comparison. The path
+    // as the file spells it, when that is one of the listing's.
+    let targets: HashMap<&Path, Result<PathBuf, &str>> = after
+        .found
+        .iter()
+        .filter(|f| f.1 == Kind::File)
+        .map(|(pointer, _, _)| {
+            let target = pointed_to(&reads, pointer, &after.workspace).map(|(path, id)| match listed.get(&id) {
+                Some(known) if !spelled.contains(path.as_path()) => (*known).clone(),
+                _ => path,
+            });
+            (pointer.as_path(), target)
+        })
+        .collect();
     // The folders whose `.git` file leads to each git folder.
     let mut trees: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    for (path, kind, _) in &after.found {
-        if *kind == Kind::File {
-            if let (Ok(target), Some(dir)) = (target_of(path), path.parent()) {
-                trees.entry(target).or_default().push(dir.to_path_buf());
-            }
+    for (path, target) in &targets {
+        if let (Ok(target), Some(dir)) = (target, path.parent()) {
+            trees.entry(target.clone()).or_default().push(dir.to_path_buf());
         }
     }
     let judge = |folder: &Path| judge_in(&reads, folder, before, &trees, MAX_ITEMS);
@@ -405,7 +425,7 @@ pub(crate) fn compare(before: &Listing, after: &Listing, keeps: bool) -> Report 
             },
             _ if old.contains(&(path.as_path(), *kind, *id)) && before.texts.get(path) == after.texts.get(path) => continue,
             Kind::Link => (None, Verdict::CouldStart("a link named .git".into())),
-            Kind::File => match target_of(path) {
+            Kind::File => match targets[path.as_path()].clone() {
                 // Judged also when it was there before: git will now read it
                 // from here.
                 Ok(target) => {
@@ -521,6 +541,8 @@ enum At {
 }
 
 const LINKED: &str = "a .git file whose folder is reached through a link";
+/// Something is there, or may be, and it could not be opened.
+const UNOPENED: &str = "a .git file whose folder could not be read";
 
 /// What `name` in a held folder is; a link is refused.
 fn open_next(folder: &Held, name: &OsStr) -> Result<At, &'static str> {
@@ -528,20 +550,35 @@ fn open_next(folder: &Held, name: &OsStr) -> Result<At, &'static str> {
         Ok(Child::Folder(folder)) => At::Folder(folder),
         Ok(Child::File(_) | Child::Other) => At::File,
         Ok(Child::Link) => return Err(LINKED),
-        Err(_) => At::Nothing,
+        Err(e) if e.kind() == ErrorKind::NotFound => At::Nothing,
+        Err(_) => return Err(UNOPENED),
     })
 }
 
 /// The project folder, held for one listing or look. What is read is reached
-/// from it one name at a time, so that two folders are held at most beside it.
+/// from it one name at a time. Any other folder is held only while one thing is
+/// read or judged, not for the whole look.
 struct Reads {
     path: PathBuf,
-    held: Option<Held>,
+    held: Option<Rc<Held>>,
 }
 
 impl Reads {
+    /// When the project folder cannot be held, every read counts as one that
+    /// could not be read.
     fn of(workspace: &Path) -> Reads {
-        Reads { path: workspace.to_path_buf(), held: open_folder(workspace, ".").ok() }
+        Reads { path: workspace.to_path_buf(), held: open_folder(workspace, ".").ok().map(Rc::new) }
+    }
+
+    /// The folder at `path`, held; `None` when it cannot be opened.
+    fn hold(&self, path: &Path) -> Option<Rc<Held>> {
+        if path == self.path {
+            return self.held.clone();
+        }
+        match self.at(path) {
+            Ok(At::Folder(folder)) => Some(Rc::new(folder)),
+            _ => None,
+        }
     }
 
     /// What is at `path`, the project folder or a path below it.
@@ -562,13 +599,7 @@ impl Reads {
     /// `read_small` of the file at `path`, below the project folder.
     fn small(&self, path: &Path) -> Option<Vec<u8>> {
         let (folder, name) = (path.parent()?, path.file_name()?);
-        if folder == self.path {
-            return read_small(self.held.as_ref()?, name);
-        }
-        match self.at(folder) {
-            Ok(At::Folder(folder)) => read_small(&folder, name),
-            _ => None,
-        }
+        read_small(&*self.hold(folder)?, name)
     }
 }
 
@@ -635,7 +666,7 @@ fn pointed_to(reads: &Reads, pointer: &Path, workspace: &Path) -> Result<(PathBu
         None => reads.at(&path)?,
     };
     match at {
-        At::Folder(folder) => Ok((path, folder.identity().map_err(|_| NO_FOLDER)?)),
+        At::Folder(folder) => Ok((path, folder.identity().map_err(|_| UNOPENED)?)),
         At::File => Err(OUTSIDE),
         At::Nothing => Err(NO_FOLDER),
     }
@@ -643,8 +674,9 @@ fn pointed_to(reads: &Reads, pointer: &Path, workspace: &Path) -> Result<(PathBu
 
 /// The folder a linked worktree's git folder shares, when it names it the way
 /// git does: two folders up.
-fn common_of(reads: &Reads, git_folder: &Path) -> Option<PathBuf> {
-    let usual = reads.small(&git_folder.join("commondir")).is_some_and(|t| t.trim_ascii_end() == b"../..");
+fn common_of(held: Option<&Held>, git_folder: &Path) -> Option<PathBuf> {
+    let text = held.and_then(|h| read_small(h, OsStr::new("commondir")));
+    let usual = text.is_some_and(|t| t.trim_ascii_end() == b"../..");
     usual.then(|| git_folder.parent().and_then(Path::parent).map(Path::to_path_buf)).flatten()
 }
 
@@ -707,10 +739,12 @@ fn judge_one(reads: &Reads, root: &Path, before: &Listing, trees: &Trees, max_it
     if !shared && has(&list, "config.worktree") {
         return could("config.worktree");
     }
+    // Held once for this judgement; its files are read by name from it.
+    let held = reads.hold(root);
     // Only as a linked worktree has it, naming a git folder in the project,
     // which is judged here whether or not it was there before.
     let common = if has(&list, "commondir") {
-        let known = common_of(reads, root).filter(|c| {
+        let known = common_of(held.as_deref(), root).filter(|c| {
             c.starts_with(&before.workspace)
                 && (before.seen(c, identity(c)).is_some() || entries(c).is_ok_and(|l| laid_out_as_git_folder(&l)))
         });
@@ -746,7 +780,7 @@ fn judge_one(reads: &Reads, root: &Path, before: &Listing, trees: &Trees, max_it
         if !named(name, "config") {
             continue;
         }
-        let Some(text) = reads.small(&root.join(name)) else {
+        let Some(text) = held.as_deref().and_then(|h| read_small(h, name)) else {
             return could("settings that could not be read");
         };
         match not_allowed(&text, &|value| leads_to(root, value, trees.get(root).map(Vec::as_slice).unwrap_or_default())) {
@@ -759,6 +793,8 @@ fn judge_one(reads: &Reads, root: &Path, before: &Listing, trees: &Trees, max_it
     if !shared && ["rebase-merge", "rebase-apply", "sequencer"].iter().any(|n| has(&list, n)) {
         return could("an unfinished rebase");
     }
+    // Not held while the folder it shares is judged.
+    drop(held);
     let own = unknown.map_or(Verdict::Ordinary, Verdict::Unknown);
     match common.map(|c| judge_one(reads, &c, before, trees, max_items, true)) {
         Some(Verdict::CouldStart(why)) => Verdict::CouldStart(why),

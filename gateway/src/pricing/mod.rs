@@ -30,6 +30,9 @@ pub struct PricingCatalogSnapshot {
     pub models: Vec<ModelPricing>,
 }
 
+const CATALOG_URL: &str = "https://openrouter.ai/api/v1/models";
+pub const AIRPLANE_HELD: &str = "Airplane Mode is on, so prices were not fetched.";
+
 #[derive(Clone)]
 pub struct PricingRegistry {
     entries: Arc<RwLock<HashMap<String, ModelPricing>>>,
@@ -50,14 +53,23 @@ impl PricingRegistry {
         }
     }
 
-    /// Sync live per-token pricing for 400+ models from OpenRouter's public catalog
-    /// (free, no API key required; preserves offline fallback if unreachable).
-    pub async fn sync_from_openrouter(&self) -> Result<usize> {
+    /// Sync live per-token pricing for 400+ models from OpenRouter's public
+    /// catalog (free, no API key required; preserves offline fallback if
+    /// unreachable). Nothing is fetched while Airplane Mode is on.
+    pub async fn sync_unless_airplane(&self, db: &crate::db::Database) -> Result<usize> {
+        self.sync_from(CATALOG_URL, db).await
+    }
+
+    async fn sync_from(&self, url: &str, db: &crate::db::Database) -> Result<usize> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()?;
+        // Asked right before sending.
+        if crate::privacy::airplane_on(db) {
+            anyhow::bail!(AIRPLANE_HELD);
+        }
         let resp = client
-            .get("https://openrouter.ai/api/v1/models")
+            .get(url)
             .header("Accept", "application/json")
             .send()
             .await?;
@@ -410,6 +422,20 @@ fn builtin_official_rates() -> Vec<ModelPricing> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn airplane_mode_fetches_no_prices() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("p.db")).unwrap();
+        db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &serde_json::json!({ "enabled": true }), true).unwrap();
+        let prices = PricingRegistry::new_with_defaults();
+        let why = prices.sync_from(&url, &db).await.unwrap_err();
+        assert_eq!(why.to_string(), AIRPLANE_HELD);
+        assert!(listener.accept().is_err(), "a connection was made");
+    }
 
     #[test]
     fn pricing_registry_calculates_cached_and_reasoning_costs() {

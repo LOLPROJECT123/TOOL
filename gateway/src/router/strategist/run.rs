@@ -392,11 +392,11 @@ async fn drive(state: &AppState, plan: &Plan, stop: &mut watch::Receiver<bool>) 
 /// The checks a model has to pass before a run starts. Each step checks again.
 fn model_refusal(state: &AppState, req: &RunRequest, provider: &str, endpoint: Option<&str>) -> Option<Response> {
     let requested = req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK);
-    let class = match classes_now(state, &req.session_id, requested) {
-        Ok(c) => c.in_force,
+    let classes = match classes_now(state, &req.session_id, requested) {
+        Ok(c) => c,
         Err(e) => return Some(unavailable(e)),
     };
-    if let Some(why) = privacy_refusal(class, provider, endpoint) {
+    if let Some(why) = refusal_now(&state.db, &classes, provider, endpoint) {
         return Some(err_resp(StatusCode::CONFLICT, why));
     }
     let paid = destination(provider, endpoint).is_paid();

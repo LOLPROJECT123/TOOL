@@ -1,7 +1,7 @@
 //! Owner-only routes. Agent and phone tokens are refused by their route
 //! allowlists and, again, by `OwnerOnly`.
 
-use super::fetch::{refused, Engine, Round};
+use super::fetch::{refused, Engine, Round, AIRPLANE_ON};
 use super::store::{self, Row};
 use super::{Provider, EVERY_SECS, REFRESH_SECS};
 use crate::api::AppState;
@@ -180,8 +180,12 @@ async fn refresh(
         Err(e) => return unreadable(e),
     };
     if matches!(round, Round::LocalOnly) {
-        let privacy = refused(&state.db, session).is_some_and(|why| !why.starts_with("Local Only"));
-        audit(&state, &actor, p, "refresh", "denied", if privacy { "Privacy level" } else { "Local Only" });
+        let why = match refused(&state.db, session) {
+            Some(AIRPLANE_ON) => "Airplane Mode",
+            Some(why) if !why.starts_with("Local Only") => "Privacy level",
+            _ => "Local Only",
+        };
+        audit(&state, &actor, p, "refresh", "denied", why);
     }
     match entry(&state, &engine, p, session) {
         Ok(body) => Json(body).into_response(),

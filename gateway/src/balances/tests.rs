@@ -1018,10 +1018,11 @@ async fn an_answer_for_a_replaced_key_is_not_kept() {
 async fn airplane_mode_sends_nothing() {
     let e = env().await;
     e.on("deepseek").await;
-    *e.state.offline.airplane_mode.write().unwrap() = true;
+    e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &json!({ "enabled": true }), true).unwrap();
     let v = e.refresh("deepseek").await;
-    assert_eq!(state_of(&v), "The outgoing-connection check refused the request.");
+    assert_eq!(state_of(&v), "Airplane Mode is on, so nothing is sent.");
     assert_eq!(e.stand_in.total(), 0);
+    assert!(e.audit().iter().any(|r| r["outcome"] == "denied" && r["reason"] == "Airplane Mode"));
 }
 
 #[tokio::test]

@@ -24,8 +24,8 @@
 //!
 //! Limits (stated plainly): budgets count requests that reach a metered
 //! route, not tokens or money, and a request the handler then refuses (for
-//! example one that needs an approval) still counts. There is no in-repo
-//! caller that delegates yet; this is the API an agent runner would use.
+//! example one that needs an approval) still counts. The one in-repo caller
+//! is `delegate` of `adapters/cli`, a command that is run, not an agent.
 
 use super::*;
 use std::collections::HashSet;

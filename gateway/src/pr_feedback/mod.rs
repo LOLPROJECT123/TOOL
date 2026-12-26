@@ -490,6 +490,9 @@ pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner
     if !crate::privacy::may_send(&class, crate::providers::Destination::Internet, false) {
         let (reason, why) = match class.as_str() {
             "fleet" | "self_hosted" => ("Privacy level", "This chat's privacy does not allow the internet"),
+            _ if crate::privacy::lock_source(env.db) == Some(crate::privacy::AIRPLANE) => {
+                ("Airplane Mode", "Airplane Mode is on")
+            }
             _ => ("Local Only", "Local Only is on (for this chat or the whole gateway)"),
         };
         audit(env.db, &format!("fetch {}#{}", req.repo, req.pr_number), "denied", reason);

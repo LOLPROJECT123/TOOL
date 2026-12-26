@@ -308,6 +308,8 @@ export function useFocusTrap(
       if (!activeTrapStack.isTop(trapId)) return;
 
       if (event.key === 'Escape') {
+        // While text is being composed, Escape ends that and nothing else.
+        if (event.isComposing || event.keyCode === 229) return;
         if (onEscapeRef.current) {
           event.preventDefault();
           event.stopPropagation();
