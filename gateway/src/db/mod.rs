@@ -496,6 +496,7 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            -- No longer written; kept so earlier rows stay.
             CREATE TABLE IF NOT EXISTS route_decisions (
                 id TEXT PRIMARY KEY,
                 task_type TEXT NOT NULL,
@@ -1188,57 +1189,6 @@ impl Database {
             )
             .ok();
         Ok(res)
-    }
-
-    pub fn save_route_decision(
-        &self,
-        id: &str,
-        task_type: &str,
-        mode: &str,
-        privacy_class: &str,
-        chosen_provider: &str,
-        chosen_model: &str,
-        tier: &str,
-        strategy: &str,
-        est_cost_usd: f64,
-        reason: &str,
-        payload: &serde_json::Value,
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO route_decisions (id, task_type, mode, privacy_class, chosen_provider, chosen_model, tier, strategy, est_cost_usd, reason, payload_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                id,
-                task_type,
-                mode,
-                privacy_class,
-                chosen_provider,
-                chosen_model,
-                tier,
-                strategy,
-                est_cost_usd,
-                reason,
-                serde_json::to_string(payload)?,
-                now
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_route_decisions(&self) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM route_decisions ORDER BY created_at DESC LIMIT 50",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                let s: String = row.get(0)?;
-                Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
     }
 
     pub fn save_team_run(

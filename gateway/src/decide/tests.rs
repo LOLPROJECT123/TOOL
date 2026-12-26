@@ -6,7 +6,6 @@ use super::*;
 use crate::api::{build_router, AppState};
 use crate::db::Database;
 use crate::principal::{AgentPrincipal, DevicePrincipal, DeviceScope, Lineage, OwnerPrincipal, Principal};
-use crate::router::TaskType;
 use axum::body::Body;
 use axum::http::Request;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -472,11 +471,6 @@ async fn a_failed_model_is_not_replaced_by_another() {
     crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&dead), "owner").unwrap();
     let (st, v) = call(&e.app, "POST", "/api/decide", ROOT, Some(choice("hello", &["a", "b"]))).await;
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{v}");
-    // The router falls back to its keywords, not to another model.
-    let (st, v) = call(&e.app, "POST", "/api/router/decide", ROOT, Some(json!({ "prompt": "please refactor this function" }))).await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["classified_by"], "keywords");
-    assert_eq!(v["task_type"], "coding");
     assert_eq!(o.total(), 0, "draft {} improve {} paid {}", o.draft.load(Ordering::SeqCst), o.improve.load(Ordering::SeqCst), o.paid.load(Ordering::SeqCst));
 }
 
@@ -587,7 +581,6 @@ async fn real_agent_and_phone_tokens_are_refused() {
             ("POST", "/api/decide/x/label", Some(json!({ "correct": true }))),
             ("GET", "/api/decide/calibration", None),
             ("PUT", "/api/utility-slots/decide", Some(json!({ "provider": "ollama", "model_id": "evil" }))),
-            ("POST", "/api/router/decide", Some(json!({ "prompt": "hello" }))),
         ] {
             let (st, v) = call(&e.app, m, uri, tok, body).await;
             assert_eq!(st, StatusCode::FORBIDDEN, "{m} {uri}: {v}");
@@ -688,81 +681,6 @@ async fn labels_feed_the_calibration_table() {
 }
 
 // ---------------------------------------------------------------------------
-// Router
-// ---------------------------------------------------------------------------
-
-async fn route(e: &Env, body: Value) -> Value {
-    let (st, v) = call(&e.app, "POST", "/api/router/decide", ROOT, Some(body)).await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    v
-}
-
-#[tokio::test]
-async fn router_uses_the_lane_only_when_set_and_sure() {
-    let e = env();
-    // Unset: keywords, nothing sent.
-    let v = route(&e, json!({ "prompt": "tell me something nice" })).await;
-    assert_eq!((v["task_type"].as_str(), v["classified_by"].as_str()), (Some("general"), Some("keywords")));
-
-    // Set and sure: the lane decides.
-    let hits = set_decide(&e, r#"{"value":"planning","p_null":0.1}"#).await;
-    let v = route(&e, json!({ "prompt": "tell me something nice" })).await;
-    assert_eq!((v["task_type"].as_str(), v["classified_by"].as_str()), (Some("planning"), Some("decision_lane")), "{v}");
-    assert_eq!(v["decision_lane"]["asked"], true);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    // The lane's answer is stored like any other, marked as the router's.
-    let src: String = e.state.db.with_conn(|c| Ok(c.query_row("SELECT source FROM decisions", [], |r| r.get(0))?)).unwrap();
-    assert_eq!(src, "router");
-
-    // The lane may raise a task to high stakes.
-    set_decide(&e, r#"{"value":"high_stakes","p_null":0.1}"#).await;
-    let v = route(&e, json!({ "prompt": "tell me something nice" })).await;
-    assert_eq!(v["task_type"], "high_stakes");
-
-    // Abstain, unknown label or error: keywords.
-    for reply in [r#"{"value":"planning","p_null":0.9}"#, r#"{"value":"poetry","p_null":0.0}"#, "nope"] {
-        set_decide(&e, reply).await;
-        let v = route(&e, json!({ "prompt": "please refactor this function" })).await;
-        assert_eq!((v["task_type"].as_str(), v["classified_by"].as_str()), (Some("coding"), Some("keywords")), "{reply}: {v}");
-    }
-    force_decide_slot(&e, "local_builtin", None);
-    let v = route(&e, json!({ "prompt": "please refactor this function" })).await;
-    assert_eq!(v["classified_by"], "keywords");
-    assert_eq!(v["decision_lane"]["asked"], false);
-}
-
-#[tokio::test]
-async fn step_role_wins_and_high_stakes_is_never_lowered() {
-    let e = env();
-    let hits = set_decide(&e, r#"{"value":"general","p_null":0.0}"#).await;
-    let v = route(&e, json!({ "prompt": "tell me something nice", "step_role": "code" })).await;
-    assert_eq!((v["task_type"].as_str(), v["classified_by"].as_str()), (Some("coding"), Some("step_role")));
-    for prompt in ["is this a medical diagnosis I should worry about", "check the wire transfer details"] {
-        let v = route(&e, json!({ "prompt": prompt })).await;
-        assert_eq!(v["task_type"], "high_stakes", "{prompt}: {v}");
-        assert_eq!(v["classified_by"], "keywords");
-    }
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "the lane was asked about a high-stakes or role-pinned prompt");
-    // An unknown step role is not a pin.
-    let v = route(&e, json!({ "prompt": "tell me something nice", "step_role": "poet" })).await;
-    assert_eq!(v["classified_by"], "decision_lane");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn high_stakes_guard() {
-    for (_, t) in TaskType::ALL {
-        assert_eq!(keep_high_stakes(&TaskType::HighStakes, t.clone()), TaskType::HighStakes);
-        assert_eq!(keep_high_stakes(&TaskType::General, t.clone()), t.clone());
-    }
-    assert_eq!(task_type_schema().kind(), "choice");
-    for (n, t) in TaskType::ALL {
-        assert_eq!(serde_json::to_value(t).unwrap(), json!(n));
-        assert_eq!(TaskType::from_label(n).as_ref(), Some(t));
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Nothing from the input or the model's reply is stored or echoed
 // ---------------------------------------------------------------------------
 
@@ -840,7 +758,7 @@ async fn extract_answers_are_never_stored() {
 }
 
 #[tokio::test]
-async fn model_text_never_reaches_errors_or_router_notes() {
+async fn model_text_never_reaches_errors_or_stored_answers() {
     let e = env();
     let leak = ["REPLYTEXT", "LEAKY"];
     // An upstream error whose body echoes text.
@@ -850,17 +768,13 @@ async fn model_text_never_reaches_errors_or_router_notes() {
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{v}");
     assert_eq!(v["sent"], true);
     assert_absent(&v.to_string(), &leak, "502 body");
-    let r = route(&e, json!({ "prompt": "tell me something nice" })).await;
-    assert_eq!(r["classified_by"], "keywords");
-    assert_absent(&r.to_string(), &leak, "router response");
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
     // A reply that is not JSON.
     set_decide(&e, "LEAKY REPLYTEXT").await;
-    let r = route(&e, json!({ "prompt": "tell me something nice" })).await;
-    assert_eq!(r["classified_by"], "keywords");
-    assert_absent(&r.to_string(), &leak, "router response");
-    let (_, stored) = call(&e.app, "GET", "/api/router/decisions", ROOT, None).await;
-    assert_absent(&stored.to_string(), &leak, "stored route decisions");
+    let (st, v) = call(&e.app, "POST", "/api/decide", ROOT, Some(choice("x", &["a", "b"]))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["abstained"], true, "{v}");
+    assert_absent(&v.to_string(), &leak, "abstained response");
     assert_absent(&all_decision_text(&e), &leak, "decisions table");
 }
 
@@ -876,25 +790,6 @@ async fn refusals_inside_generate_completion_report_not_sent() {
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["sent"], false);
     assert_eq!(v["type"], "gate_refused");
-    let r = route(&e, json!({ "prompt": format!("tell me {}", canary) })).await;
-    assert_eq!(r["classified_by"], "keywords");
-    assert_eq!(r["decision_lane"]["asked"], false);
-    assert_absent(&r["decision_lane"].to_string(), &[canary], "router note");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     assert_eq!(decision_rows(&e), 0);
-}
-
-/// A model that never answers does not hold up routing for long.
-#[tokio::test]
-async fn router_gives_up_on_a_slow_lane() {
-    let e = env();
-    let (base, hits) = mock_http(None, String::new()).await;
-    crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&base), "owner").unwrap();
-    let started = std::time::Instant::now();
-    let r = tokio::time::timeout(std::time::Duration::from_secs(40), route(&e, json!({ "prompt": "please refactor this function" })))
-        .await
-        .expect("the router waited for the lane far past its timeout");
-    assert!(started.elapsed() >= ROUTER_LANE_TIMEOUT);
-    assert_eq!((r["task_type"].as_str(), r["classified_by"].as_str()), (Some("coding"), Some("keywords")), "{r}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

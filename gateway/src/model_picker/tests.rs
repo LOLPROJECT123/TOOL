@@ -414,6 +414,60 @@ async fn engine_facts_are_reported_and_sample_fleet_data_never_appears() {
 }
 
 #[tokio::test]
+async fn only_models_that_exist_are_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = gguf(dir.path(), "m-q4.gguf", "{{ x }}");
+    let s = state(dir.path(), discovery(&[&file], &[]));
+    let engines = fake_ollama().await;
+    let sid = session(&s, "local_only");
+    // What is on this computer: Ollama's one model, the one file, the diagnostic.
+    let there: std::collections::BTreeSet<(String, String)> = [
+        ("ollama".to_string(), "tiny:1b".to_string()),
+        ("llamacpp".to_string(), file.to_str().unwrap().to_string()),
+        ("local_builtin".to_string(), "qwen3-4b-local".to_string()),
+    ]
+    .into();
+    let pair = |v: &serde_json::Value| (v["provider"].as_str().unwrap().to_string(), v["model_id"].as_str().unwrap().to_string());
+
+    let (status, v) = call(&s, engines.clone(), owner(&s), "POST", "/model-picker", json!({"session_id": sid})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let listed: std::collections::BTreeSet<_> = v["entries"].as_array().unwrap().iter().map(pair).collect();
+    assert_eq!(listed, there);
+
+    let body = json!({"session_id": sid, "mode": "auto"});
+    assert_eq!(call(&s, engines.clone(), owner(&s), "PUT", "/model-picker/chat", body).await.0, StatusCode::OK);
+    let body = json!({"session_id": sid, "privacy_class": "local_only", "prompt": "Design a system architecture."});
+    let (status, v) = call(&s, engines, owner(&s), "POST", "/model-picker/resolve", body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(there.contains(&pair(&v)), "{v}");
+    let others = v["runners_up"].as_array().unwrap();
+    assert!(!others.is_empty(), "{v}");
+    assert!(others.iter().all(|o| there.contains(&pair(&o["model"]))), "{v}");
+}
+
+#[tokio::test]
+async fn the_three_old_routing_routes_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    // Any other address under /api answers 404. The outer fallback stands in
+    // for the static file service, so a request that fell through to it would
+    // answer 405.
+    let app = crate::api::build_router(s).fallback(|| async { StatusCode::METHOD_NOT_ALLOWED });
+    for (method, uri) in [("POST", "/api/router/decide"), ("POST", "/api/router/predict"), ("GET", "/api/router/decisions")] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:7700")
+            .header("authorization", format!("Bearer {ROOT}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"prompt": "hello"}).to_string()))
+            .unwrap();
+        let status = app.clone().oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
 async fn a_bad_file_cannot_be_used_or_pinned() {
     let dir = tempfile::tempdir().unwrap();
     let bad = gguf(dir.path(), "bad-q4.gguf", "{{ ''.__class__.__mro__[1].__subclasses__() }}");
@@ -1863,14 +1917,10 @@ async fn the_warm_pool_routes_load_nothing_for_others_or_when_off() {
         }
     };
     let body = json!({"provider": "ollama", "model_id": "tiny:1b"});
-    assert_eq!(call(agent.clone(), "/api/warm-pool/preload", body.clone()).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(call(agent, "/api/router/predict", json!({"prompt": "hello"})).await.0, StatusCode::FORBIDDEN);
-    // Off by default: the owner's calls load nothing and claim nothing.
+    assert_eq!(call(agent, "/api/warm-pool/preload", body.clone()).await.0, StatusCode::FORBIDDEN);
+    // Off by default: the owner's call loads nothing and claims nothing.
     let (status, v) = call(ROOT.into(), "/api/warm-pool/preload", body).await;
     assert_eq!((status, v["started"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
-    let (status, v) = call(ROOT.into(), "/api/router/predict", json!({"prompt": "hello"})).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert!(v["decision"].is_object() && v["preloaded"].is_null(), "{v}");
     assert!(s.warm_pool.list().is_empty());
 }
 
@@ -2167,9 +2217,6 @@ async fn the_warm_pool_routes_check_the_owner_themselves() {
     };
     let (status, v) = call("/warm-pool/preload", json!({"provider": "ollama", "model_id": "tiny:1b"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
-    let (status, v) = call("/router/predict", json!({"prompt": "hello"})).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert!(v["decision"].is_object() && v["preloaded"].is_null(), "{v}");
 }
 
 fn agent(s: &AppState) -> Principal {

@@ -264,8 +264,9 @@ pub fn class_from_lane(value: Option<&serde_json::Value>, abstained: bool, p_nul
 
 /// Classify a comment: rules first, then the lane. Returns the class, who
 /// decided (`rules`, `decision_lane`, `lane_unavailable`) and the rule
-/// that fired, if any. Never fails: every error is suspicious.
-pub async fn classify_comment(state: &crate::api::AppState, raw: &str) -> (Class, &'static str, Option<&'static str>) {
+/// that fired, if any. Never fails: every error is suspicious. A lane that
+/// has not answered within `limit` counts as unavailable.
+pub async fn classify_comment(state: &crate::api::AppState, raw: &str, limit: std::time::Duration) -> (Class, &'static str, Option<&'static str>) {
     let cleaned = sanitize(raw, LANE_INPUT_CHARS);
     if let Some(why) = suspicion(raw, &cleaned) {
         return (Class::UnactionableOrSuspicious, "rules", Some(why));
@@ -276,7 +277,7 @@ pub async fn classify_comment(state: &crate::api::AppState, raw: &str) -> (Class
     let input = lane_input(&cleaned.text);
     let schema = lane_schema();
     let run = crate::decide::run(state, "owner", "pr_feedback", &input, &schema);
-    match tokio::time::timeout(crate::decide::ROUTER_LANE_TIMEOUT, run).await {
+    match tokio::time::timeout(limit, run).await {
         Ok(Ok(d)) => (class_from_lane(d.value.as_ref(), d.abstained, d.p_null), "decision_lane", None),
         _ => (Class::UnactionableOrSuspicious, "lane_unavailable", None),
     }

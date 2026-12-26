@@ -407,7 +407,7 @@ pub enum LaneError {
 /// Said when the model was asked but no usable reply came back.
 pub const MODEL_FAILED_MSG: &str = "The local model did not answer.";
 
-/// How long the router waits for the lane before using its word rules.
+/// How long PR feedback waits for the lane before the lane counts as unavailable.
 pub const ROUTER_LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl LaneError {
@@ -548,85 +548,6 @@ async fn ask_slot(
         tracing::warn!(error = %e, "decision not stored");
     }
     Ok(d)
-}
-
-/// The router's task-type question, asked of the decision lane.
-pub fn task_type_schema() -> Schema {
-    let labels: Vec<&str> = crate::router::TaskType::ALL.iter().map(|(n, _)| *n).collect();
-    Schema::choice(&labels).expect("task type labels are a valid schema")
-}
-
-/// How `/api/router/decide` got its task type.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RouterClass {
-    pub task_type: crate::router::TaskType,
-    /// `step_role`, `keywords` or `decision_lane`.
-    pub classified_by: &'static str,
-    /// What the lane did, when it was asked or skipped for a reason.
-    pub lane: Option<Value>,
-}
-
-/// Never lower a keyword `HighStakes` result, whatever the lane says.
-pub fn keep_high_stakes(keyword: &crate::router::TaskType, lane: crate::router::TaskType) -> crate::router::TaskType {
-    if *keyword == crate::router::TaskType::HighStakes {
-        crate::router::TaskType::HighStakes
-    } else {
-        lane
-    }
-}
-
-/// Task type for the router: an explicit step role wins; a keyword
-/// `HighStakes` result stands (the lane is not asked); otherwise the lane is
-/// asked when the `decide` slot is set and the caller is the owner, and the
-/// keyword classifier is used whenever the lane is unset, refuses, fails or
-/// abstains.
-pub async fn classify_for_router(state: &AppState, caller: Option<&str>, prompt: &str, step_role: Option<&str>) -> RouterClass {
-    use crate::router::{keyword_task, step_role_task, TaskType};
-    if let Some(t) = step_role.and_then(step_role_task) {
-        return RouterClass { task_type: t, classified_by: "step_role", lane: None };
-    }
-    let keyword = keyword_task(prompt);
-    let fallback = |lane: Option<Value>| RouterClass { task_type: keyword.clone(), classified_by: "keywords", lane };
-    if keyword == TaskType::HighStakes {
-        return fallback(Some(json!({ "asked": false, "note": "High-stakes words found; the decision helper cannot lower that." })));
-    }
-    let Some(caller) = caller else { return fallback(None) };
-    if !slot_is_set(state) || prompt.chars().count() > MAX_INPUT_CHARS || prompt.trim().is_empty() {
-        return fallback(None);
-    }
-    // A slow local model must not hold up routing: after the timeout the
-    // call is dropped and the word rules decide.
-    let Ok(outcome) = tokio::time::timeout(ROUTER_LANE_TIMEOUT, run(state, caller, "router", prompt, &task_type_schema())).await else {
-        return fallback(Some(json!({
-            "asked": true,
-            "note": format!("The decision helper took longer than {} seconds, so built-in word rules were used.", ROUTER_LANE_TIMEOUT.as_secs()),
-        })));
-    };
-    // Notes never carry model output or gate text (this payload is stored
-    // with the route decision).
-    match outcome {
-        Ok(d) => {
-            let lane_task = d.value.as_ref().and_then(Value::as_str).and_then(TaskType::from_label);
-            let info = json!({ "asked": true, "id": d.id, "abstained": d.abstained, "p_null": d.p_null, "p_source": d.p_source });
-            match lane_task {
-                Some(t) if !d.abstained => RouterClass {
-                    task_type: keep_high_stakes(&keyword, t),
-                    classified_by: "decision_lane",
-                    lane: Some(info),
-                },
-                _ => fallback(Some(info)),
-            }
-        }
-        Err(LaneError::Refused(_, body)) => {
-            let note = if body["type"] == "gate_refused" {
-                Value::String("A safety check stopped the call before anything was sent.".into())
-            } else {
-                body["error"].clone()
-            };
-            fallback(Some(json!({ "asked": false, "note": note })))
-        }
-        Err(LaneError::ModelFailed) => fallback(Some(json!({ "asked": true, "note": MODEL_FAILED_MSG }))),
-    }
 }
 
 // ---------------------------------------------------------------------------
