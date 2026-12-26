@@ -638,3 +638,82 @@ describe('what else Automatic touches on the phone', () => {
       assert.match(phone.text(), /Side questions do not use Automatic\./);
     }));
 });
+
+describe('a setting the screen did not know at Send', () => {
+  /** The chat is Automatic, and its setting cannot be read until `readable`. */
+  const lost = () => {
+    const at = { readable: false };
+    const route = (r) => (isSetting(r) && !at.readable ? reply(500, {}) : undefined);
+    return { at, options: { settings: { a: AUTO }, route } };
+  };
+
+  it('is not named as the chosen model', async () => {
+    const { options } = lost();
+    await withPhone(options, async (phone) => {
+      assert.match(phone.pill(), /^Model: not known: Automatic, or else .+/);
+    });
+  });
+
+  it('that turns out to be Automatic sends nothing the first time and keeps the words', async () => {
+    const { at, options } = lost();
+    await withPhone(options, async (phone) => {
+      at.readable = true;
+      await phone.say('Hello');
+      assert.equal(phone.messages().length, 0);
+      assert.equal(phone.resolves().length, 0);
+      assert.equal(phone.box(), 'Hello');
+      assert.match(phone.text(), /set to Automatic, but the screen did not show that when you pressed Send\. Nothing was sent\./);
+      assert.match(phone.pill(), /^Model: Automatic/);
+      await phone.enter();
+      assert.deepEqual(models(phone), ['small:latest']);
+    });
+  });
+
+  it('that turns out to be a chosen model sends to it', async () => {
+    const { at, options } = lost();
+    await withPhone({ ...options, settings: { a: FIXED } }, async (phone) => {
+      at.readable = true;
+      await phone.say('Hello');
+      assert.deepEqual(models(phone), [BUILT_IN]);
+    });
+  });
+});
+
+describe('a pin removed from an Automatic chat, on the phone', () => {
+  it('sends nothing the first time, and then Automatic picks', async () => {
+    const pins = { a: PIN };
+    await withPhone({ settings: { a: AUTO }, pins }, async (phone) => {
+      delete pins.a;
+      await phone.say('Hello');
+      assert.equal(phone.messages().length, 0);
+      assert.equal(phone.resolves().length, 0);
+      assert.equal(phone.box(), 'Hello');
+      assert.match(phone.text(), /set to Automatic, but the screen did not show that when you pressed Send\. Nothing was sent\./);
+      await phone.enter();
+      assert.deepEqual(models(phone), ['small:latest']);
+    });
+  });
+});
+
+describe('a side question on the phone while Automatic is not known', () => {
+  it('names no model on the screen', async () => {
+    const route = (r) => (isSetting(r) ? reply(500, {}) : undefined);
+    await withPhone({ route }, async (phone) => {
+      await phone.press(() => phone.at.chat.setBtw({ sid: 'a', question: '', n: 1 }));
+      assert.equal(find(phone.view.tree, (e) => e.type === BtwPanel).props.current.model_id, '');
+    });
+  });
+});
+
+describe('Automatic turned on elsewhere, on the phone', () => {
+  it('is refused once: the screen showed a chosen model', () =>
+    withPhone({}, async (phone) => {
+      phone.stored.set('a', AUTO);
+      await phone.say('Hello');
+      assert.equal(phone.messages().length, 0);
+      assert.equal(phone.box(), 'Hello');
+      assert.match(phone.text(), /set to Automatic, but the screen did not show that when you pressed Send\. Nothing was sent\./);
+      await phone.enter();
+      assert.deepEqual(models(phone), ['small:latest']);
+    }));
+});

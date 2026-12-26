@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { lists, readNote, readOnce, useRead, type Problem } from './readOrSay';
 import { SpendSettingsPanel } from './SpendSettingsPanel';
 import { UsageReportCard } from './usage-report/UsageReportCard';
 import { PlanUsageCard } from './plan-usage/PlanUsageCard';
@@ -27,6 +28,8 @@ interface BudgetEntry {
   /** ok | cap_reached | off | refusing */
   state?: string;
   note?: string;
+  /** Calls whose price is not certain: more may have been spent than shown. */
+  price_uncertain_calls?: number | null;
 }
 
 interface RunLimits {
@@ -34,50 +37,57 @@ interface RunLimits {
   max_steps: number;
 }
 
+interface Catalog {
+  total_models: number;
+  models: PricingModel[];
+  source?: string;
+  last_synced_at?: string | null;
+  /** Not from the gateway: the filter these rows answer. */
+  for?: string;
+}
+
+interface Caps {
+  budgets: BudgetEntry[];
+  run_limits?: RunLimits | null;
+  run_limits_error?: string | null;
+}
+
 export const PricingAndEnginePanel: React.FC = () => {
-  // null until the list has been read.
-  const [totalModels, setTotalModels] = useState<number | null>(null);
   const [syncError, setSyncError] = useState('');
-  const [models, setModels] = useState<PricingModel[]>([]);
-  const [priceSource, setPriceSource] = useState<{ source?: string; last_synced_at?: string | null }>({});
+  // The last good list stays after a failed read, and is then marked as older.
+  const [catalog, setCatalog] = useState<{ data: Catalog | null; problem: Problem | null; why: string; reading: boolean }>(
+    { data: null, problem: null, why: '', reading: false },
+  );
   const [query, setQuery] = useState('');
-  const [budgets, setBudgets] = useState<BudgetEntry[]>([]);
-  const [runLimits, setRunLimits] = useState<RunLimits | null>(null);
-  const [runLimitsError, setRunLimitsError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const caps = useRead<Caps>('/api/usage/budgets', (body) => lists(body, 'budgets'));
+  // Only the answer to the newest read of the list counts.
+  const newest = useRef(0);
+  const asked = useRef('');
 
-  const loadCatalog = async (q = query) => {
-    try {
-      const res = await fetch(`/api/pricing/catalog?limit=40&q=${encodeURIComponent(q)}`);
-      if (res.ok) {
-        const d = await res.json();
-        setTotalModels(d.total_models || 0);
-        setModels(d.models || []);
-        setPriceSource({ source: d.source, last_synced_at: d.last_synced_at });
-      }
-    } catch {
-      // ignore offline
-    }
-  };
-
-  const loadBudgets = async () => {
-    try {
-      const bRes = await fetch('/api/usage/budgets');
-      if (bRes.ok) {
-        const bd = await bRes.json();
-        setBudgets(bd.budgets || []);
-        setRunLimits(bd.run_limits || null);
-        setRunLimitsError(bd.run_limits_error || null);
-      }
-    } catch {
-      // ignore
-    }
+  const loadCatalog = async (q = asked.current) => {
+    asked.current = q;
+    const mine = ++newest.current;
+    setCatalog((c) => ({ ...c, reading: true }));
+    const { data, problem, why } = await readOnce<Catalog>(
+      `/api/pricing/catalog?limit=40&q=${encodeURIComponent(q)}`,
+      (body) => lists(body, 'models') && typeof (body as Catalog).total_models === 'number',
+    );
+    if (mine !== newest.current) return;
+    setCatalog((c) => ({ data: problem === 'failed' ? c.data : data && { ...data, for: q }, problem, why, reading: false }));
   };
 
   useEffect(() => {
     loadCatalog('');
-    loadBudgets();
   }, []);
+
+  const { data: listed, ...catalogState } = catalog;
+  const totalModels = listed ? listed.total_models : null;
+  const models = listed?.models ?? [];
+  const priceSource: Partial<Catalog> = listed ?? {};
+  const budgets = caps.data?.budgets ?? [];
+  const runLimits = caps.data?.run_limits ?? null;
+  const runLimitsError = caps.data?.run_limits_error ?? null;
 
   const handleSync = async () => {
     setSyncing(true);
@@ -111,7 +121,8 @@ export const PricingAndEnginePanel: React.FC = () => {
         </div>
         <div className="kv-list">
           {budgets.map((b) => (
-            <div className="kv-row" key={b.provider} title={b.note || ''}>
+            <React.Fragment key={b.provider}>
+            <div className="kv-row" title={b.note || ''}>
               <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{b.provider}</span>
               <span className="mono">
                 {b.spent_usd != null ? `$${b.spent_usd.toFixed(4)}` : 'spend unknown'}{' '}
@@ -119,8 +130,15 @@ export const PricingAndEnginePanel: React.FC = () => {
                 {b.state && b.state !== 'ok' ? ` · ${b.state === 'off' ? 'paid calls off' : b.state === 'cap_reached' ? 'cap reached' : 'refusing paid calls'}` : ''}
               </span>
             </div>
+            {(b.price_uncertain_calls ?? 0) > 0 && b.note && <p className="muted-sm" style={{ margin: 0 }}>{b.note}</p>}
+            </React.Fragment>
           ))}
         </div>
+        {/* Not an empty card, which would read as no caps. */}
+        {!caps.data && (
+          <p style={{ margin: 0, fontSize: 13 }}>{caps.problem ? 'Caps and spending are not known.' : 'Reading the caps…'}</p>
+        )}
+        {readNote([['the spending caps', caps]], Boolean(caps.data))}
         <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
           Spent includes calls still running and calls that failed after sending. Every paid provider is capped
           ($5 unless HARNESS_BUDGET_CAP_&lt;PROVIDER&gt; is set; 0 turns paid calls off).
@@ -163,6 +181,11 @@ export const PricingAndEnginePanel: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {readNote([['the price list', { ...catalogState, data: listed, again: () => loadCatalog() }]], Boolean(listed))}
+        {catalog.problem === 'failed' && listed && listed.for !== query && (
+          <p style={{ fontSize: 12 }}>The rows shown are from the filter before{listed.for ? `: "${listed.for}"` : ', which was empty'}.</p>
+        )}
 
         <div style={{ maxHeight: 320, overflowY: 'auto' }}>
           <table className="data-table">
