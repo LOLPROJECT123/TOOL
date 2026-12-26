@@ -290,6 +290,19 @@ fn three_unconfirmed_acts_end_the_session() {
 }
 
 #[test]
+fn the_sign_offers_what_can_be_answered() {
+    let offered = |r: &Rig| r.s.view().map(|v| (v.yes, v.no)).unwrap();
+    assert_eq!(offered(&in_state("armed")), (Some(SignAnswer::Start), None));
+    assert_eq!(offered(&in_state("paused")), (Some(SignAnswer::Continue), None));
+    for state in ["on", "hand-back"] {
+        assert_eq!(offered(&in_state(state)), (None, None), "{state}");
+    }
+    let mut r = on();
+    let id = r.card(vec![r.press("Save")]).unwrap();
+    assert_eq!(offered(&r), (Some(SignAnswer::Yes(id)), Some(SignAnswer::No(id))));
+}
+
+#[test]
 fn the_sign_follows_the_session() {
     let mut r = in_state("hand-back");
     let last = |r: &Rig| r.sign.shown().unwrap().lines.last().cloned().unwrap();

@@ -36,7 +36,15 @@ impl Session {
             }
         };
         lines.extend(self.notice().map(Refusal::to_string));
-        Some(SignView { status, lines })
+        let (yes, no) = match self.state() {
+            State::Armed { .. } => (Some(SignAnswer::Start), None),
+            State::Held { pending: Some(Pending::Card(card)), .. } => {
+                (Some(SignAnswer::Yes(card.id())), Some(SignAnswer::No(card.id())))
+            }
+            State::Held { .. } => (Some(SignAnswer::Continue), None),
+            _ => (None, None),
+        };
+        Some(SignView { status, lines, yes, no })
     }
 
     /// Shows the sign, with the stop key that could be set up as its last line,

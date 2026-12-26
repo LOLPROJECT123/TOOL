@@ -45,6 +45,40 @@ fn only_sent_input_with_the_sessions_number_is_tools_own() {
 }
 
 #[test]
+fn a_key_answers_only_after_its_keys_were_up_and_no_other_program_sent_one() {
+    let mut keys = KeyGate::default();
+    assert!(!keys.may_answer(true), "not before they were seen up");
+    keys.beat(false);
+    assert!(!keys.may_answer(true), "one was down");
+    keys.beat(true);
+    keys.beat(false);
+    assert!(keys.may_answer(true));
+    assert!(!keys.may_answer(false), "not down now");
+
+    // What the owner sends, the pointer and TOOL's own keys change nothing.
+    for event in [
+        keyboard(0x101, false, 0, TAG),
+        keyboard(0x100, true, TAG, TAG),
+        mouse(0x201, 1, 1, true, 0, TAG),
+    ] {
+        keys.saw(&event.unwrap());
+        assert!(keys.may_answer(true), "{event:?}");
+    }
+    // A key another program sends, up or down: no answer by key for this text.
+    for message in [0x100, 0x101] {
+        let mut keys = KeyGate::default();
+        keys.beat(true);
+        keys.saw(&keyboard(message, true, 0, TAG).unwrap());
+        keys.beat(true);
+        assert!(!keys.may_answer(true), "{message:#x}");
+        keys.painted();
+        assert!(!keys.may_answer(true), "a new text starts over");
+        keys.beat(true);
+        assert!(keys.may_answer(true));
+    }
+}
+
+#[test]
 fn input_the_hooks_missed_is_told_after_two_beats() {
     let mut runs = 0;
     assert!(!went_unseen(&mut runs, 1_150, 1_000), "close enough");

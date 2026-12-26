@@ -1,7 +1,8 @@
 //! The watch's thread: sets up, serves its messages, and takes everything down
 //! again however it leaves.
 
-use super::super::{events, shown, Halt};
+use super::super::shown::{self, News};
+use super::super::{events, Halt};
 use super::{hooks, sign, Shared};
 use crate::hands::session::SharedClock;
 use crate::hands::types::Refusal;
@@ -61,7 +62,7 @@ impl Setup {
         Err(Refusal::NoStopKey)
     }
 
-    fn set_up(&mut self, clock: SharedClock, tag: usize) -> Result<(), Refusal> {
+    fn set_up(&mut self, clock: SharedClock, tag: usize, tell: SyncSender<News>) -> Result<(), Refusal> {
         // Pointer places are then real pixels.
         // SAFETY: changes how this thread is told of places, nothing else.
         if unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.0 == 0 {
@@ -84,7 +85,7 @@ impl Setup {
             let mouse =
                 SetWindowsHookExW(WH_MOUSE_LL, Some(hooks::mouse), module, 0).map_err(|_| Refusal::NotSeen)?;
             self.shared.mouse.store(mouse.0, SeqCst);
-            self.sign = Some(sign::Sign::make(module, self.shared.clone())?);
+            self.sign = Some(sign::Sign::make(module, self.shared.clone(), tell)?);
             self.beat_timer = SetTimer(HWND(0), 0, BEAT_MS, None);
         }
         if self.beat_timer == 0 {
@@ -145,9 +146,15 @@ impl Setup {
     }
 }
 
-pub(super) fn run(clock: SharedClock, tag: usize, shared: Arc<Shared>, ready: SyncSender<Result<(), Refusal>>) {
+pub(super) fn run(
+    clock: SharedClock,
+    tag: usize,
+    shared: Arc<Shared>,
+    tell: SyncSender<News>,
+    ready: SyncSender<Result<(), Refusal>>,
+) {
     let mut setup = Setup { shared, sign: None, beat_timer: 0, stop_key: false };
-    let outcome = setup.set_up(clock, tag);
+    let outcome = setup.set_up(clock, tag, tell);
     let works = outcome.is_ok();
     // If nobody waits for the answer any more, there is no session to watch.
     if ready.send(outcome).is_ok() && works {

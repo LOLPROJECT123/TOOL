@@ -423,8 +423,9 @@ fn cleared_the_real_hand_on_the_run_and_the_act_each_have_one_place() {
     // One call of the hand-back; the waiting step is declared and made once.
     let [on, act, back, waiting, run, dropped, mark, fits, approved, yes, taken, cards, next] = places;
     // A card is taken out for its yes, or for a no that takes the yes back,
-    // and each place that names a card is one of these eleven.
-    assert_eq!((yes, taken, cards, next), (2, 2, 11, 2));
+    // and each place that names a card is one of these twelve. The twelfth only
+    // reads the id of the waiting card, for the sign's buttons.
+    assert_eq!((yes, taken, cards, next), (2, 2, 12, 2));
     assert_eq!((on, act, back, waiting), (1, 1, 1, 2));
     assert_eq!((mark, fits, approved), (2, 2, 1));
     assert_eq!(run - dropped, 2, "a list starts running only at the end of a hand-back");

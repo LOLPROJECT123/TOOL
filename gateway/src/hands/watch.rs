@@ -51,6 +51,8 @@ pub enum Halt {
     Slept,
     /// The desktop switched, a remote session connected or the user changed.
     Switched,
+    /// Another program has a key that answers the sign.
+    KeysTaken,
 }
 
 impl Halt {
@@ -63,6 +65,7 @@ impl Halt {
             Halt::Locked => Some(Refusal::EndedLocked),
             Halt::Slept => Some(Refusal::EndedSlept),
             Halt::Switched => Some(Refusal::EndedSwitched),
+            Halt::KeysTaken => Some(Refusal::AnswerKeys),
         }
     }
 }

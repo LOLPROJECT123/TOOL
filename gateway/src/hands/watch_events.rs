@@ -79,6 +79,39 @@ pub fn went_unseen(runs: &mut u32, system_last: u32, seen_last: u32) -> bool {
     *runs >= 2
 }
 
+/// What an answer by key needs besides the keys being down, kept from the first
+/// paint of the text on the sign. A click needs none of it.
+#[derive(Default)]
+pub struct KeyGate {
+    /// Ctrl, Alt, Enter and Backspace were seen up at once.
+    rested: bool,
+    /// Another program has sent a key. After that the keys may read other than
+    /// the owner holds them.
+    anothers: bool,
+}
+
+impl KeyGate {
+    /// A new text was painted.
+    pub fn painted(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A beat after the paint; `all_up` if none of the four is down.
+    pub fn beat(&mut self, all_up: bool) {
+        self.rested |= all_up;
+    }
+
+    pub fn saw(&mut self, event: &Event) {
+        let key = matches!(event.what, What::KeyDown | What::KeyUp);
+        self.anothers |= key && event.injected && !event.ours;
+    }
+
+    /// Whether a key may answer; `held` if its keys are down now.
+    pub fn may_answer(&self, held: bool) -> bool {
+        held && self.rested && !self.anothers
+    }
+}
+
 #[cfg(test)]
 #[path = "watch_events_tests.rs"]
 mod tests;

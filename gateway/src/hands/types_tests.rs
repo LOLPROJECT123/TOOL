@@ -53,6 +53,11 @@ fn the_sentences_are_exact() {
             "TOOL could not set up a stop key, so computer control is off. Another program may be using Ctrl+Alt+Esc and Ctrl+Alt+F12.",
         ),
         (Refusal::NoSign, "TOOL could not show its sign, so computer control is off."),
+        (Refusal::NoTouchReports, "TOOL could not watch for touch and pen, so computer control is off."),
+        (
+            Refusal::AnswerKeys,
+            "Another program uses Ctrl+Alt+Enter or Ctrl+Alt+Backspace, so TOOL could not be answered. Computer control stopped.",
+        ),
         (Refusal::EndedByStopKey, "Ended by your stop key."),
         (Refusal::EndedLocked, "Ended: the screen was locked."),
         (Refusal::EndedSlept, "Ended: the computer went to sleep."),
