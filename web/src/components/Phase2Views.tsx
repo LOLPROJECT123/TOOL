@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { OFFERED, ONLY_HERE, choiceName, levelName, type Level } from './privacyLevel';
+import { OFFERED, ONLY_HERE, choiceName, levelName, levelNow, type Level } from './privacyLevel';
 import { detectedModels } from '../mobile/home/models';
 import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
 import { RouteCard } from './RouteCard';
@@ -133,6 +133,8 @@ export function TeamsAndRouterView() {
   ]);
   const [teamResult, setTeamResult] = useState<TeamResult | null>(null);
   const [teamError, setTeamError] = useState<string | null>(null);
+  /** Why the last run was kept on this computer, where that was so. */
+  const [heldNote, setHeldNote] = useState<string | null>(null);
   const [runningTeam, setRunningTeam] = useState(false);
   const [stopping, setStopping] = useState(false);
   // What a Stop did, or why it could not be confirmed.
@@ -232,14 +234,18 @@ export function TeamsAndRouterView() {
     // An earlier result is not shown as if it were this run's.
     setTeamResult(null);
     setStopNote(null);
+    setHeldNote(null);
     try {
+      const { level, note } = await levelNow(teamPrivacy);
+      if (run.over) return;
+      setHeldNote(note);
       const res = await fetch('/api/teams/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...run.headers() },
         body: JSON.stringify({
           task: teamTask,
           strategy: teamStrategy,
-          privacy_class: teamPrivacy,
+          privacy_class: level,
           max_budget_usd: 2.0,
           max_rounds: 2,
           participants,
@@ -420,6 +426,7 @@ export function TeamsAndRouterView() {
             </tbody>
           </table>
 
+          <div role="status">{heldNote && <p className="muted-sm">{heldNote}</p>}</div>
           {teamError && (
             <div className="badge warn" role="alert" style={{ marginBottom: 12, whiteSpace: 'normal' }}>
               {teamError}

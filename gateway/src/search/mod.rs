@@ -217,22 +217,36 @@ pub fn validate_search_channel(
         SearchChannel::LocalWorkspace => Ok(()),
         SearchChannel::WebResearchMcp => {
             if local_only {
-                return Err(anyhow!(
-                    "Local Only mode hard-blocks external web search channel (web_research_mcp)."
-                ));
+                return Err(HeldHere.into());
             }
             Ok(())
         }
         SearchChannel::LocalSearxngLoopback | SearchChannel::RustXngSidecar => {
             if local_only {
-                return Err(anyhow!(
-                    "Local Only mode hard-blocks SearXNG/RustXNG web meta-search."
-                ));
+                return Err(HeldHere.into());
             }
             validated_search_url(endpoints.for_channel(channel)).map(|_| ())
         }
     }
 }
+
+/// Web search asked for while it is held to this computer.
+#[derive(Debug)]
+pub struct HeldHere;
+
+/// What is said of it, for `cause`.
+pub fn held_words(cause: crate::privacy::Cause) -> String {
+    crate::privacy::sentence(cause, "web search is off and only your own files can be searched", "search the web")
+}
+
+impl std::fmt::Display for HeldHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cause = crate::privacy::Cause::Own { of: crate::privacy::Of::Request, level: crate::privacy::LOCAL_ONLY };
+        f.write_str(&held_words(cause))
+    }
+}
+
+impl std::error::Error for HeldHere {}
 
 /// True for files the search walk must never open (env files, private keys, credential stores).
 pub fn is_sensitive_file_name(name: &str) -> bool {

@@ -22,8 +22,21 @@ const LOOK_UP: Duration = Duration::from_secs(10);
 /// Longest a silent server is waited for.
 pub const IDLE: Duration = Duration::from_secs(60);
 
-pub const LOCAL_ONLY_ON: &str = "Local Only is on, so TOOL downloads nothing.";
-pub const AIRPLANE_ON: &str = "Airplane Mode is on, so TOOL downloads nothing.";
+/// What is said where a switch holds the downloads.
+pub fn held_words(cause: crate::privacy::Cause) -> String {
+    crate::privacy::sentence(cause, "TOOL downloads nothing", "download")
+}
+
+#[cfg(test)]
+pub fn airplane_words() -> String {
+    held_words(crate::privacy::Cause::Airplane { unreadable: false })
+}
+
+#[cfg(test)]
+pub fn local_only_words() -> String {
+    held_words(crate::privacy::Cause::Setting { unreadable: false, airplane_too: false, own_too: None })
+}
+
 pub const NO_ANSWER: &str = "Hugging Face did not answer in time.";
 pub const UNREACHABLE: &str = "Hugging Face could not be reached.";
 pub const BAD_ADDRESS: &str = "Hugging Face sent TOOL to an address it does not use.";
@@ -32,7 +45,7 @@ pub const BAD_ADDRESS: &str = "Hugging Face sent TOOL to an address it does not 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stop {
     /// Local Only or Airplane Mode.
-    Blocked(&'static str),
+    Blocked(crate::privacy::Cause),
     Cancelled,
     /// May work when tried again. The partial file is kept.
     Pause(&'static str),
@@ -122,11 +135,8 @@ impl reqwest::dns::Resolve for NoDns {
 }
 
 /// Why nothing may be sent or received now.
-pub fn blocked(state: &AppState) -> Option<&'static str> {
-    match crate::privacy::lock_source(&state.db)? {
-        crate::privacy::AIRPLANE => Some(AIRPLANE_ON),
-        _ => Some(LOCAL_ONLY_ON),
-    }
+pub fn blocked(state: &AppState) -> Option<crate::privacy::Cause> {
+    crate::privacy::held_by(&state.db)
 }
 
 /// Asked again and again while something is under way.

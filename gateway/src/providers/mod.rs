@@ -837,10 +837,9 @@ pub fn validate_endpoint(provider: &str, url: &str, local_only: bool) -> Result<
         ));
     }
     if local_only && !crate::privacy::may_send(crate::privacy::LOCAL_ONLY, host_destination(host), false) {
-        return Err(anyhow!(
-            "Local Only is on, so messages only go to models on this computer. '{}' is not this computer.",
-            host
-        ));
+        let cause = crate::privacy::Cause::Own { of: crate::privacy::Of::Request, level: crate::privacy::LOCAL_ONLY };
+        let why = crate::privacy::sentence(cause, "messages only go to models on this computer", "send this");
+        return Err(anyhow!("{why} '{host}' is not this computer."));
     }
     let is_local_provider = matches!(
         provider,
@@ -1055,6 +1054,21 @@ fn held<'a>(req: &'a GenerationRequest, permit: &crate::spend::Permit) -> Cow<'a
     Cow::Owned(strict)
 }
 
+/// The check of where the model runs, with the lock asked again between its
+/// two questions.
+async fn model_check(req: &GenerationRequest, permit: &crate::spend::Permit, route: &net::Route, address: &str) -> Result<()> {
+    let go_on = || -> Result<()> {
+        let Cow::Owned(strict) = held(req, permit) else {
+            return Ok(());
+        };
+        match route_refusal(&strict, route, address) {
+            Some(refusal) => Err(permit.named(refusal).into()),
+            None => Ok(()),
+        }
+    };
+    model_origin::check_request_via(req, route, Some(&go_on)).await
+}
+
 /// The second look, just before something is sent: was the lock turned on
 /// since `held`? Then the request must pass every check again as one for this
 /// computer only.
@@ -1082,7 +1096,7 @@ async fn last_look(
         if let Some(refusal) = route_refusal(&strict, route, address) {
             return Err(permit.named(refusal).into());
         }
-        model_origin::check_request_via(&strict, route).await?;
+        model_check(&strict, permit, route, address).await?;
     }
     Ok(())
 }
@@ -1306,7 +1320,7 @@ async fn dispatch_untraced(
             return Err(permit.named(refusal).into());
         }
         // A model the engine would run on another computer is refused here.
-        model_origin::check_request_via(req, route).await?;
+        model_check(req, permit, route, address).await?;
     }
     // The reservation must cover the body actually sent (#101 review).
     permit.check_input_bound(body_token_bound(req, history))?;
@@ -1594,7 +1608,7 @@ async fn start_local_stream_untraced(req: &GenerationRequest, permit: &crate::sp
         if let Some(refusal) = route_refusal(req, &route, &ep) {
             return Err(anyhow::Error::new(permit.named(refusal)));
         }
-        model_origin::check_request_via(req, &route).await?;
+        model_check(req, permit, &route, &ep).await?;
         Ok::<_, anyhow::Error>(route)
     };
     let route = match checked.await {

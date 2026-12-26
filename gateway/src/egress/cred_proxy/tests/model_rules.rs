@@ -4,7 +4,13 @@
 use super::*;
 
 const PROVIDER_TEXT: &str = "This address belongs to an AI model provider. Add it under providers instead, so your spending limits count it.";
-const LOCAL_TEXT: &str = "Local Only is on for this chat, and this request could leave your computer.";
+fn own_level() -> crate::privacy::Cause {
+    crate::privacy::Cause::Own { of: crate::privacy::Of::Chat, level: crate::privacy::LOCAL_ONLY }
+}
+/// What an agent is told; the owner is told where to change it.
+fn local_text() -> String {
+    super::super::loopback::route_refusal_for(own_level(), false)
+}
 const FORWARDED_TEXT: &str = "This Ollama model runs on another company's computer";
 const UNCHECKED_TEXT: &str = "TOOL could not check where this model runs, so nothing was sent.";
 const UNKNOWN_TEXT: &str = "TOOL doesn't know this Ollama route, so nothing was sent.";
@@ -231,14 +237,14 @@ async fn a_model_behind_loopback_has_to_run_here_in_every_class() {
 async fn local_only_keeps_ollama_to_routes_that_stay_here() {
     for class in ["fleet", "self_hosted"] {
         let l = Loop::new(Kind::Ollama, class).await;
-        let why = "This chat's privacy does not allow the internet, and this request could leave your computer.";
+        let why = super::super::loopback::route_refusal_for(crate::privacy::Cause::Own { of: crate::privacy::Of::Chat, level: class }, false);
         for path in ["/api/pull", "/api/web_search", "/v1/messages"] {
-            l.refused(path, r#"{"q":"PROMPTTEXT"}"#, why).await;
+            l.refused(path, r#"{"q":"PROMPTTEXT"}"#, &why).await;
         }
     }
     let l = Loop::new(Kind::Ollama, "local_only").await;
     for path in ["/api/pull", "/api/push", "/api/create", "/api/web_search", "/api/experimental/web_search", "/v1/messages", "/api/unknown", "/other"] {
-        l.refused(path, r#"{"q":"PROMPTTEXT"}"#, LOCAL_TEXT).await;
+        l.refused(path, r#"{"q":"PROMPTTEXT"}"#, &local_text()).await;
     }
     for path in ["/api/chat", "/api/generate", "/api/embed", "/api/embeddings", "/api/show", "/v1/chat/completions", "/v1/completions", "/v1/embeddings"] {
         let (st, b) = l.post(path, r#"{"model":"llama3"}"#).await;
@@ -271,8 +277,8 @@ async fn a_service_with_a_login_works_except_on_engine_routes() {
 #[tokio::test]
 async fn paths_and_bodies_are_judged_in_normal_form() {
     let l = Loop::new(Kind::Ollama, "local_only").await;
-    l.refused("/API//Pull/", "{}", LOCAL_TEXT).await;
-    l.refused("/api/balance", "{}", LOCAL_TEXT).await;
+    l.refused("/API//Pull/", "{}", &local_text()).await;
+    l.refused("/api/balance", "{}", &local_text()).await;
     let url = format!("http://{}/api/balance", l.addr);
     let (st, b) = proxy_call(&l.env.app, &l.token, &l.session, "GET", &url, None).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
@@ -392,7 +398,7 @@ async fn an_ollama_mounted_under_a_prefix_is_found() {
         x.allowed_path_prefixes = vec!["/".into()];
         store(&l.env.db, &x);
         l.sent(&format!("{prefix}/api/chat"), r#"{"model":"llama3"}"#).await;
-        l.refused(&format!("{prefix}/api/web_search"), r#"{"q":"PROMPTTEXT"}"#, LOCAL_TEXT).await;
+        l.refused(&format!("{prefix}/api/web_search"), r#"{"q":"PROMPTTEXT"}"#, &local_text()).await;
     }
 }
 
@@ -412,7 +418,8 @@ async fn an_ollama_under_a_prefix_gets_no_codex_route() {
         let mut x = entry(&l.addr.to_string());
         x.allowed_path_prefixes = vec!["/".into()];
         store(&l.env.db, &x);
-        let text = if class == "local_only" { LOCAL_TEXT } else { UNKNOWN_TEXT };
+        let local = local_text();
+        let text = if class == "local_only" { local.as_str() } else { UNKNOWN_TEXT };
         for (method, path, body) in [
             ("POST", "/x/api/codex/v1/images/generations", Some(r#"{"prompt":"PROMPTTEXT"}"#)),
             ("GET", "/x/api/codex/v1/models?q=words", None),
@@ -534,7 +541,8 @@ async fn an_address_saved_for_a_small_job_model_counts_as_a_providers() {
 async fn an_ollama_gets_no_unlisted_route_whatever_the_request_looks_like() {
     for class in ["api_ok", "local_only"] {
         let l = Loop::new(Kind::Ollama, class).await;
-        let text = if class == "local_only" { LOCAL_TEXT } else { UNKNOWN_TEXT };
+        let local = super::super::loopback::route_refusal(own_level());
+        let text = if class == "local_only" { local.as_str() } else { UNKNOWN_TEXT };
         let reads = AtomicUsize::new(0);
         let secret = |_: &str| {
             reads.fetch_add(1, Ordering::SeqCst);
@@ -571,18 +579,13 @@ async fn an_ollama_gets_no_unlisted_route_whatever_the_request_looks_like() {
 #[tokio::test]
 async fn airplane_mode_is_asked_again_before_the_proxy_sends() {
     use super::super::loopback;
-    asked_again(
-        crate::privacy::AIRPLANE_SETTING_KEY,
-        loopback::AIRPLANE_REFUSAL,
-        "Airplane Mode is on: only loopback hosts can be called.",
-    )
-    .await;
-    asked_again(
-        crate::privacy::LOCK_SETTING_KEY,
-        loopback::LOCAL_ONLY_REFUSAL,
-        "Local Only is on for this chat (or the whole gateway): only loopback hosts can be called.",
-    )
-    .await;
+    use crate::privacy::Cause;
+    for (key, cause) in [
+        (crate::privacy::AIRPLANE_SETTING_KEY, Cause::Airplane { unreadable: false }),
+        (crate::privacy::LOCK_SETTING_KEY, Cause::Setting { unreadable: false, airplane_too: false, own_too: None }),
+    ] {
+        asked_again(key, &loopback::route_refusal(cause), &loopback::host_refusal(cause, true)).await;
+    }
 }
 
 async fn asked_again(key: &'static str, refusal: &str, away_refusal: &str) {

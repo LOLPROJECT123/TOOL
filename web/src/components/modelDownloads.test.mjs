@@ -181,7 +181,8 @@ describe('answers', () => {
 
   it('reads Local Only, or says it could not', async () => {
     assert.equal(await readLocalOnly(reply(200, { enabled: true })), true);
-    assert.equal(await readLocalOnly(reply(200, { enabled: false })), false);
+    assert.equal(await readLocalOnly(reply(200, { enabled: false, airplane: false })), false);
+    for (const airplane of [undefined, 'no']) assert.equal(await readLocalOnly(reply(200, { enabled: false, airplane })), null);
     assert.equal(await readLocalOnly(reply(200, {})), null);
     assert.equal(await readLocalOnly(reply(500, { error: 'no' })), null);
   });
@@ -271,6 +272,8 @@ describe('licence and start', () => {
   it('does not start under Local Only, with terms, a refused file or while busy', () => {
     const ticked = tickKey(repo);
     assert.equal(canStart(repo, file, ticked, true, false), false);
+    // Nor while the switches are not known.
+    assert.equal(canStart(repo, file, ticked, null, false), false);
     assert.equal(canStart({ ...repo, gated_or_private: true }, file, ticked, false, false), false);
     assert.equal(canStart(repo, { ...file, refused: 'No.' }, ticked, false, false), false);
     assert.equal(canStart(repo, file, ticked, false, true), false);
@@ -332,7 +335,7 @@ describe('the screen', () => {
     const sent = [];
     const routes = {
       'GET /api/model-downloads': () => ({ downloads: [] }),
-      'GET /api/settings/local-only': () => ({ enabled: false }),
+      'GET /api/settings/local-only': () => ({ enabled: false, airplane: false }),
       ...more,
     };
     gateway(
@@ -387,7 +390,7 @@ describe('the screen', () => {
 
   it('sends no search words under Local Only', async () => {
     let on = false;
-    const sent = standIn({ 'GET /api/settings/local-only': () => ({ enabled: on }) });
+    const sent = standIn({ 'GET /api/settings/local-only': () => ({ enabled: on, airplane: false }) });
     const screen = mount(ModelDownloadsPanel);
     const tree = await type(screen, 'gemma');
     on = true;
@@ -617,7 +620,7 @@ describe('the screen', () => {
 
   it('does not resume under Local Only', async () => {
     let on = false;
-    const sent = standIn({ ...rowsNow(row({ state: 'paused' })), 'GET /api/settings/local-only': () => ({ enabled: on }) });
+    const sent = standIn({ ...rowsNow(row({ state: 'paused' })), 'GET /api/settings/local-only': () => ({ enabled: on, airplane: false }) });
     const screen = mount(ModelDownloadsPanel);
     const tree = await screen.settle();
     on = true;
@@ -847,7 +850,7 @@ describe('the screen', () => {
       const bodies = [];
       standIn({
         'GET /api/settings/local-only': () => {
-          if (!hold) return { enabled: false };
+          if (!hold) return { enabled: false, airplane: false };
           hold = false;
           return slow.promise;
         },
@@ -866,7 +869,7 @@ describe('the screen', () => {
         submit(tree);
         submit(await type(screen, 'new'));
         await screen.settle();
-        slow.give({ enabled: false });
+        slow.give({ enabled: false, airplane: false });
         await screen.settle();
         assert.deepEqual(bodies, [{ text: 'new' }]);
       } else {
@@ -876,7 +879,7 @@ describe('the screen', () => {
         a.props.onClick();
         b.props.onClick();
         await screen.settle();
-        slow.give({ enabled: false });
+        slow.give({ enabled: false, airplane: false });
         await screen.settle();
         assert.deepEqual(bodies, [{ repo: 'org/b' }]);
       }
@@ -900,7 +903,7 @@ describe('the screen', () => {
     const real = globalThis.window.addEventListener;
     globalThis.window.addEventListener = (name, run) => name === 'focus' && (back = run);
     try {
-      standIn({ 'GET /api/settings/local-only': () => ({ enabled: on }) });
+      standIn({ 'GET /api/settings/local-only': () => ({ enabled: on, airplane: false }) });
       const screen = mount(ModelDownloadsPanel);
       assert.match(words(await screen.settle()), /Local Only is on/);
       on = false;

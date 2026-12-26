@@ -656,7 +656,7 @@ async fn linked_devices_and_my_own_computers_reach_this_computer_only() {
         let r = install_resolver(&["10.0.0.5"]);
         let (st, b) = proxy_call(&e.app, &tok, &chat, "GET", "https://api.example.test/v1/x", None).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{class}: {b}");
-        assert!(b.contains("does not allow the internet"), "{class}: {b}");
+        assert!(b.contains("This chat is set to “"), "{class}: {b}");
         assert_eq!(r.calls.load(Ordering::SeqCst), 0, "{class}: no lookup");
     }
     net::TEST_RESOLVER.with(|t| *t.borrow_mut() = None);
@@ -698,7 +698,24 @@ async fn local_only_refuses_before_lookup_for_both_kinds() {
     assert!(b.contains("Local Only"), "{b}");
     assert_eq!(r.calls.load(Ordering::SeqCst), 0, "gateway lock: no lookup");
     let log = serde_json::to_string(&e.db.list_egress_log().unwrap()).unwrap();
-    assert!(log.contains("Airplane"), "the refusal is in the egress log: {log}");
+    assert!(log.contains("Local Only is on"), "the refusal is in the egress log: {log}");
+    // An agent cannot change a switch: it is told to ask, and not where one is.
+    assert!(b.contains("Ask the owner") && !b.contains("Settings") && !b.contains("HARNESS_"), "{b}");
+
+    // The log names the cause the answer names.
+    e.db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": false }), true).unwrap();
+    let own = session(&e.db, "self_hosted");
+    let tok3 = agent(&e.app, "alpha", &own, &["egress.proxy"]).await;
+    let (st, b) = proxy_call(&e.app, &tok3, &own, "GET", url, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+    let log = serde_json::to_string(&e.db.list_egress_log().unwrap()).unwrap();
+    assert!(b.contains("“My own computers”") && log.contains("“My own computers”"), "{b} / {log}");
+    crate::privacy::TEST_ENV_LOCK.set(true);
+    let (st, b) = proxy_call(&e.app, &tok3, &own, "GET", url, None).await;
+    crate::privacy::TEST_ENV_LOCK.set(false);
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("Ask the owner") && !b.contains("HARNESS_"), "{b}");
+    e.db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": true }), true).unwrap();
     net::TEST_RESOLVER.with(|t| *t.borrow_mut() = None);
 
     // Loopback stays allowed under Local Only.

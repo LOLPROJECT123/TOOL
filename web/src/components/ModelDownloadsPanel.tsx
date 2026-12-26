@@ -9,6 +9,7 @@ import {
   SEARCH_NOTE,
   START_HINT,
   TERMS_TEXT,
+  UNSURE_TEXT,
   active,
   arrivedText,
   ask,
@@ -35,6 +36,7 @@ import {
   type Repository,
   type Row,
 } from './modelDownloads';
+import { onShownAgain } from './shownAgain';
 
 // Search Hugging Face and download one .gguf file (#118). Owner-only screen.
 // Everything from outside is shown as text.
@@ -83,6 +85,9 @@ const failure = (answer: Answer, unconfirmed: string): Notice =>
 export function ModelDownloadsPanel() {
   const [text, setText] = useState('');
   const [localOnly, setLocalOnly] = useState<boolean | null>(null);
+  const [offText, setOffText] = useState(UNSURE_TEXT);
+  /** The gateway's own sentence, which names what holds. */
+  const [heldText, setHeldText] = useState('');
   const [results, setResults] = useState<Found[] | null>(null);
   const [repository, setRepository] = useState<Repository | null>(null);
   const [ticked, setTicked] = useState('');
@@ -120,10 +125,18 @@ export function ModelDownloadsPanel() {
   // Called when what should get the keyboard appears.
   const focusHere = useCallback((node: HTMLElement | null) => node?.focus(), []);
 
+  // Only the newest read is shown.
+  const lockAsked = useRef(0);
   const checkLocalOnly = async () => {
-    const on = await readLocalOnly(fetch);
-    setLocalOnly(on);
-    return on === true;
+    const mine = ++lockAsked.current;
+    let words = LOCAL_ONLY_TEXT;
+    const on = await readLocalOnly(fetch, (said) => (words = said));
+    if (mine === lockAsked.current) {
+      setOffText(words);
+      setLocalOnly(on);
+    }
+    // What could not be read counts as on.
+    return on !== false;
   };
 
   useEffect(() => {
@@ -143,6 +156,8 @@ export function ModelDownloadsPanel() {
         readings.current.set(row.id, now);
       }
       known.current = list;
+      const why = answer.kind === 'ok' ? (answer.data as { held?: unknown }).held : null;
+      setHeldText(typeof why === 'string' ? why : '');
       const told = news(lines.current, list);
       lines.current = told.lines;
       if (told.said) setSaid(told.said);
@@ -155,12 +170,16 @@ export function ModelDownloadsPanel() {
     poller.current = mine;
     void mine.now();
     void checkLocalOnly();
-    // It may have been switched elsewhere while the window was away.
-    const back = () => void checkLocalOnly();
-    window.addEventListener('focus', back);
+    // It may have been switched elsewhere while the window was away: until it
+    // is read again, it is not known and counts as on.
+    const stopLooking = onShownAgain(() => {
+      setLocalOnly(null);
+      setOffText(UNSURE_TEXT);
+      void checkLocalOnly();
+    });
     return () => {
       mine.stop();
-      window.removeEventListener('focus', back);
+      stopLooking();
     };
   }, []);
 
@@ -342,7 +361,8 @@ export function ModelDownloadsPanel() {
     }
   };
 
-  const off = localOnly === true;
+  // Not read yet counts as on.
+  const off = localOnly !== false;
 
   return (
     <div className="card" style={wrap}>
@@ -352,7 +372,8 @@ export function ModelDownloadsPanel() {
       <p style={{ marginTop: 0 }}>
         Find a .gguf model on Hugging Face and download one file of it. TOOL uses no login and downloads only when you ask.
       </p>
-      {off && <p role="status">{LOCAL_ONLY_TEXT}</p>}
+      {/* Always there, so the words are announced when they come. */}
+      <div role="status">{off && <p>{(localOnly === true && heldText) || offText}</p>}</div>
 
       <form onSubmit={(e) => void search(e)}>
         <label htmlFor="model-search">Search Hugging Face</label>
@@ -363,7 +384,8 @@ export function ModelDownloadsPanel() {
             style={{ minWidth: 0, flexBasis: 160 }}
             maxLength={100}
             value={text}
-            disabled={off}
+            // Read-only, not disabled: the box keeps the keyboard while the switches are read.
+            readOnly={off}
             aria-describedby="model-search-note"
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && noRepeat(e)}

@@ -20,7 +20,7 @@ async function failed(error) {
   let asked = 0;
   globalThis.fetch = async (address) => {
     const path = String(address).split('?')[0];
-    if (path === '/api/settings/local-only') return json({ enabled: false });
+    if (path === '/api/settings/local-only') return json({ enabled: false, airplane: false });
     if (path === '/api/discovery') return json({ local_models: [] });
     if (path === '/api/model-picker/pin') return json({ pin: null });
     if (path === '/api/model-picker/chat') return json({ mode: 'fixed', effort: 'auto' });

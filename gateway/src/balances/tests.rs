@@ -471,7 +471,8 @@ async fn local_only_sends_nothing_and_shows_the_last_answer_with_its_age() {
     e.pass(3600);
     let v = e.list("").await;
     let d = of(&v, "deepseek");
-    assert_eq!(state_of(d), "Local Only is on, so nothing is sent.");
+    assert_eq!(state_of(d), locked_words());
+    assert_eq!(d["held"], "local_only");
     assert_eq!((d["old"].as_bool(), d["age_seconds"].as_i64()), (Some(true), Some(3600)));
     assert_eq!(values(d)[0], "110.00");
     e.refresh("deepseek").await;
@@ -487,11 +488,12 @@ async fn a_local_only_chat_sends_nothing() {
     let e = env().await;
     e.on("deepseek").await;
     let chat = |class: &str| e.state.db.create_session("c", class, "m", "claude", "Auto", "Standard", "native").unwrap().id;
-    for sid in [chat("local_only"), "no-such-chat".to_string()] {
+    let unread = super::fetch::words(crate::privacy::Cause::UnreadableChat);
+    for (sid, why) in [(chat("local_only"), own_words("local_only")), ("no-such-chat".to_string(), unread)] {
         e.list(&format!("?session={sid}")).await;
         let (st, v) = call(&e.app, "POST", &format!("/provider-balances/deepseek/refresh?session={sid}"), ROOT, None).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(state_of(&v), "Local Only is on, so nothing is sent.");
+        assert_eq!(state_of(&v), why);
     }
     assert_eq!(e.stand_in.total(), 0);
     e.list(&format!("?session={}", chat("api_ok"))).await;
@@ -512,7 +514,7 @@ async fn linked_devices_and_my_own_computers_ask_no_provider() {
         e.list(&format!("?session={sid}")).await;
         let (st, v) = call(&e.app, "POST", &format!("/provider-balances/deepseek/refresh?session={sid}"), ROOT, None).await;
         assert_eq!(st, StatusCode::OK, "{class}");
-        assert_eq!(state_of(&v), "This chat's privacy does not allow the internet, so nothing is sent.", "{class}");
+        assert_eq!(state_of(&v), own_words(class), "{class}");
         assert!(e.audit().iter().any(|r| r["outcome"] == "denied" && r["reason"] == "Privacy level"), "{class}");
         assert_eq!(e.stand_in.total(), 0, "{class}");
     }
@@ -530,7 +532,7 @@ async fn local_only_turned_on_just_before_the_send_stops_it() {
     let app = app_for(&e.state, engine, owner());
     let (st, v) = call(&app, "POST", "/provider-balances/deepseek/refresh", ROOT, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(state_of(&v), "Local Only is on, so nothing is sent.");
+    assert_eq!(state_of(&v), locked_words());
     assert_eq!(e.stand_in.total(), 0);
 }
 
@@ -982,8 +984,16 @@ async fn a_chat_made_local_only_just_before_the_send_stops_it() {
     }));
     let app = app_for(&e.state, engine, owner());
     let (_, v) = call(&app, "POST", &format!("/provider-balances/deepseek/refresh?session={sid}"), ROOT, None).await;
-    assert_eq!(state_of(&v), "Local Only is on, so nothing is sent.");
+    assert_eq!(state_of(&v), own_words("local_only"));
     assert_eq!(e.stand_in.total(), 0);
+}
+
+fn own_words(level: &'static str) -> String {
+    super::fetch::words(crate::privacy::Cause::Own { of: crate::privacy::Of::Chat, level })
+}
+
+fn locked_words() -> String {
+    super::fetch::words(crate::privacy::Cause::Setting { unreadable: false, airplane_too: false, own_too: None })
 }
 
 #[tokio::test]
@@ -1015,12 +1025,25 @@ async fn an_answer_for_a_replaced_key_is_not_kept() {
 }
 
 #[tokio::test]
+async fn a_local_only_chat_is_told_of_local_only_under_airplane_mode() {
+    let e = env().await;
+    e.on("deepseek").await;
+    e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &json!({ "enabled": true }), true).unwrap();
+    let sid = e.state.db.create_session("c", "local_only", "m", "deepseek", "Auto", "Simple", "native").unwrap().id;
+    let uri = format!("/provider-balances/deepseek/refresh?session={sid}");
+    let (_, v) = call(&e.app, "POST", &uri, ROOT, None).await;
+    assert_eq!(state_of(&v), own_words("local_only"));
+    assert_eq!(e.stand_in.total(), 0);
+}
+
+#[tokio::test]
 async fn airplane_mode_sends_nothing() {
     let e = env().await;
     e.on("deepseek").await;
     e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &json!({ "enabled": true }), true).unwrap();
     let v = e.refresh("deepseek").await;
-    assert_eq!(state_of(&v), "Airplane Mode is on, so nothing is sent.");
+    assert_eq!(state_of(&v), super::fetch::words(crate::privacy::Cause::Airplane { unreadable: false }));
+    assert_eq!(v["held"], "airplane");
     assert_eq!(e.stand_in.total(), 0);
     assert!(e.audit().iter().any(|r| r["outcome"] == "denied" && r["reason"] == "Airplane Mode"));
 }

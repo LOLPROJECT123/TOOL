@@ -25,6 +25,8 @@ interface CascadeResult {
   code: string;
   /** Why the cascade stopped (#71), e.g. "verified", "paid_escalation_not_chosen". */
   stopped_reason?: string;
+  /** The gateway's words, where a privacy level or a switch is why. */
+  stopped_why?: string | null;
   escalation_error?: string | null;
   run?: { max_usd: number; max_steps: number };
 }
@@ -42,7 +44,7 @@ const STOP_TEXT: Record<string, string> = {
   escalated_still_failing: 'The stronger model tried, but the tests still fail.',
   escalated_not_verified: 'The stronger model answered, but the code could not be run here.',
   privacy_blocks_paid_escalation: 'The tests failed. The privacy level in use does not allow paid models, so none was used.',
-  airplane_blocks_paid_escalation: 'The tests failed. Airplane Mode is on, so the paid model was not used.',
+  airplane_blocks_paid_escalation: 'The tests failed. Airplane Mode is on, so the paid model was not used. Turn it off in Settings → Airplane Mode to use it.',
 };
 
 export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSessionId, privacyClass }) => {
@@ -271,11 +273,15 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
             </form>
           </div>
 
-          {error && (
-            <div className="card" style={{ borderColor: 'var(--danger-text)', color: 'var(--danger-text)' }}>
-              {error}
-            </div>
-          )}
+          {/* Both places are here before their words are, so that they are read out. */}
+          <div role="alert">
+            {error && (
+              <div className="card" style={{ borderColor: 'var(--danger-text)', color: 'var(--danger-text)' }}>
+                {error}
+              </div>
+            )}
+          </div>
+          <div role="status">{result?.stopped_why && <div className="card">{result.stopped_why}</div>}</div>
 
           {result && (
             <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -302,7 +308,7 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
                         : 'Tier 1 · failing'}
                 </span>
               </div>
-              {result.stopped_reason && (
+              {result.stopped_reason && !result.stopped_why && (
                 <div style={{ fontSize: 13 }}>{STOP_TEXT[result.stopped_reason] || result.stopped_reason}</div>
               )}
               {result.escalation_error && (

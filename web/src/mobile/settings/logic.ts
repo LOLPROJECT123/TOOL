@@ -1,4 +1,5 @@
 // Pure helpers for Mobile Settings. No React, no DOM.
+import { TREATED_AS_ON, airplaneHolds } from '../../components/airplane.ts';
 
 export interface LocalOnlyStatus {
   enabled: boolean;
@@ -6,6 +7,8 @@ export interface LocalOnlyStatus {
   envVar: string | null;
   note: string;
   lockedByEnv: boolean;
+  /** Set while Airplane Mode is on. */
+  airplane?: boolean;
 }
 
 export interface TraceStatus {
@@ -95,8 +98,7 @@ export function formatTimestamp(unixSecs: number | null): string {
 }
 
 export function localOnlyStateLabel(data: LocalOnlyStatus | null, loading: boolean): string {
-  if (loading) return 'Checking…';
-  if (!data) return 'Unknown';
+  if (loading || !data) return TREATED_AS_ON;
   return data.enabled ? 'On' : 'Off';
 }
 
@@ -112,12 +114,16 @@ export function normalizeLocalOnly(raw: unknown): LocalOnlyStatus | null {
   const source = typeof raw.source === 'string' && raw.source.trim().length > 0 ? raw.source.trim() : null;
   const envVar = nonEmptyString(raw.env_var);
   const note = typeof raw.note === 'string' ? raw.note : '';
+  // Airplane Mode is its own switch: the Local Only lock itself is off then.
+  const held = airplaneHolds(raw);
   return {
-    enabled: raw.enabled,
-    source,
+    enabled: held ? false : raw.enabled,
+    source: held ? null : source,
     envVar,
     note,
     lockedByEnv: source === 'env',
+    // Left out where the answer does not say: that is not the same as off.
+    ...(typeof raw.airplane === 'boolean' ? { airplane: raw.airplane } : {}),
   };
 }
 

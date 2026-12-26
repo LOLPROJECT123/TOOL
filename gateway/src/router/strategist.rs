@@ -603,34 +603,39 @@ fn classes_now(state: &AppState, session_id: &str, requested: &str) -> anyhow::R
 /// would refuse by itself; else Airplane Mode is named when it is why.
 fn refusal_now(db: &crate::db::Database, classes: &Classes, provider: &str, endpoint: Option<&str>) -> Option<String> {
     let why = privacy_refusal(classes.in_force, provider, endpoint)?;
-    if let Some(own) = privacy_refusal(classes.own, provider, endpoint) {
-        return Some(own);
-    }
-    if crate::privacy::lock_source(db) == Some(crate::privacy::AIRPLANE) {
-        return Some(format!("Airplane Mode is on, so '{provider}' was not used. Messages only go to models on this computer."));
-    }
-    Some(why)
+    let own = privacy_refusal(classes.own, provider, endpoint);
+    // An address nothing is ever sent to is refused with words about itself.
+    let provider = match why {
+        Held::Level(provider) => provider,
+        Held::Address(why) => return Some(why),
+    };
+    let cause = crate::privacy::cause(db, crate::privacy::Of::Work, classes.own, own.is_some());
+    Some(crate::privacy::sentence(cause, &format!("'{provider}' was not used"), "use it"))
 }
 
-/// Why `class` may not send to `provider` at `endpoint`, or `None`.
-fn privacy_refusal(class: &str, provider: &str, endpoint: Option<&str>) -> Option<String> {
+/// Why a level does not let a step go.
+enum Held {
+    /// The level or a switch does not allow this provider.
+    Level(String),
+    Address(String),
+}
+
+/// Whether `class` may send to `provider` at `endpoint`; `None`: it may.
+fn privacy_refusal(class: &str, provider: &str, endpoint: Option<&str>) -> Option<Held> {
     let local_only = class == crate::privacy::LOCAL_ONLY;
     if local_only && is_third_party_api(provider) {
-        return Some(format!(
-            "Local Only mode blocks third-party API provider '{}'.",
-            provider
-        ));
+        return Some(Held::Level(provider.to_string()));
     }
     if let Some(ep) = endpoint {
-        if let Err(e) = validate_endpoint(provider, ep, local_only) {
-            return Some(e.to_string());
+        if let Err(e) = validate_endpoint(provider, ep, false) {
+            return Some(Held::Address(e.to_string()));
+        }
+        if local_only && validate_endpoint(provider, ep, true).is_err() {
+            return Some(Held::Level(provider.to_string()));
         }
     }
     if class != crate::privacy::API_OK && destination(provider, endpoint).is_paid() {
-        return Some(format!(
-            "Privacy class '{}' blocks paid provider '{}'.",
-            class, provider
-        ));
+        return Some(Held::Level(provider.to_string()));
     }
     None
 }
@@ -1418,13 +1423,12 @@ async fn take_step(state: &AppState, owner: &str, req: StrategistStepRequest) ->
         Ok(now) if crate::privacy::stricter(classes.in_force, now.in_force) == classes.in_force => {}
         Ok(now) => {
             guard.discard();
-            let why = if crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE) {
-                "Airplane Mode was turned on while the step was being prepared. Nothing was sent.".to_string()
-            } else {
-                format!(
+            let why = match crate::privacy::held_by(&state.db) {
+                Some(cause) => crate::privacy::sentence(cause, "the step was not run: the privacy setting became stricter while it was being prepared", "run it"),
+                None => format!(
                     "The privacy setting became stricter ('{}') while the step was being prepared. Nothing was sent.",
                     now.in_force
-                )
+                ),
             };
             return err_resp(StatusCode::CONFLICT, why);
         }

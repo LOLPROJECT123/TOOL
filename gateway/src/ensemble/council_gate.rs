@@ -807,8 +807,13 @@ async fn create_session_handler(
             if ep.chars().count() > MAX_ENDPOINT_CHARS {
                 return json_error(StatusCode::BAD_REQUEST, "endpoint URL is too long.");
             }
-            if let Err(e) = crate::providers::validate_endpoint(&provider, ep, local_only) {
+            if let Err(e) = crate::providers::validate_endpoint(&provider, ep, false) {
                 return json_error(StatusCode::BAD_REQUEST, &e.to_string());
+            }
+            if local_only && crate::providers::validate_endpoint(&provider, ep, true).is_err() {
+                let why = run::held(&state.db, &subject.work, req.privacy_class.as_deref());
+                let so = format!("the {provider} reviewer can't be used and nothing was sent");
+                return json_error(StatusCode::BAD_REQUEST, &crate::privacy::sentence(why, &so, "use that reviewer"));
             }
         }
         reviewers.push(ReviewerSpec {

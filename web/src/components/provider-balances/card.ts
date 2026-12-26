@@ -3,7 +3,8 @@
 
 import { answerLost, GatewayProblem, onSignOut } from '../../mobile/shell/reach';
 import { askNow, readBalances, readLocalOnly, setEnabled, storeKey } from './api';
-import { cannotAsk, LOCAL_ONLY_WORDS, stateWords, takeKey, type Entry } from './logic';
+import { onShownAgain } from '../shownAgain';
+import { AIRPLANE_OFF_WORDS, cannotAsk, ENV_OFF_WORDS, LOCAL_ONLY_WORDS, stateWords, takeKey, UNSURE_OFF_WORDS, type Entry } from './logic';
 
 export const KEY_PROVIDER = 'ollama_cloud';
 const READING = 'Reading the balances…';
@@ -16,6 +17,8 @@ export interface View {
   /** Why the last read failed. */
   problem: string;
   localOnly: boolean;
+  /** Why nothing is sent, when `localOnly`: it names the switch. */
+  offWords: string;
   /** When the list shown was read. */
   readAt: number | null;
   /** By provider: what is being done. */
@@ -26,13 +29,16 @@ export interface View {
   status: string;
 }
 
-const CLOSED = { open: false, reading: false, providers: null, problem: '', localOnly: false, readAt: null, status: '' };
+const CLOSED = { open: false, reading: false, providers: null, problem: '', localOnly: false, offWords: LOCAL_ONLY_WORDS, readAt: null, status: '' };
 
 /** How a change ended: what to say by the provider, and on the status line. */
 interface Ended {
   said?: string;
   status: string;
 }
+
+const offFor = (locked: boolean | 'airplane' | 'env' | 'unsure') =>
+  locked === 'airplane' ? AIRPLANE_OFF_WORDS : locked === 'unsure' ? UNSURE_OFF_WORDS : locked === 'env' ? ENV_OFF_WORDS : LOCAL_ONLY_WORDS;
 
 const reasonOf = (e: unknown) => (e instanceof GatewayProblem ? e.message : '');
 const lost = (e: unknown) => answerLost(e instanceof GatewayProblem ? e.status : null);
@@ -51,6 +57,8 @@ export function createCard(now: () => number = Date.now) {
   let tick = 0;
   let applied = 0;
   let waiting = 0;
+  // Orders the reads of the two switches.
+  let lockAsked = 0;
   const confirmed: Record<string, number> = {};
   // Raised on sign-out: nothing said about an earlier change is kept.
   let signOuts = 0;
@@ -58,6 +66,7 @@ export function createCard(now: () => number = Date.now) {
   async function read(): Promise<void> {
     const mine = opening;
     const started = ++tick;
+    const lockMine = ++lockAsked;
     waiting += 1;
     set({ reading: true });
     const [list, lock] = await Promise.allSettled([readBalances(), readLocalOnly()]);
@@ -65,22 +74,42 @@ export function createCard(now: () => number = Date.now) {
     waiting -= 1;
     if (started < applied) return set({ reading: waiting > 0 });
     applied = started;
+    // A lock that could not be read counts as on.
+    const locked = lock.status === 'fulfilled' ? lock.value : 'unsure';
     if (list.status === 'rejected') {
       const problem = reasonOf(list.reason) || 'Could not read the balances.';
       // After a change, how it ended stays in front.
       const after = view.status && view.status !== READING ? `${view.status} ` : '';
       // Not twice, when the change already ended with these words.
       const status = view.status.endsWith(problem) ? view.status : `${after}${problem}`;
-      return set({ reading: waiting > 0, problem, status });
+      // A switch that holds is shown even when the list could not be read.
+      const held = locked && lockMine === lockAsked ? { localOnly: true, offWords: offFor(locked) } : {};
+      return set({ reading: waiting > 0, problem, status, ...held });
     }
     // A change confirmed after this read began is newer than the read.
     const providers = list.value.map(
       (entry) => ((confirmed[entry.provider] ?? 0) > started && view.providers?.find((p) => p.provider === entry.provider)) || entry,
     );
-    const localOnly =
-      (lock.status === 'fulfilled' && lock.value) || providers.some((p) => p.state === LOCAL_ONLY_WORDS);
-    set({ reading: waiting > 0, providers, problem: '', localOnly, readAt: now() });
+    // The gateway's own sentence where it refused a provider.
+    const held = providers.find((p) => p.held);
+    const localOnly = Boolean(locked) || Boolean(held);
+    const offWords = held ? held.state : offFor(locked);
+    // The switches read again meanwhile are newer than this read of them.
+    const lockNow = lockMine === lockAsked ? { localOnly, offWords } : {};
+    set({ reading: waiting > 0, providers, problem: '', ...lockNow, readAt: now() });
   }
+
+  /** Shown again: the switches are not known until read. No provider is asked. */
+  async function lockAgain(): Promise<void> {
+    if (!view.open) return;
+    const mine = opening;
+    const read = ++lockAsked;
+    set({ localOnly: true, offWords: UNSURE_OFF_WORDS });
+    const locked = await readLocalOnly().catch(() => 'unsure' as const);
+    if (mine !== opening || read !== lockAsked) return;
+    set({ localOnly: Boolean(locked), offWords: offFor(locked) });
+  }
+  let stopLooking: (() => void) | null = null;
 
   const nameOf = (provider: string) => view.providers?.find((p) => p.provider === provider)?.name ?? provider;
 
@@ -130,8 +159,12 @@ export function createCard(now: () => number = Date.now) {
     get: () => view,
     subscribe(listener: () => void) {
       listeners.add(listener);
+      stopLooking ??= onShownAgain(() => void lockAgain());
       return () => {
         listeners.delete(listener);
+        if (listeners.size > 0) return;
+        stopLooking?.();
+        stopLooking = null;
       };
     },
     async open() {

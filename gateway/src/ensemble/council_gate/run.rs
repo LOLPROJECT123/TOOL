@@ -56,9 +56,20 @@ fn joined(
     }
 }
 
+/// The level as it was chosen, whatever a switch says: for the words of a
+/// refusal only.
+fn chosen(_: &Database, candidates: &[&str]) -> String {
+    crate::privacy::chosen(candidates)
+}
+
+/// Why the work is held to this computer.
+pub(super) fn held(db: &Database, work: &Work, requested: Option<&str>) -> crate::privacy::Cause {
+    let own = joined(chosen, db, work, requested);
+    crate::privacy::cause(db, crate::privacy::Of::Work, &own, own == crate::privacy::LOCAL_ONLY)
+}
+
 pub(super) enum Refusal {
-    /// `airplane`: Airplane Mode is why the level is Local Only.
-    Level { class: String, provider: String, airplane: bool },
+    Level { cause: crate::privacy::Cause, provider: String },
     Paid { provider: String },
 }
 
@@ -66,21 +77,10 @@ impl Refusal {
     /// Said when nothing has been sent.
     pub(super) fn response(&self) -> Response {
         match self {
-            Refusal::Level { provider, airplane: true, .. } => json_error(
+            Refusal::Level { cause, provider } => json_error(
                 StatusCode::FORBIDDEN,
-                &format!("Airplane Mode is on, so the {provider} reviewer can't be used. Nothing was sent."),
+                &crate::privacy::sentence(*cause, &format!("the {provider} reviewer can't be used and nothing was sent"), "use that reviewer"),
             ),
-            Refusal::Level { class, provider, .. } => {
-                let set_to = match class.as_str() {
-                    "local_only" => "Local Only",
-                    "fleet" => "your own machines only",
-                    _ => "self-hosted only",
-                };
-                json_error(
-                    StatusCode::FORBIDDEN,
-                    &format!("This work is set to {set_to}, so the {provider} reviewer can't be used. Nothing was sent."),
-                )
-            }
             Refusal::Paid { provider } => json_error(
                 StatusCode::CONFLICT,
                 &format!(
@@ -93,12 +93,8 @@ impl Refusal {
     /// Said when an earlier reviewer had already been sent the text.
     fn stopped(&self) -> String {
         match self {
-            Refusal::Level { airplane: true, .. } => "stopped: Airplane Mode was turned on".into(),
-            Refusal::Level { class, .. } if class == crate::privacy::LOCAL_ONLY => {
-                "stopped: Local Only was turned on".into()
-            }
-            Refusal::Level { class, provider, .. } => {
-                format!("stopped: the privacy level became {class}, which does not allow the {provider} reviewer")
+            Refusal::Level { cause, provider } => {
+                format!("stopped: {}", crate::privacy::sentence(*cause, &format!("the {provider} reviewer was not asked"), "ask it"))
             }
             Refusal::Paid { .. } => "stopped: paid models were turned off".into(),
         }
@@ -123,10 +119,10 @@ pub(super) fn may_send(
     };
     if bars(&class) {
         // The work's own level says why where it would refuse by itself.
-        let own = joined(crate::privacy::to_save, db, work, requested);
-        let airplane = !bars(&own) && crate::privacy::lock_source(db) == Some(crate::privacy::AIRPLANE);
-        let class = if bars(&own) { own } else { class };
-        return Err(Refusal::Level { class, provider: spec.provider.clone(), airplane });
+        let own = joined(chosen, db, work, requested);
+        let level = if bars(&own) { own.clone() } else { class };
+        let cause = crate::privacy::cause(db, crate::privacy::Of::Work, &level, bars(&own));
+        return Err(Refusal::Level { cause, provider: spec.provider.clone() });
     }
     let owner_allows = || matches!(db.get_setting(ALLOW_PAID_KEY), Ok(Some((v, _))) if v == json!(true));
     if (third_party || leaves) && !(allow_paid && owner_allows()) {

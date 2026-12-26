@@ -1,7 +1,7 @@
 //! Owner-only routes. Agent and phone tokens are refused by their route
 //! allowlists and, again, by `OwnerOnly`.
 
-use super::fetch::{refused, Engine, Round, AIRPLANE_ON};
+use super::fetch::{refused, words, Engine, Round};
 use super::store::{self, Row};
 use super::{Provider, EVERY_SECS, REFRESH_SECS};
 use crate::api::AppState;
@@ -93,11 +93,24 @@ fn state_words(p: Provider, row: &Row, key_stored: bool, blocked: Option<&str>, 
     }
 }
 
+fn held_name(cause: crate::privacy::Cause) -> &'static str {
+    use crate::privacy::Cause;
+    match cause {
+        Cause::Airplane { .. } => "airplane",
+        Cause::Own { level: "fleet" | "self_hosted", .. } => "level",
+        _ => "local_only",
+    }
+}
+
 fn entry(state: &AppState, engine: &Engine, p: Provider, session: Option<&str>) -> anyhow::Result<Body> {
     let row = store::load(&state.db, p)?;
     let now = (engine.clock)();
     let key_stored = state.vault.stored_key(p.id()).is_some();
-    let blocked = refused(&state.db, session);
+    let cause = refused(&state.db, session);
+    let blocked = cause.map(words);
+    let said = state_words(p, &row, key_stored, blocked.as_deref(), now);
+    // Which switch holds it, where that is what the state says.
+    let held = cause.filter(|_| Some(&said) == blocked.as_ref()).map(held_name);
     let mut out = json!({
         "provider": p.id(),
         "name": p.name(),
@@ -105,10 +118,13 @@ fn entry(state: &AppState, engine: &Engine, p: Provider, session: Option<&str>) 
         "enabled": row.enabled,
         "key_stored": key_stored,
         "what_on_means": what_on_means(p),
-        "state": state_words(p, &row, key_stored, blocked, now),
+        "state": said,
         "old": row.is_old(now),
         "amounts": [],
     });
+    if let Some(held) = held {
+        out["held"] = json!(held);
+    }
     if let Some(answer) = &row.answer {
         out["amounts"] = json!(answer.amounts);
         out["measured_at"] = json!(rfc3339(answer.measured_at));
@@ -180,9 +196,9 @@ async fn refresh(
         Err(e) => return unreadable(e),
     };
     if matches!(round, Round::LocalOnly) {
-        let why = match refused(&state.db, session) {
-            Some(AIRPLANE_ON) => "Airplane Mode",
-            Some(why) if !why.starts_with("Local Only") => "Privacy level",
+        let why = match refused(&state.db, session).map(held_name) {
+            Some("airplane") => "Airplane Mode",
+            Some("level") => "Privacy level",
             _ => "Local Only",
         };
         audit(&state, &actor, p, "refresh", "denied", why);

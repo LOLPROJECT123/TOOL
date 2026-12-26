@@ -19,9 +19,27 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::time::Duration;
 
-pub const LOCAL_ONLY_REFUSAL: &str = "Local Only is on for this chat, and this request could leave your computer.";
-pub const AIRPLANE_REFUSAL: &str = "Airplane Mode is on, and this request could leave your computer.";
-pub const PRIVACY_REFUSAL: &str = "This chat's privacy does not allow the internet, and this request could leave your computer.";
+/// Said of another host for a call that has to stay on this computer.
+pub fn host_refusal(cause: crate::privacy::Cause, owner: bool) -> String {
+    said(cause, "only loopback hosts can be called", owner)
+}
+
+/// Said of a route on this computer that could leave it.
+pub fn route_refusal_for(cause: crate::privacy::Cause, owner: bool) -> String {
+    said(cause, "this request was not sent: it could leave your computer", owner)
+}
+
+/// The same as the owner reads it.
+#[cfg(test)]
+pub fn route_refusal(cause: crate::privacy::Cause) -> String {
+    route_refusal_for(cause, true)
+}
+
+fn said(cause: crate::privacy::Cause, so: &str, owner: bool) -> String {
+    let say = if owner { crate::privacy::sentence } else { crate::privacy::ask_owner };
+    say(cause, so, "send this")
+}
+
 pub const UNKNOWN_ROUTE_REFUSAL: &str = "TOOL doesn't know this Ollama route, so nothing was sent.";
 /// More different names than this in one request are not asked about.
 const MAX_NAMES: usize = 4;
@@ -44,7 +62,7 @@ pub struct Request<'a> {
     pub content_type: Option<&'a str>,
     /// Set when the request has to stay on this computer: what is said when
     /// it could not.
-    pub keep_here: Option<&'static str>,
+    pub keep_here: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,8 @@
 // Reading the gateway's answers about provider balances, and the words shown
 // for them. Plain functions, no React.
 
+import { envOnly } from '../airplane.ts';
+
 export interface Amount {
   label: string;
   kind: 'exact' | 'unknown';
@@ -21,9 +23,16 @@ export interface Entry {
   measured_at?: string;
   age_seconds?: number;
   note?: string;
+  /** Set when `state` is a refusal: what holds it. */
+  held?: string;
 }
 
-export const LOCAL_ONLY_WORDS = 'Local Only is on, so nothing is sent.';
+export const LOCAL_ONLY_WORDS =
+  'Local Only is on, so nothing is sent. Turn it off in Settings → Privacy → Local Only lock (on a phone: Home, the privacy button) to ask for balances.';
+export const ENV_OFF_WORDS = envOnly('ask for balances', 'nothing is sent');
+export const UNSURE_OFF_WORDS =
+  'TOOL could not tell whether Local Only or Airplane Mode is on, so it is treated as on and nothing is asked. Open the balances again to check.';
+export const AIRPLANE_OFF_WORDS = 'Airplane Mode is on, so nothing is sent. Turn it off in Settings → Airplane Mode to ask for balances.';
 export const OFF_WORDS = 'Off. Nothing is sent.';
 export const KEY_STORED = 'Key stored in TOOL';
 export const NO_KEY = 'No key stored';
@@ -87,6 +96,7 @@ export function parseEntry(v: unknown): Entry | null {
     amounts: amounts as Amount[],
     ...(answered && { measured_at: e.measured_at as string, age_seconds: e.age_seconds as number }),
     ...(words(e.note) && { note: bounded(e.note) }),
+    ...(words(e.held) && { held: e.held }),
   };
 }
 

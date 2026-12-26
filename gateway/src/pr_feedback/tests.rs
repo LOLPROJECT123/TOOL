@@ -629,7 +629,7 @@ async fn local_only_blocks_fetch_and_fetch_uses_the_egress_proxy() {
         let chat = e.state.db.create_session("c", class, "qwen3", "ollama", "Auto", "Standard", "native").unwrap().id;
         let (st, v) = call(&e.app, "POST", "/api/pr-feedback/fetch", ROOT, Some(fetch(&chat))).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{class} chat: {v}");
-        assert!(v.to_string().contains("does not allow the internet"), "{class}: {v}");
+        assert!(v.to_string().contains("This chat is set to “"), "{class}: {v}");
     }
     let audit = e.state.db.list_audit_log().unwrap();
     assert_eq!(audit.iter().filter(|r| r["outcome"] == "denied" && r["reason"] == "Privacy level").count(), 2, "{audit:?}");

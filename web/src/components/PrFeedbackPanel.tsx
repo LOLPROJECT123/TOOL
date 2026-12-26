@@ -157,7 +157,7 @@ export function PrFeedbackPanel() {
           </span>
         </div>
       )}
-      {error && <div style={{ color: 'var(--danger, #b42318)' }}>{error}</div>}
+      <div role="alert">{error && <div style={{ color: 'var(--danger, #b42318)' }}>{error}</div>}</div>
       {notice && <div>{notice}</div>}
       {total === 0 && <p>No PR feedback yet. Send a PR snapshot to POST /api/pr-feedback/ingest.</p>}
       {items.map((it) => (

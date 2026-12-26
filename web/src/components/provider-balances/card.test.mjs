@@ -70,7 +70,7 @@ function respond(what, url, init) {
   if (answers[what]) return answers[what];
   if (url === '/api/settings/local-only') {
     const enabled = locked;
-    return () => json(200, { enabled });
+    return () => json(200, { enabled, airplane: false });
   }
   if (what === `GET ${LIST}`) {
     const body = structuredClone({ providers: Object.values(server) });
@@ -209,9 +209,20 @@ test('Local Only is known from the setting or from a provider state', async () =
   assert.equal((await opened()).get().localOnly, true);
   locked = false;
   assert.equal((await opened()).get().localOnly, false);
-  answers['GET /api/settings/local-only'] = () => json(500, {});
-  server.deepseek.state = 'Local Only is on, so nothing is sent.';
-  assert.equal((await opened()).get().localOnly, true);
+  server.deepseek.state = 'Local Only is on, so nothing is asked of DeepSeek.';
+  server.deepseek.held = 'local_only';
+  const held = (await opened()).get();
+  assert.equal(held.localOnly, true);
+  assert.equal(held.offWords, server.deepseek.state);
+});
+
+test('a lock that cannot be read counts as on', async () => {
+  for (const given of [() => json(500, {}), () => json(200, { enabled: false }), () => json(200, { enabled: false, airplane: 'no' })]) {
+    answers['GET /api/settings/local-only'] = given;
+    const view = (await opened()).get();
+    assert.equal(view.localOnly, true);
+    assert.match(view.offWords, /could not tell whether Local Only or Airplane Mode is on/);
+  }
 });
 
 test('one change at a time per provider, and providers do not wait for each other', async () => {
@@ -408,6 +419,42 @@ test('an empty key is not sent', async () => {
   const card = await opened();
   await card.saveKey({ value: '   ' });
   assert.equal(asked('POST /api/providers/key'), 0);
+});
+
+for (const [was, before, now] of [['Off', false, true], ['On', true, false]]) {
+  test(`shown again, an older "${was}" does not stay while the switches are read`, async () => {
+    const listeners = [];
+    globalThis.document = { visibilityState: 'visible', addEventListener: (type, run) => listeners.push(run), removeEventListener() {} };
+    try {
+      locked = before;
+      const card = createCard(() => 0);
+      const leave = card.subscribe(() => {});
+      await card.open();
+      assert.equal(card.get().localOnly, before);
+      const slow = held();
+      hold['GET /api/settings/local-only'] = slow;
+      locked = now;
+      calls = [];
+      for (const run of listeners) run();
+      assert.equal(card.get().localOnly, true);
+      assert.match(card.get().offWords, /Unknown|could not/i);
+      slow.release();
+      for (let i = 0; i < 10; i++) await settle();
+      assert.equal(card.get().localOnly, now);
+      // No provider is asked for this.
+      assert.deepEqual(calls.map((c) => c.what), ['GET /api/settings/local-only']);
+      leave();
+    } finally {
+      delete globalThis.document;
+    }
+  });
+}
+
+test('a switch that is on is shown even when the list of balances fails', async () => {
+  locked = true;
+  answers[`GET ${LIST}`] = () => json(500, {});
+  const card = await opened();
+  assert.equal(card.get().localOnly, true);
 });
 
 test('the key field is a password field that nothing keeps', () => {

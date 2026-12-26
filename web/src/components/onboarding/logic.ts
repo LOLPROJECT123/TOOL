@@ -1,7 +1,9 @@
 // Pure logic for the first-launch readiness flow and reusable empty states.
 // Kept DOM-free and erasable-syntax-only so Node can test it directly.
 
-export const DISMISS_KEY = 'harness.onboarding.dismissed.v1';
+import { AIRPLANE_BADGE, TREATED_AS_ON, airplaneHolds } from '../airplane.ts';
+
+export const DISMISS_KEY ='harness.onboarding.dismissed.v1';
 export const FORBIDDEN_TEXT = 'This device may not do this.';
 export const UNKNOWN_MODEL_TEXT = 'Unknown — could not read models';
 export const TOTAL_STEPS = 3;
@@ -148,7 +150,7 @@ export function createInitialReadiness(): ReadinessCheck {
     gateway: 'checking',
     gatewayDetail: 'Checking local gateway...',
     localOnly: 'checking',
-    localOnlyLabel: 'Checking...',
+    localOnlyLabel: TREATED_AS_ON,
     startingModel: 'checking',
     startingModelLabel: 'Checking...',
     checkedAt: null,
@@ -236,6 +238,9 @@ export function parseLocalOnlyResult(status: number, body: unknown): { status: L
   }
   if (body.source === 'env') {
     return { status: 'locked_by_host', label: 'Locked by host' };
+  }
+  if (airplaneHolds(body)) {
+    return { status: 'on', label: AIRPLANE_BADGE };
   }
   if (body.enabled === true) {
     return { status: 'on', label: 'On' };

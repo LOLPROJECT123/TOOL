@@ -256,12 +256,16 @@ pub fn get_voice_settings() -> VoiceSettings {
 const STT_IDS: &[&str] = &["whisper_cpp"];
 const TTS_IDS: &[&str] = &["phonon_tts", "supertonic_tts", "windows_sapi_offline"];
 
+/// Said of a setting that would let voice go out while it is held here.
+pub fn offline_only_words(cause: crate::privacy::Cause) -> String {
+    crate::privacy::sentence(cause, "voice providers must stay offline only (offline_only=true)", "change this")
+}
+
 /// Validates and stores settings. Does not probe binaries (no subprocess).
 pub fn update_voice_settings(next: VoiceSettings, local_only: bool) -> Result<VoiceSettings> {
     if local_only && !next.offline_only {
-        return Err(anyhow!(
-            "Local Only mode requires offline_only=true for voice providers."
-        ));
+        let cause = crate::privacy::Cause::Own { of: crate::privacy::Of::Request, level: crate::privacy::LOCAL_ONLY };
+        return Err(anyhow!(offline_only_words(cause)));
     }
     if !STT_IDS.contains(&next.stt_provider_id.as_str())
         || !TTS_IDS.contains(&next.tts_provider_id.as_str())

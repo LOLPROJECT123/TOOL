@@ -34,9 +34,110 @@ pub const AIRPLANE_SETTING_KEY: &str = "privacy.airplane_mode";
 /// `lock_source` when only Airplane Mode holds the lock.
 pub const AIRPLANE: &str = "airplane";
 
-const LOCAL_ONLY_LEAD: &str = "Local Only is on (for this chat or the whole gateway), so messages only go to models on this computer.";
-const AIRPLANE_LEAD: &str = "Airplane Mode is on, so messages only go to models on this computer.";
+/// Where the two switches are on the pages.
+pub const AIRPLANE_PLACE: &str = "Settings → Airplane Mode";
+pub const LOCAL_ONLY_PLACE: &str = "Settings → Privacy → Local Only lock (on a phone: Home, the privacy button)";
+
 const ALLOW_OWN_COMPUTERS: &str = " For another computer, allow your own computers.";
+/// What a model call that is held to this computer says it is held to.
+const ONLY_MODELS_HERE: &str = "messages only go to models on this computer";
+
+/// Whose own level refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Of {
+    Chat,
+    Team,
+    Work,
+    Run,
+    Request,
+}
+
+/// Why something is refused for Local Only, Airplane Mode or a privacy level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// The environment variable. `airplane_too`: Airplane Mode is on as well.
+    /// `own_too`: the thing's own level refuses as well.
+    Env { airplane_too: bool, own_too: Option<(Of, &'static str)> },
+    /// The Local Only setting. `unreadable`: it could not be read, so it
+    /// counts as on.
+    Setting { unreadable: bool, airplane_too: bool, own_too: Option<(Of, &'static str)> },
+    Airplane { unreadable: bool },
+    /// The thing's own level refuses, whatever the switches say.
+    Own { of: Of, level: &'static str },
+    /// The chat's level could not be read.
+    UnreadableChat,
+    /// A switch held it when it was checked and no longer does.
+    SwitchedSince,
+}
+
+/// The one builder of every sentence that refuses for Local Only, Airplane
+/// Mode or a privacy level: the cause, what is not done (`so`), and where the
+/// cause is changed in order `to` do it.
+pub fn sentence(cause: Cause, so: &str, to: &str) -> String {
+    let airplane_as_well = |on: bool| if on { format!(" Airplane Mode is on as well: turn it off in {AIRPLANE_PLACE} too.") } else { String::new() };
+    let own_as_well = |own: Option<(Of, &'static str)>| own.map_or_else(String::new, |(of, level)| format!(" {} is set to {} as well.", whose(of).0, level_name(level)));
+    let unread = |switch: &str, place: &str| format!("TOOL could not read whether {switch} is on, so it is treated as on and {so}. Turn it off in {place} to save it again and {to}.");
+    match cause {
+        Cause::Env { airplane_too, own_too } => format!(
+            "Local Only is on, so {so}. {LOCK_ENV_VAR} set it where TOOL is started, not on the page: remove it there and restart TOOL to {to}.{}{}",
+            own_as_well(own_too),
+            airplane_as_well(airplane_too)
+        ),
+        Cause::Setting { unreadable: false, airplane_too, own_too } => {
+            format!("Local Only is on, so {so}. Turn it off in {LOCAL_ONLY_PLACE} to {to}.{}{}", own_as_well(own_too), airplane_as_well(airplane_too))
+        }
+        Cause::Setting { unreadable: true, airplane_too, own_too } => {
+            format!("{}{}{}", unread("Local Only", LOCAL_ONLY_PLACE), own_as_well(own_too), airplane_as_well(airplane_too))
+        }
+        Cause::Airplane { unreadable: false } => format!("Airplane Mode is on, so {so}. Turn it off in {AIRPLANE_PLACE} to {to}."),
+        Cause::Airplane { unreadable: true } => unread("Airplane Mode", AIRPLANE_PLACE),
+        Cause::Own { of, level } => {
+            let (what, fix) = whose(of);
+            format!("{what} is set to {}, so {so}. {fix} to {to}.", level_name(level))
+        }
+        Cause::UnreadableChat => format!("TOOL could not read this chat's privacy level, so it counts as Local Only and {so}. Open another chat to {to}."),
+        Cause::SwitchedSince => format!("A privacy switch was on when this was checked, so {so}. Try again to {to}."),
+    }
+}
+
+/// What a level belongs to, and how another one is chosen for it.
+fn whose(of: Of) -> (&'static str, &'static str) {
+    match of {
+        Of::Chat => ("This chat", "Start a new chat with another level"),
+        Of::Team => ("This team", "Run the team with another level"),
+        Of::Work => ("This work", "Start it with another level"),
+        Of::Run => ("This run", "Start a run with another level"),
+        Of::Request => ("This request", "Send it with another level"),
+    }
+}
+
+fn level_name(level: &str) -> &'static str {
+    match normalize(level) {
+        // Curly quotes: they read the same in a JSON reply.
+        "fleet" => "“linked devices” (none can be linked yet)",
+        "self_hosted" => "“My own computers”",
+        "api_ok" => "API Allowed",
+        _ => "Local Only",
+    }
+}
+
+/// `sentence` for a caller who is not the owner and cannot change either
+/// switch: it says whom to ask, and names no variable or page.
+pub fn ask_owner(cause: Cause, so: &str, to: &str) -> String {
+    let switch = match cause {
+        Cause::Env { .. } | Cause::Setting { unreadable: false, .. } => "Local Only is on",
+        Cause::Setting { unreadable: true, .. } => "TOOL could not read whether Local Only is on, so it is treated as on",
+        Cause::Airplane { unreadable: false } => "Airplane Mode is on",
+        Cause::Airplane { unreadable: true } => "TOOL could not read whether Airplane Mode is on, so it is treated as on",
+        Cause::Own { of, level } => {
+            let what = whose(of).0;
+            return format!("{what} is set to {}, so {so}. Ask the owner for another level to {to}.", level_name(level));
+        }
+        Cause::UnreadableChat => "TOOL could not read this chat's privacy level, so it counts as Local Only",
+        Cause::SwitchedSince => return format!("A privacy switch was on when this was checked, so {so}. Try again to {to}."),
+    };
+    format!("{switch}, so {so}. Ask the owner to change that to {to}.")
+}
 
 /// Canonical spelling of a privacy class. Unknown values fail closed.
 pub fn normalize(class: &str) -> &'static str {
@@ -97,6 +198,11 @@ pub struct Refused {
     pub class: &'static str,
     pub to: Destination,
     text: String,
+    /// What the cause holds it to, and what was found out about the destination.
+    so: &'static str,
+    detail: String,
+    /// Whose level `class` is.
+    whose: Of,
 }
 
 impl Refused {
@@ -130,34 +236,50 @@ pub(crate) fn refused(class: &str, to: Destination, provider: &str, endpoint: Op
         && endpoint
             .and_then(|e| parse_endpoint(e).ok())
             .is_some_and(|u| u.host_str().map(classify_host) == Some(HostClass::UnknownName));
-    // Each text stays under 300 characters, the most a queued message keeps.
+    // Each text stays short enough for a queued message to keep whole.
     // Never said of a custom server, which is refused on this computer too.
     let here = if custom { "" } else { " If that is this computer, use 127.0.0.1." };
     let engines = "Use Ollama, llama.cpp, LM Studio or vLLM.";
-    let text = if class == "self_hosted" {
-        let lead = "This chat's privacy is \"My own computers\": messages only go to this computer and your own network.";
-        if unplaceable {
-            format!("{lead} TOOL cannot tell where {shown} leads, so it counts as the internet and nothing was sent. Use an IP address or a .local name.")
+    let (so, detail) = if class == "self_hosted" {
+        let detail = if unplaceable {
+            format!("TOOL cannot tell where {shown} leads, so it counts as the internet and nothing was sent. Use an IP address or a .local name.")
         } else {
-            format!("{lead} {name} is on the internet, so nothing was sent. Choose a model on your computers, or a chat that allows outside providers.")
-        }
-    } else {
-        let lead = if class == "fleet" {
-            "This chat's privacy is \"linked devices\" (none can be linked yet), so messages only go to models on this computer."
-        } else {
-            LOCAL_ONLY_LEAD
+            format!("{name} is on the internet, so nothing was sent. Choose a model on your computers, or a chat that allows outside providers.")
         };
-        match to {
+        ("messages only go to this computer and your own network", detail)
+    } else {
+        let detail = match to {
             // On this computer, only an outside provider's kind is refused.
-            Destination::InProcess | Destination::ThisComputer if custom => format!("{lead} TOOL cannot tell if the custom server at {shown} passes them on, so nothing was sent. {engines}"),
-            Destination::InProcess | Destination::ThisComputer => format!("{lead} {name} counts as an outside provider, so nothing was sent. {engines}"),
-            Destination::LocalNetwork => format!("{lead} {shown} is on your network, so nothing was sent.{here}{ALLOW_OWN_COMPUTERS}"),
-            Destination::Internet if unplaceable && custom => format!("{lead} TOOL cannot tell where {shown} leads, so nothing was sent. {engines}"),
-            Destination::Internet if unplaceable => format!("{lead} TOOL cannot tell where {shown} leads, so nothing was sent.{here}"),
-            Destination::Internet => format!("{lead} {name} is on the internet, so nothing was sent. Choose a model on this computer."),
-        }
+            Destination::InProcess | Destination::ThisComputer if custom => format!("TOOL cannot tell if the custom server at {shown} passes them on, so nothing was sent. {engines}"),
+            Destination::InProcess | Destination::ThisComputer => format!("{name} counts as an outside provider, so nothing was sent. {engines}"),
+            Destination::LocalNetwork => format!("{shown} is on your network, so nothing was sent.{here}{ALLOW_OWN_COMPUTERS}"),
+            Destination::Internet if unplaceable && custom => format!("TOOL cannot tell where {shown} leads, so nothing was sent. {engines}"),
+            Destination::Internet if unplaceable => format!("TOOL cannot tell where {shown} leads, so nothing was sent.{here}"),
+            Destination::Internet => format!("{name} is on the internet, so nothing was sent. Choose a model on this computer."),
+        };
+        (ONLY_MODELS_HERE, detail)
     };
-    Refused { class, to, text }
+    let text = format!("{} {detail}", sentence(Cause::Own { of: Of::Request, level: class }, so, "send this"));
+    Refused { class, to, text, so, detail, whose: Of::Request }
+}
+
+impl Refused {
+    /// The same refusal, for `cause`.
+    fn for_cause(self, cause: Cause) -> Refused {
+        let detail = match cause {
+            Cause::Own { .. } | Cause::UnreadableChat => self.detail.clone(),
+            // Another level does not get past a switch.
+            _ => self.detail.replacen(ALLOW_OWN_COMPUTERS, "", 1),
+        };
+        let text = format!("{} {detail}", sentence(cause, self.so, "send this"));
+        Refused { text, ..self }
+    }
+
+    /// The same refusal, saying whose own level it is.
+    pub fn of(self, of: Of) -> Refused {
+        let cause = Cause::Own { of, level: self.class };
+        Refused { whose: of, ..self.for_cause(cause) }
+    }
 }
 
 /// True if an env-var value means "on".
@@ -168,7 +290,17 @@ pub fn env_flag_on(value: Option<&str>) -> bool {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the environment variable, on this thread only.
+    pub(crate) static TEST_ENV_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn env_lock_on() -> bool {
+    #[cfg(test)]
+    if TEST_ENV_LOCK.get() {
+        return true;
+    }
     env_flag_on(std::env::var(LOCK_ENV_VAR).ok().as_deref())
 }
 
@@ -185,6 +317,11 @@ pub fn airplane_on(db: &Database) -> bool {
 }
 
 fn stored_on(db: &Database, key: &str) -> bool {
+    stored(db, key) != Some(false)
+}
+
+/// A switch as stored; `None`: it cannot be read.
+fn stored(db: &Database, key: &str) -> Option<bool> {
     // Read directly, so an error is seen.
     let row = db.with_conn(|conn| {
         Ok(conn
@@ -192,12 +329,54 @@ fn stored_on(db: &Database, key: &str) -> bool {
             .optional()?)
     });
     match row {
-        Ok(None) => false,
-        Ok(Some(text)) => serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("enabled")?.as_bool())
-            .unwrap_or(true),
-        Err(_) => true,
+        Ok(None) => Some(false),
+        Ok(Some(text)) => serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("enabled")?.as_bool()),
+        Err(_) => None,
+    }
+}
+
+/// Airplane Mode as the cause, if it is on.
+pub fn airplane_cause(db: &Database) -> Option<Cause> {
+    let on = stored(db, AIRPLANE_SETTING_KEY);
+    (on != Some(false)).then_some(Cause::Airplane { unreadable: on.is_none() })
+}
+
+/// The switch that holds the whole gateway now, the two ways to turn Local
+/// Only on named before Airplane Mode.
+pub fn held_by(db: &Database) -> Option<Cause> {
+    let airplane = airplane_cause(db);
+    #[cfg(test)]
+    after_lock_read();
+    let airplane_too = airplane.is_some();
+    if env_lock_on() {
+        Some(Cause::Env { airplane_too, own_too: None })
+    } else if setting_lock_on(db) {
+        Some(Cause::Setting { unreadable: stored(db, LOCK_SETTING_KEY).is_none(), airplane_too, own_too: None })
+    } else {
+        // Airplane Mode as first read: a switch turned meanwhile frees nothing.
+        airplane.or_else(|| airplane_cause(db))
+    }
+}
+
+/// `cause` of a switch, saying that the thing's own level refuses as well.
+fn with_own(cause: Cause, own: Option<(Of, &'static str)>) -> Cause {
+    match cause {
+        Cause::Env { airplane_too, .. } => Cause::Env { airplane_too, own_too: own },
+        Cause::Setting { unreadable, airplane_too, .. } => Cause::Setting { unreadable, airplane_too, own_too: own },
+        other => other,
+    }
+}
+
+/// Why something of level `own`, which refuses by itself if `own_refuses`, is
+/// refused. Airplane Mode is never the cause of what would be refused anyway.
+pub fn cause(db: &Database, of: Of, own: &str, own_refuses: bool) -> Cause {
+    let level = normalize(own);
+    match held_by(db) {
+        Some(c @ (Cause::Env { .. } | Cause::Setting { .. })) => with_own(c, own_refuses.then_some((of, level))),
+        Some(c) if !own_refuses => c,
+        // Turned off between the check and these words: the level did not refuse.
+        None if !own_refuses && level == API_OK => Cause::SwitchedSince,
+        _ => Cause::Own { of, level },
     }
 }
 
@@ -233,17 +412,26 @@ pub fn to_save(db: &Database, candidates: &[&str]) -> String {
     out.to_string()
 }
 
-/// `refusal`, naming Airplane Mode where that is what holds everything to this
-/// computer.
+/// `refusal`, naming the gateway-wide switch that holds everything to this
+/// computer and where it is turned off.
 pub fn named(db: &Database, refusal: Refused) -> Refused {
-    if refusal.class != LOCAL_ONLY || lock_source(db) != Some(AIRPLANE) {
-        return refusal;
+    explain(db, refusal, None)
+}
+
+/// `named`, where `own` is the refusal the thing's own level gives by itself:
+/// that one is kept unless a Local Only switch is the cause.
+pub fn explain(db: &Database, refusal: Refused, own: Option<Refused>) -> Refused {
+    if refusal.class != LOCAL_ONLY {
+        return own.unwrap_or(refusal);
     }
-    let text = refusal
-        .text
-        .replacen(LOCAL_ONLY_LEAD, AIRPLANE_LEAD, 1)
-        .replacen(ALLOW_OWN_COMPUTERS, "", 1);
-    Refused { text, ..refusal }
+    match held_by(db) {
+        Some(c @ (Cause::Env { .. } | Cause::Setting { .. })) => refusal.for_cause(with_own(c, own.map(|o| (o.whose, o.class)))),
+        held => match (own, held) {
+            (Some(own), _) => own,
+            (None, Some(c)) => refusal.for_cause(c),
+            (None, None) => refusal,
+        },
+    }
 }
 
 /// Resolve the class to send to the provider layer: the strictest of all
@@ -255,10 +443,66 @@ pub fn effective(db: &Database, candidates: &[&str]) -> String {
     for c in candidates {
         out = stricter(out, c);
     }
-    if local_only_locked(db) {
+    let locked = local_only_locked(db);
+    #[cfg(test)]
+    after_lock_read();
+    if locked {
         out = LOCAL_ONLY;
     }
     out.to_string()
+}
+
+/// The stricter of the levels as they were chosen, whatever a switch says: for
+/// the words of a refusal. Never decide a send with this.
+pub fn chosen(candidates: &[&str]) -> String {
+    candidates.iter().fold(API_OK, |out, c| stricter(out, c)).to_string()
+}
+
+/// `chosen` for a send from TOOL's own pages. Beside a Local Only switch the
+/// page sends "Local Only" by itself, so only what the chat has recorded counts
+/// as its own level. For the words only.
+pub fn chosen_for_words(db: &Database, recorded: Option<&str>, asked: &str) -> String {
+    let recorded = recorded.unwrap_or(API_OK);
+    if env_lock_on() || setting_lock_on(db) {
+        chosen(&[recorded])
+    } else {
+        chosen(&[recorded, asked])
+    }
+}
+
+/// `effective` and `to_save` of the same candidates, from one reading of the
+/// lock: what is taken in by the second is never stricter than what is sent.
+pub fn levels(db: &Database, candidates: &[&str]) -> (String, String) {
+    let source = lock_source(db);
+    #[cfg(test)]
+    after_lock_read();
+    let mut own: &'static str = API_OK;
+    for c in candidates {
+        own = stricter(own, c);
+    }
+    let sent = if source.is_some() { LOCAL_ONLY } else { own };
+    let kept = if matches!(source, Some("env" | "setting")) { LOCAL_ONLY } else { own };
+    (sent.to_string(), kept.to_string())
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_LOCK_READ: std::cell::RefCell<Option<Box<dyn Fn()>>> = Default::default();
+}
+
+/// Run `hook` after each reading of the lock for a level, on this thread.
+#[cfg(test)]
+pub(crate) fn set_test_after_lock_read(hook: Option<Box<dyn Fn()>>) {
+    AFTER_LOCK_READ.set(hook);
+}
+
+#[cfg(test)]
+fn after_lock_read() {
+    AFTER_LOCK_READ.with_borrow(|hook| {
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -328,8 +572,7 @@ mod tests {
 
     #[test]
     fn every_refusal_fits_in_a_queue_note() {
-        // The longest is the linked devices text for a full IPv6 address, at
-        // 298 characters: do not lengthen it.
+        // What a queued message keeps is `chat_queue`'s note length.
         let ipv6 = "http://[fd00:1234:5678:9abc:def0:1234:5678:9abc]:11434/v1";
         let name = "http://the-computer-in-the-back-office:11434/v1";
         for class in ["local_only", "fleet", "self_hosted"] {
@@ -337,7 +580,7 @@ mod tests {
                 for provider in ["ollama", "openai_compat", "azure_foundry", "claude"] {
                     for endpoint in [None, Some(ipv6), Some(name)] {
                         let text = refused(class, to, provider, endpoint).to_string();
-                        assert!(text.chars().count() < 300, "{} {text}", text.chars().count());
+                        assert!(text.chars().count() < 450, "{} {text}", text.chars().count());
                         if provider != "openai_compat" {
                             assert!(!text.contains("custom server"), "{text}");
                         }
@@ -428,13 +671,122 @@ mod tests {
         for to in [Destination::ThisComputer, Destination::LocalNetwork, Destination::Internet] {
             for provider in ["ollama", "openai_compat", "claude"] {
                 let text = named(&db, refused("local_only", to, provider, Some("http://192.168.1.50:1"))).to_string();
-                assert!(text.starts_with("Airplane Mode is on, so messages only go to"), "{text}");
+                assert!(text.starts_with("Airplane Mode is on, so messages only go to models on this computer. Turn it off in Settings → Airplane Mode to send this. "), "{text}");
                 assert!(!text.contains("Local Only") && !text.contains("allow your own"), "{text}");
+                // What a queued message keeps.
+                assert!(text.chars().count() <= 600, "{}: {text}", text.chars().count());
             }
         }
+        // The chat's own level is kept where only Airplane Mode holds.
+        let own = || Some(lan().of(Of::Chat));
+        assert!(explain(&db, lan(), own()).to_string().starts_with("This chat is set to Local Only, so "));
 
         set(&db, LOCK_SETTING_KEY, true);
-        assert!(named(&db, lan()).to_string().starts_with("Local Only is on"));
+        for text in [named(&db, lan()).to_string(), explain(&db, lan(), own()).to_string()] {
+            assert!(text.starts_with("Local Only is on, so messages only go to models on this computer. Turn it off in Settings → Privacy → Local Only lock (on a phone: Home, the privacy button) to send this. ") && text.contains("Airplane Mode is on as well: turn it off"), "{text}");
+        }
+    }
+
+    /// A switch turned off between a refusal and its words does not leave the
+    /// widest level named as the reason.
+    #[test]
+    fn a_switch_turned_off_before_the_words_does_not_blame_the_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        if env_lock_on() {
+            return;
+        }
+        for text in [sentence(cause(&db, Of::Chat, API_OK, false), "nothing was sent", "send this"), ask_owner(cause(&db, Of::Chat, API_OK, false), "nothing was sent", "send this")] {
+            assert_eq!(text, "A privacy switch was on when this was checked, so nothing was sent. Try again to send this.");
+        }
+    }
+
+    /// Airplane Mode turned off between the two looks of `held_by` does not
+    /// read as "no switch holds".
+    #[test]
+    fn a_switch_turned_between_two_readings_frees_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        if env_lock_on() {
+            return;
+        }
+        for local_goes_on in [true, false] {
+            set(&db, AIRPLANE_SETTING_KEY, true);
+            set(&db, LOCK_SETTING_KEY, false);
+            let other = Database::open(&dir.path().join("p.db")).unwrap();
+            set_test_after_lock_read(Some(Box::new(move || {
+                set(&other, LOCK_SETTING_KEY, local_goes_on);
+                set(&other, AIRPLANE_SETTING_KEY, false);
+            })));
+            let held = held_by(&db);
+            set_test_after_lock_read(None);
+            assert!(held.is_some(), "Local Only goes on: {local_goes_on}");
+        }
+    }
+
+    /// Files besides this one may say the two names, but not refuse with a
+    /// sentence of their own: what is listed here refuses nothing.
+    #[test]
+    fn no_other_file_has_its_own_refusal_sentence() {
+        const NOT_REFUSALS: [&str; 12] = [
+            // Words written to the audit log.
+            "\"Airplane Mode\",",
+            "=> \"Airplane Mode\"",
+            "_ => \"Local Only\"",
+            "(\"Local Only\", ",
+            "(\"Airplane Mode\", ",
+            "reason == \"Airplane Mode\"",
+            // What something is, or was.
+            "so Local Only blocks it.",
+            "while Local Only was on",
+            "gate_privacy",
+            "Audit outcome denied",
+            "A Local Only chat was pointed",
+            "respect workspace and Local Only boundaries",
+        ];
+        const ALSO: [&str; 3] = [
+            "turning off approvals, the sandbox or Local Only",
+            "Local Only lock stored in",
+            // Pi is not run at all: no switch is why.
+            "that enforces Local Only and gives Pi",
+        ];
+        fn walk(root: &std::path::Path, dir: &std::path::Path, read: &mut usize, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                // Below `src` only: where the code is checked out says nothing.
+                let shown = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                if path.is_dir() {
+                    walk(root, &path, read, found);
+                    continue;
+                }
+                let name = shown.rsplit('/').next().unwrap();
+                if !name.ends_with(".rs") || name == "privacy.rs" || shown.contains("test") {
+                    continue;
+                }
+                *read += 1;
+                let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                // A file's own tests are at its end.
+                let tests = source
+                    .match_indices("#[cfg(test)]\nmod ")
+                    .find(|(at, found)| source[at + found.len()..].lines().next().is_some_and(|l| l.ends_with('{')));
+                let code = &source[..tests.map_or(source.len(), |(at, _)| at)];
+                // A text that goes on over lines is read as one line.
+                let mut parts = code.split("\\\n");
+                let mut joined = parts.next().unwrap_or_default().to_string();
+                parts.for_each(|part| joined.push_str(part.trim_start()));
+                for line in joined.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+                    let quoted = line.split('"').skip(1).step_by(2).any(|s| s.contains("Local Only") || s.contains("Airplane Mode"));
+                    if quoted && !NOT_REFUSALS.iter().chain(&ALSO).any(|ok| line.contains(ok)) {
+                        found.push(format!("{shown}: {line}"));
+                    }
+                }
+            }
+        }
+        let (mut read, mut found) = (0, Vec::new());
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src, &src, &mut read, &mut found);
+        assert!(read > 100, "only {read} files were read");
+        assert!(found.is_empty(), "these should be made by privacy::sentence:\n{}", found.join("\n"));
     }
 
     #[test]
