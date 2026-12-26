@@ -2478,14 +2478,15 @@ fn cover_args(hidden: &[PathBuf], home: Option<&Path>, home_flag: &str, git: &[P
 /// it (it cannot be made, removed, renamed or have its mode changed).
 pub(crate) const SEATBELT_DEV_NULL: &str = "(allow file-write-data (literal \"/dev/null\"))";
 
-/// Seatbelt rules denying the protected directories (contents and writes).
+/// Seatbelt rules denying the protected directories (contents, writes and
+/// second names for a file).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn seatbelt_protected_rules() -> String {
     let dirs = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
     dirs.iter()
         .map(|d| {
             let p = d.to_string_lossy().replace(['"', '\\'], "");
-            format!("(deny file-read-data file-write* (subpath \"{}\"))", p)
+            format!("(deny file-read-data file-write* (subpath \"{p}\"))(deny file-link (subpath \"{p}\"))")
         })
         .collect()
 }
@@ -3285,7 +3286,7 @@ fn build_isolated_command(
             // programs can load. Metadata stays readable so path lookups work.
             let mut profile = String::from(
                 "(version 1)(allow default)(deny network*)\
-                 (deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
+                 (deny file-read-data file-link (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
                  (deny file-write*)",
             );
             // The gateway data dir (auth token, database) is denied even if
@@ -3298,7 +3299,10 @@ fn build_isolated_command(
             // re-allow reading files in a workspace under /private/var/folders.
             profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
-                profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", ws));
+                // `file-link`, a second name for a file, is named beside it
+                // because the deny above names it: git, cargo, pnpm and uv
+                // make second names here.
+                profile.push_str(&format!("(allow file-write* file-link (subpath \"{}\"))", ws));
                 // `subpath` includes the folder itself: without this a command
                 // could remove the workspace folder and create a link with its
                 // name (to a folder under /Users), which the next run would
@@ -3314,7 +3318,7 @@ fn build_isolated_command(
                 let h = h.to_string_lossy().replace(['"', '\\'], "");
                 profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", h));
                 if *sandbox_mode != SandboxMode::ReadOnly {
-                    profile.push_str(&format!("(allow file-write* (subpath \"{}\"))", h));
+                    profile.push_str(&format!("(allow file-write* file-link (subpath \"{}\"))", h));
                     profile.push_str(&seatbelt_keep_root(&h));
                 }
             }
