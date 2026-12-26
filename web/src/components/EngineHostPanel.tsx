@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 import {
   CACHE_NOT_COUNTED,
   changes,
@@ -180,7 +181,10 @@ const known = (v: number | null | undefined, unit = '') => (v == null ? 'unknown
 
 export function EngineHostPanel() {
   const { status, unknown } = useEngineStatus();
-  const [options, setOptions] = useState<Options>({ programs: [], models: [], hidden_programs: 0 });
+  const offered = useRead<Options>('/api/engine-host/options', (b) => lists(b, 'programs', 'models'));
+  // Null while not known: not read yet, or the read failed.
+  const found = offered.problem ? null : offered.data;
+  const options = found ?? { programs: [], models: [], hidden_programs: 0 };
   const [program, setProgram] = useState('');
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -198,20 +202,6 @@ export function EngineHostPanel() {
   // The pressed button turns off or goes away, and focus would be lost with it.
   const change = (how: 'save' | 'remove') =>
     focusIfUntouched(document, store[how], () => valueList.current, page.current.signal);
-  const loadOptions = useCallback(async () => {
-    try {
-      const res = await fetch('/api/engine-host/options');
-      if (!res.ok) store.report(await errorText(res));
-      else setOptions(await res.json());
-    } catch (e) {
-      store.report(e instanceof Error ? e.message : String(e));
-    }
-  }, [store]);
-
-  useEffect(() => {
-    void loadOptions();
-  }, [loadOptions]);
-
   // `start` and `restart` answer only after the model check, so Stop stays usable meanwhile.
   const post = async (path: string, body?: unknown, about: string | null = null) => {
     const setBusy = path === 'stop' ? setStopping : setStarting;
@@ -296,7 +286,7 @@ export function EngineHostPanel() {
     <div className="card">
       <div className="card-header">
         <h3 className="card-title">llama.cpp server</h3>
-        <button className="btn sm" disabled={busy} onClick={() => void loadOptions()}>
+        <button className="btn sm" disabled={busy} onClick={() => void offered.again()}>
           Refresh lists
         </button>
       </div>
@@ -313,6 +303,8 @@ export function EngineHostPanel() {
           {error}
         </div>
       )}
+
+      {readNote([['the list of programs and model files', offered]])}
 
       <div role="status">
         <strong>
@@ -373,7 +365,11 @@ export function EngineHostPanel() {
           Program
           <select style={select} value={program} onChange={(e) => setProgram(e.target.value)}>
             <option value="">
-              {options.programs.length === 0 ? 'No llama-server found on this computer' : 'Pick llama-server'}
+              {!found
+                ? 'Which programs are installed is not known'
+                : options.programs.length === 0
+                  ? 'No llama-server found on this computer'
+                  : 'Pick llama-server'}
             </option>
             {options.programs.map((p) => (
               <option key={p.path} value={p.path}>

@@ -165,7 +165,8 @@ async function page(picker, onPage = bot) {
       return url === '/api/bots' ? json(201, { ...bot, id: 'b2' }) : json(200, {});
     }
     if (url === '/api/bots') return json(200, { bots: [onPage] });
-    return json(200, {});
+    // A bot with nothing said, remembered or scheduled.
+    return json(200, { messages: [], memories: [], routines: [] });
   };
   const view = mount(AgentHubView);
   await view.settle();

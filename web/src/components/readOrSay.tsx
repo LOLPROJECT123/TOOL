@@ -19,7 +19,26 @@ export interface Read<T> {
 export const lists = (body: unknown, ...names: string[]) =>
   names.every((n) => Array.isArray((body as Record<string, unknown> | null)?.[n]));
 
-const NONE = { url: null as string | null, data: null, problem: null, why: '', reading: false };
+/** One read, with why it failed. For a panel that keeps its own state. */
+export async function readOnce<T>(url: string, fits: (body: unknown) => boolean) {
+  let data: T | null = null;
+  let problem: Problem | null = null;
+  let why = '';
+  try {
+    const res = await fetch(url);
+    const body = await res.json().catch(() => null);
+    if (res.ok && fits(body)) data = body as T;
+    else {
+      problem = res.status === 401 ? 'signed-out' : res.status === 403 ? 'not-allowed' : 'failed';
+      if (!res.ok && typeof body?.error === 'string') why = body.error;
+    }
+  } catch {
+    problem = 'failed';
+  }
+  return { data, problem, why };
+}
+
+const NONE ={ url: null as string | null, data: null, problem: null, why: '', reading: false };
 
 /** Reads `url` at first and whenever it changes (null: not yet). Only the answer
  *  to the newest read counts; `done` gets it, or null when that read failed. */
@@ -36,20 +55,7 @@ export function useRead<T>(url: string | null, fits: (body: unknown) => boolean,
     if (url === null) return;
     const mine = ++newest.current;
     setState((s) => ({ ...(s.url === url ? s : NONE), url, reading: true }));
-    let data: T | null = null;
-    let problem: Problem | null = null;
-    let why = '';
-    try {
-      const res = await fetch(url);
-      const body = await res.json().catch(() => null);
-      if (res.ok && fits(body)) data = body as T;
-      else {
-        problem = res.status === 401 ? 'signed-out' : res.status === 403 ? 'not-allowed' : 'failed';
-        if (!res.ok && typeof body?.error === 'string') why = body.error;
-      }
-    } catch {
-      problem = 'failed';
-    }
+    const { data, problem, why } = await readOnce<T>(url, fits);
     if (mine !== newest.current) return;
     setState((s) => ({ url, data: problem === 'failed' ? s.data : data, problem, why, reading: false }));
     done?.(data);
@@ -71,7 +77,8 @@ export function useRead<T>(url: string | null, fits: (body: unknown) => boolean,
 async function readAgain(retry: Read<unknown>[], button: HTMLElement | undefined) {
   const had = !!button && document.activeElement === button;
   const region = button?.closest<HTMLElement>('[role="status"]');
-  await Promise.all(retry.map((r) => r.again()));
+  // Parts that one read brings share its function, which is then asked once.
+  await Promise.all([...new Set(retry.map((r) => r.again))].map((again) => again()));
   if (!had || !region) return;
   // After the screen has taken in the answers.
   window.setTimeout(() => {
@@ -85,7 +92,7 @@ async function readAgain(retry: Read<unknown>[], button: HTMLElement | undefined
 /** Says which of these reads failed and offers them again. The status region is
  *  always there, so that what appears in it is announced. `older` is set while
  *  what was read before is still on the screen. */
-export function readNote(parts: [name: string, read: Read<unknown>][], older = false) {
+export function readNote(parts: [name: string, read: Read<unknown>][], older = false, padding?: string) {
   const failed = parts.filter(([, r]) => r.problem);
   const names = failed.map(([name]) => name).join(', ').replace(/, ([^,]*)$/, ' and $1');
   const what = names.charAt(0).toUpperCase() + names.slice(1);
@@ -98,7 +105,8 @@ export function readNote(parts: [name: string, read: Read<unknown>][], older = f
       ? ': you are not allowed to see it.'
       : `.${failed[0]?.[1].why ? ` ${failed[0][1].why}` : ''}`;
   return (
-    <div role="status" style={{ fontSize: 12 }}>
+    // Always here, so padding goes to the sides only: empty it takes no room.
+    <div role="status" style={{ fontSize: 12, padding }}>
       {failed.length > 0 && (
         <p>
           {/* Taken out while reading, so that a second failure is announced too. */}

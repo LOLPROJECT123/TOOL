@@ -179,7 +179,7 @@ export const AccountNotes: React.FC = () => {
 
   return (
     <div style={{ marginTop: 14 }}>
-      <div style={{ fontWeight: 600 }}>Your notes on provider accounts</div>
+      <h4 style={{ fontWeight: 600, fontSize: 'inherit', margin: 0 }}>Your notes on provider accounts</h4>
       <div style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0' }}>
         Only what you type. TOOL looks nothing up and does not know what your account includes. Kept on this computer. To remove a
         note, clear both boxes and save.

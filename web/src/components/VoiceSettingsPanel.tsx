@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 interface VoiceProvider {
   id: string;
@@ -28,34 +29,23 @@ async function errorText(res: Response): Promise<string> {
 }
 
 export const VoiceSettingsPanel: React.FC = () => {
-  const [providers, setProviders] = useState<VoiceProvider[]>([]);
-  const [settings, setSettings] = useState<VoiceSettings>({
-    enabled: false,
-    stt_provider_id: 'whisper_cpp',
-    tts_provider_id: 'phonon_tts',
-    offline_only: true,
-  });
+  const voice = useRead<{ providers: VoiceProvider[]; settings: VoiceSettings }>(
+    '/api/voice/providers',
+    (b) => lists(b, 'providers') && typeof (b as { settings?: VoiceSettings }).settings?.enabled === 'boolean',
+  );
+  const providers = voice.data?.providers ?? [];
+  // What was picked here since the read. Until the settings are read they are
+  // not known, and nothing can be saved from made-up ones.
+  const [edited, setSettings] = useState<VoiceSettings | null>(null);
+  const settings = voice.problem ? null : (edited ?? voice.data?.settings ?? null);
   const [demoResult, setDemoResult] = useState<string>('');
   const [error, setError] = useState<string>('');
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    fetch('/api/voice/providers')
-      .then(async (r) => {
-        if (!r.ok) throw new Error(await errorText(r));
-        return r.json();
-      })
-      .then((d) => {
-        setProviders(d.providers ?? []);
-        if (d.settings) setSettings(d.settings);
-      })
-      .catch((e: unknown) =>
-        setError(`Could not load voice providers: ${e instanceof Error ? e.message : String(e)}`),
-      );
-  }, []);
-
-  const save = async (next: VoiceSettings) => {
-    const prev = settings;
+  const save = async (change: Partial<VoiceSettings>) => {
+    if (!settings) return;
+    const prev = edited;
+    const next = { ...settings, ...change };
     setSettings(next);
     setError('');
     try {
@@ -113,16 +103,18 @@ export const VoiceSettingsPanel: React.FC = () => {
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <input
             type="checkbox"
-            checked={settings.enabled}
-            onChange={(e) => save({ ...settings, enabled: e.target.checked })}
+            checked={settings?.enabled ?? false}
+            disabled={!settings}
+            onChange={(e) => save({ enabled: e.target.checked })}
           />
-          Turn on voice
+          Turn on voice{settings ? '' : ' (not known whether it is on)'}
         </label>
         <select
           className="select-pill"
           aria-label="Speech-to-text provider"
-          value={settings.stt_provider_id}
-          onChange={(e) => save({ ...settings, stt_provider_id: e.target.value })}
+          value={settings?.stt_provider_id ?? ''}
+          disabled={!settings}
+          onChange={(e) => save({ stt_provider_id: e.target.value })}
         >
           {providers
             .filter((p) => p.role === 'stt')
@@ -135,8 +127,9 @@ export const VoiceSettingsPanel: React.FC = () => {
         <select
           className="select-pill"
           aria-label="Text-to-speech provider"
-          value={settings.tts_provider_id}
-          onChange={(e) => save({ ...settings, tts_provider_id: e.target.value })}
+          value={settings?.tts_provider_id ?? ''}
+          disabled={!settings}
+          onChange={(e) => save({ tts_provider_id: e.target.value })}
         >
           {providers
             .filter((p) => p.role === 'tts')
@@ -149,12 +142,13 @@ export const VoiceSettingsPanel: React.FC = () => {
         <button
           className="btn-secondary"
           onClick={runDemo}
-          disabled={busy || !settings.enabled}
-          title={settings.enabled ? '' : 'Turn on voice first'}
+          disabled={busy || !settings?.enabled}
+          title={settings?.enabled ? '' : 'Turn on voice first'}
         >
           {busy ? 'Testing…' : 'Test voice'}
         </button>
       </div>
+      {readNote([['the voice settings', voice]])}
       {error && (
         <p role="alert" style={{ marginTop: 8, fontSize: 12, color: 'var(--danger, #c0392b)' }}>
           {error}

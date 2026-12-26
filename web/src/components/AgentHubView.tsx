@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
 import { useFocusTrap } from '../i18n/a11y';
+import { lists, readNote, readOnce, type Problem } from './readOrSay';
 import { BOT_STOP_FAILED, BOT_STOPPED, HANDOFF_STOPPED, isStoppedReply, MAY_STILL_RUN, Run, STILL_RUNNING } from '../stops';
 import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords, type SendResult } from './botSend';
 import {
@@ -130,6 +131,16 @@ const RobotAvatar: React.FC<{ shape: string; color: string; size?: number }> = (
   );
 };
 
+const UNREAD_BOTS = { done: false, problem: null as Problem | null, why: '', reading: false };
+const UNREAD_PART = { data: null as unknown, problem: null as Problem | null, why: '' };
+const UNREAD_BOT = {
+  said: UNREAD_PART,
+  kept: UNREAD_PART,
+  planned: UNREAD_PART,
+  reading: false,
+  had: { said: false, kept: false, planned: false },
+};
+
 export const AgentHubView: React.FC = () => {
   const [viewMode, setViewMode] = useState<'bots' | 'team'>('bots');
   const [bots, setBots] = useState<BotProfile[]>([]);
@@ -137,6 +148,11 @@ export const AgentHubView: React.FC = () => {
   const [messages, setMessages] = useState<BotMessage[]>([]);
   const [memories, setMemories] = useState<BotMemoryEntry[]>([]);
   const [routines, setRoutines] = useState<BotRoutine[]>([]);
+  // What became of the reads. A list is only "none" after it was read as none.
+  const [botsRead, setBotsRead] = useState<{ done: boolean; problem: Problem | null; why: string; reading: boolean }>(UNREAD_BOTS);
+  const [botData, setBotData] = useState(UNREAD_BOT);
+  const newestBots = useRef(0);
+  const newestBotData = useRef(0);
   // What is typed, and what did not go, belong to their bot. Memory only.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [notices, setNotices] = useState<Record<string, string>>({});
@@ -201,43 +217,57 @@ export const AgentHubView: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const loadBots = async () => {
-    try {
-      const res = await fetch('/api/bots');
-      if (res.ok) {
-        const data = await res.json();
-        const list: BotProfile[] = data.bots || [];
-        setBots(list);
-        if (list.length > 0 && !list.some((b) => b.id === activeBotId)) {
-          setActiveBotId(list[0].id);
-        }
-      }
-    } catch {
-      // ignore offline
+    const mine = ++newestBots.current;
+    setBotsRead((r) => ({ ...r, reading: true }));
+    const { data, problem, why } = await readOnce<{ bots: BotProfile[] }>('/api/bots', (b) => lists(b, 'bots'));
+    if (mine !== newestBots.current) return;
+    setBotsRead((r) => ({ done: r.done || !!data, problem, why, reading: false }));
+    if (problem && problem !== 'failed') setBots([]);
+    if (!data) return;
+    setBots(data.bots);
+    if (data.bots.length > 0 && !data.bots.some((b) => b.id === activeBotId)) {
+      setActiveBotId(data.bots[0].id);
     }
   };
 
+  // Each of the three fails or succeeds on its own.
   const loadActiveBotData = async (botId: string) => {
-    try {
-      const [mRes, memRes, rtRes] = await Promise.all([
-        fetch(`/api/bots/${encodeURIComponent(botId)}/messages`),
-        fetch(`/api/bots/${encodeURIComponent(botId)}/memory`),
-        fetch(`/api/bots/${encodeURIComponent(botId)}/routines`),
-      ]);
-      const [said, kept, planned] = await Promise.all(
-        [mRes, memRes, rtRes].map((r) => (r.ok ? r.json() : null)),
-      );
-      // Another bot was opened meanwhile: this is not its conversation.
-      if (shownBot.current !== botId) return;
-      if (said) {
-        setMessages(said.messages || []);
-        known.current = { botId, ids: new Set((said.messages || []).map((m: BotMessage) => m.id)) };
-      }
-      if (kept) setMemories(kept.memories || []);
-      if (planned) setRoutines(planned.routines || []);
-    } catch {
-      // ignore offline
-    }
+    // An action begun on another bot can end now; its read must not count as
+    // the newest one, or the answer for the bot on screen would be dropped.
+    if (shownBot.current !== botId) return;
+    const mine = ++newestBotData.current;
+    const part = <T,>(what: string, name: string) =>
+      readOnce<T>(`/api/bots/${encodeURIComponent(botId)}/${what}`, (b) => lists(b, name));
+    setBotData((d) => ({ ...d, reading: true }));
+    const [said, kept, planned] = await Promise.all([
+      part<{ messages: BotMessage[] }>('messages', 'messages'),
+      part<{ memories: BotMemoryEntry[] }>('memory', 'memories'),
+      part<{ routines: BotRoutine[] }>('routines', 'routines'),
+    ]);
+    // Another bot was opened, or a newer read made, meanwhile.
+    if (shownBot.current !== botId || mine !== newestBotData.current) return;
+    const refused = (r: { problem: Problem | null }) => !!r.problem && r.problem !== 'failed';
+    // Whether what is on screen for each part came from a read.
+    const has = (r: { data: unknown; problem: Problem | null }, before: boolean) => !!r.data || (before && !refused(r));
+    setBotData((d) => ({
+      said,
+      kept,
+      planned,
+      reading: false,
+      had: { said: has(said, d.had.said), kept: has(kept, d.had.kept), planned: has(planned, d.had.planned) },
+    }));
+    if (said.data) {
+      setMessages(said.data.messages);
+      known.current = { botId, ids: new Set(said.data.messages.map((m) => m.id)) };
+    } else if (refused(said)) setMessages([]);
+    if (kept.data) setMemories(kept.data.memories);
+    else if (refused(kept)) setMemories([]);
+    if (planned.data) setRoutines(planned.data.routines);
+    else if (refused(planned)) setRoutines([]);
   };
+
+  // One function for the three parts, so that "Try again" reads them once.
+  const readBot = () => loadActiveBotData(activeBotId);
 
   // The picker's ordinary read: it loads, starts and sends no model. Nothing
   // in the chat waits for it.
@@ -270,6 +300,7 @@ export const AgentHubView: React.FC = () => {
     setMessages([]);
     setMemories([]);
     setRoutines([]);
+    setBotData(UNREAD_BOT);
     if (activeBotId) loadActiveBotData(activeBotId);
   }, [activeBotId]);
 
@@ -554,9 +585,21 @@ export const AgentHubView: React.FC = () => {
           </button>
         </div>
         <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-          {bots.length} Bots · Shared Workspace &amp; monthly limits per bot
+          {botsRead.done && !botsRead.problem ? bots.length : 'unknown'} Bots · Shared Workspace &amp; monthly limits per bot
         </span>
       </div>
+      {readNote(
+        [
+          ['the list of bots', { ...botsRead, data: null, again: loadBots }],
+          ['the chat', { ...botData.said, data: null, reading: botData.reading, again: readBot }],
+          ['the saved memories', { ...botData.kept, data: null, reading: botData.reading, again: readBot }],
+          ['the routines', { ...botData.planned, data: null, reading: botData.reading, again: readBot }],
+        ],
+        // Only what failed to be read again is older.
+        (botsRead.problem === 'failed' && bots.length > 0) ||
+          (['said', 'kept', 'planned'] as const).some((k) => botData[k].problem === 'failed' && botData.had[k]),
+        '0 16px',
+      )}
 
       {viewMode === 'team' ? (
         <TeamWorkspacePanel />
@@ -997,7 +1040,7 @@ export const AgentHubView: React.FC = () => {
                       {mem.content}
                     </div>
                   ))}
-                  {memories.length === 0 && (
+                  {memories.length === 0 && !!botData.kept.data && (
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>No saved memories yet.</div>
                   )}
                 </div>
@@ -1050,7 +1093,7 @@ export const AgentHubView: React.FC = () => {
                       <div>{rt.prompt}</div>
                     </div>
                   ))}
-                  {routines.length === 0 && (
+                  {routines.length === 0 && !!botData.planned.data && (
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>No routines saved yet.</div>
                   )}
                 </div>
