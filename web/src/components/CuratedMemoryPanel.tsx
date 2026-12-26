@@ -48,10 +48,10 @@ async function errorText(res: Response): Promise<string> {
 
 const PRIVACY_NOTE: Record<string, string> = {
   local_only:
-    'Written in a Local Only chat (or while Local Only was on): it stays in that chat and is only sent to models on this computer or your local network.',
-  fleet: 'Written in a Fleet chat: it stays in that chat and is only sent where Fleet (or a stricter setting) allows.',
+    'Written in a Local Only chat (or while Local Only was on): it stays in that chat and is only sent to models on this computer.',
+  fleet: 'Written in a Linked devices chat: it stays in that chat and is only sent to models on this computer until devices can be linked.',
   self_hosted:
-    'Written in a Self-hosted chat: it stays in that chat and is only sent where Self-hosted (or a stricter setting) allows.',
+    'Written in a My own computers chat: it stays in that chat and is only sent where My own computers (or a stricter setting) allows.',
 };
 
 function age(unix: number, now: number): string {

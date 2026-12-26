@@ -229,6 +229,13 @@ async fn a_model_behind_loopback_has_to_run_here_in_every_class() {
 
 #[tokio::test]
 async fn local_only_keeps_ollama_to_routes_that_stay_here() {
+    for class in ["fleet", "self_hosted"] {
+        let l = Loop::new(Kind::Ollama, class).await;
+        let why = "This chat's privacy does not allow the internet, and this request could leave your computer.";
+        for path in ["/api/pull", "/api/web_search", "/v1/messages"] {
+            l.refused(path, r#"{"q":"PROMPTTEXT"}"#, why).await;
+        }
+    }
     let l = Loop::new(Kind::Ollama, "local_only").await;
     for path in ["/api/pull", "/api/push", "/api/create", "/api/web_search", "/api/experimental/web_search", "/v1/messages", "/api/unknown", "/other"] {
         l.refused(path, r#"{"q":"PROMPTTEXT"}"#, LOCAL_TEXT).await;

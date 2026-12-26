@@ -100,14 +100,19 @@ pub fn check_team_admission(
         return Err(anyhow!("At least one unmuted participant is required."));
     }
 
-    if req.privacy_class == "local_only" {
-        if let Some(paid) = active.iter().find(|p| is_third_party_api(&p.provider)) {
-            return Err(anyhow!(
-                "Blocked by privacy policy: local_only workspace refuses paid/external participant '{}' ({}). Remove paid participants or switch workspace privacy class to api_ok.",
-                paid.display_name,
-                paid.provider
-            ));
+    // An address nothing is ever sent to is refused with words about the address.
+    for p in &active {
+        let sends = is_third_party_api(&p.provider) || crate::providers::is_local_engine(&p.provider);
+        if let Some(address) = p.endpoint.as_deref().filter(|e| sends && !e.trim().is_empty()) {
+            crate::providers::validate_endpoint(&p.provider, address, false)
+                .map_err(|e| anyhow!("'{}' cannot take part in this team. {}", p.display_name, e))?;
         }
+    }
+    let refused = active.iter().find_map(|p| {
+        crate::providers::privacy_refusal_for(&req.privacy_class, &p.provider, p.endpoint.as_deref()).map(|r| (p, r))
+    });
+    if let Some((p, refusal)) = refused {
+        return Err(anyhow!("'{}' cannot take part in this team. {}", p.display_name, refusal));
     }
 
     let local_count = active
@@ -172,7 +177,7 @@ async fn run_participant_turn(
     };
 
     // If a paid provider has no key configured yet, return a transparent dry-run structured response
-    // (still blocked if privacy_class == local_only, which check_team_admission already enforced!)
+    // (a level that does not allow the provider was refused by check_team_admission)
     if is_third_party_api(&p.provider) && vault.get_key(&p.provider).is_none() {
         let sim_text = format!(
             "[{} · role={} · dry-run (add {} BYOK key for live call)]\nClaim: Structured {} perspective on task '{}'.\nEvidence: Verified constraints, edge cases, and budget guardrails.",
@@ -474,7 +479,21 @@ mod tests {
         )
         .await;
         assert!(blocked.is_err());
-        assert!(blocked.unwrap_err().to_string().contains("local_only"));
+        assert!(blocked.unwrap_err().to_string().contains("messages only go to"));
+
+        let mut unusable = TeamProjectRequest {
+            task: "t".into(),
+            strategy: "solo".into(),
+            privacy_class: "local_only".into(),
+            max_budget_usd: None,
+            max_rounds: None,
+            participants: participants.clone(),
+            human_steering: None,
+        };
+        unusable.participants[0].provider = "ollama".into();
+        unusable.participants[0].endpoint = Some("http://0.0.0.0:9/v1".into());
+        let why = check_team_admission(&unusable, 16.0).unwrap_err().to_string();
+        assert!(why.contains("Use 127.0.0.1 instead."), "{why}");
 
         // 2. api_ok workspace runs blind proposal + challenge round + decision log
         let res = run_team_project(

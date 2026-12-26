@@ -69,17 +69,26 @@ enum Failed {
     Other(String),
 }
 
-/// Local Only for the gateway or for the chat the caller is in. A chat that
-/// cannot be found or read counts as Local Only.
-pub fn local_only(db: &Database, session: Option<&str>) -> bool {
+/// Why nothing may be sent, if so: the gateway lock, or a privacy level of the
+/// caller's chat that does not allow the internet. A chat that cannot be found
+/// or read counts as Local Only.
+pub fn refused(db: &Database, session: Option<&str>) -> Option<&'static str> {
+    const LOCAL: &str = "Local Only is on, so nothing is sent.";
     let class = match session {
-        None => return crate::privacy::local_only_locked(db),
+        None => return crate::privacy::local_only_locked(db).then_some(LOCAL),
         Some(id) => match db.get_session(id) {
             Ok(Some(s)) => s.privacy_class,
-            _ => return true,
+            _ => return Some(LOCAL),
         },
     };
-    crate::privacy::effective(db, &[&class]) == crate::privacy::LOCAL_ONLY
+    let class = crate::privacy::effective(db, &[&class]);
+    if crate::privacy::may_send(&class, crate::providers::Destination::Internet, false) {
+        return None;
+    }
+    Some(match class.as_str() {
+        "fleet" | "self_hosted" => "This chat's privacy does not allow the internet, so nothing is sent.",
+        _ => LOCAL,
+    })
 }
 
 /// The fixed address of one question.
@@ -123,7 +132,7 @@ impl Engine {
             return Err(held("The setting or the key changed."));
         }
         // Last, so nothing comes between it and the send.
-        if local_only(&state.db, session) {
+        if refused(&state.db, session).is_some() {
             return Err(Failed::LocalOnly);
         }
         Ok(())
@@ -196,7 +205,7 @@ impl Engine {
         if !row.enabled || row.stopped.is_some() || too_soon(&row, now, manual) || state.vault.stored_key(p.id()).is_none() {
             return Ok(Round::NotAsked);
         }
-        if local_only(&state.db, session) {
+        if refused(&state.db, session).is_some() {
             return Ok(Round::LocalOnly);
         }
         // Written first, so a request cut short still counts.

@@ -51,7 +51,7 @@ async function start(level) {
   view = mount(() => useChat(options));
   await view.settle();
   if (level === 'api_ok') {
-    await view.now.changePrivacy('api_ok');
+    view.now.chooseLevel('api_ok');
     await view.settle();
   }
 }
@@ -76,7 +76,7 @@ describe('a read begun during the switch, holding the lock from before', () => {
           await start(other(next));
           const [put, answerPut] = later();
           g.put = () => put;
-          const done = view.now.changePrivacy(next);
+          const done = view.now.setLock(next === 'local_only');
           await view.settle();
           const [old, answerOld] = later();
           g.get = () => old;
@@ -107,7 +107,7 @@ describe('a read begun during the switch, holding the lock from before', () => {
 
           if (how === '409') return assert.deepEqual(state(), ['local_only', 'on']);
           const allowed = next === 'api_ok' && how === 'answered';
-          assert.deepEqual(state(), [allowed ? 'api_ok' : 'local_only', g.lock ? 'on' : 'off']);
+          assert.deepEqual(state(), ['local_only', g.lock ? 'on' : 'off']);
           if (next === 'local_only') assert.equal(view.now.lockWarn, true);
           if (allowed) assert.equal(view.now.lockWarn, false);
         });
@@ -126,11 +126,11 @@ describe('a switch and what came before it', () => {
       const oldRead = view.now.readLock();
       await view.settle();
       g.get = null;
-      await view.now.changePrivacy(next);
+      await view.now.setLock(next === 'local_only');
       answerOld(json({ enabled: next === 'api_ok' }));
       await oldRead;
       await view.settle();
-      assert.deepEqual(state(), next === 'api_ok' ? ['api_ok', 'off'] : ['local_only', 'on']);
+      assert.deepEqual(state(), ['local_only', next === 'api_ok' ? 'off' : 'on']);
       view.unmount();
     }
   });
@@ -140,9 +140,9 @@ describe('a switch and what came before it', () => {
     await start('local_only');
     const answers = [];
     g.put = () => new Promise((r) => answers.push(r));
-    const older = view.now.changePrivacy('api_ok');
+    const older = view.now.setLock(false);
     await view.settle();
-    const newer = view.now.changePrivacy('local_only');
+    const newer = view.now.setLock(true);
     await view.settle();
     answers[0](json({ enabled: false }));
     await older;
@@ -157,10 +157,10 @@ describe('a switch and what came before it', () => {
 });
 
 describe('the warning over the life of a page', () => {
-  it('comes when the lock goes off and leaves when online models are chosen', async () => {
+  it('comes when the lock goes off and leaves when the owner turns it off here', async () => {
     const g = gateway(false);
     await start('api_ok');
-    await view.now.changePrivacy('local_only');
+    await view.now.setLock(true);
     await view.settle();
     const seen = () => [view.now.gatewayLock, lockLine(view.now.privacy, view.now.gatewayLock, view.now.lockWarn) && view.now.lockWarn];
     const read = async (lock) => {
@@ -172,7 +172,7 @@ describe('the warning over the life of a page', () => {
     assert.deepEqual(seen(), ['on', null]);
     assert.deepEqual(await read(false), ['off', true]);
     assert.deepEqual(await read(true), ['on', null]);
-    await view.now.changePrivacy('api_ok');
+    await view.now.setLock(false);
     await view.settle();
     assert.deepEqual([view.now.gatewayLock, view.now.lockWarn], ['off', false]);
   });

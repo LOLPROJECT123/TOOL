@@ -1,7 +1,7 @@
 //! Owner-only routes. Agent and phone tokens are refused by their route
 //! allowlists and, again, by `OwnerOnly`.
 
-use super::fetch::{local_only, Engine, Round};
+use super::fetch::{refused, Engine, Round};
 use super::store::{self, Row};
 use super::{Provider, EVERY_SECS, REFRESH_SECS};
 use crate::api::AppState;
@@ -73,15 +73,15 @@ fn what_on_means(p: Provider) -> String {
     )
 }
 
-fn state_words(p: Provider, row: &Row, key_stored: bool, blocked: bool, now: i64) -> String {
+fn state_words(p: Provider, row: &Row, key_stored: bool, blocked: Option<&str>, now: i64) -> String {
     if !row.enabled {
         "Off.".into()
     } else if !key_stored {
         "No key stored.".into()
     } else if let Some(why) = &row.stopped {
         format!("{why} Store the key again, or turn this off and on.")
-    } else if blocked {
-        "Local Only is on, so nothing is sent.".into()
+    } else if let Some(why) = blocked {
+        why.into()
     } else if let Some(why) = &row.problem {
         why.clone()
     } else if row.answer.is_none() {
@@ -97,7 +97,7 @@ fn entry(state: &AppState, engine: &Engine, p: Provider, session: Option<&str>) 
     let row = store::load(&state.db, p)?;
     let now = (engine.clock)();
     let key_stored = state.vault.stored_key(p.id()).is_some();
-    let blocked = local_only(&state.db, session);
+    let blocked = refused(&state.db, session);
     let mut out = json!({
         "provider": p.id(),
         "name": p.name(),
@@ -180,7 +180,8 @@ async fn refresh(
         Err(e) => return unreadable(e),
     };
     if matches!(round, Round::LocalOnly) {
-        audit(&state, &actor, p, "refresh", "denied", "Local Only");
+        let privacy = refused(&state.db, session).is_some_and(|why| !why.starts_with("Local Only"));
+        audit(&state, &actor, p, "refresh", "denied", if privacy { "Privacy level" } else { "Local Only" });
     }
     match entry(&state, &engine, p, session) {
         Ok(body) => Json(body).into_response(),

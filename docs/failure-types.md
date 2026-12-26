@@ -76,7 +76,7 @@ The record uses one word for both, so it cannot say which:
   that was not found
 - engine host start `refused`: a check refused it, or the program could not be
   started
-- pull request feedback `denied`: Local Only, or the pull request changed
+- pull request feedback `denied`: Local Only or the privacy level, or the pull request changed
   after approval
 
 ## Chat turns

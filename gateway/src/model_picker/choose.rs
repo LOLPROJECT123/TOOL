@@ -181,15 +181,12 @@ pub fn context_short(e: &Entry, needed: u64) -> Option<String> {
     ))
 }
 
-/// May anything be sent to this entry at this privacy class?
-/// Unknown classes count as Local Only.
+/// May anything be sent to this entry at this privacy class? The levels that
+/// allow this computer only also leave out models of other devices.
 pub fn privacy_allows(privacy_class: &str, e: &Entry) -> bool {
-    match crate::privacy::normalize(privacy_class) {
-        "api_ok" => true,
-        "self_hosted" => e.destination != Destination::Internet,
-        "fleet" => e.destination != Destination::Internet && e.destination != Destination::LocalNetwork,
-        _ => matches!(e.destination, Destination::InProcess | Destination::ThisComputer) && e.group != Group::Fleet,
-    }
+    let own_devices = matches!(crate::privacy::normalize(privacy_class), "api_ok" | "self_hosted");
+    crate::privacy::may_send(privacy_class, e.destination, crate::providers::is_third_party_api(&e.provider))
+        && (own_devices || e.group != Group::Fleet)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]

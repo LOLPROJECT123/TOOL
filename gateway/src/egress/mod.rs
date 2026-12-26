@@ -272,7 +272,7 @@ pub fn check_egress(db: &Database, req: &EgressCheckRequest) -> Result<EgressChe
         (
             false,
             format!(
-                "Blocked by Airplane Mode: zero outbound connections allowed (blocked '{}').",
+                "Blocked by Airplane Mode or the privacy level: nothing may go out to '{}'.",
                 host
             ),
         )

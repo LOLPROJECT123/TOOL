@@ -635,10 +635,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn local_network_addresses_are_checked_too() {
         let mock = with((200, REMOTE), (404, "")).await;
-        // `localhost` as a name counts as the local network.
-        let base = mock.v1().replace("127.0.0.1", "localhost");
+        // A `.local` name counts as the local network.
+        crate::providers::net::test_names::set("origin-check.local", &[&["127.0.0.1"]]);
+        let base = mock.v1().replace("127.0.0.1", "origin-check.local");
         assert_eq!(destination("ollama", Some(&base)), Destination::LocalNetwork);
-        let req = request("ollama", &base, "m", "local_only");
+        let req = request("ollama", &base, "m", "self_hosted");
         assert_eq!(complete(&req).await, (Some(FORWARDED.to_string()), false));
         assert_eq!(stream(&req).await, (Some(FORWARDED.to_string()), false));
         assert_eq!(mock.chats(), 0);

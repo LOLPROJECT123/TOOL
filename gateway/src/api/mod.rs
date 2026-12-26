@@ -514,7 +514,7 @@ fn local_only_lock_status(state: &AppState) -> serde_json::Value {
         "enabled": source.is_some(),
         "source": source,
         "env_var": crate::privacy::LOCK_ENV_VAR,
-        "note": "When on, nothing is sent to paid/third-party APIs from any path: chat, bots, delegation, channel @mentions, cascade solve, router, teams, benchmark and the /v1 proxy."
+        "note": "When on, messages only go to models on this computer, from every path: chat, bots, delegation, channel @mentions, cascade solve, router, teams, benchmark and the /v1 proxy."
     })
 }
 
@@ -1056,6 +1056,11 @@ async fn answer_message(
             req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
         ],
     );
+    // The privacy level, before the message is stored, anything reserved or
+    // an engine asked. The provider layer asks again where it sends.
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, req.endpoint.as_deref()) {
+        return refused;
+    }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
     if let Some(refusal) = model_integrity_refusal(&state, &session_id, &[&model_id]) {
@@ -1303,6 +1308,27 @@ fn start_run(
 ) -> Result<crate::spend::Run, axum::response::Response> {
     let limits = crate::spend::RunLimits::from_env().map_err(|e| spend_refusal(&e))?;
     Ok(crate::spend::Run::start(principal_label, limits.lowered(req_usd, req_steps)))
+}
+
+/// The reply to a chat message its privacy level does not let go: the
+/// sentence, and what the page needs to offer a way on. Nothing was stored.
+fn refused_by_privacy(
+    state: &AppState,
+    session_id: &str,
+    provider: &str,
+    model_id: &str,
+    privacy_class: &str,
+    endpoint: Option<&str>,
+) -> Option<axum::response::Response> {
+    let refusal = crate::providers::privacy_refusal_at(privacy_class, provider, endpoint)?;
+    // Trace (#48): metadata only.
+    crate::trace_log::Turn::start(&state.db, session_id, provider, model_id, privacy_class)
+        .stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::RefusedBeforeSending);
+    let body = serde_json::json!({
+        "error": refusal.to_string(),
+        "privacy_refused": { "class": refusal.class, "destination": refusal.destination_word() }
+    });
+    Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
 }
 
 /// One-call run (a chat reply, a /v1 call, a bot reply): start a run and
@@ -1642,6 +1668,10 @@ pub(crate) async fn stream_message(
             req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
         ],
     );
+    // The privacy level, before the message is stored (also for a queued one).
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, req.endpoint.as_deref()) {
+        return refused;
+    }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
     let context_limit = req.context_limit.unwrap_or(16384);
     // Enforce GGUF integrity gate (#25) on streaming path too.
@@ -1773,6 +1803,7 @@ pub(crate) async fn stream_message(
         max_tokens: 4096,
         context_limit,
     };
+
     // Spend gate (#71), before anything is sent. The local streaming path
     // below is free but still counts as the run's step.
     let permit = match reserve_for(&state, &principal.label(), &gen_req, &replay_history) {
@@ -1846,15 +1877,6 @@ pub(crate) async fn stream_message(
             return RunOutcome::Cancelled;
         }
 
-        if gen_req.privacy_class == "local_only"
-            && crate::providers::is_third_party_api(&gen_req.provider)
-        {
-            return RunOutcome::Blocked(format!(
-                "Blocked by Local Only policy: provider '{}' is a third-party API.",
-                gen_req.provider
-            ));
-        }
-
         // Egress canary check: never allow workspace canary token in outbound payloads
         if gen_req
             .messages
@@ -1867,13 +1889,9 @@ pub(crate) async fn stream_message(
             ));
         }
 
-        // Validate custom endpoint (SSRF/metadata/Local Only check) before any upstream request
+        // Validate custom endpoint (SSRF/metadata check) before any upstream request
         if let Some(ep) = gen_req.endpoint.as_deref().filter(|e| !e.trim().is_empty()) {
-            if let Err(e) = crate::providers::validate_endpoint(
-                &gen_req.provider,
-                ep,
-                gen_req.privacy_class == "local_only",
-            ) {
+            if let Err(e) = crate::providers::validate_endpoint(&gen_req.provider, ep, false) {
                 return RunOutcome::Blocked(e.to_string());
             }
         }
@@ -5564,7 +5582,7 @@ mod security_tests {
     }
 
     fn is_local_only_block(v: &serde_json::Value) -> bool {
-        v.to_string().contains("Blocked by privacy policy")
+        v.to_string().contains("messages only go to")
     }
 
     #[tokio::test]
@@ -5946,10 +5964,12 @@ mod security_tests {
             ))
             .await
             .unwrap();
+        assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
         let blocked_bytes = blocked.into_body().collect().await.unwrap().to_bytes();
         let blocked_str = String::from_utf8_lossy(&blocked_bytes);
-        assert!(blocked_str.contains("event: error"), "expected error event: {}", blocked_str);
+        assert!(blocked_str.contains("privacy_refused"), "expected a privacy refusal: {}", blocked_str);
         assert!(blocked_str.contains("Local Only"), "expected Local Only block: {}", blocked_str);
+        assert!(!blocked_str.contains("event: delta"), "{}", blocked_str);
 
         // Metadata / SSRF endpoint is blocked on streaming endpoint too
         let ssrf = app
@@ -6423,9 +6443,9 @@ mod security_tests {
         let app = build_router(state);
         let sid = new_ollama_session(&app).await;
 
-        let mut body = app
-            .clone()
-            .oneshot(authed_json(
+        let (code, v) = send(
+            &app,
+            authed_json(
                 "POST",
                 &format!("/api/sessions/{}/messages/stream", sid),
                 serde_json::json!({
@@ -6434,18 +6454,18 @@ mod security_tests {
                     "model_id": "gemini-3.5-flash-lite",
                     "privacy_class": "api_ok"
                 }),
-            ))
-            .await
-            .unwrap()
-            .into_body();
-        let evs = read_sse_to_end(&mut body).await;
-        let err = evs.iter().find(|e| e.event == "error").expect("blocked");
-        assert!(err.data["error"].as_str().unwrap().contains("Local Only"), "{:?}", err);
-        assert_eq!(deltas(&evs), "");
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{}", v);
+        assert!(v["error"].as_str().unwrap().contains("Local Only"), "{}", v);
+        assert_eq!(v["privacy_refused"], serde_json::json!({ "class": "local_only", "destination": "internet" }));
 
+        // Nothing was stored and no run was started.
+        assert!(db.list_events_since(&sid, 0).unwrap().is_empty());
         let st = run_status(&app, &sid).await;
-        assert_eq!(st["status"], "failed", "{}", st);
-        // Re-attaching replays the refusal; it never turns into a reply.
+        assert!(st["run"].is_null(), "{}", st);
+        // Re-attaching finds no error and no reply.
         let mut body = app
             .clone()
             .oneshot(authed_get(&format!("/api/sessions/{}/attach", sid)))
@@ -6453,7 +6473,8 @@ mod security_tests {
             .unwrap()
             .into_body();
         let evs = read_sse_to_end(&mut body).await;
-        assert_eq!(count(&evs, "error"), 1);
+        assert_eq!(count(&evs, "error"), 0, "{:?}", evs);
+        assert_eq!(deltas(&evs), "");
         assert!(assistant_texts(&db, &sid).is_empty());
     }
 }

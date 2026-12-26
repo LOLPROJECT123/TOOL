@@ -4,6 +4,7 @@ import type { ChatOption, Key, PickedModel, Selected } from '../../components/Mo
 import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { useSlashCommands } from '../../components/CommandMenu';
+import { levelName, refusalHint } from '../../components/privacyLevel';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { GatewayProblem, getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
@@ -137,6 +138,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The line under a refusal, kept with the error it belongs to. */
+  const [hint, setHint] = useState<{ error: string; line: string } | null>(null);
   const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   /** Held by the call that is sending or queueing the draft, until it is taken. */
@@ -204,7 +207,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       heard(lockWord(lock.enabled));
       setLockSource(lock.source);
       if (!lock.enabled) setLockNote(null);
-      else if (privacyRef.current === 'api_ok') {
+      else if (privacyRef.current !== 'local_only') {
         choose('local_only');
         elsewhere.current = !own;
         if (!own) setLockNote(LOCKED_ELSEWHERE);
@@ -221,7 +224,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const was = privacyRef.current;
     elsewhere.current = true;
     await readLock();
-    const locked = was === 'api_ok' && privacyRef.current === 'local_only';
+    const locked = was !== 'local_only' && privacyRef.current === 'local_only';
     setLockNote(!locked ? null : elsewhere.current ? LOCK_STOPPED : LOCK_STOPPED_OWN);
     return locked;
   };
@@ -263,50 +266,58 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     };
   }, [reachable, ready, setupTry, heard]);
 
-  const changePrivacy = async (next: Privacy) => {
+  /** The level of this page's messages. It never touches the computer's lock. */
+  const chooseLevel = (next: Privacy) => {
+    // A lock that is on rules.
+    if (next !== 'local_only' && gatewayLockRef.current === 'on') return;
+    setError(null);
+    setLockNote(null);
+    if (next !== 'local_only') setLockWarn(false);
+    choose(next);
+  };
+
+  /** The computer's lock, by its own switch only. */
+  const setLock = async (on: boolean) => {
     setError(null);
     setLockNote(null);
     const mine = ++lockChanges.current;
-    const was = privacyRef.current;
     // Stricter counts at once, also for a send made while the gateway answers.
-    if (next === 'local_only') choose(next);
-    setLockWarn(next === 'local_only');
-    askedLocal.current = next === 'local_only';
+    if (on) choose('local_only');
+    setLockWarn(on);
+    askedLocal.current = on;
     putting.current = true;
     let status = 0;
     let data: unknown = {};
     try {
-      const res = await fetch('/api/settings/local-only', postJson({ enabled: next === 'local_only' }, 'PUT'));
+      const res = await fetch('/api/settings/local-only', postJson({ enabled: on }, 'PUT'));
       status = res.status;
       data = await res.json().catch(() => ({}));
     } catch {
       status = 0;
     }
-    if (mine === lockChanges.current) await take(next, mine, switchResult(next, was, status, data));
+    if (mine === lockChanges.current) await take(on, mine, switchResult(on, status, data));
   };
 
-  /** Shows what the answer to a change of the lock means. */
-  const take = async (next: Privacy, mine: number, result: SwitchResult) => {
+  /** Shows what the answer to a turn of the switch means. */
+  const take = async (on: boolean, mine: number, result: SwitchResult) => {
     putting.current = askedLocal.current = false;
-    // Reads begun meanwhile may hold the level from before.
+    // Reads begun meanwhile may hold the lock from before.
     if (!result.unsure) lockChanges.current += 1;
-    choose(result.level);
+    if (result.lock === 'on') choose('local_only');
     heard(result.lock);
     if (result.source !== undefined) setLockSource(result.source);
     if (!result.unsure) {
-      // Online models were allowed: there is nothing left to warn about.
-      if (next === 'api_ok' && result.level === 'api_ok') setLockWarn(false);
+      if (!on && result.lock === 'off') setLockWarn(false);
       setError(result.error);
-      if (result.level === 'api_ok') void readLock();
+      if (result.lock === 'off') void readLock();
       return;
     }
     await readLock();
     // Worded after the read: the lock may be on if only the answer was lost.
     if (mine === lockChanges.current && result.error) {
-      setError(switchFailure(next, result.error, gatewayLockRef.current, privacyRef.current));
+      setError(switchFailure(result.error, gatewayLockRef.current));
     }
   };
-
   const hosted = useHostedModel();
   const pinModel = pinned && pinned.sessionId === chatId ? pinned.model : null;
   const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
@@ -370,8 +381,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if (shown() && !lockUnknownRef.current && level === sendLevel()) setRefused(modelKey(want));
       let why = problemText(res.status, data, UNAVAILABLE_MESSAGE);
       if (pin) why = `${why} This chat's pinned model was not replaced.`;
-      if (atPress === 'local_only' && sendLevel() !== 'local_only') {
-        why = `${why}${/[.!?]$/.test(why) ? '' : '.'} Checked as Local Only, as shown when you pressed Send. Press Send again.`;
+      if (level !== sendLevel()) {
+        why = `${why}${/[.!?]$/.test(why) ? '' : '.'} Checked as ${levelName(level)}, as shown when you pressed Send. Press Send again.`;
       }
       return { error: why };
     }
@@ -857,7 +868,14 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           }
           return;
         }
-        setError(problemText(res.status, data, 'Failed to send the message'));
+        const why = problemText(res.status, data, 'Failed to send the message');
+        // The lock is read again: it decides which way on is named.
+        if (data.privacy_refused) await readLock();
+        const line = data.privacy_refused
+          ? refusalHint(data.privacy_refused, gatewayLockRef.current === 'unknown' ? 'unreadable' : gatewayLockRef.current, privacyRef.current, chatPrivacy)
+          : null;
+        setHint(line ? { error: why, line } : null);
+        setError(why);
         await putBackUnlessStored(sid);
         return;
       }
@@ -1104,7 +1122,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     lockNote,
     closeLockNote: () => setLockNote(null),
     readLock,
-    changePrivacy,
+    chooseLevel,
+    setLock,
     ready,
     setupProblem,
     retrySetup: () => setSetupTry((n) => n + 1),
@@ -1120,6 +1139,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     streamingText,
     metrics,
     error,
+    errorHint: hint && hint.error === error ? hint.line : null,
     closeError: () => setError(null),
     holding,
     stop,

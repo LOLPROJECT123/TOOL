@@ -72,7 +72,7 @@ describe('local-only read-only state labels', () => {
 
   it('shows Unknown instead of Off when unreadable or missing', () => {
     assert.equal(localOnlyStateLabel(null, false), 'Unknown');
-    assert.equal(localOnlyStateLabel(null, true), 'Reading…');
+    assert.equal(localOnlyStateLabel(null, true), 'Checking…');
     assert.equal(localOnlyStateLabel(normalizeLocalOnly({ enabled: false }), false), 'Off');
     assert.equal(localOnlyStateLabel(normalizeLocalOnly({ enabled: true, source: 'env' }), false), 'On');
   });

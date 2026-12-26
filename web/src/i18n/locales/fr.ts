@@ -43,7 +43,7 @@ export const fr: MessageCatalog = {
   'privacy.localOnly': 'Local uniquement',
   'privacy.localOnlyTitle': 'Local uniquement',
   'privacy.localOnlyDescription':
-    "Rien n'est envoyé à des fournisseurs d'IA payants ou externes. Les modèles sur votre propre ordinateur ou votre propre réseau peuvent être utilisés.",
+    "Rien n'est envoyé à des fournisseurs d'IA payants ou externes. Seuls les modèles sur cet ordinateur peuvent être utilisés.",
   'privacy.toggleLabel': "Bloquer les fournisseurs d'IA payants ou externes",
   'privacy.leavesComputer': 'Ceci quitte votre ordinateur.',
   'privacy.mayCostMoney': "Ceci peut coûter de l'argent.",

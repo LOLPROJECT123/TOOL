@@ -22,6 +22,10 @@ import type { ChatOption, Key, PickedModel, Selected } from './components/ModelP
 import { ContextPanel } from './components/ContextPanel';
 import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
 import { ALLOW_PAID_FIRST, decidePaid } from './components/startModel';
+import {
+  LOCK_BUTTON, LOCK_WORDS, OFFERED, ONLY_HERE, badgeWords, chatNote, choiceName, headerBadge, levelName, lockNotTurned, lockStateOf, lockUnconfirmed, refusalHint, sendAs, shortName, stricter, untickedLevel,
+  type Level, type LockState,
+} from './components/privacyLevel';
 import { DesktopMeter } from './components/DesktopMeter';
 import { gpuBandwidth, gpuMemory, replyCost } from './components/meterText';
 import { TracePanel } from './components/TracePanel';
@@ -88,7 +92,7 @@ const BUILTIN_MODELS = [
 /** The provider name the chat uses for a model found on this computer. */
 const chatProvider = (runtime: string) => (['ollama', 'lmstudio', 'basalt'].includes(runtime) ? runtime : 'llamacpp');
 
-const LOCKED_NOTE = 'Local Only is locked for the gateway. Change it in the privacy menu under the message box.';
+const LOCKED_NOTE = 'Local Only is locked for the gateway. Change it in Settings, Privacy.';
 const ENV_LOCKED_NOTE =
   'Local Only is locked by HARNESS_LOCAL_ONLY where the gateway was started. Remove it there and restart TOOL to change this.';
 
@@ -148,12 +152,29 @@ export default function App() {
   const [pinVersion, setPinVersion] = useState(0);
   const [refused, setRefused] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
-  const [privacyClass, setPrivacyClass] = useState<'local_only' | 'api_ok'>('local_only');
+  // The owner's choice on this page. The lock never changes it.
+  const [privacyClass, setPrivacyClass] = useState<Level>('local_only');
+  // The gateway's lock, only as the gateway answered it.
+  const [lockState, setLockState] = useState<LockState>('loading');
   const [localOnlyLockSource, setLocalOnlyLockSource] = useState<string | null>(null);
+  const [lockProblem, setLockProblem] = useState<string | null>(null);
+  const [lockSaving, setLockSaving] = useState(false);
   // Set once the owner uses the privacy level or the lock: loading leaves them alone then.
   const privacyTouched = useRef(false);
-  // The last change of the lock sent from this page.
-  const lockChange = useRef<Promise<void> | null>(null);
+  // The newest read or change of the lock: an older answer is not shown.
+  const lockAsked = useRef(0);
+  const lockBusy = useRef(false);
+  const lockNow = useRef(lockState);
+  lockNow.current = lockState;
+  // The last lock the gateway answered readably.
+  const lockSeen = useRef<'on' | 'off' | null>(null);
+  // Held while a chat is being made: a second one is not made, and nothing is sent.
+  const makingChat = useRef(false);
+  const [holdSend, setHoldSend] = useState(false);
+  // The level chosen before the sidebar's "Local Only" box was ticked.
+  const beforeTick = useRef<Level | null>(null);
+  // The line under a refusal, kept with the error it belongs to.
+  const [hint, setHint] = useState<{ error: string; line: string } | null>(null);
   // Set once the owner sends, queues or opens a chat: nothing is selected after that.
   const started = useRef(false);
   const pinNow = useRef(false);
@@ -219,89 +240,108 @@ export default function App() {
     } catch { /* ignore */ }
   }, []);
 
-  const updatePrivacyPolicy = (next: 'local_only' | 'api_ok') => {
+  /** A choice of level is this page's alone. It never touches the gateway's lock. */
+  const chooseLevel = (next: Level) => {
     privacyTouched.current = true;
-    const earlier = lockChange.current;
-    lockChange.current = (async () => {
-      await earlier;
-      await sendLockChange(next);
-    })();
+    beforeTick.current = null;
+    setPrivacyClass(next);
   };
 
-  const sendLockChange = async (next: 'local_only' | 'api_ok') => {
+  /** The sidebar's "Local Only" box. Unticking goes back to the level before the tick. */
+  const tickLocal = (on: boolean) => {
+    if (!on) {
+      chooseLevel(untickedLevel(beforeTick.current));
+      return;
+    }
+    const before = privacyClass;
+    chooseLevel('local_only');
+    beforeTick.current = before;
+  };
+
+  const showLock = (answer: unknown) => {
+    const state = lockStateOf(answer);
+    if (state !== 'unreadable') lockSeen.current = state;
+    setLockState(state);
+    setLocalOnlyLockSource(state === 'on' ? ((answer as { source?: string | null }).source ?? 'settings') : null);
+  };
+
+  const fetchLock = (within = 10000) =>
+    fetch('/api/settings/local-only', { cache: 'no-store', signal: AbortSignal.timeout(within) })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+
+  /** Reads the lock, shows it and returns it. */
+  const readLock = async (within?: number): Promise<LockState> => {
+    // A change on its way answers for itself.
+    if (lockBusy.current) return lockNow.current;
+    const mine = ++lockAsked.current;
+    const answer = await fetchLock(within);
+    if (mine === lockAsked.current) showLock(answer);
+    return lockStateOf(answer);
+  };
+
+  /**
+   * The lock as it is now, for what cannot be taken back. Waits about two
+   * seconds, then goes by the last readable answer; never seen counts as on.
+   */
+  const lockToday = async (): Promise<'on' | 'off'> => {
+    const read = await readLock(2000);
+    return read === 'on' || read === 'off' ? read : (lockSeen.current ?? 'on');
+  };
+
+  /** Turns the gateway's lock on or off. What is shown changes only by its answer. */
+  const changeLock = async (on: boolean) => {
+    if (lockBusy.current) return;
+    lockBusy.current = true;
+    lockAsked.current += 1;
     privacyTouched.current = true;
-    setChatError(null);
+    setLockSaving(true);
+    setLockProblem(null);
+    const unsure = lockUnconfirmed(on);
     try {
       const res = await fetch('/api/settings/local-only', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: next === 'local_only' }),
+        body: JSON.stringify({ enabled: on }),
+        signal: AbortSignal.timeout(10000),
       });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 409) {
-        setPrivacyClass('local_only');
-        setLocalOnlyLockSource(data.source ?? 'env');
-        setChatError(
-          data.error ||
-            'Local Only is locked on by the gateway environment (HARNESS_LOCAL_ONLY=1) and cannot be disabled from the UI.',
-        );
+      const data = await res.json().catch(() => null);
+      if (res.ok && lockStateOf(data) !== 'unreadable') {
+        showLock(data);
         return;
       }
-      if (!res.ok) {
-        setChatError(data.error || 'Failed to update gateway Local Only lock');
-        return;
-      }
-      setPrivacyClass(data.enabled ? 'local_only' : 'api_ok');
-      setLocalOnlyLockSource(data.source ?? null);
+      setLockProblem(res.ok ? unsure : lockNotTurned(on, data?.error));
+      showLock(await fetchLock());
     } catch {
-      setChatError('Failed to reach gateway to update Local Only lock');
+      setLockProblem(unsure);
+      showLock(await fetchLock());
+    } finally {
+      lockBusy.current = false;
+      setLockSaving(false);
     }
   };
-
   const loadInitial = async () => {
     // The built-in and Local Only until more is known, also if the gateway
     // cannot be asked. A model chosen by hand meanwhile stays.
     const waiting: Selected = { provider: 'local_builtin', model_id: 'qwen3-4b-local' };
     setChosen((now) => (now === chosen ? waiting : now));
     setPrivacyClass('local_only');
-    const changeBefore = lockChange.current;
-    // A locked gateway always shows, whatever was picked while it was read.
-    const showLock = (lock: { enabled?: boolean; source?: string | null }) => {
-      setLocalOnlyLockSource(lock.source ?? null);
-      if (lock.enabled) setPrivacyClass('local_only');
-    };
+    // The lock is shown as soon as its own answer is in.
+    const lockRead = ++lockAsked.current;
+    const lockAnswer = fetchLock().then((answer) => {
+      if (lockRead === lockAsked.current) showLock(answer);
+      return answer;
+    });
     try {
-      const [discRes, sessRes, adaptRes, warmRes, useRes, lockRes] = await Promise.all([
+      const [discRes, sessRes, adaptRes, warmRes, useRes] = await Promise.all([
         fetch('/api/discovery'),
         fetch('/api/sessions'),
         fetch('/api/runtime/adapters'),
         fetch('/api/warm-pool'),
         fetch('/api/usage'),
-        fetch('/api/settings/local-only'),
       ]);
-      let gatewayOff = false;
-      if (lockRes.ok) {
-        const lockData = await lockRes.json();
-        gatewayOff = lockData?.enabled === false;
-        if (lockChange.current === changeBefore) showLock(lockData ?? {});
-      }
-      if (lockChange.current !== changeBefore) {
-        // Changed from here since it was read: read it again once that is done.
-        void (async () => {
-          let change: Promise<void> | null;
-          let now: { enabled?: boolean; source?: string | null } | null;
-          do {
-            change = lockChange.current;
-            await change;
-            now = await fetch('/api/settings/local-only', { signal: AbortSignal.timeout(10000) })
-              .then((r) => (r.ok ? r.json() : null))
-              .catch(() => null);
-          } while (change !== lockChange.current);
-          // Unreadable: the stricter level is shown.
-          if (now) showLock(now);
-          else setPrivacyClass('local_only');
-        })();
-      }
+      const lockData = await lockAnswer;
+      const gatewayOff = lockData?.enabled === false;
       if (discRes.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
@@ -351,11 +391,29 @@ export default function App() {
     } catch {
       // Gateway may still be booting
       setAdapters((now) => now ?? null);
+      if (lockRead === lockAsked.current) showLock(await lockAnswer);
     }
   };
 
   useEffect(() => {
     loadInitial();
+  }, []);
+
+  // Another screen may have changed the lock since.
+  useEffect(() => {
+    if (tab === 'settings') void readLock();
+  }, [tab]);
+  // So may another window or device, while this one was away.
+  useEffect(() => {
+    const look = () => {
+      if (document.visibilityState === 'visible') void readLock();
+    };
+    document.addEventListener('visibilitychange', look);
+    window.addEventListener('focus', look);
+    return () => {
+      document.removeEventListener('visibilitychange', look);
+      window.removeEventListener('focus', look);
+    };
   }, []);
 
   // The note about paid models goes once a model or privacy level is chosen.
@@ -388,6 +446,11 @@ export default function App() {
 
   // Shown in the chat. New chats record the owner's choice, never another
   // chat's pin.
+  const sentAs = sendAs(privacyClass, lockState);
+  // The open chat keeps its own level; the gateway takes the stricter one.
+  const chatLevel = sessions.find((s) => s.id === activeSessionId)?.privacy_class;
+  const usedLevel = stricter(sentAs, chatLevel ?? 'api_ok');
+  const levelNote = chatNote(privacyClass, chatLevel, lockState);
   const selection = resolveSelection(modelOptions, wanted, refused);
   const selectedModel = selection.model;
   const baseModel = resolveSelection(modelOptions, chosen, refused).model;
@@ -419,7 +482,7 @@ export default function App() {
    * The model to send to, checked for this chat. Its pin is read now, not
    * from the screen. Returns a plain message when nothing may be sent.
    */
-  const modelForSend = async (sid: string): Promise<{ model: ChatOption } | { error: string }> => {
+  const modelForSend = async (sid: string, level: Level = sentAs): Promise<{ model: ChatOption } | { error: string }> => {
     let pin: Key | null;
     try {
       pin = await readPin(sid);
@@ -436,7 +499,7 @@ export default function App() {
     if (found.problem) return { error: UNAVAILABLE_MESSAGE };
     // A choice from the picker is checked again, even if the chat lists it too.
     if (!pin && found.listed && !chosen.fromPicker) return { model: found.model };
-    const answer = await askToUse({ session_id: sid, privacy_class: privacyClass, provider: want.provider, model_id: want.model_id, hosted: want.hosted });
+    const answer = await askToUse({ session_id: sid, privacy_class: level, provider: want.provider, model_id: want.model_id, hosted: want.hosted });
     if ('unconfirmed' in answer) return { error: MODEL_NOT_CONFIRMED };
     if ('why' in answer) {
       if (shown()) setRefused(modelKey(want));
@@ -482,15 +545,33 @@ export default function App() {
     }
   };
 
-  const ensureSession = async (): Promise<string> => {
+  /** Runs `make` unless a chat is already being made. */
+  const oneChatAtATime = async <T,>(make: () => Promise<T>): Promise<T | undefined> => {
+    if (makingChat.current) return undefined;
+    makingChat.current = true;
+    setHoldSend(true);
+    try {
+      return await make();
+    } finally {
+      makingChat.current = false;
+      setHoldSend(false);
+    }
+  };
+
+  /** The chat to send in, the level to send with, and the level the chat has recorded. */
+  const ensureSession = async (): Promise<{ sid: string; level: Level; recorded: unknown }> => {
     started.current = true;
-    if (activeSessionId) return activeSessionId;
+    if (activeSessionId) {
+      return { sid: activeSessionId, level: sentAs, recorded: sessions.find((s) => s.id === activeSessionId)?.privacy_class };
+    }
+    // A new chat keeps its level for good, so the lock is read first.
+    const level = sendAs(privacyClass, await lockToday());
     const res = await fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title: prompt.trim().slice(0, 42) || 'New Local Session',
-        privacy_class: privacyClass,
+        privacy_class: level,
         provider: baseModel.provider,
         model_id: baseModel.model_id,
         efficiency_mode: efficiencyMode,
@@ -501,17 +582,23 @@ export default function App() {
     const created: SessionRecord = await res.json();
     setSessions((prev) => [created, ...prev]);
     setActiveSessionId(created.id);
-    return created.id;
+    return { sid: created.id, level, recorded: level };
   };
 
   const handleNewChat = async () => {
     started.current = true;
+    await oneChatAtATime(makeNewChat);
+  };
+  const makeNewChat = async () => {
+    started.current = true;
+    // A new chat keeps its level for good, so the lock is read first.
+    const level = sendAs(privacyClass, await lockToday());
     const res = await fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title: `Session ${sessions.length + 1}`,
-        privacy_class: privacyClass,
+        privacy_class: level,
         provider: baseModel.provider,
         model_id: baseModel.model_id,
         efficiency_mode: efficiencyMode,
@@ -800,6 +887,11 @@ export default function App() {
       });
       return;
     }
+    // A chat is being made: the words stay until it is there.
+    if (makingChat.current) {
+      giveBack();
+      return;
+    }
     if (sending) {
       // A typed message waits its turn; the other buttons do nothing meanwhile.
       if (overrideText === undefined) void queueDraft('queue');
@@ -826,9 +918,14 @@ export default function App() {
     // A chat whose running reply to watch once this send is done.
     let watch: string | null = null;
     try {
-      const sid = await ensureSession();
+      const made = await oneChatAtATime(ensureSession);
+      if (!made) {
+        giveBack();
+        return;
+      }
+      const { sid, level, recorded } = made;
       runSessionRef.current = sid;
-      const target = await modelForSend(sid);
+      const target = await modelForSend(sid, level);
       if (controller.signal.aborted) {
         giveBack();
         return;
@@ -849,10 +946,12 @@ export default function App() {
         typed === undefined
           ? why
           : `${why} ${NOT_PUT_BACK} Your message: ${typed}`;
-      const failed = async (why: string, notSaved: boolean) => {
+      const failed = async (why: string, notSaved: boolean, line: string | null = null) => {
         const saved = notSaved ? false : await wasSaved(sid, text, lastSeq);
         if (saved === false && typed !== undefined) putBack(typed);
-        setChatError(saved === null ? unsure(about(sid, why)) : about(sid, why));
+        const shownError = saved === null ? unsure(about(sid, why)) : about(sid, why);
+        setHint(line ? { error: shownError, line } : null);
+        setChatError(shownError);
         setStreamingText(null);
       };
       posted = true;
@@ -865,7 +964,7 @@ export default function App() {
           provider: target.model.provider,
           model_id: target.model.model_id,
           endpoint: target.model.endpoint,
-          privacy_class: privacyClass,
+          privacy_class: level,
           explanation_level: overrideLevel ?? explanationLevel,
         }),
       }).catch(async (err: Error) => {
@@ -899,7 +998,12 @@ export default function App() {
         // These are refused before the message is stored. After any other
         // answer it may have been stored, so the chat is read first.
         const refused = [400, 401, 403, 404, 409, 413].includes(res.status);
-        await failed(errData.error || `Failed to stream message (${res.status})`, refused);
+        const why = errData.error || `Failed to stream message (${res.status})`;
+        // The lock is read again: it decides which way on is named.
+        const line = errData.privacy_refused
+          ? refusalHint(errData.privacy_refused, await readLock(2000), privacyClass, recorded)
+          : null;
+        await failed(why, refused, line);
         return;
       }
 
@@ -943,7 +1047,7 @@ export default function App() {
     provider: model.provider,
     model_id: model.model_id,
     endpoint: model.endpoint,
-    privacy_class: privacyClass,
+    privacy_class: sentAs,
     explanation_level: level ?? explanationLevel,
   });
 
@@ -1214,8 +1318,8 @@ export default function App() {
           ))}
         </nav>
         <label className="local-only-toggle" title={lockNote}>
-          <span><strong>Local Only</strong><small id="local-only-note">{lockNote ?? 'Block paid API calls · free local path'}</small></span>
-          <input type="checkbox" checked={privacyClass==='local_only' || localOnlyLockSource !== null} disabled={localOnlyLockSource !== null} onChange={(e)=>{privacyTouched.current=true;setPrivacyClass(e.target.checked?'local_only':'api_ok');}} aria-label="Local Only mode" aria-describedby="local-only-note" />
+          <span><strong>Local Only</strong><small id="local-only-note">{lockNote ?? `Only for what you send from here. Lock: ${LOCK_WORDS[lockState]}`}</small></span>
+          <input type="checkbox" checked={sentAs==='local_only'} disabled={lockState === 'on'} onChange={(e)=>tickLocal(e.target.checked)} aria-label="Local Only mode" aria-describedby="local-only-note" />
         </label>
 
         <div className="section-label">Recent</div>
@@ -1237,7 +1341,7 @@ export default function App() {
               >
                 <span className="session-title">{s.title}</span>
                 <span className="session-meta">
-                  {s.model_id} · {s.privacy_class === 'local_only' ? 'Local' : 'API OK'}
+                  {s.model_id} · {shortName(s.privacy_class)}
                 </span>
               </button>
             ))
@@ -1271,8 +1375,8 @@ export default function App() {
               {tab === 'providers' && 'Providers & BYOK Vault'}
               {tab === 'settings' && 'Settings'}
             </h1>
-            <span className={`badge ${privacyClass === 'local_only' ? 'local' : 'api'}`}>
-              {privacyClass === 'local_only' ? 'Local Only' : 'Local + BYOK API'}
+            <span className={`badge ${usedLevel === 'api_ok' ? 'api' : 'local'}`}>
+              {headerBadge(usedLevel, lockState, chatLevel)}
             </span>
           </div>
           <div className="control-group">
@@ -1457,7 +1561,7 @@ export default function App() {
 
                     <ModelPicker
                       sessionId={activeSessionId}
-                      privacyClass={privacyClass}
+                      privacyClass={sentAs}
                       onChoose={chooseFromPicker}
                       onPinChange={() => setPinVersion((v) => v + 1)}
                     />
@@ -1660,7 +1764,7 @@ export default function App() {
               </div>
               {chatError && (
                 <div className="context-meter chat-error" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
-                  <span tabIndex={0}>{chatError}</span>
+                  <span tabIndex={0}>{chatError}{hint?.error === chatError && <><br />{hint.line}</>}</span>
                   <button type="button" className="btn sm" aria-label="Close this message" onClick={() => setChatError(null)}>
                     Close
                   </button>
@@ -1697,7 +1801,7 @@ export default function App() {
                 <div style={{ maxHeight: '50vh', overflow: 'auto' }}>
                   <ModelPicker
                     sessionId={activeSessionId}
-                    privacyClass={privacyClass}
+                    privacyClass={sentAs}
                     prompt={prompt}
                     current={{ provider: selectedModel.provider, model_id: selectedModel.model_id, hosted: selectedModel.hosted }}
                     onChoose={chooseFromPicker}
@@ -1714,7 +1818,7 @@ export default function App() {
                   models={modelOptions}
                   current={selectedModel}
                   checkCurrent={modelForSend}
-                  privacyClass={privacyClass}
+                  privacyClass={sentAs}
                   onClose={() => setBtw(null)}
                   onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
                 />
@@ -1772,20 +1876,27 @@ export default function App() {
                       id="privacy-picker"
                       className="select-pill"
                       aria-label="Privacy residency policy"
-                      value={privacyClass}
-                      disabled={localOnlyLockSource === 'env'}
-                      title={
-                        localOnlyLockSource === 'env'
-                          ? 'Locked to Local Only by HARNESS_LOCAL_ONLY environment variable'
-                          : 'Sets the gateway-wide Local Only lock for all clients and bots'
-                      }
-                      onChange={(e) => updatePrivacyPolicy(e.target.value as 'local_only' | 'api_ok')}
+                      aria-describedby="privacy-level-note"
+                      value={sentAs}
+                      disabled={lockState === 'on'}
+                      onChange={(e) => chooseLevel(e.target.value as Level)}
                     >
-                      <option value="local_only">
-                        {localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}
-                      </option>
-                      <option value="api_ok">API Allowed (BYOK)</option>
+                      {OFFERED.map((level) => (
+                        <option key={level} value={level}>
+                          {choiceName(level, 'API Allowed (BYOK)')}
+                        </option>
+                      ))}
                     </select>
+                    <small id="privacy-level-note" className="muted-sm">
+                      {levelNote}
+                      {sentAs === 'local_only' && lockState !== 'on' && ` ${ONLY_HERE} Lock: ${LOCK_WORDS[lockState]}`}
+                      {(sentAs === 'local_only' || levelNote) && (
+                        <>
+                          {' '}
+                          <button type="button" className="btn sm" onClick={() => setTab('settings')}>Local Only lock</button>
+                        </>
+                      )}
+                    </small>
                     <select
                       id="depth-picker"
                       className="select-pill"
@@ -1830,7 +1941,7 @@ export default function App() {
                       id="send-btn"
                       className="btn primary"
                       onClick={() => void slash.submit()}
-                      disabled={!prompt.trim() || sendHeld > 0}
+                      disabled={!prompt.trim() || sendHeld > 0 || holdSend}
                     >
                       Send
                     </button>
@@ -1948,7 +2059,7 @@ export default function App() {
             <section className="summary-banner"><div>
               <h2>Providers &amp; BYOK Vault</h2>
               <p>Local models are free and stay on your devices. Paid providers are optional, use your own key, and are blocked in Local Only mode. Keys go to the gateway vault — never stored as plaintext in the browser.</p>
-            </div><span className={`badge ${privacyClass==='local_only'?'local':'api'}`}>{privacyClass==='local_only'?'Local Only ON':'API allowed (BYOK)'}</span></section>
+            </div><span className={`badge ${sentAs==='api_ok'?'api':'local'}`}>{lockState === 'on' ? badgeWords(sentAs, lockState) : sentAs === 'api_ok' ? 'Your choice: API allowed (BYOK)' : `Your choice: ${levelName(sentAs)}`}</span></section>
             <div className="grid-2">
               <div className="card"><div className="card-header"><h3 className="card-title">Local models</h3></div>
                 <p className="muted-sm">Auto-detected on this machine: {discovery ? `${discovery.local_models.length} local model(s), ${discovery.runtimes.filter(r=>r.status==='running').length} runtime(s) running` : 'scanning…'}</p>
@@ -1980,7 +2091,22 @@ export default function App() {
             <OwnCommandsCard />
             <div className="card"><div className="kv-list">
               <div className="kv-row"><span>Appearance</span><button className="btn sm" onClick={()=>setTheme(t=>t==='light'?'dark':'light')}>{theme==='light'?'Use dark':'Use light'}</button></div>
-              <div className="kv-row"><span>Privacy</span><select className="select-pill" value={privacyClass} disabled={localOnlyLockSource === 'env'} onChange={(e)=>updatePrivacyPolicy(e.target.value as 'local_only'|'api_ok')}><option value="local_only">{localOnlyLockSource === 'env' ? 'Local Only (env lock)' : 'Local Only (gateway lock)'}</option><option value="api_ok">API allowed (BYOK)</option></select></div>
+              <div className="kv-row" id="privacy-lock-row">
+                <span>Privacy<br /><small className="muted-sm">Local Only lock for the whole gateway</small></span>
+                <span className="kv-val">
+                  <span role="status">{LOCK_WORDS[lockState]}</span>{' '}
+                  {(lockState === 'on' || lockState === 'off') && localOnlyLockSource !== 'env' && (
+                    <button type="button" className="btn sm" disabled={lockSaving} onClick={() => void changeLock(lockState === 'off')}>
+                      {LOCK_BUTTON[lockState]}
+                    </button>
+                  )}
+                  {lockState === 'unreadable' && (
+                    <button type="button" className="btn sm" onClick={() => void readLock()}>Read again</button>
+                  )}
+                  {localOnlyLockSource === 'env' && <small className="muted-sm">{ENV_LOCKED_NOTE}</small>}
+                  {lockProblem && <small role="alert" style={{ display: 'block', color: 'var(--danger-text)' }}>{lockProblem}</small>}
+                </span>
+              </div>
               <div className="kv-row"><span>Explanation depth</span><select className="select-pill" value={explanationLevel} onChange={(e)=>setExplanationLevel(e.target.value as typeof explanationLevel)}><option>Simple</option><option>Standard</option><option>Technical</option><option>Expert</option></select></div>
               <div className="kv-row"><span>Efficiency mode</span><select className="select-pill" value={efficiencyMode} onChange={(e)=>setEfficiencyMode(e.target.value as typeof efficiencyMode)}><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Max</option></select></div>
               <div className="kv-row"><span>Model</span><span className="kv-val">{selectedModel?.label}</span></div>
@@ -1994,7 +2120,7 @@ export default function App() {
           </div></div>
         )}
 
-        {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} />}
+        {tab === 'codex' && <CodexWorkspaceView activeSessionId={activeSessionId} privacyClass={sentAs} />}
         {tab === 'teams' && <TeamsAndRouterView />}
         {tab === 'benchmark' && (
           <div style={{ flex: 1, overflowY: 'auto' }}>

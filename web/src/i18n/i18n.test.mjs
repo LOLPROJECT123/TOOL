@@ -94,7 +94,7 @@ describe('i18n locale catalogs', () => {
 
     assert.equal(
       en['privacy.localOnlyDescription'],
-      'Nothing is sent to paid or outside AI providers. Models on your own computer or your own network can be used.',
+      'Nothing is sent to paid or outside AI providers. Only models on this computer can be used.',
     );
     assert.equal(en['privacy.leavesComputer'], 'This leaves your computer.');
     assert.equal(en['privacy.mayCostMoney'], 'This may cost money.');

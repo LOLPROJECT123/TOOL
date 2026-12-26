@@ -15,7 +15,7 @@ describe('the first state of the full layout', () => {
   });
 
   it('is Local Only', () => {
-    assert.match(app, /\[privacyClass, setPrivacyClass\] = useState<'local_only' \| 'api_ok'>\('local_only'\)/);
+    assert.match(app, /\[privacyClass, setPrivacyClass\] = useState<Level>\('local_only'\)/);
   });
 });
 
@@ -49,6 +49,10 @@ describe('the router and team forms', () => {
     toggle(rows(view).find((r) => words(r).includes('claude:'))).props.onClick();
     await view.settle();
     assert.match(words(view.tree), HINT);
+    // My own computers allows no outside provider either.
+    elements(view.tree).filter((e) => e.type === 'select' && e.props.value === 'local_only')[1].props.onChange({ target: { value: 'self_hosted' } });
+    await view.settle();
+    assert.match(words(view.tree), /while the level is My own computers, so the team cannot run/);
   });
 
   it('keep the paid participants for the owner to add by hand', async () => {

@@ -8,7 +8,10 @@ import type { SystemDiscoveryReport } from '../../types';
 import { DEFAULT_MODELS, askStartingModel, detectedModels, startingChoice, type Privacy } from '../home/models';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
-import { getJson, messageOf, onPaired } from '../shell/reach';
+import { getJson, messageOf, onPaired, postJson } from '../shell/reach';
+import {
+  LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, badgeWords, choiceName, lockNotTurned, lockStateOf, lockUnconfirmed, refusalHint,
+} from '../../components/privacyLevel';
 import { Sheet } from '../shell/Sheet';
 import { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending, type Reply, type Turn } from './api';
 import './temp.css';
@@ -24,7 +27,9 @@ interface Setup {
   discovery: SystemDiscoveryReport;
   start: Selected;
   /** The Local Only lock of the computer running Harness. */
-  locked: boolean;
+  lock: 'on' | 'off' | 'unreadable';
+  /** Set on that computer by its environment: no switch here can turn it off. */
+  lockByEnv: boolean;
 }
 
 /** Who receives the words: the server of an address, else the provider. */
@@ -35,8 +40,6 @@ function receiver(provider: string, endpoint?: string): string {
     return provider;
   }
 }
-
-const PRIVACY_NAMES: Record<Privacy, string> = { local_only: 'Local Only', api_ok: 'API allowed' };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -128,12 +131,12 @@ function Chat({ onLeft }: { onLeft: () => void }) {
           getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.'),
           getJson<unknown>('/api/discovery', 'Could not look for models.'),
         ]);
-        const locked = localOnlyLock(lock);
+        localOnlyLock(lock);
         if (!isValidDiscovery(discovery)) throw new Error('Could not look for models.');
         const start = startingChoice(discovery, await askStartingModel());
         if (stale) return;
         setSetupProblem('');
-        setSetup({ discovery, start, locked });
+        setSetup({ discovery, start, lock: lockStateOf(lock), lockByEnv: (lock as { source?: unknown }).source === 'env' });
       } catch (e) {
         if (!stale) setSetupProblem(messageOf(e, 'Could not get ready to chat.'));
       }
@@ -204,7 +207,37 @@ function Chat({ onLeft }: { onLeft: () => void }) {
     node.addEventListener('close', closed, true);
     return () => node.removeEventListener('close', closed, true);
   }, [unsaved, onLeft]);
-  const level: Privacy = setup?.locked ? 'local_only' : privacy;
+  // A lock that cannot be read counts as on.
+  const locked = !!setup && setup.lock !== 'off';
+  const level: Privacy = locked ? 'local_only' : privacy;
+  const [lockProblem, setLockProblem] = useState('');
+  const [lockSaving, setLockSaving] = useState(false);
+
+  const readLock = async () => {
+    const answer = await getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.').catch(() => null);
+    const lock = lockStateOf(answer);
+    // Seen on: the level here drops to Local Only and stays until chosen again.
+    if (lock === 'on') setPrivacy('local_only');
+    setSetup((now) => now && { ...now, lock, lockByEnv: (answer as { source?: unknown } | null)?.source === 'env' });
+    return lock;
+  };
+
+  /** The computer's lock, by its own switch only. */
+  const setLock = async (on: boolean) => {
+    setLockProblem('');
+    setLockSaving(true);
+    if (on) setPrivacy('local_only');
+    try {
+      const res = await fetch('/api/settings/local-only', postJson({ enabled: on }, 'PUT'));
+      const data = await res.json().catch(() => null);
+      if (!res.ok) setLockProblem(lockNotTurned(on, data?.error));
+      else if (lockStateOf(data) === 'unreadable') setLockProblem(lockUnconfirmed(on));
+    } catch {
+      setLockProblem(lockUnconfirmed(on));
+    }
+    await readLock();
+    setLockSaving(false);
+  };
 
   const send = async () => {
     const text = draft.trim();
@@ -228,7 +261,12 @@ function Chat({ onLeft }: { onLeft: () => void }) {
       setSaid('Reply received.');
     } else {
       setDraft((now) => (now ? `${text}\n\n${now}` : text));
-      setProblem(problemAfterSending(answer.problem, answer.sent, wasCloud));
+      // The lock is read again: it decides which way on is named. Nothing of this
+      // chat is recorded, so choosing another level is always enough here.
+      // Refused before it was sent: a lock turned on elsewhere shows on the button and in the sheet.
+      if (!answer.refused && !answer.sent) void readLock();
+      const line = answer.refused ? refusalHint(answer.refused, await readLock(), privacy, 'api_ok') : null;
+      setProblem(`${problemAfterSending(answer.problem, answer.sent, wasCloud)}${line ? `\n${line}` : ''}`);
     }
   };
 
@@ -281,7 +319,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
               <span>Model: {model ? model.label : 'unknown'}</span>
             </button>
             <button type="button" className="m-pill" onClick={() => setSheet('privacy')} disabled={!setup}>
-              {setup ? PRIVACY_NAMES[level] : 'Privacy unknown'}
+              {setup ? badgeWords(level, setup.lock) : 'Privacy unknown'}
             </button>
           </div>
 
@@ -323,7 +361,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
 
           <div className="m-dock">
             {problem && (
-              <div className="m-problem m-error" role="alert">
+              <div className="m-problem m-error" role="alert" style={{ whiteSpace: 'pre-line' }}>
                 {problem}
               </div>
             )}
@@ -385,22 +423,36 @@ function Chat({ onLeft }: { onLeft: () => void }) {
       {sheet === 'privacy' && setup && (
         <Sheet title="Privacy" onClose={() => setSheet(null)}>
           <p>This is for this temporary chat only.</p>
-          {setup.locked && <p>The computer running Harness is locked to Local Only, so this chat is too.</p>}
-          {(['local_only', 'api_ok'] as const).map((value) => (
+          {OFFERED.map((value) => (
             <button
               key={value}
               type="button"
               className="m-row"
               aria-pressed={level === value}
-              disabled={setup.locked}
+              disabled={locked}
               onClick={() => {
                 setPrivacy(value);
                 setSheet(null);
               }}
             >
-              <span>{value === 'local_only' ? 'Local Only' : 'API allowed (your own key)'}</span>
+              <span>{choiceName(value, 'API allowed (your own key)')}</span>
             </button>
           ))}
+          <p>{ONLY_HERE}</p>
+          <p role="status">Local Only lock, for the whole gateway: {LOCK_WORDS[setup.lock]}</p>
+          {setup.lock === 'on' && <p>{LOCK_RULES}</p>}
+          {setup.lockByEnv && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
+          {setup.lock !== 'unreadable' && !setup.lockByEnv && (
+            <button type="button" className="m-pill" disabled={lockSaving} onClick={() => void setLock(setup.lock === 'off')}>
+              {LOCK_BUTTON[setup.lock]}
+            </button>
+          )}
+          {setup.lock === 'unreadable' && (
+            <button type="button" className="m-pill" onClick={() => void readLock()}>
+              Read again
+            </button>
+          )}
+          {lockProblem && <p role="alert">{lockProblem}</p>}
         </Sheet>
       )}
     </div>
