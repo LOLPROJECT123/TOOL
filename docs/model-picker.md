@@ -92,8 +92,26 @@ until you remove it.
 ## Automatic per chat
 
 The gateway can keep, per chat, a choice between **Automatic** and a fixed
-model, with an effort level. A chat with nothing stored is fixed. No page uses
-this yet. All three routes are for the owner only.
+model, with an effort level. A chat with nothing stored is fixed. All three
+routes are for the owner only.
+
+The desktop page offers **Automatic** in the model list beside the message box
+and in the model picker, off until you turn it on for a chat. Effort (Low,
+Medium, High, Max) shows only then. Before each message, also a queued one, the
+page asks for a model and checks it like one you picked; a queued message keeps
+it. If that does not work, nothing is sent, your words stay in the box and the
+reason is shown. After a reply the page says which model was picked and why. A
+pinned model goes first, and side questions do not use Automatic. Choosing a
+model yourself turns Automatic off for the chat; that is saved first, and until
+it is, nothing is sent. The line about the picked model is shown for a message
+sent at once, not for a queued one, and is gone after a reload. If you make the
+privacy level stricter while a message is being prepared, it is not sent. The
+phone layout does not offer Automatic yet.
+
+A waiting message keeps the model and the privacy level it was queued with.
+Choosing a stricter level or no longer allowing paid models does not change it;
+remove it from the list to stop it. The gateway still applies the chat's own
+level, the Local Only lock and the spend limits when it sends.
 
 - `GET /model-picker/chat?session=…` returns `mode`, `effort` and
   `last_model`. Before anything is stored, `effort` is the chat's efficiency
