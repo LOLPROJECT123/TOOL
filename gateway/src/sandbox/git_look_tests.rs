@@ -627,6 +627,186 @@ fn a_run_stopped_at_its_limit_keeps_tools_lines() {
     assert_eq!(crate::sandbox::timed_out_text(&out), "TOOL: a line\nCommand timed out after 10s");
 }
 
+/// The lines of a run in `ws` during which `make` happens.
+async fn run_that(ws: &Path, make: impl FnOnce()) -> Vec<String> {
+    let run = async {
+        make();
+        Ok(finished())
+    };
+    watch_every(EVERY, true, ws, None, run).await.unwrap().tool_lines
+}
+
+/// A project with a copy of its own inside, as for an agent.
+fn project_with_a_copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (t, ws) = project();
+    TEST_MARKS.with(|m| *m.borrow_mut() = Some(t.path().join("marks")));
+    let copy = ws.join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    (t, ws, copy)
+}
+
+fn names(lines: &[String], path: &str) -> bool {
+    lines.len() == 1 && lines[0].contains(path) && lines[0].contains("core.fsmonitor")
+}
+
+#[tokio::test]
+async fn while_a_run_inside_is_going_the_older_listing_stays() {
+    let (_t, ws, copy) = project_with_a_copy();
+    // A run without an end.
+    let (_, inner) = begin(Listing::take(&copy));
+    let lines = run_that(&ws, || git_folder(&ws.join("copy/made/.git"), PROGRAM)).await;
+    assert!(names(&lines, "copy/made/.git"), "{lines:?}");
+    // Compared with the same listing again, and nothing is said to be lost.
+    let lines = quiet_run(&ws).await;
+    assert!(names(&lines, "copy/made/.git"), "{lines:?}");
+    assert!(bases().contains_key(&ws) && marker_set(&ws));
+    drop(inner);
+    let lines = quiet_run(&ws).await;
+    assert!(names(&lines, "copy/made/.git"), "{lines:?}");
+    assert!(!bases().contains_key(&ws) && !marker_set(&ws));
+    assert!(quiet_run(&ws).await.is_empty());
+}
+
+/// Runs a look of `run` in which `at_first_open` happens during the listing.
+fn look_during(before: &Listing, run: &Run, at_first_open: impl FnOnce() + 'static) -> bool {
+    use crate::sandbox::project_files::{at_step, Step};
+    let step = if cfg!(windows) { Step::Opening } else { Step::Looked };
+    let mut change = Some(at_first_open);
+    let _hook = at_step(move |at, _| {
+        if at == step {
+            if let Some(change) = change.take() {
+                change();
+            }
+        }
+    });
+    look_now(before, true, run.going.0).1
+}
+
+#[test]
+fn a_look_is_complete_only_without_a_run_around_during_it() {
+    let (_t, ws, copy) = project_with_a_copy();
+    git_folder(&copy.join(".git"), "");
+    let (before, run) = begin(Listing::take(&copy));
+    // Begun and ended before the look: it changes nothing.
+    drop(Entered::new(&ws));
+    assert!(look_now(&before, true, run.going.0).1);
+    // Begun, and ended, while the look was going.
+    let outer = ws.clone();
+    assert!(!look_during(&before, &run, move || drop(Entered::new(&outer))));
+    // Going as the look begins.
+    let outer = Entered::new(&ws);
+    assert!(!look_now(&before, true, run.going.0).1);
+    drop(outer);
+    assert!(look_now(&before, true, run.going.0).1);
+}
+
+#[test]
+fn a_run_around_that_begins_during_the_comparison_counts() {
+    use crate::sandbox::project_files::{at_step, Step};
+    let (_t, ws, copy) = project_with_a_copy();
+    git_folder(&copy.join(".git"), "");
+    let (before, run) = begin(Listing::take(&copy));
+    write(&copy.join(".git/config"), PROGRAM);
+    // Something new, so that the comparison opens files too.
+    git_folder(&copy.join("made/.git"), "");
+    let step = if cfg!(windows) { Step::Opening } else { Step::Looked };
+    // How often the listing alone opens something.
+    let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+    {
+        let seen = opens.clone();
+        let _hook = at_step(move |at, _| seen.set(seen.get() + usize::from(at == step)));
+        Listing::take(&copy);
+    }
+    let (mut left, mut outer) = (opens.get() + 1, None);
+    let _hook = at_step(move |at, _| {
+        if at == step && left > 0 {
+            left -= 1;
+            if left == 0 {
+                outer = Some(Entered::new(&ws));
+            }
+        }
+    });
+    let (lines, complete) = look_now(&before, true, run.going.0);
+    assert!(names(&lines, ".git"), "{lines:?}");
+    assert!(!complete);
+}
+
+#[tokio::test]
+async fn a_missed_look_with_a_run_around_is_covered_by_one_that_knows_it() {
+    let (_t, ws, copy) = project_with_a_copy();
+    git_folder(&copy.join(".git"), "");
+    let outer = Entered::new(&ws);
+    // The copy's run is dropped half way, after the change.
+    let (_, run) = begin(Listing::take(&copy));
+    write(&copy.join(".git/config"), PROGRAM);
+    drop(run);
+    drop(outer);
+    let lines = quiet_run(&copy).await;
+    assert!(names(&lines, ".git"), "{lines:?}");
+    // Covered: the next run starts from what is there.
+    assert!(!bases().contains_key(&copy));
+    assert!(quiet_run(&copy).await.is_empty());
+}
+
+#[test]
+fn a_look_is_complete_only_without_a_run_inside_during_it() {
+    let (_t, ws, copy) = project_with_a_copy();
+    git_folder(&ws.join(".git"), "");
+    let (before, run) = begin(Listing::take(&ws));
+    // Begun and ended before the look: it changes nothing.
+    drop(Entered::new(&copy));
+    assert!(look_now(&before, true, run.going.0).1);
+    // Begun, and ended, while the look was going.
+    let inner = copy.clone();
+    assert!(!look_during(&before, &run, move || drop(Entered::new(&inner))));
+    // Going as the look begins.
+    let inner = Entered::new(&copy);
+    assert!(!look_now(&before, true, run.going.0).1);
+    drop(inner);
+    assert!(look_now(&before, true, run.going.0).1);
+    // A run beside the copy, in the same folder or in another project, does not count.
+    let (_other, elsewhere) = project();
+    let _beside = (Entered::new(&ws), Entered::new(&elsewhere));
+    assert!(look_now(&before, true, run.going.0).1);
+}
+
+/// The settings of the copy's own repository, changed by something else while
+/// the copy's run was going.
+async fn copy_run_beside_the_project(at_begin: bool, before: &str, after: &str) -> Vec<String> {
+    let (_t, ws, copy) = project_with_a_copy();
+    git_folder(&copy.join(".git"), before);
+    let outer = at_begin.then(|| Entered::new(&ws));
+    run_that(&copy, || {
+        // One that begins and ends during the copy's run counts the same.
+        drop(outer.unwrap_or_else(|| Entered::new(&ws)));
+        write(&copy.join(".git/config"), after);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn with_a_run_around_a_changed_kept_folder_is_named() {
+    for at_begin in [true, false] {
+        let lines = copy_run_beside_the_project(at_begin, "", PROGRAM).await;
+        assert!(names(&lines, ".git"), "{at_begin}: {lines:?}");
+        // Unchanged, or changed to what is ordinary: no line.
+        let lines = copy_run_beside_the_project(at_begin, PROGRAM, PROGRAM).await;
+        assert!(lines.is_empty(), "{at_begin}: {lines:?}");
+        let lines = copy_run_beside_the_project(at_begin, "", "[user]\n\tname = T\n").await;
+        assert!(lines.is_empty(), "{at_begin}: {lines:?}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_run_around_a_kept_folder_is_left_alone() {
+    let (_t, ws, copy) = project_with_a_copy();
+    git_folder(&copy.join(".git"), "");
+    // A run around that had ended before this one began.
+    drop(Entered::new(&ws));
+    let lines = run_that(&copy, || write(&copy.join(".git/config"), PROGRAM)).await;
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
 /// The older listing does not leave a folder alone that this run can change.
 #[tokio::test]
 async fn a_folder_that_lost_its_read_only_layout_is_judged_with_the_older_listing() {
@@ -856,6 +1036,7 @@ fn the_kept_listings_are_limited() {
         covered: 0,
         used,
         lost: false,
+        around: false,
     };
     let mut bases = BTreeMap::new();
     for (name, used, running, size) in [("a", 1, 0, 1), ("b", 2, 1, 1), ("c", 3, 0, 1), ("d", 4, 0, 5)] {
