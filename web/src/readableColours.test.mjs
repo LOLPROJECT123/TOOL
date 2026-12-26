@@ -64,13 +64,26 @@ test('every rule that writes on an accent fill takes the theme colour for it', (
   }
 });
 
-test('the muted text of the sidebar can be read, also on a row under the pointer', () => {
-  for (const [selector, t] of [
-    [":where(:root:not([data-theme='dark'])) .sidebar", light],
-    [":where([data-theme='dark']) .sidebar", dark],
+test('muted text can be read on a tinted ground and on a row under the pointer', () => {
+  for (const [selector, t, classes] of [
+    [":where(:root:not([data-theme='dark']):not([data-shell='mobile'])) :is(.sidebar,.um-strip-muted,.muted-sm)", light, ['.sidebar', '.um-strip-muted', '.muted-sm']],
+    [":where([data-theme='dark']:not([data-shell='mobile'])) :is(.sidebar,.um-strip-muted)", dark, ['.sidebar', '.um-strip-muted']],
   ]) {
-    const ink = css.find((x) => x.selector === selector).body.match(/--text-muted:\s*(#[0-9a-f]{6})/i)[1];
-    for (const fill of ['--bg-sidebar', '--bg-hover', '--bg-surface']) enough(ink, t[fill], `${selector} ${fill}`);
+    const found = css.find((x) => x.selector === selector);
+    assert.ok(found, classes.join(' '));
+    const ink = found.body.match(/--text-muted:\s*(#[0-9a-f]{6})/i)[1];
+    for (const fill of ['--bg-sidebar', '--bg-surface-subtle', '--bg-hover', '--bg-surface', '--bg-app']) {
+      enough(ink, t[fill], `${selector} ${fill}`);
+    }
+  }
+  // The phone layout has its own muted colour, which those rules leave alone.
+  const phone = sheet('./mobile/theme.css');
+  for (const selector of [":root[data-shell='mobile']", ":root[data-shell='mobile'][data-theme='dark']"]) {
+    const { body } = phone.find((r) => r.selector === selector);
+    const colour = (name) => body.match(new RegExp(`${name}:\\s*(#[0-9a-f]{6})`, 'i'))?.[1];
+    for (const fill of ['--bg-app', '--bg-surface', '--bg-surface-subtle', '--bg-hover', '--bg-sidebar']) {
+      if (colour(fill)) enough(colour('--text-muted'), colour(fill), `${selector} ${fill}`);
+    }
   }
 });
 
