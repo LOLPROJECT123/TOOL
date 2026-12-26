@@ -129,6 +129,16 @@ tool opens it, the tool says "changed while TOOL was opening it": try again.
 - Each folder above a git or hooks folder is its own mount for the command: a
   direct rename or hard link across it fails with "cross-device", while `mv`
   works.
+- A command starts in the folders TOOL looked at: before it starts, TOOL looks
+  inside its new sandbox at what was mounted there. When a folder has changed
+  in between, the command is not run and says which one; try again. When the
+  sandbox cannot be looked at, the command is not run and says so; the
+  gateway's log says why, with bubblewrap's own message about setting up the
+  sandbox.
+- That look needs Linux 5.8 or newer and a bubblewrap that can report on a run
+  (TOOL tries it once when it starts). Where it cannot be made, and for a
+  project with a disk or volume mounted on one of its folders, some commands
+  wait for others instead, as described in the next two points.
 - A repository or hooks folder that appears in the project while a command that
   may write is still running there (after `git init` or `git clone`, for
   example) makes new commands that may write wait: they are not run and say so.

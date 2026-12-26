@@ -157,6 +157,12 @@ impl First {
         Ok(folder.is_dir().then_some(First { pid, folder }))
     }
 
+    /// The folder the process sees as `/`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn root_folder(&self) -> PathBuf {
+        self.folder.join("root")
+    }
+
     /// `None` when the process is no more.
     pub(crate) fn stat(&self) -> io::Result<Option<Stat>> {
         match std::fs::read_to_string(self.folder.join("stat")) {
@@ -197,6 +203,18 @@ impl First {
         }
         #[cfg(not(target_os = "linux"))]
         Err("the run's process could not be ended".into())
+    }
+}
+
+/// The launcher's first process, `pid`, held. Call while the launcher is a
+/// child that has not been waited for. `Err` says why there is no handle.
+pub(crate) fn first_of_launcher(proc: &Path, pid: u32, launcher: u32) -> Result<(First, Stat), &'static str> {
+    let Ok(Some(first)) = First::open(proc, pid) else {
+        return Err("The first process of a sandboxed run could not be opened");
+    };
+    match first.stat() {
+        Ok(Some(stat)) if stat.parent == launcher => Ok((first, stat)),
+        _ => Err("That process is not the sandbox launcher's"),
     }
 }
 
