@@ -13,7 +13,8 @@ const MAX_NAME: usize = 200;
 pub const RED_WORDS: &[&str] = &[
     "send", "delete", "remove", "buy", "pay", "order", "submit", "publish", "post", "sign", "transfer",
     "format", "erase", "reset", "uninstall", "purchase", "checkout", "discard", "overwrite", "confirm",
-    "share", "upload", "forward", "reply", "accept", "empty", "clear",
+    "share", "upload", "forward", "reply", "accept", "empty", "clear", "wipe", "trash", "install", "run",
+    "allow", "agree", "subscribe",
 ];
 
 const COPY_KEYS: &[&str] = &["ctrl+c", "ctrl+x", "ctrl+v", "ctrl+insert", "shift+insert", "shift+delete"];
@@ -91,6 +92,8 @@ pub fn red_step(step: &Step, element: Option<&Element>) -> bool {
 pub fn needs_yes(step: &Step, element: Option<&Element>) -> Ask {
     match step {
         Step::Front { .. } => return Ask::Free,
+        // Enter and Space do what pressing the element does.
+        Step::Key { key, .. } if presses(*key) && element.is_some_and(|e| copies(&e.name)) => return Ask::Never,
         Step::Key { key, .. } if presses(*key) || *key == Key::Delete => return Ask::Alone,
         Step::Key { .. } => return Ask::InList,
         Step::Click { at: Spot::Point(_) } => return Ask::Alone,
@@ -107,7 +110,7 @@ pub fn needs_yes(step: &Step, element: Option<&Element>) -> Ask {
     }
     let free_if = |yes: bool| if yes { Ask::Free } else { Ask::Alone };
     match step {
-        Step::Scroll { .. } => Ask::Free,
+        Step::Scroll { .. } => free_if(e.can.scroll),
         Step::Open { .. } => free_if(e.expands_only),
         Step::Tab { .. } => free_if(e.kind == Kind::Tab),
         Step::Focus { .. } => free_if(e.kind == Kind::TextField),
@@ -123,9 +126,11 @@ fn hidden(c: char) -> bool {
         || matches!(c,
             '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
             | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}')
+            | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+            | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFD}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+            // Private use: no agreed shape.
+            | '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
 }
 
 pub fn text_problem(text: &str) -> Option<Refusal> {

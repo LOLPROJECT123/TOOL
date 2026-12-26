@@ -46,6 +46,7 @@ fn the_sentences_are_exact() {
         (Refusal::NoAnswer, "The app does not answer."),
         (Refusal::FocusUnknown, "TOOL cannot tell where the cursor is, so it does not press the key."),
         (Refusal::NotRecorded, "TOOL could not write its record, so it did not act."),
+        (Refusal::RecordIncomplete, "TOOL could not write how the step ended. Stopped."),
         (Refusal::FocusElsewhere(app()), "The cursor is not in Notepad's window."),
         (Refusal::NotInFront(app()), "Notepad is not in front."),
         (
@@ -77,6 +78,8 @@ fn program_names_are_read_with_either_separator() {
         assert_eq!(program_name(Path::new(exe)), name, "{exe}");
     }
     assert_eq!(app_name(Path::new(r"C:\a\notepad.exe")), "Notepad");
+    assert_eq!(app_name(Path::new("C:/a/x\u{202E}y\nz.exe")), "X\u{FFFD}y\u{FFFD}z");
+    assert_eq!(app_name(Path::new(&format!("{}.exe", "a".repeat(300)))).len(), 200);
 }
 
 /// Every source file of this module, by name.

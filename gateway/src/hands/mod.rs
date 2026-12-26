@@ -8,6 +8,23 @@ mod never;
 mod rules;
 mod types;
 
+// The session and its gate, and what they need from the computer.
+mod desk;
+mod gate;
+mod run;
+mod session;
+mod state;
+mod watch;
+
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+mod gate_tests;
+#[cfg(test)]
+mod rig;
+#[cfg(test)]
+mod session_tests;
+
 #[cfg(test)]
 mod http_tests;
 #[cfg(test)]

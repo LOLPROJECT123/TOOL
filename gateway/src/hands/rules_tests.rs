@@ -49,12 +49,36 @@ fn free_or_ask_follows_the_table() {
 }
 
 #[test]
+fn enter_and_space_never_press_a_copy_cut_or_paste_entry() {
+    for name in ["Copy", "Cut", "Paste", "Again Ctrl+V"] {
+        let entry = element(1, Kind::MenuEntry, name);
+        for k in [Key::Enter, Key::Space] {
+            assert_eq!(needs_yes(&key(k), Some(&entry)), Ask::Never, "{k:?} {name}");
+        }
+        // Moving on from it presses nothing.
+        assert_eq!(needs_yes(&key(Key::Tab), Some(&entry)), Ask::InList, "{name}");
+    }
+}
+
+#[test]
+fn a_scroll_is_free_only_where_the_element_scrolls_itself() {
+    let scroll = Step::Scroll { target: seen(), dir: Dir::Down };
+    let mut page = element(1, Kind::Pane, "Page");
+    assert_eq!(needs_yes(&scroll, Some(&page)), Ask::Free);
+    page.can.scroll = false;
+    assert_eq!(needs_yes(&scroll, Some(&page)), Ask::Alone);
+}
+
+#[test]
 fn red_names_keys_and_what_is_unclear() {
     for word in RED_WORDS {
         assert!(red(&format!("{word} now")), "{word}");
     }
     // A longer form of a word counts too.
     for name in ["Payments", "Sending", "Signed out"] {
+        assert!(red(name), "{name}");
+    }
+    for name in ["Wipe", "Trash", "Install", "Run", "Allow", "I agree", "Subscribe"] {
         assert!(red(name), "{name}");
     }
     assert!(!red("Save"));
@@ -82,7 +106,20 @@ fn red_names_keys_and_what_is_unclear() {
 
 #[test]
 fn text_with_characters_that_do_not_show_is_refused() {
-    for text in ["a\u{200B}b", "a\u{202E}b", "a\rb", "a\u{7}b", "a\u{FEFF}"] {
+    for text in [
+        "a\u{200B}b",
+        "a\u{202E}b",
+        "a\rb",
+        "a\u{7}b",
+        "a\u{FEFF}",
+        "a\u{2800}b",
+        "a\u{FFFC}",
+        "a\u{FFFD}",
+        "a\u{E000}",
+        "a\u{F8FF}",
+        "a\u{F0000}",
+        "a\u{10FFFD}",
+    ] {
         assert_eq!(text_problem(text), Some(Refusal::HiddenCharacters), "{text:?}");
     }
     for text in ["a\u{23CE}b", "a\u{21E5}b"] {
