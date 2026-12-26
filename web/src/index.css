@@ -27,6 +27,10 @@
   --danger-bg: #fce8e6;
   --danger-text: #a50e0e;
 
+  /* The names several panels use for error and warning text. */
+  --danger: var(--danger-text);
+  --warning: var(--warn-text);
+
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --shadow-md: 0 4px 20px rgba(15, 23, 42, 0.08);
   --radius-sm: 10px;
@@ -35,6 +39,9 @@
 }
 
 [data-theme='dark'] {
+  /* The browser's own parts (scroll bars, checkboxes, option lists, date pickers) in dark too. */
+  color-scheme: dark;
+
   /* Gemini Website + Codex App dark palette */
   --bg-app: #131314;
   --bg-sidebar: #1e1f20;
@@ -90,6 +97,29 @@ textarea {
 
 button {
   cursor: pointer;
+}
+
+/* In dark, a field nothing else styles takes the theme's colours. `:where` adds
+   no weight, so a page's own class or element rule wins. Light is left as the
+   browser draws it. */
+:where([data-theme='dark'] input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='button'], [type='submit'], [type='reset']), [data-theme='dark'] select, [data-theme='dark'] textarea, [data-theme='dark'] option) {
+  background-color: var(--bg-surface);
+  /* With a background of its own the browser no longer draws its edge; without
+     this the edge is two-toned and half lost against a card of the same colour. */
+  border: 1px solid var(--text-muted);
+}
+
+/* The entries of a list take the background only, not a line around each. */
+:where([data-theme='dark'] option) {
+  border: 0;
+}
+
+/* A hint is a paler shade of the field's own text, so it can be read on a light,
+   a grey or a dark field alike. A page's own hint rule wins. Some browsers make
+   hints paler on top of their colour; full opacity keeps the shade as it is here. */
+::placeholder {
+  color: color-mix(in srgb, currentColor 68%, transparent);
+  opacity: 1;
 }
 
 button:focus-visible,
