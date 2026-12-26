@@ -1,7 +1,7 @@
 //! The watch over the owner's own input, and the proof of a real key or click.
 //! The proof, the watch's memory and what makes the one from the other are
-//! private to this module, so only it and the modules inside it can use them. A
-//! real watch belongs here as one of those.
+//! private to this module, so only it and the modules inside it can use them.
+//! The watch on Windows is one of those.
 
 use super::session::SharedClock;
 use super::state::SignAnswer;
@@ -12,6 +12,14 @@ use std::time::{Duration, Instant};
 mod memory;
 
 use memory::{Event, Memory};
+
+#[path = "watch_events.rs"]
+mod events;
+
+// Left out of test builds unless the screen tests of CI are asked for.
+#[cfg(all(windows, any(not(test), feature = "hands-ci-screen-tests")))]
+#[path = "win/mod.rs"]
+mod win;
 
 /// The key that ends a session, as it could be set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,9 +130,10 @@ impl Tracker {
         u64::try_from(self.clock.now().duration_since(self.since).as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn take_in(&mut self, event: Event) {
+    /// `true` if the event counted as the owner's.
+    fn take_in(&mut self, event: Event) -> bool {
         let now = self.ms();
-        self.memory.take_in(event, now);
+        self.memory.take_in(event, now)
     }
 
     /// The clock's time at `ms` after the watch started.
