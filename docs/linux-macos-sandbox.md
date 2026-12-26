@@ -129,6 +129,18 @@ tool opens it, the tool says "changed while TOOL was opening it": try again.
 - Each folder above a git or hooks folder is its own mount for the command: a
   direct rename or hard link across it fails with "cross-device", while `mv`
   works.
+- A repository or hooks folder that appears in the project while a command that
+  may write is still running there (after `git init` or `git clone`, for
+  example) makes new commands that may write wait: they are not run and say so.
+  Wait until the running command has ended, or stop it, then run them again.
+- Commands in a project and commands in a folder inside it wait for each other
+  when the project's command doesn't keep that folder, for example a copy of
+  the project for an agent that was made while a command was running. Read-only
+  commands count here too: one waits for a command that may write around it,
+  and one in such a folder makes commands that may write in the project wait.
+  In the same folder a read-only command makes nobody wait. For a moment after
+  a command ended, was stopped or ran out of time, a new one may be asked to
+  try again.
 
 Without bubblewrap there is no sandbox: commands run as your user, the tier
 shown in TOOL says so, and git folders are not kept read-only. With bubblewrap

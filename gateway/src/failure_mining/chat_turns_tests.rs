@@ -72,6 +72,27 @@ fn each_status_lands_in_its_group() {
 }
 
 #[test]
+fn only_chat_turns_are_listed() {
+    let (_dir, db) = db();
+    // No origin: a row from before it was kept, so a chat's.
+    turn(&db, 1, "failed", Some("call_failed"));
+    turn(&db, 2, "failed", Some("call_failed"));
+    db.with_conn(|c| Ok(c.execute("UPDATE trace_spans SET origin = 'chat' WHERE span_id = ?1", [format!("{:016x}", 2)])?))
+        .unwrap();
+    let others = ["bot", "side_question", "improve_prompt", "decision", "team", "cascade", "v1", "compaction", "x"];
+    for (n, origin) in (3u64..).zip(others) {
+        turn(&db, n, "failed", Some("call_failed"));
+        db.with_conn(|c| {
+            Ok(c.execute("UPDATE trace_spans SET origin = ?2 WHERE span_id = ?1", params![format!("{n:016x}"), origin])?)
+        })
+        .unwrap();
+    }
+    let r = report(&db);
+    assert_eq!(counts(&r.failures), [("chat_reply_failed", 2)], "{:?}", r.findings);
+    assert!(r.refusals.is_empty() && r.unclear.is_empty(), "{:?}", r.findings);
+}
+
+#[test]
 fn an_unknown_status_is_not_classified() {
     let (_dir, db) = db();
     turn(&db, 1, "exploded", None);

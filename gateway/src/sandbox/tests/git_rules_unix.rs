@@ -219,6 +219,56 @@ done";
     host_git(&ws, &["fsck", "--no-progress"]);
 }
 
+/// A command that goes on until `go` is in the project, and says when it is
+/// there.
+#[cfg(target_os = "linux")]
+async fn going(tier: &SandboxTier, mode: SandboxMode, ws: &Path) -> tokio::task::JoinHandle<Result<LaunchOutput, String>> {
+    let script = "echo up; i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
+    let mut opts = RunOptions::new(Duration::from_secs(90));
+    let tail = OutputTail::new(1024);
+    opts.tail = Some(tail.clone());
+    let (tier, ws) = (tier.clone(), ws.to_path_buf());
+    let running = tokio::spawn(async move { run(&tier, mode, &ws, script, &opts).await });
+    while !tail.stdout_bytes().starts_with(b"up") {
+        assert!(!running.is_finished(), "the command ended early");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    running
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_repository_waits_until_the_running_command_has_ended() {
+    let Some(tier) = tier("a_new_repository_waits_until_the_running_command_has_ended") else { return };
+    let (_t, ws) = workspace();
+    let opts = RunOptions::new(Duration::from_secs(60));
+    let running = going(&tier, SandboxMode::WorkspaceWrite, &ws).await;
+    // The control: nothing has appeared.
+    run(&tier, SandboxMode::WorkspaceWrite, &ws, "true", &opts).await.expect("launch");
+    host_git(&ws, &["init", "-q", "new"]);
+    let why = run(&tier, SandboxMode::WorkspaceWrite, &ws, "echo x > ran", &opts).await.expect_err("must not run");
+    assert_eq!(why, "Not run: a repository or hooks folder appeared in this project while another command is still running there (`new`). Wait until that command has ended, or stop it, then run this again.");
+    assert!(!ws.join("ran").exists());
+    write(&ws.join("go"), "");
+    running.await.unwrap().expect("launch");
+    run(&tier, SandboxMode::WorkspaceWrite, &ws, "echo x > ran", &opts).await.expect("launch");
+    assert!(ws.join("ran").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_run_does_not_make_others_wait() {
+    let Some(tier) = tier("a_read_only_run_does_not_make_others_wait") else { return };
+    let (_t, ws) = workspace();
+    let running = going(&tier, SandboxMode::ReadOnly, &ws).await;
+    host_git(&ws, &["init", "-q", "new"]);
+    let opts = RunOptions::new(Duration::from_secs(60));
+    run(&tier, SandboxMode::WorkspaceWrite, &ws, "echo x > ran", &opts).await.expect("launch");
+    assert!(ws.join("ran").exists() && !running.is_finished());
+    write(&ws.join("go"), "");
+    running.await.unwrap().expect("launch");
+}
+
 #[tokio::test]
 async fn a_git_file_stays_as_it_is() {
     let Some(tier) = tier("a_git_file_stays_as_it_is") else { return };

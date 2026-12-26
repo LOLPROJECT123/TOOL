@@ -20,6 +20,8 @@ pub const FIELDS: &[&str] = &[
     // The category a provider gave when it declined a request.
     "harness.decline_category",
     "harness.status",
+    // Where the turn came from, one of a fixed list.
+    "harness.origin",
     "harness.ttft_ms",
     "harness.ttft_source",
     "harness.retry_count",
@@ -50,7 +52,8 @@ fn span(r: &Row) -> Value {
     let call = r.kind == "model_call";
     add("gen_ai.operation.name", call.then(|| s("chat")));
     add("gen_ai.provider.name", r.provider.as_deref().map(|p| s(provider_name(p))));
-    add("gen_ai.conversation.id", Some(s(&r.session_id)));
+    add("gen_ai.conversation.id", (!r.session_id.is_empty()).then(|| s(&r.session_id)));
+    add("harness.origin", r.origin.as_deref().map(s));
     add("gen_ai.conversation.compacted", (r.kind == "compaction").then(|| json!({ "boolValue": true })));
     add("gen_ai.request.model", r.model_asked.as_deref().map(s));
     add("gen_ai.response.model", r.model_served.as_deref().map(s));
@@ -76,7 +79,7 @@ fn span(r: &Row) -> Value {
             if r.provider.as_deref() == Some("local_builtin") { 1 } else { 3 },
         ),
         ("compaction", _) => ("compaction".to_string(), 1),
-        _ => ("chat turn".to_string(), 1),
+        _ => (format!("{} turn", r.origin.as_deref().unwrap_or("chat")), 1),
     };
     let code = match r.status.as_str() {
         "ok" => 1,

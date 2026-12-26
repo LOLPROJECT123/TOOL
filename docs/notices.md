@@ -14,7 +14,8 @@ goes to any provider.
 
 Counts the chat turns of the last 24 hours whose timing record says they failed
 or the local engine did not answer: the same turns the
-[failure list](failure-types.md) counts as "Chat reply failed". Replies a
+[failure list](failure-types.md) counts as "Chat reply failed". Bot replies,
+side questions and other requests are not counted. Replies a
 provider declined, replies a spend limit stopped and replies you stopped are not
 counted.
 

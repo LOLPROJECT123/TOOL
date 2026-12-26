@@ -19,7 +19,7 @@ use crate::context_view::store::clean_name;
 use crate::db::Database;
 use crate::failure_mining::chat_turns::{NOT_SAVED, OLDER_GONE, RECORDS_OFF};
 use crate::spend::month_cap;
-use crate::trace_log::store::{self as trace_store, Recorder, MAX_SPANS};
+use crate::trace_log::store::{self as trace_store, Recorder, CHAT_ROWS, MAX_SPANS};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -505,13 +505,13 @@ fn chat_failures(
     type Row = (i64, Option<i64>);
     let (rows, kept, oldest): (Vec<Row>, i64, Option<i64>) = db.with_conn(|c| {
         let rows = c
-            .prepare(
+            .prepare(&format!(
                 "SELECT start_ns, CASE WHEN typeof(duration_ns) = 'integer' THEN duration_ns END
                  FROM trace_spans
-                 WHERE kind = 'turn' AND status IN ('failed', 'unreachable')
+                 WHERE kind = 'turn' AND status IN ('failed', 'unreachable') AND {CHAT_ROWS}
                      AND typeof(start_ns) = 'integer' AND start_ns >= ?1 AND start_ns <= ?2
                  ORDER BY start_ns DESC LIMIT ?3",
-            )?
+            ))?
             .query_map(
                 params![earliest_start, now_ns, MAX_FAILURES as i64 + 1],
                 |r| Ok((r.get(0)?, r.get(1)?)),

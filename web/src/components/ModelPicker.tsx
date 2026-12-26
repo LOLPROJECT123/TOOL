@@ -15,6 +15,8 @@ import {
 import { modelKey } from './EngineHostPanel';
 import { AUTOMATIC_WORDS, PINNED_NOTE, type AutoChange, type Effort } from './autoModel';
 import { EffortPicker } from './EffortPicker';
+import { amountWords, answerWords, type Amount } from './provider-balances/logic';
+import { formatCurrencyAmount } from './usage-meter/format';
 
 // Model picker (#117). Owner-only. Shows what the gateway reports about each
 // model, with the source of every value, and the automatic choice with its
@@ -74,6 +76,32 @@ interface Entry {
   refusals_removed: 'name' | 'header' | null;
   suggested_ctx: { tokens: number | null; reason: string } | null;
   context_short: string | null;
+  /** On a paid model: what TOOL has stored; `null` is unknown. */
+  balance?: StoredBalance | null;
+}
+
+interface StoredBalance {
+  amounts?: Amount[];
+  measured_at?: string;
+  age_seconds?: number;
+  old?: boolean;
+  entered?: { amount: number; currency: string; date: string };
+}
+
+/** One line about the balance, in the words of the balances card. */
+function balanceWords(b: StoredBalance | null | undefined): string {
+  if (b?.entered) {
+    const { amount, currency, date } = b.entered;
+    return `Balance: ${formatCurrencyAmount(amount, currency)}, entered by you on ${date}. Spending since then is not taken off.`;
+  }
+  if (!b?.amounts?.length) return 'Balance: unknown.';
+  // A reason is a sentence: its full stop would double the one that follows.
+  const amounts = b.amounts.map((a) => {
+    const words = amountWords({ ...a, reason: a.reason?.replace(/\.$/, '') });
+    return a.label === 'balance' ? words : `${a.label}: ${words}`;
+  });
+  const age = answerWords({ measured_at: b.measured_at, age_seconds: b.age_seconds, old: b.old === true }, new Date());
+  return `Balance: ${amounts.join('; ')}.${age ? ` ${age}` : ''}`;
 }
 
 export interface Key {
@@ -1035,6 +1063,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                           {e.price ? `Price: $${e.price.input_per_m} in / $${e.price.output_per_m} out per million tokens.` : 'Price: unknown.'}
                         </p>
                       )}
+                      {e.paid && <p className="muted-sm">{balanceWords(e.balance)}</p>}
                       {e.file_check && (
                         <p className="muted-sm">
                           {e.provider === 'ollama' && e.file_check.status === 'not_checked' ? 'Not checked by TOOL' : CHECK[e.file_check.status]}: {e.file_check.detail}
