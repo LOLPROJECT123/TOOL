@@ -96,8 +96,8 @@ uses what you type, or the model's own setting.
   page says that replies are slower.
 * The settings were tested with a stand-in program, not with a real
   llama-server.
-* The residency check, the live engine probe and the timing run
-  (`POST /api/autotune/bench`) do not have the key, so they report nothing for
-  this server.
+* The residency check and the live engine probe do not have the key, so they
+  report nothing for this server. To time it, use "Measure this model" (see
+  engine-measure.md).
 * No downloads here, no presets, automatic tuning, several models at once, embeddings,
   vision, or control of Ollama or LM Studio. LM Studio is never bundled.

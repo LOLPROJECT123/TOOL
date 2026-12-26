@@ -137,7 +137,7 @@ test('no page or script names a removed route, list or table', () => {
   assert.ok(files.length > 30, `only ${files.length} files were read`);
   const gone = [
     /catalog\/v2/,
-    /\/autotune(?!\/bench)/,
+    /\/autotune/,
     /api\/packages/,
     /inference\/spec-pairs/,
     /active_optimizations_count/,

@@ -136,6 +136,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::chat_queue::routes())
         // Start and stop an installed llama.cpp server (#118): owner only.
         .merge(crate::engine_host::routes())
+        // Measure that server, and compare one changed setting (#118): owner only.
+        .merge(crate::engine_measure::routes())
         // Model picker (#117): owner only.
         .merge(crate::model_picker::routes())
         // Scheduled tasks (#140): owner only.
@@ -148,7 +150,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/version", get(version))
         .route("/discovery", get(get_discovery))
         .route("/discovery/rescan", post(rescan_discovery))
-        .route("/autotune/bench", post(run_autotune_bench))
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
@@ -366,30 +367,6 @@ async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
     *state.discovery.write().unwrap() = Some(report.clone());
     observe_model_files_in_background(&state, &report);
     Json(report).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct AutotuneBenchReq {
-    endpoint: String,
-    model_id: String,
-    engine: String,
-}
-
-async fn run_autotune_bench(Json(req): Json<AutotuneBenchReq>) -> impl IntoResponse {
-    match crate::detect::autotuner::run_live_three_prompt_bench(
-        &req.endpoint,
-        &req.model_id,
-        &req.engine,
-    )
-    .await
-    {
-        Ok(report) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-    }
 }
 
 // ---------- Issue #18: local model file integrity ----------
