@@ -333,12 +333,15 @@ pub struct ToolExecResult {
     pub sandbox_tier: SandboxTierInfo,
 }
 
-/// Approval summary. In a git workspace it ends with ` @ HEAD <12 hex>`
-/// (or ` @ HEAD (no commits yet)`), the commit the approval is bound to.
+/// Approval summary. In a git workspace it ends with
+/// ` @ HEAD <12 hex> (commit only; uncommitted edits not bound)` (or
+/// ` @ HEAD (no commits yet) (commit only; uncommitted edits not bound)`),
+/// the commit the approval is bound to. Uncommitted edits after approval are
+/// not bound.
 fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str, head: &crate::worktrees::HeadState) -> String {
     let base = format!("{} ({:?}): {}", req.tool_name, req.sandbox_mode, audit_cmd);
     match head.display() {
-        Some(h) => format!("{} @ {}", base, h),
+        Some(h) => format!("{} @ {} (commit only; uncommitted edits not bound)", base, h),
         None => base,
     }
 }

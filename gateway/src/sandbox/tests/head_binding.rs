@@ -79,7 +79,7 @@ async fn a_commit_after_approval_runs_nothing() {
     let req = agent_write("a.txt");
     let id = asked_and_approved(&db, &ws, &req).await;
     let summary = summary_of(&db, &id);
-    assert!(summary.ends_with(&format!(" @ HEAD {}", &head[..12])), "{summary}");
+    assert!(summary.ends_with(&format!(" @ HEAD {} (commit only; uncommitted edits not bound)", &head[..12])), "{summary}");
 
     commit_file(&ws, "later.txt");
     let r = execute_sandboxed_tool_granted(&db, &ws, &req, None, Some(&id)).await.unwrap();
@@ -132,7 +132,11 @@ async fn non_repo_and_unborn_have_explicit_markers() {
     let id = asked_and_approved(&db, &plain, &req).await;
     assert!(!summary_of(&db, &id).contains("@ HEAD"), "non-repo summary claims a HEAD");
     let id = asked_and_approved(&db, &fresh, &req).await;
-    assert!(summary_of(&db, &id).ends_with("@ HEAD (no commits yet)"), "{}", summary_of(&db, &id));
+    assert!(
+        summary_of(&db, &id).ends_with(" @ HEAD (no commits yet) (commit only; uncommitted edits not bound)"),
+        "{}",
+        summary_of(&db, &id)
+    );
     commit_file(&fresh, "first.txt");
     let r = execute_sandboxed_tool_granted(&db, &fresh, &req, None, Some(&id)).await.unwrap();
     assert_eq!(r.status, "approval_required", "{}", r.reason);

@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { HEAD_BINDING_NOTE, hasHeadBinding } from './approvalWording';
 
 interface TerminalEntry {
   id: string;
@@ -8,6 +9,7 @@ interface TerminalEntry {
   stderr?: string;
   approvalCode?: string;
   approvalId?: string;
+  approvalSummary?: string;
   summary: string;
   ts: string;
 }
@@ -87,6 +89,7 @@ export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
             status: 'approval_required',
             stdout: data.reason || 'This command needs your one-time 4-character approval code before running.',
             approvalId: data.approval?.id,
+            approvalSummary: typeof data.approval?.action_summary === 'string' ? data.approval.action_summary : undefined,
             summary: 'Waiting for owner approval code (see approvals inbox / daemon log)', 
             ts: new Date().toLocaleTimeString(),
           },
@@ -250,6 +253,9 @@ export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
             {entry.status === 'approval_required' ? (
               <div className="term-approval-row">
                 <span>Enter the single-use code from your approvals inbox / daemon log:</span>
+                {entry.approvalSummary && hasHeadBinding(entry.approvalSummary) ? (
+                  <span style={{ flexBasis: '100%', color: '#94a3b8' }}>{HEAD_BINDING_NOTE}</span>
+                ) : null}
                 <input
                   type="text"
                   className="term-approval-input"

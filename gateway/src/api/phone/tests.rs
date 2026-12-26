@@ -826,6 +826,7 @@ async fn cards_show_session_and_workspace_without_full_paths() {
     let card = cards.iter().find(|c| c["id"] == other.as_str()).unwrap();
     assert_eq!(card["session"]["id"], "egress-manifest");
     assert!(card["session"]["title"].is_null() && card["workspace"].is_null() && card["requested_by"].is_null(), "{card}");
+    assert!(card.get("binding_note").is_none(), "{card}");
     // No part of the data folder path above the workspace is sent.
     let data_dir = e.state.config.data_dir.to_string_lossy().to_string();
     let parent = e.state.config.data_dir.file_name().unwrap().to_string_lossy().to_string();
@@ -884,7 +885,8 @@ async fn hidden_characters_are_approved_only_on_this_computer() {
     }
 }
 
-/// #27: sandbox approvals in a git workspace end with ` @ HEAD <12 hex>`.
+/// #27: sandbox approvals in a git workspace end with
+/// ` @ HEAD <12 hex> (commit only; uncommitted edits not bound)`.
 /// Such a summary is shown exactly and stays approvable from the phone;
 /// after a commit, the approved request no longer matches and nothing runs.
 #[tokio::test]
@@ -907,12 +909,13 @@ async fn head_bound_approval_is_approvable_from_the_phone() {
 
     let (tok, _) = phone(&e, BOTH).await;
     let (id, code, stored) = sandbox_approval(&e, "s1", "shell_exec", "echo hi").await;
-    assert!(stored.ends_with(&format!(" @ HEAD {}", &head[..12])), "{stored}");
+    assert!(stored.ends_with(&format!(" @ HEAD {} (commit only; uncommitted edits not bound)", &head[..12])), "{stored}");
     assert!(phone_text(&stored).1, "{stored}");
     let cards = list(&e, &tok).await;
     let card = cards.iter().find(|c| c["id"] == id.as_str()).unwrap();
     assert_eq!(card["can_approve_here"], true, "{card}");
     assert!(card["summary"].as_str().unwrap().contains(&head[..12]), "{card}");
+    assert_eq!(card["binding_note"], HEAD_BINDING_NOTE, "{card}");
     let h = hash_in(&cards, &id);
     let (st, resp) = decide(&e, &tok, &id, json!({ "payload_hash": h, "code": code, "decision": "approved" })).await;
     assert_eq!(st, StatusCode::OK, "{resp}");
@@ -934,4 +937,24 @@ async fn head_bound_approval_is_approvable_from_the_phone() {
         .with_conn(|c| Ok(c.query_row("SELECT consumed_at FROM approvals WHERE id = ?1", params![id], |r| r.get(0))?))
         .unwrap();
     assert!(consumed.is_none());
+
+    // Negative: a non-sandbox approval whose summary contains " @ HEAD " does
+    // not receive binding_note (workspace is None).
+    let (spoof_id, _) = approval(
+        &e,
+        "s1",
+        "shell_exec (WorkspaceWrite): echo hi @ HEAD 0123456789ab (commit only; uncommitted edits not bound)",
+        "low",
+        10,
+    );
+    let cards = list(&e, &tok).await;
+    let spoof = cards.iter().find(|c| c["id"] == spoof_id.as_str()).unwrap();
+    assert!(spoof.get("binding_note").is_none(), "{spoof}");
+
+    // Negative: a sandbox summary with " @ HEAD " in the command text (not an
+    // anchored trailing HEAD suffix) does not receive binding_note.
+    let (mid_id, _) = approval(&e, "s1", "shell_exec (WorkspaceWrite): echo foo @ HEAD bar", "low", 10);
+    let cards = list(&e, &tok).await;
+    let mid = cards.iter().find(|c| c["id"] == mid_id.as_str()).unwrap();
+    assert!(mid.get("binding_note").is_none(), "{mid}");
 }
