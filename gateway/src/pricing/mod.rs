@@ -31,7 +31,11 @@ pub struct PricingCatalogSnapshot {
 }
 
 const CATALOG_URL: &str = "https://openrouter.ai/api/v1/models";
-pub const AIRPLANE_HELD: &str = "Airplane Mode is on, so prices were not fetched.";
+/// Why prices are not fetched, if Airplane Mode is on. Local Only alone does
+/// not stop them.
+pub fn held_words(db: &crate::db::Database) -> Option<String> {
+    crate::privacy::airplane_cause(db).map(|cause| crate::privacy::sentence(cause, "prices were not fetched", "fetch them"))
+}
 
 #[derive(Clone)]
 pub struct PricingRegistry {
@@ -65,8 +69,8 @@ impl PricingRegistry {
             .timeout(Duration::from_secs(15))
             .build()?;
         // Asked right before sending.
-        if crate::privacy::airplane_on(db) {
-            anyhow::bail!(AIRPLANE_HELD);
+        if let Some(why) = held_words(db) {
+            anyhow::bail!(why);
         }
         let resp = client
             .get(url)
@@ -433,7 +437,8 @@ mod tests {
         db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &serde_json::json!({ "enabled": true }), true).unwrap();
         let prices = PricingRegistry::new_with_defaults();
         let why = prices.sync_from(&url, &db).await.unwrap_err();
-        assert_eq!(why.to_string(), AIRPLANE_HELD);
+        assert_eq!(Some(why.to_string()), held_words(&db));
+        assert!(why.to_string().contains("Turn it off in Settings → Airplane Mode"), "{why}");
         assert!(listener.accept().is_err(), "a connection was made");
     }
 

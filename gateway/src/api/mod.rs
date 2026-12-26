@@ -520,9 +520,10 @@ async fn set_local_only_lock(
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error": format!(
-                    "Local Only is locked on by the {} environment variable. Unset it and restart the gateway to allow API calls.",
-                    crate::privacy::LOCK_ENV_VAR
+                "error": crate::privacy::sentence(
+                    crate::privacy::Cause::Env { airplane_too: crate::privacy::airplane_on(&state.db), own_too: None },
+                    "it cannot be turned off here",
+                    "turn it off",
                 )
             })),
         )
@@ -635,21 +636,14 @@ async fn cited_search_handler(
     let endpoints = airplane_tests::searxng_or(endpoints);
     match crate::search::run_cited_search(&ws, &req, local_only, &endpoints).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
-        Err(e) => (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": naming_airplane(&state, e.to_string(), "Airplane Mode is on, so web search is off. Your own files can still be searched.") })),
-        )
-            .into_response(),
+        Err(e) => {
+            let why = match (e.downcast_ref::<crate::search::HeldHere>(), crate::privacy::held_by(&state.db)) {
+                (Some(_), Some(cause)) => crate::search::held_words(cause),
+                _ => e.to_string(),
+            };
+            (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": why }))).into_response()
+        }
     }
-}
-
-/// `why`, or `instead` where it speaks of Local Only and Airplane Mode is the
-/// reason.
-fn naming_airplane(state: &AppState, why: String, instead: &str) -> String {
-    if why.starts_with("Local Only") && crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE) {
-        return instead.to_string();
-    }
-    why
 }
 
 #[derive(Debug, Deserialize)]
@@ -734,14 +728,15 @@ async fn update_voice_settings_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::voice::VoiceSettings>,
 ) -> impl IntoResponse {
-    let local_only = local_only_lock_status(&state)["enabled"]
-        .as_bool()
-        .unwrap_or(true);
+    // Airplane Mode is left out: a setting saved while it is on stays for
+    // good. Every voice engine there is runs on this computer.
+    let local_only = matches!(crate::privacy::lock_source(&state.db), Some("env" | "setting"));
+    let held = crate::privacy::held_by(&state.db).filter(|_| local_only && !req.offline_only);
     match crate::voice::update_voice_settings(req, local_only) {
         Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": naming_airplane(&state, e.to_string(), "Airplane Mode is on, so only voice providers that work offline can be used.") })),
+            Json(serde_json::json!({ "error": held.map(crate::voice::offline_only_words).unwrap_or_else(|| e.to_string()) })),
         )
             .into_response(),
     }
@@ -1071,20 +1066,13 @@ async fn answer_message(
     let model_id = req.model_id.unwrap_or(session.model_id.clone());
     // Stricter wins: a request (the UI always sends its global toggle,
     // default api_ok) can tighten but never loosen the session's class.
-    let privacy_class = crate::privacy::effective(
-        &state.db,
-        &[
-            &session.privacy_class,
-            req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
-        ],
-    );
-    let kept_class = crate::privacy::to_save(
+    let (privacy_class, kept_class) = crate::privacy::levels(
         &state.db,
         &[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)],
     );
     // The privacy level, before the message is stored, anything reserved or
     // an engine asked. The provider layer asks again where it sends.
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &kept_class, req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), req.privacy_class.as_deref().unwrap_or(&session.privacy_class)), req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
@@ -1345,13 +1333,16 @@ fn refused_by_privacy(
     provider: &str,
     model_id: &str,
     privacy_class: &str,
-    kept_class: &str,
+    // The level as it was chosen, whatever a switch says: for the words only.
+    chosen_class: &str,
     endpoint: Option<&str>,
 ) -> Option<axum::response::Response> {
     let refusal = crate::providers::privacy_refusal_at(privacy_class, provider, endpoint)?;
     // The chat's own level says why where it would refuse by itself.
-    let refusal = crate::providers::privacy_refusal_at(kept_class, provider, endpoint)
-        .unwrap_or_else(|| crate::privacy::named(&state.db, refusal));
+    let chats = state.db.get_session(session_id).ok().flatten().is_some_and(|s| crate::privacy::stricter(crate::privacy::API_OK, &s.privacy_class) == chosen_class);
+    let of = if chats { crate::privacy::Of::Chat } else { crate::privacy::Of::Request };
+    let own = crate::providers::privacy_refusal_at(chosen_class, provider, endpoint).map(|r| r.of(of));
+    let refusal = crate::privacy::explain(&state.db, refusal, own);
     // Trace (#48): metadata only.
     crate::trace_log::Turn::start(&state.db, session_id, provider, model_id, privacy_class)
         .stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::RefusedBeforeSending);
@@ -1692,19 +1683,12 @@ pub(crate) async fn stream_message(
 
     let provider = req.provider.unwrap_or(session.provider.clone());
     let model_id = req.model_id.unwrap_or(session.model_id.clone());
-    let privacy_class = crate::privacy::effective(
-        &state.db,
-        &[
-            &session.privacy_class,
-            req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
-        ],
-    );
-    let kept_class = crate::privacy::to_save(
+    let (privacy_class, kept_class) = crate::privacy::levels(
         &state.db,
         &[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)],
     );
     // The privacy level, before the message is stored (also for a queued one).
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &kept_class, req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), req.privacy_class.as_deref().unwrap_or(&session.privacy_class)), req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
@@ -2351,7 +2335,16 @@ async fn teams_run(
 ) -> impl IntoResponse {
     // What the run's record keeps, and what it is run with.
     let kept_class = crate::privacy::to_save(&state.db, &[&req.privacy_class]);
+    let asked_class = crate::privacy::chosen(&[&req.privacy_class]);
     req.privacy_class = crate::privacy::effective(&state.db, &[&req.privacy_class]);
+    // Where the level asked for refuses a member by itself, it is the one named.
+    let own_refusal = req.participants.iter().filter(|p| !p.muted).find_map(|p| {
+        crate::providers::privacy_refusal_for(&kept_class, &p.provider, p.endpoint.as_deref())?;
+        let in_force = crate::providers::privacy_refusal_for(&req.privacy_class, &p.provider, p.endpoint.as_deref())?;
+        let own = crate::providers::privacy_refusal_for(&asked_class, &p.provider, p.endpoint.as_deref()).map(|r| r.of(crate::privacy::Of::Team));
+        let why = crate::privacy::explain(&state.db, in_force, own);
+        Some(format!("'{}' cannot take part in this team. {why}", p.display_name))
+    });
     let team_models: Vec<&str> = req.participants.iter().map(|p| p.model_id.as_str()).collect();
     if let Some(refusal) = model_integrity_refusal(&state, "teams_run", &team_models) {
         return refusal;
@@ -2396,11 +2389,14 @@ async fn teams_run(
             });
             (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            // A privacy refusal is said with its cause; any other error as it is.
+            let why = match own_refusal {
+                Some(own) if e.to_string().contains("cannot take part in this team.") && e.to_string().contains("messages only go to") => own,
+                _ => e.to_string(),
+            };
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": why }))).into_response()
+        }
     }
 }
 
@@ -2837,8 +2833,8 @@ async fn get_pricing_catalog(
 }
 
 async fn sync_pricing_catalog(State(state): State<AppState>) -> impl IntoResponse {
-    if crate::privacy::airplane_on(&state.db) {
-        let held = serde_json::json!({ "error": crate::pricing::AIRPLANE_HELD });
+    if let Some(why) = crate::pricing::held_words(&state.db) {
+        let held = serde_json::json!({ "error": why });
         return (StatusCode::FORBIDDEN, Json(held)).into_response();
     }
     // Explicit authenticated user action; still egress-logged (deny-by-default

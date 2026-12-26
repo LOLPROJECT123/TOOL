@@ -52,7 +52,7 @@ const good = () => ({
   [REPORT]: () => report(),
   [HISTORY]: () => history([day()]),
   [LIST]: () => ({ providers: [entry()] }),
-  [LOCK]: () => ({ enabled: false }),
+  [LOCK]: () => ({ enabled: false, airplane: false }),
   [ASK]: () => entry(),
 });
 

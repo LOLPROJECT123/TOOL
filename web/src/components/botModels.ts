@@ -32,7 +32,7 @@ export interface ModelList {
 }
 
 export const PAID_OFF = 'Paid models are off. You can allow them in the model picker with "Let the automatic choice pick paid models".';
-export const LOCAL_ONLY = 'Local Only is on, so only models on this computer are listed.';
+export const LOCAL_ONLY = 'Local Only or Airplane Mode is on, so only models on this computer are listed.';
 export const LIST_READING = 'Reading the list of models\u2026';
 export const LIST_UNREAD = 'Could not read the list of models.';
 export const STILL_LOOKING = 'TOOL is still looking for models on this computer.';

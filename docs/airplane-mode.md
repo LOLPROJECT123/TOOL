@@ -5,8 +5,10 @@ on this computer keep working.
 
 ## Turning it on and off
 
-There is no switch for it on the pages yet. Until there is one, use Local Only if
-nothing should leave your computer.
+The switch is called Airplane Mode: on the computer's page under Settings, and in
+the phone layout under Settings, Privacy & Security. While a page cannot tell how
+it stands, it says so, treats it as on, and sends what you write to models on
+this computer only.
 
 `PUT /api/settings/airplane-mode` with `{ "enabled": true }` or
 `{ "enabled": false }`. `GET` on the same address says how it stands. Only the
@@ -31,7 +33,8 @@ can't tell.
 
 A reply that is already being written is finished.
 
-A command you run yourself uses your computer's network.
+A command you or an agent runs can use the network where this computer has no
+sandbox for commands. Your browser and other programs aren't held.
 
 ## What it leaves as it was
 

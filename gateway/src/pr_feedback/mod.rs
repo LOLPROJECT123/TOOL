@@ -488,18 +488,17 @@ pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner
     let session = env.db.get_session(&req.session_id).map_err(internal)?.ok_or_else(|| bad("session_id is not a known chat."))?;
     let class = crate::privacy::effective(env.db, &[&session.privacy_class]);
     if !crate::privacy::may_send(&class, crate::providers::Destination::Internet, false) {
-        let (reason, why) = match class.as_str() {
-            "fleet" | "self_hosted" => ("Privacy level", "This chat's privacy does not allow the internet"),
-            _ if crate::privacy::lock_source(env.db) == Some(crate::privacy::AIRPLANE) => {
-                ("Airplane Mode", "Airplane Mode is on")
-            }
-            _ => ("Local Only", "Local Only is on (for this chat or the whole gateway)"),
+        // Airplane Mode is named only where the chat alone would allow this.
+        let own = crate::privacy::stricter(crate::privacy::API_OK, &session.privacy_class);
+        let cause = crate::privacy::cause(env.db, crate::privacy::Of::Chat, own, own != crate::privacy::API_OK);
+        let reason = match cause {
+            crate::privacy::Cause::Airplane { .. } => "Airplane Mode",
+            crate::privacy::Cause::Own { level: "fleet" | "self_hosted", .. } => "Privacy level",
+            _ => "Local Only",
         };
         audit(env.db, &format!("fetch {}#{}", req.repo, req.pr_number), "denied", reason);
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!("{why}, so nothing is fetched from GitHub. Paste the PR's state into ingest instead."),
-        ));
+        let why = crate::privacy::sentence(cause, "nothing is fetched from GitHub", "fetch it");
+        return Err((StatusCode::FORBIDDEN, format!("{why} Or paste the PR's state into ingest instead.")));
     }
     let entry = crate::egress::cred_proxy::load(env.db)
         .map_err(internal)?

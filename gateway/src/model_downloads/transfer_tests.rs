@@ -1,6 +1,6 @@
 //! Tests of the transfer itself: the end checks, resume, stopping and disk.
 
-use super::fetch::LOCAL_ONLY_ON;
+use super::fetch::local_only_words;
 use super::test_support::*;
 use super::transfer::NO_SPACE;
 use axum::http::StatusCode;
@@ -192,7 +192,7 @@ async fn local_only_turned_on_during_the_transfer_stops_it_and_keeps_the_part() 
     e.lock(true);
     let row = e.finished(id(&row)).await;
     assert!(begun.elapsed() < Duration::from_secs(5));
-    assert_eq!((row["state"].as_str(), row["reason"].as_str()), (Some("paused"), Some(LOCAL_ONLY_ON)), "{row}");
+    assert_eq!((row["state"].as_str(), row["reason"].as_str()), (Some("paused"), Some(local_only_words().as_str())), "{row}");
     assert_eq!(part_len(&e), 30_000);
     let (st, _) = e.post(&format!("/model-downloads/{}/resume", id(&row)), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);

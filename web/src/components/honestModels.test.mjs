@@ -131,6 +131,19 @@ test('a price update that failed is said so, and one that worked is not', async 
   }
 });
 
+test('a price update a privacy setting refused gives the reason in a status line', async () => {
+  const why = 'Blocked by Airplane Mode, so prices were not fetched. Turn it off in Settings → Airplane Mode to fetch them.';
+  gateway({
+    'GET /api/pricing/catalog?limit=40&q=': () => ({ total_models: 1, models: [] }),
+    'GET /api/usage/budgets': () => ({ budgets: [] }),
+    'POST /api/pricing/sync': () => answer(403, { error: why }),
+  });
+  const screen = mount(PricingAndEnginePanel);
+  elements(await screen.settle()).find((e) => e.type === 'button' && words(e) === 'Sync Live Rates').props.onClick();
+  const tree = await screen.settle();
+  assert.ok(elements(tree).some((e) => e.props?.role === 'status' && words(e) === why));
+});
+
 test('no page or script names a removed route, list or table', () => {
   const at = (path) => fileURLToPath(new URL(path, import.meta.url));
   const files = [...sources(at('../')), ...sources(at('../../public')), at('../../index.html')];

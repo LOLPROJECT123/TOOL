@@ -53,6 +53,7 @@ function gatewayStand({ chats = ['a', 'b'], settings = {}, pins = {}, route } = 
     const own = await route?.(request);
     if (own) return own;
     const at = `${method} ${url.pathname}`;
+    if (at === 'GET /api/settings/local-only') return reply(200, { enabled: false, airplane: false });
     if (at === 'GET /api/sessions') return reply(200, chats.map(session));
     if (at === 'POST /api/sessions') return reply(200, session('new'));
     if (at === 'GET /api/model-picker/pin') return reply(200, { pin: pins[url.searchParams.get('session_id')] ?? null });

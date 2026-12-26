@@ -69,14 +69,14 @@ pub(crate) fn names_a_remote(answer: &Value) -> bool {
 
 /// `check` for a generation request, with the engine's default address when
 /// the request names none, over the route the request itself will take.
-pub async fn check_request_via(req: &GenerationRequest, route: &Route) -> Result<()> {
+pub async fn check_request_via(req: &GenerationRequest, route: &Route, go_on: Option<GoOn<'_>>) -> Result<()> {
     let base = req
         .endpoint
         .clone()
         .filter(|e| !e.trim().is_empty())
         .or_else(|| default_local_endpoint(&req.provider));
     match base {
-        Some(base) => check_over(&req.provider, &base, &req.model_id, Some(route)).await,
+        Some(base) => check_over(&req.provider, &base, &req.model_id, Some(route), go_on).await,
         // No address: nothing can be sent.
         None => Ok(()),
     }
@@ -135,10 +135,19 @@ fn is_plain_path(path: &str) -> bool {
 /// not Ollama, which does not know `/api/show`; that server is used as is.
 /// Only the model id is sent, never any prompt text.
 pub async fn check(provider: &str, base_url: &str, model_id: &str) -> Result<()> {
-    check_over(provider, base_url, model_id, None).await
+    check_over(provider, base_url, model_id, None, None).await
 }
 
-async fn check_over(provider: &str, base_url: &str, model_id: &str, routed: Option<&Route>) -> Result<()> {
+/// May the engine still be asked? Put between the two questions of one check.
+pub type GoOn<'a> = &'a (dyn Fn() -> Result<()> + Send + Sync);
+
+async fn check_over(
+    provider: &str,
+    base_url: &str,
+    model_id: &str,
+    routed: Option<&Route>,
+    go_on: Option<GoOn<'_>>,
+) -> Result<()> {
     if !is_local_engine(provider) && provider != "openai_compat" {
         return Ok(());
     }
@@ -197,7 +206,12 @@ async fn check_over(provider: &str, base_url: &str, model_id: &str, routed: Opti
         Answer::Other | Answer::Status(401 | 404 | 405 | 501) => Ok(()),
         // A timeout, a server error: only a server that is not Ollama goes on.
         // An Ollama that could not answer about the model is not "forwarded".
-        _ => not_ollama(false).await.map_err(|_| anyhow!(UNCHECKED)),
+        _ => {
+            if let Some(go_on) = go_on {
+                go_on()?;
+            }
+            not_ollama(false).await.map_err(|_| anyhow!(UNCHECKED))
+        }
     }
 }
 
@@ -514,6 +528,18 @@ pub(crate) mod tests {
         assert_eq!(complete(&req).await, (None, true));
         assert_eq!(stream(&req).await, (None, true));
         assert_eq!(mock.chats(), 2);
+    }
+
+    /// What is asked between the two questions can stop the second one.
+    #[tokio::test]
+    async fn the_second_question_is_not_asked_once_told_to_stop() {
+        let mock = with((500, "loading"), (404, "")).await;
+        let req = request("lmstudio", &mock.v1(), "m", "local_only");
+        let route = net::route(&mock.v1()).await.unwrap();
+        let stop = || -> Result<()> { Err(anyhow!("stop")) };
+        let said = check_request_via(&req, &route, Some(&stop)).await;
+        assert_eq!(said.unwrap_err().to_string(), "stop");
+        assert!(mock.requests().iter().all(|(r, _)| r == "POST /api/show"));
     }
 
     #[tokio::test]

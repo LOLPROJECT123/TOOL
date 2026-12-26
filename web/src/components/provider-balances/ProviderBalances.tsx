@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { createCard, KEY_PROVIDER } from './card';
-import { amountWords, answerWords, cannotAsk, KEY_STORED, LOCAL_ONLY_WORDS, NO_KEY, stateWords, clockWords, type Entry } from './logic';
+import { amountWords, answerWords, cannotAsk, KEY_STORED, NO_KEY, stateWords, clockWords, type Entry } from './logic';
 import './provider-balances.css';
 
 // One for the page: a change still on its way stays busy when the card is left.
@@ -133,10 +133,11 @@ export const ProviderBalances: React.FC = () => {
               </button>
             </div>
           )}
-          {view.localOnly && <p id="pb-local-only">{LOCAL_ONLY_WORDS}</p>}
+          {/* Always there, so the words are announced when they come. */}
+          <div role="status">{view.localOnly && <p id="pb-local-only">{view.offWords}</p>}</div>
           {!view.localOnly && view.providers && (
             <p className="pb-quiet">
-              This card follows Local Only for the whole gateway (Settings, Privacy), not the Local Only switch at the side.
+              This card follows Airplane Mode and Local Only for the whole gateway (Settings), not the Local Only switch at the side.
             </p>
           )}
           {view.providers?.length === 0 && <p>TOOL listed no providers.</p>}

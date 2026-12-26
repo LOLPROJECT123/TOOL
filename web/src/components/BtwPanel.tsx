@@ -409,11 +409,10 @@ export const BtwPanel: React.FC<Props> = ({
         {busy && <p className="muted-sm">{stopping ? 'Stopping…' : 'Answering…'}</p>}
         {note && <p className="muted-sm">{note}</p>}
       </div>
-      {error && (
-        <div role="alert">
-          <p style={{ color: 'var(--danger-text)', overflowWrap: 'anywhere' }}>{error}</p>
-        </div>
-      )}
+      {/* Always here, so that a refusal is announced when it arrives. */}
+      <div role="alert">
+        {error && <p style={{ color: 'var(--danger-text)', overflowWrap: 'anywhere' }}>{error}</p>}
+      </div>
       {items.map((item) => {
         const formattedCost = formatBtwCost(item.cost_usd);
         const unknownCitations = item.unknown_citations ?? [];

@@ -11,7 +11,6 @@ import {
   cannotAsk,
   clockWords,
   KEY_STORED,
-  LOCAL_ONLY_WORDS,
   NO_KEY,
   stateWords,
 } from '../../components/provider-balances/logic';
@@ -365,7 +364,8 @@ export default function UsageScreen() {
                 </button>
               </div>
             )}
-            {balances.localOnly && <p id="us-local-only">{LOCAL_ONLY_WORDS}</p>}
+            {/* Always there, so the words are announced when they come. */}
+            <div role="status">{balances.localOnly && <p id="us-local-only">{balances.offWords}</p>}</div>
             {balances.providers?.length === 0 && <p>TOOL listed no providers.</p>}
             <ul className="us-list">
               {balances.providers?.map((entry) => {

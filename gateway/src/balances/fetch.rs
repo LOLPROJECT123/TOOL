@@ -72,28 +72,27 @@ enum Failed {
 /// Why nothing may be sent, if so: the gateway lock, or a privacy level of the
 /// caller's chat that does not allow the internet. A chat that cannot be found
 /// or read counts as Local Only.
-pub fn refused(db: &Database, session: Option<&str>) -> Option<&'static str> {
-    const LOCAL: &str = "Local Only is on, so nothing is sent.";
-    let lock = crate::privacy::lock_source(db);
-    let held = if lock == Some(crate::privacy::AIRPLANE) { AIRPLANE_ON } else { LOCAL };
+pub fn refused(db: &Database, session: Option<&str>) -> Option<crate::privacy::Cause> {
     let class = match session {
-        None => return lock.is_some().then_some(held),
+        None => return crate::privacy::held_by(db),
         Some(id) => match db.get_session(id) {
             Ok(Some(s)) => s.privacy_class,
-            _ => return Some(held),
+            _ => return Some(crate::privacy::held_by(db).unwrap_or(crate::privacy::Cause::UnreadableChat)),
         },
     };
+    let own = crate::privacy::stricter(crate::privacy::API_OK, &class);
     let class = crate::privacy::effective(db, &[&class]);
     if crate::privacy::may_send(&class, crate::providers::Destination::Internet, false) {
         return None;
     }
-    Some(match class.as_str() {
-        "fleet" | "self_hosted" => "This chat's privacy does not allow the internet, so nothing is sent.",
-        _ => held,
-    })
+    // Airplane Mode is named only where the chat alone would allow this.
+    Some(crate::privacy::cause(db, crate::privacy::Of::Chat, own, own != crate::privacy::API_OK))
 }
 
-pub const AIRPLANE_ON: &str = "Airplane Mode is on, so nothing is sent.";
+/// What is said where `refused` gives `cause`.
+pub fn words(cause: crate::privacy::Cause) -> String {
+    crate::privacy::sentence(cause, "nothing is sent", "ask for balances")
+}
 
 /// The fixed address of one question.
 pub fn url(p: Provider, path: &str) -> String {

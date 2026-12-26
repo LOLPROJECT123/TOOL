@@ -37,7 +37,7 @@ interface RunLimits {
 export const PricingAndEnginePanel: React.FC = () => {
   // null until the list has been read.
   const [totalModels, setTotalModels] = useState<number | null>(null);
-  const [syncError, setSyncError] = useState(false);
+  const [syncError, setSyncError] = useState('');
   const [models, setModels] = useState<PricingModel[]>([]);
   const [priceSource, setPriceSource] = useState<{ source?: string; last_synced_at?: string | null }>({});
   const [query, setQuery] = useState('');
@@ -82,9 +82,13 @@ export const PricingAndEnginePanel: React.FC = () => {
   const handleSync = async () => {
     setSyncing(true);
     try {
-      setSyncError(false);
+      setSyncError('');
       const res = await fetch('/api/pricing/sync', { method: 'POST' }).catch(() => null);
-      setSyncError(!res?.ok);
+      if (!res?.ok) {
+        // The gateway says why when a privacy setting is the reason.
+        const why = res?.status === 403 && (await res.json().catch(() => null))?.error;
+        setSyncError(typeof why === 'string' ? why : 'Prices could not be updated.');
+      }
       await loadCatalog(query);
     } finally {
       setSyncing(false);
@@ -139,7 +143,7 @@ export const PricingAndEnginePanel: React.FC = () => {
               {totalModels === null ? 'The price list is not loaded.' : priceOrigin}
             </p>
             <p role="status" style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              {syncError ? 'Prices could not be updated.' : ''}
+              {syncError}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>

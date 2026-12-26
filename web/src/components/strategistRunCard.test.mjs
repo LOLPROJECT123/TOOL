@@ -51,11 +51,12 @@ function gateway(routes = {}) {
     use: (body) => json(200, { provider: body.provider, model_id: body.model_id, endpoint: null }),
     start: () => json(202, { run_id: 'r1' }),
     stop: () => json(200, { state: 'stopped' }),
+    lock: () => json(200, { enabled: false, airplane: false }),
     ...routes,
   };
   globalThis.fetch = async (url, init) => {
     const body = init?.body ? JSON.parse(init.body) : undefined;
-    const name = url === '/api/model-picker' ? 'models' : url === '/api/model-picker/use' ? 'use'
+    const name = url === '/api/settings/local-only' ? 'lock' : url === '/api/model-picker' ? 'models' : url === '/api/model-picker/use' ? 'use'
       : url.endsWith('/stop') ? 'stop' : init?.method === 'POST' ? 'start' : 'view';
     seen.push({ name, body, url });
     return answers[name](body, url);
@@ -126,6 +127,18 @@ test('permission for a paid model is taken back when another paid model is chose
   await change(view, 'Model', modelKey(other));
   assert.equal(tick().props.checked, false);
   assert.equal(button(view.tree, 'Start').props.disabled, true);
+});
+
+test('a start kept here because a switch is not known says the session stays so', async () => {
+  const g = gateway();
+  const view = await card();
+  await change(view, 'What may be used', 'api_ok');
+  await ready(view);
+  g.answers.lock = () => json(500, {});
+  button(view.tree, 'Start').props.onClick();
+  await view.settle();
+  assert.equal(g.sent('start')[0].body.privacy_class, 'local_only');
+  assert.match(words(view.tree), /this goes to models on this computer only, and this session stays Local Only from now on\./);
 });
 
 test('two presses of Start before the page draws again start one run', async () => {
@@ -420,10 +433,16 @@ test('a lock that is on is named, and no model is called unavailable under the c
   await change(view, 'Model', modelKey(paid));
   g.answers.models = () =>
     json(200, { privacy_class: 'local_only', entries: [local, { ...paid, allowed_by_privacy: false }] });
+  g.answers.lock = () => json(200, { enabled: true, source: 'settings', airplane: false });
   await change(view, 'What may be used', 'fleet');
   const text = words(view.tree);
   assert.match(text, /The Local Only lock is on, so only models on this computer are used\./);
   assert.match(text, /Big is not available under Local Only/);
+  // With a lock that cannot be read, neither switch is blamed.
+  g.answers.lock = () => json(500, {});
+  await change(view, 'What may be used', 'self_hosted');
+  assert.match(words(view.tree), /TOOL could not tell whether Local Only or Airplane Mode is on/);
+  assert.doesNotMatch(words(view.tree), /The Local Only lock is on/);
 });
 
 test('the level cannot be changed while a start is on its way or a run is going', async () => {

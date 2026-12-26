@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { SIDE_NOTE } from '../../components/autoModel';
 import { BtwPanel } from '../../components/BtwPanel';
+import { unsureNote } from '../../components/privacyLevel';
 import { UsageMeterStrip } from '../../components/usage-meter/UsageMeterStrip';
 import { useHeight } from '../shell/device';
 import { Icon } from '../shell/icons';
@@ -50,19 +51,20 @@ export function Composer({ chat, chatId, onSettings }: Props) {
   return (
     // Its own class: other screens use the dock too, and keep their header.
     <div className="m-dock m-home-dock" data-short={short || undefined}>
-      {chat.error && (
-        <div className="m-problem m-error">
-          <span role="alert">{chat.error}{chat.errorHint && <><br />{chat.errorHint}</>}</span>
-          {sending ? null : (chat.streamingText !== null || chat.unsure) && (
-            <button type="button" className="m-text-button" onClick={chat.reconnect}>
-              Look again
-            </button>
-          )}
+      {/* The alert is always there, so a refusal is announced when it arrives. */}
+      <div className={chat.error ? 'm-problem m-error' : 'm-hidden'}>
+        <span role="alert">{chat.error}{chat.error && chat.errorHint && <><br />{chat.errorHint}</>}</span>
+        {chat.error && !sending && (chat.streamingText !== null || chat.unsure) && (
+          <button type="button" className="m-text-button" onClick={chat.reconnect}>
+            Look again
+          </button>
+        )}
+        {chat.error && (
           <button type="button" className="m-text-button" aria-label="Close error" onClick={chat.closeError}>
             Close
           </button>
-        </div>
-      )}
+        )}
+      </div>
       {chat.kept && !chat.asking && (
         <div className="m-problem m-error">
           <span role="alert">{chat.kept}</span>
@@ -79,6 +81,10 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           </button>
         </div>
       )}
+      {/* Always there, so it is announced. */}
+      <p className="m-note" role="status">
+        {chat.ready && unsureNote(chat.chosen, chat.gatewayLock !== 'unknown' ? chat.gatewayLock : chat.lockUnknown ? 'unreadable' : 'loading', chat.airplane)}
+      </p>
       {chat.holding && (
         <p className="m-note" role="status">
           Still sending. Your new text is kept in the box.

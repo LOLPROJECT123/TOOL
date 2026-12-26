@@ -1,5 +1,6 @@
 import type { Key } from '../../components/ModelPicker';
 import { problemText } from '../shell/reach.ts';
+import { airplaneHolds } from '../../components/airplane.ts';
 import { lockNotTurned, lockUnconfirmed, shortName } from '../../components/privacyLevel.ts';
 import type { DetectedLocalModel, EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 
@@ -13,6 +14,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  */
 export function parseLocalOnlyPut(data: unknown): { enabled: boolean | null; source: string | null; error: string | null } {
   if (!isRecord(data)) return { enabled: null, source: null, error: null };
+  // Airplane Mode is its own switch: the Local Only lock itself is off then.
+  if (airplaneHolds(data)) return { enabled: false, source: null, error: null };
   return {
     enabled: typeof data.enabled === 'boolean' ? data.enabled : null,
     source: typeof data.source === 'string' && data.source.trim() ? data.source : null,

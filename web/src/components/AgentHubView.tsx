@@ -3,6 +3,7 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
 import { useFocusTrap } from '../i18n/a11y';
 import { lists, readNote, readOnce, type Problem } from './readOrSay';
+import { onShownAgain } from './shownAgain';
 import { BOT_STOP_FAILED, BOT_STOPPED, HANDOFF_STOPPED, isStoppedReply, MAY_STILL_RUN, Run, STILL_RUNNING } from '../stops';
 import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords, type SendResult } from './botSend';
 import {
@@ -295,6 +296,18 @@ export const AgentHubView: React.FC = () => {
     void loadModels();
   }, []);
 
+  // Shown again: the list says whether only models on this computer are offered,
+  // so the old one is put away until it has been read.
+  useEffect(
+    () =>
+      onShownAgain(() => {
+        setModels(null);
+        setListFailed(false);
+        void loadModels();
+      }),
+    [],
+  );
+
   useEffect(() => {
     shownBot.current = activeBotId;
     setMessages([]);
@@ -449,10 +462,14 @@ export const AgentHubView: React.FC = () => {
     setNewModel(null);
   };
 
+  // While the list is on its way, and for a picked model without a full list,
+  // the built-in test model must not take another's place.
+  const pickUnchecked = newModel === choiceKey(BUILTIN) ? false : newModel === null ? !models && !listFailed : !models?.ready;
+
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
     // One at a time: a second press would make a second bot.
-    if (!newName.trim() || makingBot.current !== null) return;
+    if (!newName.trim() || makingBot.current !== null || pickUnchecked) return;
     const picked = chosen(models, newModel);
     const opening = newBotOpening.current;
     makingBot.current = newName;
@@ -1242,7 +1259,16 @@ export const AgentHubView: React.FC = () => {
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn" onClick={closeNewBot}>Cancel</button>
-              <button type="submit" className="btn primary" disabled={beingMade !== null}>{beingMade ? 'Creating…' : 'Create Bot'}</button>
+              {pickUnchecked && (
+                <span role="status" style={{ alignSelf: 'center', fontSize: 12, color: 'var(--text-secondary)' }}>
+                  {listFailed || models
+                    ? 'The model you picked cannot be checked. Close this and open New Bot to try again.'
+                    : newModel === null
+                      ? 'The list of models is being read.'
+                      : 'The model you picked is being checked again.'}
+                </span>
+              )}
+              <button type="submit" className="btn primary" disabled={beingMade !== null || pickUnchecked}>{beingMade ? 'Creating…' : 'Create Bot'}</button>
             </div>
           </form>
         </div>

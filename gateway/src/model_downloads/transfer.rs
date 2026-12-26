@@ -86,19 +86,20 @@ pub async fn run(engine: Engine, state: AppState, row: Row, cancel: Arc<AtomicBo
     let result = transfer(&engine, &state, &row, &cancel).await;
     let dest = Path::new(&row.final_path);
     let part = part_of(dest);
-    let (end, reason) = match result {
+    let (end, reason): (_, std::borrow::Cow<'static, str>) = match result {
         Ok(()) => return Some(named(&engine, &state, &row)),
-        Err(Stop::Cancelled) => (store::CANCELLED, ""),
-        Err(Stop::Blocked(why)) | Err(Stop::Pause(why)) => (store::PAUSED, why),
-        Err(Stop::Fail(why)) => (store::FAILED, why),
+        Err(Stop::Cancelled) => (store::CANCELLED, "".into()),
+        Err(Stop::Blocked(cause)) => (store::PAUSED, super::fetch::held_words(cause).into()),
+        Err(Stop::Pause(why)) => (store::PAUSED, why.into()),
+        Err(Stop::Fail(why)) => (store::FAILED, why.into()),
         Err(Stop::Discard(why)) => {
             let _ = std::fs::remove_file(&part);
-            (store::FAILED, why)
+            (store::FAILED, why.into())
         }
     };
     let bytes = plain_len(&part).ok().flatten().unwrap_or(0);
     names::drop_lock(dest);
-    let written = store::set_bytes(&state.db, &row.id, bytes).and_then(|()| store::set_state(&state.db, &row.id, end, reason));
+    let written = store::set_bytes(&state.db, &row.id, bytes).and_then(|()| store::set_state(&state.db, &row.id, end, &reason));
     if let Err(e) = written {
         tracing::warn!(error = %e, "model downloads: could not write down how a transfer ended");
     }

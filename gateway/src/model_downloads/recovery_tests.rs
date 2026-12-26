@@ -1,7 +1,7 @@
 //! Tests of what happens around the end of a transfer and around stops: what
 //! is found on disk later, a second TOOL, and the last look before a send.
 
-use super::fetch::{Engine, AIRPLANE_ON, LOCAL_ONLY_ON};
+use super::fetch::{airplane_words, local_only_words, Engine};
 use super::names::IN_USE;
 use super::routes::OTHER_FILE;
 use super::test_support::*;
@@ -305,7 +305,7 @@ async fn airplane_mode_turned_on_during_the_transfer_stops_it() {
     e.until(|| std::fs::metadata(e.part()).is_ok_and(|m| m.len() == 30_000)).await;
     e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &serde_json::json!({ "enabled": true }), true).unwrap();
     let row = e.finished(id(&v)).await;
-    assert_eq!((row["state"].as_str(), row["reason"].as_str()), (Some("paused"), Some(AIRPLANE_ON)), "{row}");
+    assert_eq!((row["state"].as_str(), row["reason"].as_str()), (Some("paused"), Some(airplane_words().as_str())), "{row}");
 }
 
 /// Turns Local Only on while the name is looked up.
@@ -325,7 +325,7 @@ async fn local_only_turned_on_after_the_first_look_still_sends_nothing() {
     engine.resolver = Arc::new(LocksDuringLookUp(e.state.db.clone()));
     let app = app_for(&e.state, engine, owner());
     let (st, v) = call(&app, "POST", "/model-downloads/files", ROOT, Some(json!({ "repo": REPO }))).await;
-    assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some(LOCAL_ONLY_ON)));
+    assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some(local_only_words().as_str())));
     assert_eq!(e.stand_in.total(), 0);
 }
 

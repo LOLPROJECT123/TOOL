@@ -117,9 +117,10 @@ async fn a_lock_turned_on_during_a_review_stops_it() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
     assert_eq!(out["approved"], false, "{out}");
-    assert_eq!(out["stopped"], "stopped: Local Only was turned on", "{out}");
+    let turned_on = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("stopped: Local Only is on, so the ") && s.contains("Turn it off in Settings → Privacy"));
+    assert!(turned_on(&out["stopped"]), "{out}");
     assert_eq!(out["votes"][1]["cost_label"], "not sent", "{out}");
-    assert_eq!(out["votes"][2]["reason"], "stopped: Local Only was turned on", "{out}");
+    assert!(turned_on(&out["votes"][2]["reason"]), "{out}");
     assert_eq!((first.hits(), cloud.hits(), last.hits()), (1, 0, 0));
 }
 

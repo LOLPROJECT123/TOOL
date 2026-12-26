@@ -342,7 +342,8 @@ async fn the_lock_holds_whatever_the_request_says() {
     for req in &refused {
         let got = attempt(req, false).await;
         assert!(got.refused() && !got.sent, "{:?}: {:?}", req.endpoint, got.error);
-        assert!(got.error.unwrap().starts_with("Local Only is on"));
+        // These permits have no store to read a switch from.
+        assert!(got.error.unwrap().starts_with("This request is set to Local Only"));
     }
     assert_eq!(engine.accepted(), 0);
     let got = attempt(&request("ollama", "m", Some(engine.url("localhost")), &class), false).await;

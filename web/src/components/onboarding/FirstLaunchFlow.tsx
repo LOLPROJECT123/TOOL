@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { onShownAgain } from '../shownAgain';
 import { READ_MS } from '../../mobile/shell/reach';
 import { ErrorStateCard } from './ErrorStateCard';
 import {
@@ -20,6 +21,7 @@ import {
   type StartingModelStatus,
   type StepIndex,
 } from './logic';
+import { AIRPLANE_BADGE } from '../airplane';
 import './onboarding.css';
 
 export interface FirstLaunchFlowProps {
@@ -144,6 +146,17 @@ export function FirstLaunchFlow({
     shouldFocusHeadingRef.current = false;
     headingRef.current?.focus();
   }, [step, hidden]);
+
+  // Shown again: the checks are made again, and nothing older stays as current.
+  useEffect(() => {
+    if (hidden) return;
+    return onShownAgain(() => {
+      setChecking(true);
+      setReadiness(createInitialReadiness());
+      setReadinessError(null);
+      setRefreshKey((k) => k + 1);
+    });
+  }, [hidden]);
 
   useEffect(() => {
     if (hidden) return;
@@ -296,7 +309,9 @@ export function FirstLaunchFlow({
                   <div className="onb-status-copy">
                     <span className="onb-status-name">Local Only lock</span>
                     <span className="onb-status-detail">
-                      {readiness.localOnly === 'locked_by_host'
+                      {readiness.localOnlyLabel === AIRPLANE_BADGE
+                        ? 'TOOL itself sends nothing off this computer while Airplane Mode is on.'
+                        : readiness.localOnly === 'locked_by_host'
                         ? 'Enforced by the host environment and cannot be turned off here.'
                         : readiness.localOnly === 'on'
                           ? 'Third-party API providers are blocked while this is on.'

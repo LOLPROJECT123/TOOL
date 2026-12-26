@@ -276,7 +276,10 @@ pub fn build(db: &Database, vault: &SecretVault, req: &RunRequest) -> Result<Pla
         }
         validate_endpoint(&provider, ep, false).map_err(|e| bad(e.to_string()))?;
     }
-    if let Some(why) = privacy_refusal(db, &provider, endpoint.as_deref(), &effective) {
+    // Where the level asked for refuses by itself, it is the one named.
+    let own = crate::providers::privacy_refusal_for(&requested, &provider, endpoint.as_deref()).map(|r| r.of(crate::privacy::Of::Run));
+    let refused = crate::providers::privacy_refusal_for(&effective, &provider, endpoint.as_deref());
+    if let Some(why) = refused.map(|r| crate::privacy::explain(db, r, own).to_string()) {
         return Err(Refused(StatusCode::FORBIDDEN, why));
     }
     if is_third_party_api(&provider) && vault.get_key(&provider).is_none() {

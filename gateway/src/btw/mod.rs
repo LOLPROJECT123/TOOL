@@ -130,15 +130,10 @@ fn choose(state: &AppState, session: &SessionRecord, req: &AskReq, class: &str) 
     if paid && class != crate::privacy::API_OK {
         // Airplane Mode is named only where the chosen level would allow it.
         let asked = req.privacy_class.as_deref().unwrap_or(&session.privacy_class);
-        let kept = crate::privacy::to_save(&state.db, &[&session.privacy_class, asked]);
-        let words = if kept == crate::privacy::API_OK
-            && crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE)
-        {
-            "Airplane Mode is on, so a paid or third-party model cannot be used."
-        } else {
-            "This chat or the gateway is set to keep data local, so a paid or third-party model cannot be used."
-        };
-        return Err(Refusal(StatusCode::CONFLICT, "local_only", words.into()));
+        let kept = crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), asked);
+        let why = crate::privacy::cause(&state.db, crate::privacy::Of::Chat, &kept, kept != crate::privacy::API_OK);
+        let words = crate::privacy::sentence(why, "a paid or third-party model cannot be used", "ask it");
+        return Err(Refusal(StatusCode::CONFLICT, "local_only", words));
     }
     Ok(Choice { provider, model_id, endpoint, paid })
 }
@@ -356,6 +351,8 @@ async fn ask_model(
     session: SessionRecord,
     class: String,
 ) -> Result<Value, Refusal> {
+    // For the words of a refusal: the level as chosen, whatever a switch says.
+    let asked = crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), req.privacy_class.as_deref().unwrap_or(&session.privacy_class));
     let choice = choose(state, &session, req, &class)?;
     if choice.paid && !req.allow_paid {
         return Err(Refusal(
@@ -399,7 +396,16 @@ async fn ask_model(
                 return Refusal(StatusCode::UNPROCESSABLE_ENTITY, DECLINED, scrub.clean(&d.message()));
             }
             let kind = if permit.was_sent() { MODEL_ERROR } else { "model_refused" };
-            Refusal(StatusCode::BAD_GATEWAY, kind, scrub.clean(&format!("The model did not answer: {}", e)))
+            // The chat's own level is named where it refuses by itself, for
+            // every destination. Words only: what is refused was settled above.
+            let why = match e.downcast_ref::<crate::privacy::Refused>() {
+                Some(refused) => {
+                    let own = crate::providers::privacy_refusal_for(&asked, &gen.provider, gen.endpoint.as_deref()).map(|r| r.of(crate::privacy::Of::Chat));
+                    crate::privacy::explain(&state.db, refused.clone(), own).to_string()
+                }
+                None => e.to_string(),
+            };
+            Refusal(StatusCode::BAD_GATEWAY, kind, scrub.clean(&format!("The model did not answer: {}", why)))
         })?;
     permit.settle(&mut resp.metrics);
 

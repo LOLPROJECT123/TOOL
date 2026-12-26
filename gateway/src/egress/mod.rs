@@ -263,19 +263,22 @@ fn extract_host(dest: &str) -> String {
 
 /// Evaluate an outbound network request against the deny-by-default egress gateway.
 pub fn check_egress(db: &Database, req: &EgressCheckRequest) -> Result<EgressCheckResult> {
+    check_egress_because(db, req, None)
+}
+
+/// `check_egress` where the caller has worked out why the call is held to this
+/// computer: the log then names the same cause as the caller's answer.
+pub fn check_egress_because(db: &Database, req: &EgressCheckRequest, because: Option<crate::privacy::Cause>) -> Result<EgressCheckResult> {
     let host = extract_host(&req.destination);
     let first_seen = !db.has_seen_egress_destination(&host);
     let canary_hit = contains_canary(&req.payload_preview) || contains_canary(&req.destination);
     let (redacted_payload, redactions) = redact_secrets_and_pii(&req.payload_preview);
 
     let (allowed, reason) = if req.airplane_mode {
-        (
-            false,
-            format!(
-                "Blocked by Airplane Mode or the privacy level: nothing may go out to '{}'.",
-                host
-            ),
-        )
+        let cause = because
+            .or_else(|| crate::privacy::held_by(db))
+            .unwrap_or(crate::privacy::Cause::Own { of: crate::privacy::Of::Request, level: crate::privacy::LOCAL_ONLY });
+        (false, crate::privacy::sentence(cause, &format!("nothing may go out to '{host}'"), "send this"))
     } else if canary_hit {
         (
             false,

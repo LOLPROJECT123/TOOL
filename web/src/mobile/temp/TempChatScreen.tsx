@@ -10,8 +10,10 @@ import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { getJson, messageOf, onPaired, postJson } from '../shell/reach';
 import {
-  LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, badgeWords, choiceName, lockNotTurned, lockStateOf, lockUnconfirmed, refusalHint,
+  LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, phoneBadge, choiceName, lockNotTurned, lockStateOf, lockUnconfirmed, mayChoose, refusalHint, sendAs, unsureNote, type LockState,
 } from '../../components/privacyLevel';
+import { AIRPLANE_NOTE, AIRPLANE_WORDS, TREATED_AS_ON, airplaneOf, type AirplaneState } from '../../components/airplane';
+import { onShownAgain } from '../../components/shownAgain';
 import { Sheet } from '../shell/Sheet';
 import { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending, type Reply, type Turn } from './api';
 import './temp.css';
@@ -27,9 +29,11 @@ interface Setup {
   discovery: SystemDiscoveryReport;
   start: Selected;
   /** The Local Only lock of the computer running Harness. */
-  lock: 'on' | 'off' | 'unreadable';
+  lock: LockState;
   /** Set on that computer by its environment: no switch here can turn it off. */
   lockByEnv: boolean;
+  /** Said apart from the lock: the level chosen here does not change with it. */
+  airplane: AirplaneState;
 }
 
 /** Who receives the words: the server of an address, else the provider. */
@@ -123,8 +127,12 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   const box = useRef<HTMLTextAreaElement>(null);
   const hosted = useHostedModel();
 
+  // Orders the reads of the two switches: only the newest is shown.
+  const lockAsked = useRef(0);
+
   useEffect(() => {
     let stale = false;
+    const before = lockAsked.current;
     (async () => {
       try {
         const [lock, discovery] = await Promise.all([
@@ -136,7 +144,9 @@ function Chat({ onLeft }: { onLeft: () => void }) {
         const start = startingChoice(discovery, await askStartingModel());
         if (stale) return;
         setSetupProblem('');
-        setSetup({ discovery, start, lock: lockStateOf(lock), lockByEnv: (lock as { source?: unknown }).source === 'env' });
+        setSetup({ discovery, start, lock: lockStateOf(lock), lockByEnv: (lock as { source?: unknown }).source === 'env', airplane: airplaneOf(lock) });
+        // Shown again meanwhile: what this read said is from before.
+        if (before !== lockAsked.current) void readLock();
       } catch (e) {
         if (!stale) setSetupProblem(messageOf(e, 'Could not get ready to chat.'));
       }
@@ -209,18 +219,35 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   }, [unsaved, onLeft]);
   // A lock that cannot be read counts as on.
   const locked = !!setup && setup.lock !== 'off';
-  const level: Privacy = locked ? 'local_only' : privacy;
+  // While a switch is not known, the send stays here; the choice is kept.
+  const level: Privacy = locked ? 'local_only' : setup ? sendAs(privacy, setup.lock, setup.airplane) : privacy;
+  const unsure = setup ? unsureNote(privacy, setup.lock, setup.airplane) : null;
   const [lockProblem, setLockProblem] = useState('');
   const [lockSaving, setLockSaving] = useState(false);
 
+  const airplaneRead = useRef<AirplaneState>('loading');
   const readLock = async () => {
+    const mine = ++lockAsked.current;
     const answer = await getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.').catch(() => null);
     const lock = lockStateOf(answer);
+    if (mine !== lockAsked.current) return lock;
     // Seen on: the level here drops to Local Only and stays until chosen again.
     if (lock === 'on') setPrivacy('local_only');
-    setSetup((now) => now && { ...now, lock, lockByEnv: (answer as { source?: unknown } | null)?.source === 'env' });
+    airplaneRead.current = airplaneOf(answer);
+    setSetup((now) => now && { ...now, lock, lockByEnv: (answer as { source?: unknown } | null)?.source === 'env', airplane: airplaneOf(answer) });
     return lock;
   };
+
+  // Shown again: what was read before being away is not current.
+  useEffect(
+    () =>
+      onShownAgain(() => {
+        airplaneRead.current = 'loading';
+        setSetup((now) => now && { ...now, lock: 'loading', airplane: 'loading' });
+        void readLock();
+      }),
+    [],
+  );
 
   /** The computer's lock, by its own switch only. */
   const setLock = async (on: boolean) => {
@@ -265,7 +292,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
       // chat is recorded, so choosing another level is always enough here.
       // Refused before it was sent: a lock turned on elsewhere shows on the button and in the sheet.
       if (!answer.refused && !answer.sent) void readLock();
-      const line = answer.refused ? refusalHint(answer.refused, await readLock(), privacy, 'api_ok') : null;
+      const line = answer.refused ? refusalHint(answer.refused, await readLock(), privacy, 'api_ok', airplaneRead.current) : null;
       setProblem(`${problemAfterSending(answer.problem, answer.sent, wasCloud)}${line ? `\n${line}` : ''}`);
     }
   };
@@ -319,7 +346,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
               <span>Model: {model ? model.label : 'unknown'}</span>
             </button>
             <button type="button" className="m-pill" onClick={() => setSheet('privacy')} disabled={!setup}>
-              {setup ? badgeWords(level, setup.lock) : 'Privacy unknown'}
+              {setup ? phoneBadge(!unsure, level, setup.lock, setup.airplane) : TREATED_AS_ON}
             </button>
           </div>
 
@@ -360,11 +387,10 @@ function Chat({ onLeft }: { onLeft: () => void }) {
           </div>
 
           <div className="m-dock">
-            {problem && (
-              <div className="m-problem m-error" role="alert" style={{ whiteSpace: 'pre-line' }}>
-                {problem}
-              </div>
-            )}
+            <p className="m-note" role="status">{unsure}</p>
+            <div className={problem ? 'm-problem m-error' : 'm-hidden'} role="alert" style={{ whiteSpace: 'pre-line' }}>
+              {problem}
+            </div>
             <div className="m-composer">
               <textarea
                 ref={box}
@@ -429,7 +455,7 @@ function Chat({ onLeft }: { onLeft: () => void }) {
               type="button"
               className="m-row"
               aria-pressed={level === value}
-              disabled={locked}
+              disabled={locked || !mayChoose(value, privacy, setup.lock, setup.airplane)}
               onClick={() => {
                 setPrivacy(value);
                 setSheet(null);
@@ -441,10 +467,12 @@ function Chat({ onLeft }: { onLeft: () => void }) {
           <p>{ONLY_HERE}</p>
           <p role="status">Local Only lock, for the whole gateway: {LOCK_WORDS[setup.lock]}</p>
           {setup.lock === 'on' && <p>{LOCK_RULES}</p>}
+          <p role="status">Airplane Mode: {AIRPLANE_WORDS[setup.airplane]}</p>
+          {setup.airplane === 'on' && <p>{AIRPLANE_NOTE}</p>}
           {setup.lockByEnv && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
-          {setup.lock !== 'unreadable' && !setup.lockByEnv && (
-            <button type="button" className="m-pill" disabled={lockSaving} onClick={() => void setLock(setup.lock === 'off')}>
-              {LOCK_BUTTON[setup.lock]}
+          {!setup.lockByEnv && (
+            <button type="button" className="m-pill" disabled={lockSaving} onClick={() => void setLock(setup.lock !== 'on')}>
+              {LOCK_BUTTON[setup.lock === 'on' ? 'on' : 'off']}
             </button>
           )}
           {setup.lock === 'unreadable' && (

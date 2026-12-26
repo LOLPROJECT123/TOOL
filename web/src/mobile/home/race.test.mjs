@@ -22,11 +22,11 @@ function gateway(lock) {
     const method = init.method ?? 'GET';
     const path = String(address).split('?')[0];
     if (path === '/api/settings/local-only') {
-      if (method !== 'PUT') return g.get ? g.get() : json({ enabled: g.lock });
+      if (method !== 'PUT') return g.get ? g.get() : json({ enabled: g.lock, airplane: false });
       const { enabled } = JSON.parse(init.body);
       if (g.put) return g.put(enabled);
       g.lock = enabled;
-      return json({ enabled });
+      return json({ enabled, airplane: false });
     }
     if (path === '/api/discovery') return json({ local_models: [] });
     if (path.endsWith('/events')) return json([]);
@@ -86,13 +86,13 @@ describe('a read begun during the switch, holding the lock from before', () => {
           g.get = () => fresh;
 
           if (how === 'answered' || how === 'lost, done') g.lock = on;
-          if (how === 'answered') answerPut(json({ enabled: on }));
+          if (how === 'answered') answerPut(json({ enabled: on, airplane: false }));
           else if (how === '500') answerPut(json({ error: 'Busy.' }, 500));
           else if (how === '409') answerPut(json({ source: 'env', error: 'Locked.' }, 409));
           else answerPut(Promise.reject(new TypeError('gone')));
           await view.settle();
-          const stale = json({ enabled: !on });
-          const now = json({ enabled: g.lock });
+          const stale = json({ enabled: !on, airplane: false });
+          const now = json({ enabled: g.lock, airplane: false });
           if (order === 'old read last') {
             answerFresh(now);
             await view.settle();
@@ -127,7 +127,7 @@ describe('a switch and what came before it', () => {
       await view.settle();
       g.get = null;
       await view.now.setLock(next === 'local_only');
-      answerOld(json({ enabled: next === 'api_ok' }));
+      answerOld(json({ enabled: next === 'api_ok', airplane: false }));
       await oldRead;
       await view.settle();
       assert.deepEqual(state(), ['local_only', next === 'api_ok' ? 'off' : 'on']);
@@ -144,12 +144,12 @@ describe('a switch and what came before it', () => {
     await view.settle();
     const newer = view.now.setLock(true);
     await view.settle();
-    answers[0](json({ enabled: false }));
+    answers[0](json({ enabled: false, airplane: false }));
     await older;
     await view.settle();
     assert.equal(view.now.privacy, 'local_only');
     g.lock = true;
-    answers[1](json({ enabled: true }));
+    answers[1](json({ enabled: true, airplane: false }));
     await newer;
     await view.settle();
     assert.deepEqual(state(), ['local_only', 'on']);

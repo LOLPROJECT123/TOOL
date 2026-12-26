@@ -1,6 +1,6 @@
 //! Tests of the routes, names, redirects and refusals.
 
-use super::fetch::{AIRPLANE_ON, LOCAL_ONLY_ON};
+use super::fetch::{airplane_words, local_only_words};
 use super::names::{self, Space};
 use super::test_support::*;
 use super::{store, SEARCH_NOTE};
@@ -218,14 +218,14 @@ async fn local_only_and_airplane_mode_send_nothing() {
     for airplane in [false, true] {
         e.lock(!airplane);
         e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &json!({ "enabled": airplane }), true).unwrap();
-        let words = if airplane { AIRPLANE_ON } else { LOCAL_ONLY_ON };
+        let words = if airplane { airplane_words() } else { local_only_words() };
         for (path, body) in [
             ("/model-downloads", Env::start_body()),
             ("/model-downloads/search", json!({ "text": "tiny" })),
             ("/model-downloads/files", json!({ "repo": REPO })),
         ] {
             let (st, v) = e.post(path, Some(body)).await;
-            assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some(words)), "{path}");
+            assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some(words.as_str())), "{path}");
         }
     }
     assert_eq!(e.stand_in.total(), 0);
@@ -300,7 +300,7 @@ async fn local_only_turned_on_stops_the_next_redirect() {
         }
     }));
     let row = e.download().await;
-    assert_eq!((row["state"].as_str(), row["reason"].as_str()), (Some("paused"), Some(LOCAL_ONLY_ON)), "{row}");
+    assert_eq!((row["state"].as_str(), row["reason"].as_str()), (Some("paused"), Some(local_only_words().as_str())), "{row}");
     assert_eq!(e.stand_in.hits(BLOB), 0);
 }
 

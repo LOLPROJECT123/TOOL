@@ -19,6 +19,9 @@ import {
   type RunView,
 } from '../strategistRun';
 import { newRunId, STOP_FAILED } from '../stops';
+import { airplaneHolds } from './airplane.ts';
+import { onShownAgain } from './shownAgain';
+import { levelNow } from './privacyLevel.ts';
 
 const RUN = '/api/router/strategist/run';
 type Listed = RunModel & { not_for_chat: string | null; running: boolean; allowed_by_privacy: boolean };
@@ -43,6 +46,8 @@ export function StrategistRunCard() {
   const [maxUsd, setMaxUsd] = useState(0.1);
   const [picks, setPicks] = useState({ model: '', stronger: '' });
   const [cleared, setCleared] = useState('');
+  /** Why the last start was kept on this computer, where that was so. */
+  const [heldNote, setHeldNote] = useState<string | null>(null);
   const [allowPaid, setAllowPaid] = useState(false);
   const [view, setView] = useState<RunView | null>(null);
   const [error, setError] = useState('');
@@ -56,6 +61,8 @@ export function StrategistRunCard() {
   // The level the gateway uses, when a lock makes it stricter than the chosen.
   const [inForce, setInForce] = useState('');
   const listAsked = useRef('local_only');
+  // Only the newest read of the list is shown.
+  const listReads = useRef(0);
   const picked = useRef(picks);
   picked.current = picks;
 
@@ -91,6 +98,7 @@ export function StrategistRunCard() {
 
   // The list is asked for under the same level the run will have.
   const readModels = async (level: string) => {
+    const mine = ++listReads.current;
     listAsked.current = level;
     setModels([]);
     setListFailed(false);
@@ -101,9 +109,18 @@ export function StrategistRunCard() {
       const data = await res.json();
       const list = (data.entries ?? []) as Listed[];
       const used: string = data.privacy_class ?? level;
-      if (listAsked.current !== level) return;
+      // Which switch holds it, when the gateway holds it to this computer.
+      let airplane = false;
+      // A switch is named only when the read says which one holds.
+      let unsure = false;
+      if (used !== level && used === 'local_only') {
+        const lock = await fetch('/api/settings/local-only').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        airplane = airplaneHolds(lock);
+        unsure = !airplane && lock?.enabled !== true;
+      }
+      if (listReads.current !== mine) return;
       setModels(list);
-      if (used !== level) setInForce(used);
+      if (used !== level) setInForce(airplane ? 'airplane' : unsure ? 'unsure' : used);
       const next = { ...picked.current };
       const gone: string[] = [];
       for (const slot of ['model', 'stronger'] as const) {
@@ -114,9 +131,9 @@ export function StrategistRunCard() {
       }
       if (gone.length === 0) return;
       setPicks(next);
-      setCleared(`${gone.join(' and ')} is not available under ${levelName(used)}, so it was cleared.`);
+      setCleared(`${gone.join(' and ')} is not available under ${airplane ? 'Airplane Mode' : levelName(used)}, so it was cleared.`);
     } catch {
-      if (listAsked.current === level) setListFailed(true);
+      if (listReads.current === mine) setListFailed(true);
     }
   };
 
@@ -127,6 +144,16 @@ export function StrategistRunCard() {
     void refresh();
     void readModels('local_only');
   }, []);
+
+  // Shown again: a level the gateway held or let through before is asked again,
+  // and nothing is said about a switch until then. Local Only says nothing.
+  useEffect(
+    () =>
+      onShownAgain(() => {
+        if (listAsked.current !== 'local_only') void readModels(listAsked.current);
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (!running) return;
@@ -161,10 +188,10 @@ export function StrategistRunCard() {
   const goingOn = Boolean(canGoOn && leftNow);
 
   // The gateway checks the choice again and says where the model is.
-  const resolve = async (m: RunModel) => {
+  const resolve = async (m: RunModel, level: string) => {
     let res: Response;
     try {
-      const body = { provider: m.provider, model_id: m.model_id, hosted: m.hosted, privacy_class: privacy };
+      const body = { provider: m.provider, model_id: m.model_id, hosted: m.hosted, privacy_class: level };
       res = await post('/api/model-picker/use', body);
     } catch {
       throw new Error(UNREACHABLE);
@@ -182,15 +209,18 @@ export function StrategistRunCard() {
     const startId = newRunId();
     let body;
     try {
+      // While a switch is not known, this run stays on this computer.
+      const { level, note } = await levelNow(privacy, 'this goes to models on this computer only, and this session stays Local Only from now on');
+      setHeldNote(note);
       body = {
         session_id: sessionId,
         start_id: startId,
         goal,
         target_score: target,
         test_code: tests.trim() ? tests : undefined,
-        privacy_class: privacy,
-        ...(await resolve(chosen)),
-        stronger: second ? await resolve(second) : undefined,
+        privacy_class: level,
+        ...(await resolve(chosen, level)),
+        stronger: second ? await resolve(second, level) : undefined,
         allow_paid: needsPermission && allowPaid,
         // A session that goes on keeps its own limits.
         // Where those are unknown, the owner's limits go with it.
@@ -350,14 +380,22 @@ export function StrategistRunCard() {
         {number('Most steps', maxSteps, setMaxSteps, 1)}
         {number('Most cost ($)', maxUsd, setMaxUsd, 0.05)}
       </div>
-      {inForce && (
-        <p role="status">
-          {inForce === 'local_only'
-            ? 'The Local Only lock is on, so only models on this computer are used.'
-            : `A lock is on, so only ${levelName(inForce)} is used.`}
-        </p>
-      )}
+      {/* Always there, so the words are announced when they come. */}
+      <div role="status">
+        {inForce && (
+          <p>
+            {inForce === 'airplane'
+              ? 'Airplane Mode is on, so only models on this computer are used. It is turned off in Settings → Airplane Mode.'
+              : inForce === 'unsure'
+                ? 'TOOL could not tell whether Local Only or Airplane Mode is on, so only models on this computer are used.'
+                : inForce === 'local_only'
+                  ? 'The Local Only lock is on, so only models on this computer are used.'
+                  : `A lock is on, so only ${levelName(inForce)} is used.`}
+          </p>
+        )}
+      </div>
       {cleared && <p role="status">{cleared}</p>}
+      <div role="status">{heldNote && <p>{heldNote}</p>}</div>
       {listFailed && (
         <p role="alert">
           {MODELS_FAILED}{' '}

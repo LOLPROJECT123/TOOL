@@ -7,7 +7,7 @@ import { registerHooks } from 'node:module';
 import { describe, it } from 'node:test';
 import { answer, elements, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 import {
-  AGAIN_HINT, CHOOSE_HINT, LOCK_HINT, LOCK_RULES, LOCK_WORDS, NEW_CHAT_HINT, OFFERED, START_NEW_HINT, badgeWords, chatNote, choiceName, headerBadge, levelName,
+  AGAIN_HINT, CHOOSE_HINT, LOCK_RULES, LOCK_WORDS, NEW_CHAT_HINT, OFFERED, START_NEW_HINT, badgeWords, chatNote, choiceName, headerBadge, levelName,
   levelOf, lockStateOf, refusalHint, sendAs, shortName, stricter, untickedLevel,
 } from './privacyLevel.ts';
 
@@ -75,13 +75,14 @@ describe('the lock', () => {
     assert.equal(lockStateOf({ enabled: true }), 'on');
     assert.equal(lockStateOf({ enabled: false }), 'off');
     for (const answer of [null, undefined, {}, { enabled: 'false' }, 'off']) assert.equal(lockStateOf(answer), 'unreadable');
-    assert.deepEqual(LOCK_WORDS, { loading: 'Checking…', on: 'On', off: 'Off', unreadable: 'Could not read whether the lock is on.' });
+    assert.deepEqual(LOCK_WORDS, { loading: 'Unknown — treating as on', on: 'On', off: 'Off', unreadable: 'Unknown — treating as on' });
   });
 
-  it('overrides what is sent only while it is on, and is named on the badge', () => {
+  it('holds what is sent to this computer unless it is known to be off, and is named on the badge', () => {
     for (const lock of ['loading', 'off', 'unreadable', 'on']) {
       for (const level of OFFERED) {
-        assert.equal(sendAs(level, lock), lock === 'on' ? 'local_only' : level, `${lock} ${level}`);
+        assert.equal(sendAs(level, lock), lock === 'off' ? level : 'local_only', `${lock} ${level}`);
+        for (const airplane of ['loading', 'unreadable']) assert.equal(sendAs(level, lock, airplane), 'local_only', `${lock} ${airplane} ${level}`);
         assert.equal(badgeWords(level, lock), lock === 'on' ? 'Local Only lock on' : levelName(level), `${lock} ${level}`);
       }
     }
@@ -131,12 +132,10 @@ describe('the line under a refusal', () => {
     assert.equal(START_NEW_HINT, 'Start a new chat.');
   });
 
-  it('names the lock while it is on, and says nothing while it cannot be told', () => {
+  it('adds nothing while the lock is on, whose sentence names it, or cannot be told', () => {
     for (const chosen of OFFERED) {
-      assert.equal(refusalHint(home, 'on', chosen, 'api_ok'), LOCK_HINT, chosen);
-      for (const lock of ['unreadable', 'loading']) assert.equal(refusalHint(home, lock, chosen, 'api_ok'), null, `${lock} ${chosen}`);
+      for (const lock of ['on', 'unreadable', 'loading']) assert.equal(refusalHint(home, lock, chosen, 'api_ok'), null, `${lock} ${chosen}`);
     }
-    assert.equal(LOCK_HINT, 'Local Only is locked for the whole gateway; turn the lock off first.');
   });
 });
 
@@ -144,8 +143,8 @@ describe('the header badge', () => {
   it('names outside providers only where the lock is known to be off', () => {
     assert.equal(headerBadge('api_ok', 'off'), 'Local + BYOK API');
     for (const lock of ['loading', 'unreadable']) {
-      assert.equal(headerBadge('api_ok', lock), 'Privacy unknown', lock);
-      assert.equal(headerBadge('self_hosted', lock), 'Privacy unknown', lock);
+      assert.equal(headerBadge('api_ok', lock), 'Unknown — treating as on', lock);
+      assert.equal(headerBadge('self_hosted', lock), 'Unknown — treating as on', lock);
       assert.equal(headerBadge('local_only', lock), 'Local Only', lock);
     }
     assert.equal(headerBadge('local_only', 'on'), 'Local Only lock on');
@@ -153,7 +152,7 @@ describe('the header badge', () => {
   });
 
   it("is what the full layout's header shows", () => {
-    assert.match(source('../App.tsx'), /\{headerBadge\(usedLevel, lockState, chatLevel\)\}/);
+    assert.match(source('../App.tsx'), /\{headerBadge\(usedLevel, lockState, chatLevel, airplane\)\}/);
     assert.doesNotMatch(source('../App.tsx'), /'Local \+ BYOK API'/);
   });
 });
@@ -194,10 +193,11 @@ describe('the Codex view', () => {
 describe('the eval arena', () => {
   const OTHER = 'This server is on another of my computers';
 
-  async function arena() {
+  async function arena(lock = () => ({ enabled: false, airplane: false })) {
     const sent = [];
     const real = globalThis.fetch;
     gateway({
+      'GET /api/settings/local-only': lock,
       'GET /api/discovery': () => ({ runtimes: [], local_models: [], api_providers: [] }),
       'GET /api/skill-packs': () => ({ skills: [] }),
       'GET /api/lora-adapters': () => ({ adapters: [] }),
@@ -234,6 +234,19 @@ describe('the eval arena', () => {
       },
     };
   }
+
+  it('stays on this computer, and says so, while a switch is not known', async () => {
+    const panel = await arena(() => ({ enabled: false }));
+    try {
+      await panel.choose();
+      await panel.address('http://192.168.1.20:11434');
+      await panel.tick();
+      assert.equal(await panel.estimate(), 'local_only');
+      assert.match(words(panel.view.tree), /TOOL could not tell whether Airplane Mode is on, so this goes to models on this computer only\./);
+    } finally {
+      panel.done();
+    }
+  });
 
   it('sends self_hosted only when the owner says the other computer is theirs', async () => {
     const panel = await arena();
@@ -276,7 +289,7 @@ describe('the words elsewhere', () => {
   it('say beside the temporary chat switch that the lock is for the whole gateway', () => {
     assert.match(source('../mobile/temp/TempChatScreen.tsx'), /Local Only lock, for the whole gateway: \{LOCK_WORDS\[setup\.lock\]\}/);
     // No level is recorded for it, so no line there may ask for a new chat.
-    assert.match(source('../mobile/temp/TempChatScreen.tsx'), /refusalHint\(answer\.refused, await readLock\(\), privacy, 'api_ok'\) : null;/);
+    assert.match(source('../mobile/temp/TempChatScreen.tsx'), /refusalHint\(answer\.refused, await readLock\(\), privacy, 'api_ok', airplaneRead\.current\) : null;/);
   });
 });
 
@@ -290,14 +303,14 @@ describe('the full layout', () => {
     // The first send of a new chat goes with the level made from the lock just read.
     assert.match(app, /const \{ sid, level, recorded \} = made;[\s\S]{0,80}?await modelForSend\(sid, level\);/);
     assert.match(app, /return \{ sid: created\.id, level, recorded: level \};/);
-    assert.match(app, /const sentAs = sendAs\(privacyClass, lockState\);/);
+    assert.match(app, /const sentAs = sendAs\(privacyClass, lockState, airplane\);/);
     assert.match(app, /<CodexWorkspaceView [^>]*privacyClass=\{sentAs\}/);
   });
 
   it("writes the gateway's lock only from the switch in Settings", () => {
     assert.equal(app.match(/method: 'PUT',[\s\S]{0,120}?enabled: on/g).length, 1);
     assert.equal(app.match(/changeLock\(/g).length, 1);
-    assert.match(app, /onClick=\{\(\) => void changeLock\(lockState === 'off'\)\}/);
+    assert.match(app, /onClick=\{\(\) => void changeLock\(lockState !== 'on'\)\}/);
     assert.doesNotMatch(app, /const chooseLevel = [\s\S]{0,200}?fetch\(/);
   });
 
@@ -307,24 +320,25 @@ describe('the full layout', () => {
     assert.ok(from > 0 && row.length > 100);
     assert.match(row, /<span role="status">\{LOCK_WORDS\[lockState\]\}<\/span>/);
     assert.doesNotMatch(row, /privacyClass|sentAs|usedLevel/);
-    assert.equal(app.match(/setLockState\(/g).length, 1);
+    // Once by an answer, once to "loading" when the page is shown again.
+    assert.equal(app.match(/setLockState\(/g).length, 2);
+    assert.match(app, /setLockState\('loading'\);/);
     assert.match(app, /const state = lockStateOf\(answer\);[\s\S]{0,80}?setLockState\(state\);/);
   });
 
   it('says what Local Only covers where it is chosen, with the lock and the way to its switch', () => {
     assert.match(app, /` \$\{ONLY_HERE\} Lock: \$\{LOCK_WORDS\[lockState\]\}`/);
-    assert.match(app, /onClick=\{\(\) => setTab\('settings'\)\}>Local Only lock<\/button>/);
+    assert.match(app, /onClick=\{\(\) => setTab\('settings'\)\}>\{lockState !== 'on' && airplane === 'on' \? 'Airplane Mode' : 'Local Only lock'\}<\/button>/);
   });
 
   it('reads the lock before a new chat, whose level is for good', () => {
-    assert.equal(app.match(/const level = sendAs\(privacyClass, await lockToday\(\)\);/g).length, 2);
+    assert.equal(app.match(/const level = sendAs\(privacyClass, await lockToday\(\), airplaneNow\.current\);/g).length, 2);
     assert.match(app, /if \(mine === lockAsked\.current\) showLock\(answer\);\s*return lockStateOf\(answer\);/);
   });
 
-  it('goes by the last readable answer when the lock cannot be read, and by Local Only if there was none', () => {
-    assert.match(app, /if \(state !== 'unreadable'\) lockSeen\.current = state;/);
-    assert.equal(app.match(/lockSeen\.current = /g).length, 1);
-    assert.match(app, /return read === 'on' \|\| read === 'off' \? read : \(lockSeen\.current \?\? 'on'\);/);
+  it('goes by Local Only when the lock cannot be read, whatever was read before', () => {
+    assert.doesNotMatch(app, /lockSeen/);
+    assert.match(app, /return read === 'off' \? 'off' : 'on';/);
   });
 
   it('waits about two seconds for that read, and never takes a cached answer', () => {
@@ -347,7 +361,8 @@ describe('the full layout', () => {
   });
 
   it('reads the lock again when the page comes back into view', () => {
-    assert.match(app, /if \(document\.visibilityState === 'visible'\) void readLock\(\);/);
+    // Neither "Off" nor "On" read before is left standing while it reads.
+    assert.match(app, /if \(document\.visibilityState !== 'visible'\) return;[\s\S]{0,200}?if \(!lockBusy\.current\) \{\s*lockNow\.current = 'loading';\s*setLockState\('loading'\);\s*airplaneNow\.current = 'loading';\s*setAirplane\('loading'\);\s*\}\s*void readLock\(\);/);
     assert.match(app, /document\.addEventListener\('visibilitychange', look\);\s*window\.addEventListener\('focus', look\);/);
   });
 
@@ -365,7 +380,7 @@ describe('the full layout', () => {
   });
 
   it('names the way on under a refusal, from the lock read again', () => {
-    assert.match(app, /refusalHint\(errData\.privacy_refused, await readLock\(2000\), privacyClass, recorded\)/);
+    assert.match(app, /refusalHint\(errData\.privacy_refused, await readLock\(2000\), privacyClass, recorded, airplaneNow\.current\)/);
     assert.match(app, /\{hint\?\.error === chatError && /);
   });
 });
@@ -375,7 +390,7 @@ describe('the phone layout', () => {
     assert.equal(source('../mobile/home/useChat.ts').match(/'PUT'/g).length, 1);
     for (const file of ['../mobile/home/HomeScreen.tsx', '../mobile/temp/TempChatScreen.tsx']) {
       const screen = source(file);
-      assert.match(screen, /onClick=\{\(\) => void (chat\.)?setLock\((lockState|setup\.lock) === 'off'\)\}/, file);
+      assert.match(screen, /onClick=\{\(\) => void (chat\.)?setLock\((lockState|setup\.lock) !== 'on'\)\}/, file);
       assert.doesNotMatch(screen, /chooseLevel\([^)]*\);\s*(void )?(chat\.)?setLock/, file);
       assert.match(screen, /<p>\{ONLY_HERE\}<\/p>/, file);
       assert.match(screen, /\{OFFERED\.map\(/, file);
