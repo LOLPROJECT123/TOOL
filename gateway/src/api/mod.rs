@@ -52,6 +52,8 @@ mod phone;
 #[cfg(test)]
 mod reply_wait_tests;
 #[cfg(test)]
+mod airplane_tests;
+#[cfg(test)]
 mod spend_tests;
 mod openai_v1;
 mod v1_provider;
@@ -155,6 +157,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models/integrity", get(list_model_integrity).post(update_model_integrity))
         .route("/settings/profile", get(get_profile_override).put(set_profile_override))
         .route("/settings/local-only", get(get_local_only_lock).put(set_local_only_lock))
+        .route("/settings/airplane-mode", get(get_airplane_mode).put(set_airplane_mode))
         .route("/voice/providers", get(list_voice_providers_handler))
         .route("/voice/settings", get(get_voice_settings_handler).put(update_voice_settings_handler))
         .route("/voice/stt", post(voice_stt_handler))
@@ -492,6 +495,8 @@ fn local_only_lock_status(state: &AppState) -> serde_json::Value {
     serde_json::json!({
         "enabled": source.is_some(),
         "source": source,
+        // Said apart: `source` names the environment or the setting first.
+        "airplane": crate::privacy::airplane_on(&state.db),
         "env_var": crate::privacy::LOCK_ENV_VAR,
         "note": "When on, messages only go to models on this computer, from every path: chat, bots, delegation, channel @mentions, cascade solve, router, teams, benchmark and the /v1 proxy."
     })
@@ -533,6 +538,34 @@ async fn set_local_only_lock(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+fn airplane_status(state: &AppState) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": crate::privacy::airplane_on(&state.db),
+        "note": "While on, TOOL itself sends nothing off this computer. Models on this computer keep working."
+    })
+}
+
+async fn get_airplane_mode(_owner: crate::principal::OwnerOnly, State(state): State<AppState>) -> impl IntoResponse {
+    Json(airplane_status(&state))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AirplaneModeReq {
+    enabled: bool,
+}
+
+async fn set_airplane_mode(
+    _owner: crate::principal::OwnerOnly,
+    State(state): State<AppState>,
+    Json(req): Json<AirplaneModeReq>,
+) -> axum::response::Response {
+    match state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &serde_json::json!({ "enabled": req.enabled }), true) {
+        Ok(()) => Json(airplane_status(&state)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
 
@@ -597,14 +630,25 @@ async fn cited_search_handler(
         .unwrap_or(true);
     let ws = state.config.data_dir.join("workspace");
     let endpoints = crate::search::SearchEndpoints::from_env();
+    #[cfg(test)]
+    let endpoints = airplane_tests::searxng_or(endpoints);
     match crate::search::run_cited_search(&ws, &req, local_only, &endpoints).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({ "error": naming_airplane(&state, e.to_string(), "Airplane Mode is on, so web search is off. Your own files can still be searched.") })),
         )
             .into_response(),
     }
+}
+
+/// `why`, or `instead` where it speaks of Local Only and Airplane Mode is the
+/// reason.
+fn naming_airplane(state: &AppState, why: String, instead: &str) -> String {
+    if why.starts_with("Local Only") && crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE) {
+        return instead.to_string();
+    }
+    why
 }
 
 #[derive(Debug, Deserialize)]
@@ -696,7 +740,7 @@ async fn update_voice_settings_handler(
         Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))).into_response(),
         Err(e) => (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({ "error": naming_airplane(&state, e.to_string(), "Airplane Mode is on, so only voice providers that work offline can be used.") })),
         )
             .into_response(),
     }
@@ -1033,9 +1077,13 @@ async fn answer_message(
             req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
         ],
     );
+    let kept_class = crate::privacy::to_save(
+        &state.db,
+        &[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)],
+    );
     // The privacy level, before the message is stored, anything reserved or
     // an engine asked. The provider layer asks again where it sends.
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &kept_class, req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
@@ -1113,10 +1161,10 @@ async fn answer_message(
     trace.prepared(compaction.is_some());
     let auto_notice = auto.notice(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
-    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
+    crate::memory::curated::record_send_privacy(&state, &session_id, &kept_class);
     // Owner-approved reference notes (#35), before the small-window budget.
     let notes_used = crate::memory::curated::inject_reference_notes(
-        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        state.durable.memory_store(), &principal, &session_id, &kept_class, sw_profile.as_ref(),
         &mut messages, &mut replay_history,
     );
     // Skills the owner turned on for this chat (#41), after the notes block.
@@ -1296,9 +1344,13 @@ fn refused_by_privacy(
     provider: &str,
     model_id: &str,
     privacy_class: &str,
+    kept_class: &str,
     endpoint: Option<&str>,
 ) -> Option<axum::response::Response> {
     let refusal = crate::providers::privacy_refusal_at(privacy_class, provider, endpoint)?;
+    // The chat's own level says why where it would refuse by itself.
+    let refusal = crate::providers::privacy_refusal_at(kept_class, provider, endpoint)
+        .unwrap_or_else(|| crate::privacy::named(&state.db, refusal));
     // Trace (#48): metadata only.
     crate::trace_log::Turn::start(&state.db, session_id, provider, model_id, privacy_class)
         .stopped_early(crate::trace_log::Status::Refused, crate::trace_log::ErrorClass::RefusedBeforeSending);
@@ -1646,8 +1698,12 @@ pub(crate) async fn stream_message(
             req.privacy_class.as_deref().unwrap_or(&session.privacy_class),
         ],
     );
+    let kept_class = crate::privacy::to_save(
+        &state.db,
+        &[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)],
+    );
     // The privacy level, before the message is stored (also for a queued one).
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &kept_class, req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
@@ -1740,10 +1796,10 @@ pub(crate) async fn stream_message(
     trace.prepared(compaction.is_some());
     let auto_notice = auto.notice(compaction.is_some());
     // Curated memory (#35): remember the strictest privacy this chat was sent with.
-    crate::memory::curated::record_send_privacy(&state, &session_id, &privacy_class);
+    crate::memory::curated::record_send_privacy(&state, &session_id, &kept_class);
     // Owner-approved reference notes (#35), before the small-window budget.
     let notes_used = crate::memory::curated::inject_reference_notes(
-        state.durable.memory_store(), &principal, &session_id, &privacy_class, sw_profile.as_ref(),
+        state.durable.memory_store(), &principal, &session_id, &kept_class, sw_profile.as_ref(),
         &mut messages, &mut replay_history,
     );
     // Skills the owner turned on for this chat (#41), after the notes block.
@@ -2292,6 +2348,8 @@ async fn teams_run(
     principal: crate::principal::Principal,
     Json(mut req): Json<TeamProjectRequest>,
 ) -> impl IntoResponse {
+    // What the run's record keeps, and what it is run with.
+    let kept_class = crate::privacy::to_save(&state.db, &[&req.privacy_class]);
     req.privacy_class = crate::privacy::effective(&state.db, &[&req.privacy_class]);
     let team_models: Vec<&str> = req.participants.iter().map(|p| p.model_id.as_str()).collect();
     if let Some(refusal) = model_integrity_refusal(&state, "teams_run", &team_models) {
@@ -2316,11 +2374,14 @@ async fn teams_run(
     let team = crate::trace_log::Origin::Team;
     match crate::trace_log::traced(team, &state.db, "", None, &req.privacy_class, Result::is_ok, call).await {
         Ok(res) => {
-            let payload = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
+            let mut payload = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
+            if let Some(level) = payload.get_mut("privacy_class") {
+                *level = serde_json::json!(kept_class);
+            }
             let _ = state.db.save_team_run(
                 &res.id,
                 &res.task,
-                &res.privacy_class,
+                &kept_class,
                 &res.status,
                 &payload,
             );
@@ -2708,12 +2769,12 @@ async fn blackboard_invite(
 
 async fn offline_preflight(State(state): State<AppState>) -> impl IntoResponse {
     let sess_count = state.db.list_sessions().map(|v| v.len()).unwrap_or(1);
-    Json(state.offline.run_preflight(sess_count))
+    Json(state.offline.run_preflight(sess_count, crate::privacy::airplane_on(&state.db)))
 }
 
 async fn offline_outbox_list(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
-        "airplane_mode": *state.offline.airplane_mode.read().unwrap(),
+        "airplane_mode": crate::privacy::airplane_on(&state.db),
         "cached_sessions": state.offline.cached_sessions.read().unwrap().clone(),
         "outbox": state.offline.outbox.read().unwrap().clone()
     }))
@@ -2724,16 +2785,12 @@ struct OutboxEnqueueReq {
     idempotency_key: String,
     operation: String,
     payload: String,
-    set_airplane_mode: Option<bool>,
 }
 
 async fn offline_outbox_enqueue(
     State(state): State<AppState>,
     Json(req): Json<OutboxEnqueueReq>,
 ) -> impl IntoResponse {
-    if let Some(am) = req.set_airplane_mode {
-        *state.offline.airplane_mode.write().unwrap() = am;
-    }
     let item = state
         .offline
         .enqueue_outbox(&req.idempotency_key, &req.operation, &req.payload);
@@ -2779,6 +2836,10 @@ async fn get_pricing_catalog(
 }
 
 async fn sync_pricing_catalog(State(state): State<AppState>) -> impl IntoResponse {
+    if crate::privacy::airplane_on(&state.db) {
+        let held = serde_json::json!({ "error": crate::pricing::AIRPLANE_HELD });
+        return (StatusCode::FORBIDDEN, Json(held)).into_response();
+    }
     // Explicit authenticated user action; still egress-logged (deny-by-default
     // means every outbound destination is recorded and explainable).
     let _ = state.db.record_egress(
@@ -2791,7 +2852,7 @@ async fn sync_pricing_catalog(State(state): State<AppState>) -> impl IntoRespons
         false,
         "User-triggered pricing catalog sync (opt-in).",
     );
-    match state.pricing.sync_from_openrouter().await {
+    match state.pricing.sync_unless_airplane(&state.db).await {
         Ok(n) => {
             // Spend gate price rows for OpenRouter models (#71), 7-day expiry.
             let all = state.pricing.snapshot(None, usize::MAX).models;

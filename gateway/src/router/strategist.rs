@@ -599,6 +599,19 @@ fn classes_now(state: &AppState, session_id: &str, requested: &str) -> anyhow::R
     Ok(Classes { own, in_force })
 }
 
+/// The same for the level in force. The session's own level says why where it
+/// would refuse by itself; else Airplane Mode is named when it is why.
+fn refusal_now(db: &crate::db::Database, classes: &Classes, provider: &str, endpoint: Option<&str>) -> Option<String> {
+    let why = privacy_refusal(classes.in_force, provider, endpoint)?;
+    if let Some(own) = privacy_refusal(classes.own, provider, endpoint) {
+        return Some(own);
+    }
+    if crate::privacy::lock_source(db) == Some(crate::privacy::AIRPLANE) {
+        return Some(format!("Airplane Mode is on, so '{provider}' was not used. Messages only go to models on this computer."));
+    }
+    Some(why)
+}
+
 /// Why `class` may not send to `provider` at `endpoint`, or `None`.
 fn privacy_refusal(class: &str, provider: &str, endpoint: Option<&str>) -> Option<String> {
     let local_only = class == crate::privacy::LOCAL_ONLY;
@@ -1237,7 +1250,7 @@ async fn take_step(state: &AppState, owner: &str, req: StrategistStepRequest) ->
         }
         other => other,
     };
-    if let Some(why) = privacy_refusal(classes.in_force, &provider, endpoint.as_deref()) {
+    if let Some(why) = refusal_now(&state.db, &classes, &provider, endpoint.as_deref()) {
         return err_resp(StatusCode::CONFLICT, why);
     }
     if destination(&provider, endpoint.as_deref()).is_paid()
@@ -1405,13 +1418,15 @@ async fn take_step(state: &AppState, owner: &str, req: StrategistStepRequest) ->
         Ok(now) if crate::privacy::stricter(classes.in_force, now.in_force) == classes.in_force => {}
         Ok(now) => {
             guard.discard();
-            return err_resp(
-                StatusCode::CONFLICT,
+            let why = if crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE) {
+                "Airplane Mode was turned on while the step was being prepared. Nothing was sent.".to_string()
+            } else {
                 format!(
                     "The privacy setting became stricter ('{}') while the step was being prepared. Nothing was sent.",
                     now.in_force
-                ),
-            );
+                )
+            };
+            return err_resp(StatusCode::CONFLICT, why);
         }
         Err(e) => {
             guard.discard();

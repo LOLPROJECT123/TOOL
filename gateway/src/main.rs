@@ -140,9 +140,10 @@ async fn main() -> anyhow::Result<()> {
     // POST /api/pricing/sync remains an explicit, authenticated user action.
     if cfg.pricing_sync_enabled {
         let pricing_bg = pricing.clone();
+        let db_bg = db.clone();
         tokio::spawn(async move {
             tracing::info!(destination = "openrouter.ai", "Pricing sync enabled by operator; fetching live catalog (egress)");
-            match pricing_bg.sync_from_openrouter().await {
+            match pricing_bg.sync_unless_airplane(&db_bg).await {
                 Ok(n) => tracing::info!(models = n, "Synced live model pricing catalog from OpenRouter"),
                 Err(e) => tracing::warn!(error = %e, "Live pricing catalog sync skipped (offline fallback active)"),
             }

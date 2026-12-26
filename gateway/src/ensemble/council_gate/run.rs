@@ -34,21 +34,31 @@ pub(super) struct Job {
 /// The level that applies now: the stricter of the chat's class and the
 /// request's, and Local Only while the lock is on.
 pub(super) fn level(db: &Database, work: &Work, requested: Option<&str>) -> String {
+    joined(crate::privacy::effective, db, work, requested)
+}
+
+fn joined(
+    join: fn(&Database, &[&str]) -> String,
+    db: &Database,
+    work: &Work,
+    requested: Option<&str>,
+) -> String {
     let local = crate::privacy::LOCAL_ONLY;
     match work {
-        Work::Typed => crate::privacy::effective(db, &[requested.unwrap_or(local)]),
+        Work::Typed => join(db, &[requested.unwrap_or(local)]),
         Work::Change { chat_id } => match db.get_session(chat_id).ok().flatten() {
             Some(chat) => {
                 let own = chat.privacy_class.as_str();
-                crate::privacy::effective(db, &[own, requested.unwrap_or(own)])
+                join(db, &[own, requested.unwrap_or(own)])
             }
-            None => crate::privacy::effective(db, &[local]),
+            None => join(db, &[local]),
         },
     }
 }
 
 pub(super) enum Refusal {
-    Level { class: String, provider: String },
+    /// `airplane`: Airplane Mode is why the level is Local Only.
+    Level { class: String, provider: String, airplane: bool },
     Paid { provider: String },
 }
 
@@ -56,7 +66,11 @@ impl Refusal {
     /// Said when nothing has been sent.
     pub(super) fn response(&self) -> Response {
         match self {
-            Refusal::Level { class, provider } => {
+            Refusal::Level { provider, airplane: true, .. } => json_error(
+                StatusCode::FORBIDDEN,
+                &format!("Airplane Mode is on, so the {provider} reviewer can't be used. Nothing was sent."),
+            ),
+            Refusal::Level { class, provider, .. } => {
                 let set_to = match class.as_str() {
                     "local_only" => "Local Only",
                     "fleet" => "your own machines only",
@@ -79,10 +93,11 @@ impl Refusal {
     /// Said when an earlier reviewer had already been sent the text.
     fn stopped(&self) -> String {
         match self {
+            Refusal::Level { airplane: true, .. } => "stopped: Airplane Mode was turned on".into(),
             Refusal::Level { class, .. } if class == crate::privacy::LOCAL_ONLY => {
                 "stopped: Local Only was turned on".into()
             }
-            Refusal::Level { class, provider } => {
+            Refusal::Level { class, provider, .. } => {
                 format!("stopped: the privacy level became {class}, which does not allow the {provider} reviewer")
             }
             Refusal::Paid { .. } => "stopped: paid models were turned off".into(),
@@ -103,10 +118,15 @@ pub(super) fn may_send(
     let class = level(db, work, requested);
     let third_party = is_third_party_api(&spec.provider);
     let leaves = destination(&spec.provider, spec.endpoint.as_deref()).is_paid();
-    if (class == crate::privacy::LOCAL_ONLY && (third_party || leaves))
-        || (class != crate::privacy::API_OK && leaves)
-    {
-        return Err(Refusal::Level { class, provider: spec.provider.clone() });
+    let bars = |class: &str| {
+        (class == crate::privacy::LOCAL_ONLY && (third_party || leaves)) || (class != crate::privacy::API_OK && leaves)
+    };
+    if bars(&class) {
+        // The work's own level says why where it would refuse by itself.
+        let own = joined(crate::privacy::to_save, db, work, requested);
+        let airplane = !bars(&own) && crate::privacy::lock_source(db) == Some(crate::privacy::AIRPLANE);
+        let class = if bars(&own) { own } else { class };
+        return Err(Refusal::Level { class, provider: spec.provider.clone(), airplane });
     }
     let owner_allows = || matches!(db.get_setting(ALLOW_PAID_KEY), Ok(Some((v, _))) if v == json!(true));
     if (third_party || leaves) && !(allow_paid && owner_allows()) {

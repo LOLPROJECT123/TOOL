@@ -561,12 +561,27 @@ pub(crate) mod test_names {
         names().insert(host.to_string(), (answers, 0));
     }
 
+    type Hooks = HashMap<String, Box<dyn Fn() + Send>>;
+
+    fn hooks() -> std::sync::MutexGuard<'static, Hooks> {
+        static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
+        HOOKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `hook` while `host` is being looked up.
+    pub fn on_look_up(host: &str, hook: Box<dyn Fn() + Send>) {
+        hooks().insert(host.to_string(), hook);
+    }
+
     /// How often `host` was looked up.
     pub fn look_ups(host: &str) -> usize {
         names().get(host).map_or(0, |(_, n)| *n)
     }
 
     pub(super) fn answer(host: &str) -> Option<Vec<IpAddr>> {
+        if let Some(hook) = hooks().get(host) {
+            hook();
+        }
         let mut names = names();
         let (answers, asked) = names.get_mut(host)?;
         let answer = answers.get(*asked).or_else(|| answers.last()).cloned().unwrap_or_default();

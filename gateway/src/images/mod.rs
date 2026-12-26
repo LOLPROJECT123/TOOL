@@ -607,7 +607,10 @@ async fn create_image_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     };
     let local_only = crate::privacy::local_only_locked(&state.db);
-    if let Err((status, kind, error)) = check_create_backend(backend, local_only) {
+    if let Err((status, kind, mut error)) = check_create_backend(backend, local_only) {
+        if kind == "local_only" && crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE) {
+            error = "Airplane Mode is on, so BYOK image generation is blocked.";
+        }
         return (status, Json(json!({ "error": error, "type": kind }))).into_response();
     }
 
