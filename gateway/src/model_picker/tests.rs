@@ -2666,3 +2666,88 @@ async fn the_context_of_tools_server_is_what_it_reports_not_what_was_asked() {
     assert_eq!(e["loaded_ctx"]["value"], serde_json::Value::Null, "{v}");
     l.host.stop(&l.s.db, "owner").await;
 }
+
+// ---------- speed from past replies ----------
+
+#[test]
+fn the_reason_names_where_the_speed_came_from() {
+    for (source, word) in [(Source::Reported, "reported"), (Source::Estimated, "estimated")] {
+        let mut e = local("a");
+        e.tok_per_sec = Field::of(source, Some(20.0));
+        let c = pick(&[e], "api_ok", false, None, None);
+        let said = format!("About 20 tokens per second here ({word}).");
+        assert!(c.reasons.contains(&said), "{:?}", c.reasons);
+    }
+}
+
+/// One past reply of the stand-in engine's model, saved as the chat saves it.
+fn past_reply(s: &AppState, tok_per_sec: f64, source: &str) {
+    let m = crate::providers::GenerationMetrics { tok_per_sec, tok_per_sec_source: source.into(), ..Default::default() };
+    s.db.record_usage(&crate::db::UsageRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: "s".into(),
+        provider: "ollama".into(),
+        model_id: "tiny:1b".into(),
+        residency: "Local".into(),
+        input_tokens: 1,
+        output_tokens: 1,
+        cached_tokens: 0,
+        ttft_ms: 0.0,
+        cold_load_ms: 0.0,
+        tok_per_sec: m.tok_per_sec,
+        cache_hit_rate: 0.0,
+        context_used: 0,
+        context_limit: 8192,
+        est_cost_usd: 0.0,
+        cost_source: "estimated".into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        cache: crate::db::UsageCacheFields::from_metrics(&m),
+    })
+    .unwrap();
+}
+
+async fn listed_speed(s: &AppState) -> (Option<f64>, Source) {
+    let got = gather::gather(s, &fake_ollama().await, 8192).await;
+    let m = got.entries.iter().find(|e| e.model_id == "tiny:1b").unwrap();
+    (m.tok_per_sec.value, m.tok_per_sec.source)
+}
+
+#[tokio::test]
+async fn speed_is_reported_when_every_reply_in_it_had_a_reported_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    for speed in [10.0, 30.0, 20.0] {
+        past_reply(&s, speed, "whole_reply");
+    }
+    // A reply with no speed is not part of the median.
+    past_reply(&s, 0.0, "estimated");
+    assert_eq!(listed_speed(&s).await, (Some(20.0), Source::Reported));
+}
+
+#[tokio::test]
+async fn speed_over_mixed_replies_is_estimated() {
+    for other in ["estimated", ""] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), discovery(&[], &[]));
+        past_reply(&s, 10.0, "whole_reply");
+        past_reply(&s, 30.0, other);
+        past_reply(&s, 20.0, "whole_reply");
+        assert_eq!(listed_speed(&s).await, (Some(20.0), Source::Estimated), "{other:?}");
+    }
+}
+
+#[tokio::test]
+async fn speed_from_an_older_database_is_estimated() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    past_reply(&s, 10.0, "whole_reply");
+    drop(s);
+    rusqlite::Connection::open(dir.path().join("test.db"))
+        .unwrap()
+        .execute_batch("ALTER TABLE usage_ledger DROP COLUMN tok_per_sec_source;")
+        .unwrap();
+
+    let s = state(dir.path(), discovery(&[], &[]));
+    assert_eq!(s.db.list_usage(None).unwrap()[0].cache.tok_per_sec_source, None);
+    assert_eq!(listed_speed(&s).await, (Some(10.0), Source::Estimated));
+}

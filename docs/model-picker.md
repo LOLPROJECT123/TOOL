@@ -14,7 +14,9 @@ add-on file and about 0.65 GB of engine working memory), against free memory.
 It is an estimate. Context memory assumes 16-bit, the engines' default. The
 graphics reading is the one from the last hardware scan; if it cannot be read
 or may be wrong, a model larger than it shows as unknown. Where there is more
-than one graphics card, only one is counted. Speed is shown as estimated.
+than one graphics card, only one is counted. Speed is shown as reported when
+every reply in it had a token count from the provider or engine, otherwise as
+estimated.
 
 An Ollama model that Ollama says runs on another computer is listed with the
 API models: it counts as paid with no known price, and Local Only does not

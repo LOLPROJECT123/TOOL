@@ -8,6 +8,7 @@ use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
 use crate::engine_host::{split_name, Running};
 use crate::model_integrity::scanner::{read_gguf_string, read_u32_le, read_u64_le};
+use crate::providers::engine_timings::WHOLE_REPLY;
 use crate::providers::model_origin::{is_forwarded_name, names_a_remote};
 use crate::providers::{destination, Destination};
 use std::collections::{hash_map, BTreeMap, HashMap};
@@ -1009,18 +1010,23 @@ fn same_file(served: &str, file: &str) -> bool {
     }
 }
 
-/// Median of the speeds recorded for this model in recent replies.
-fn speeds(state: &AppState) -> HashMap<(String, String), f64> {
-    let mut all: HashMap<(String, String), Vec<f64>> = HashMap::new();
+/// Median of the speeds recorded for this model in recent replies. It is
+/// "reported" only when every reply in it had a reported token count.
+fn speeds(state: &AppState) -> HashMap<(String, String), (f64, Source)> {
+    let mut all: HashMap<(String, String), (Vec<f64>, Source)> = HashMap::new();
     for u in state.db.list_usage(None).unwrap_or_default() {
         if u.tok_per_sec.is_finite() && u.tok_per_sec > 0.0 {
-            all.entry((u.provider, u.model_id)).or_default().push(u.tok_per_sec);
+            let (v, source) = all.entry((u.provider, u.model_id)).or_insert_with(|| (Vec::new(), Source::Reported));
+            v.push(u.tok_per_sec);
+            if u.cache.tok_per_sec_source.as_deref() != Some(WHOLE_REPLY) {
+                *source = Source::Estimated;
+            }
         }
     }
     all.into_iter()
-        .map(|(k, mut v)| {
+        .map(|(k, (mut v, source))| {
             v.sort_by(f64::total_cmp);
-            (k, v[v.len() / 2])
+            (k, (v[v.len() / 2], source))
         })
         .collect()
 }
@@ -1245,8 +1251,8 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
 
     let speeds = speeds(state);
     for e in entries.iter_mut() {
-        // The ledger does not say whether the token count was reported.
-        e.tok_per_sec = Field::of(Source::Estimated, speeds.get(&(e.provider.clone(), e.model_id.clone())).copied());
+        let known = speeds.get(&(e.provider.clone(), e.model_id.clone()));
+        e.tok_per_sec = known.map_or_else(Field::unknown, |&(speed, source)| Field::of(source, Some(speed)));
     }
     // The same model can be found twice (two scan folders).
     let mut seen = BTreeMap::new();
