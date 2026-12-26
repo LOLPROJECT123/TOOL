@@ -204,7 +204,9 @@ async fn run_participant_turn(
     }
 
     // Spend gate (#71): every turn reserves within the team's run.
-    let permit = crate::spend::reserve(db, run, &gen_req).map_err(|e| anyhow!(e.to_string()))?;
+    let permit = crate::spend::reserve(db, run, &gen_req)
+        .inspect_err(|_| crate::trace_log::spend_refused())
+        .map_err(|e| anyhow!(e.to_string()))?;
     let mut resp = generate_completion(&gen_req, &permit, vault, true, 0.0).await?;
     let cost = permit.settle(&mut resp.metrics);
     Ok((

@@ -125,7 +125,9 @@ async fn preview(_owner: OwnerOnly, State(state): State<AppState>, Query(mut q):
         Ok(r) => r,
         Err(r) => return r,
     };
-    let chats: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.session_id.as_str()).collect();
+    // An empty id is a call that belongs to no chat.
+    let chats: std::collections::BTreeSet<&str> =
+        rows.iter().map(|r| r.session_id.as_str()).filter(|id| !id.is_empty()).collect();
     Json(json!({
         "spans": rows.len(),
         "turns": rows.iter().filter(|r| r.kind == "turn").count(),

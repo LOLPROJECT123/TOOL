@@ -2319,7 +2319,7 @@ mod tests {
     fn older_database(path: &Path) {
         old_database(path);
         let c = Connection::open(path).unwrap();
-        c.execute_batch("DROP INDEX pairing_codes_id; DROP INDEX principals_parent;").unwrap();
+        c.execute_batch("DROP INDEX pairing_codes_id; DROP INDEX principals_parent; DROP INDEX idx_trace_spans_other;").unwrap();
         for (table, column) in LATER_COLUMNS {
             c.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};")).unwrap();
         }
@@ -2352,6 +2352,7 @@ mod tests {
         ("context_requests", "cut_off"),
         ("context_requests", "served_tracked"),
         ("trace_spans", "served_tracked"),
+        ("trace_spans", "origin"),
         ("spend_ledger", "billed_by_provider"),
         ("usage_ledger", "cache_write_tokens"),
         ("usage_ledger", "prefix_divergence_reason"),

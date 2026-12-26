@@ -542,6 +542,29 @@ fn the_module_has_no_way_to_send_anything() {
     }
 }
 
+/// A failed turn of one kind of request, a few minutes old.
+fn failed_turn_of(e: &Env, origin: &str) {
+    turn(e, "failed", "call_failed", Duration::minutes(5));
+    let newest = "UPDATE trace_spans SET origin = ?1 WHERE rowid = (SELECT MAX(rowid) FROM trace_spans)";
+    e.db.with_conn(|c| Ok(c.execute(newest, params![origin])?))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn only_failed_chat_replies_give_a_notice() {
+    let e = env();
+    failed_turn_of(&e, "bot");
+    failed_turn_of(&e, "side_question");
+    let report = read(&e).await;
+    assert!(of_kind(&report, "chat_failures").is_empty(), "{report}");
+
+    failed_turn_of(&e, "chat");
+    // A row from before the origin was kept.
+    turn(&e, "failed", "call_failed", Duration::minutes(5));
+    let report = read(&e).await;
+    assert_eq!(of_kind(&report, "chat_failures")[0]["count"], 2, "{report}");
+}
+
 #[tokio::test]
 async fn failed_chat_replies_of_the_last_day_are_counted() {
     let e = env();
