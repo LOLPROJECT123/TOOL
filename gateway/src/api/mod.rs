@@ -197,6 +197,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::model_downloads::routes())
         // Usage by actor and by chat (#48): owner only, read only.
         .merge(crate::usage_report::routes())
+        .merge(crate::notices::routes())
         // Phase 2: Auto-router, Cross-provider teams
         .route("/router/decide", post(router_decide))
         .route("/router/predict", post(router_predict_and_preload))
