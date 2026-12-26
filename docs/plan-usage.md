@@ -111,6 +111,16 @@ In the [usage meter](usage-meter.md), while this is on and a reading is not
 stale, the `claude` plan slot holds the 5-hour percent and reset time, and a
 `windows` list with every window that is known. Otherwise the slot is unknown.
 
+## On the page
+
+The desktop page has a card **Plan usage reported by Claude Code**, under the
+usage report.
+It has the switch, each window with the sentence above (an old one is greyed,
+with its age) and, while it is on, the setup: it asks whether you already have a
+status line and shows the block or the one line with a Copy button. TOOL only
+shows them; you paste them yourself. It says when the figures were read. The card reads when it opens, when you
+press **Refresh** and after a change, not on a timer. Only the owner sees it.
+
 ## Terms
 
 The status line is a documented feature of Claude Code; read
