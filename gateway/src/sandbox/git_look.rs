@@ -1164,6 +1164,17 @@ fn look_now(before: &Listing, keeps: bool, run: u64) -> (Vec<String>, bool) {
     (report.all_lines(), report.complete() && undisturbed)
 }
 
+/// What a run's last look leaves for the listing it compared with.
+fn last_look(run: &mut Run, complete: bool, too_large: bool) {
+    if complete {
+        run.looked = Looked::Complete;
+    } else if too_large {
+        // A project too large to list has been told so: nothing was missed
+        // by this run, and nothing of an earlier one is covered.
+        run.looked = Looked::NotRun;
+    }
+}
+
 async fn watch_every(
     every: Duration,
     keeps: bool,
@@ -1202,10 +1213,7 @@ async fn watch_every(
         }
     };
     let (mut all, complete) = look(before.clone(), keeps, id).await;
-    // A project too large to list has been told so.
-    if complete || before.capped {
-        this.looked = Looked::Complete;
-    }
+    last_look(&mut this, complete, before.capped);
     if bases().get_mut(&this.workspace).is_some_and(|b| std::mem::take(&mut b.lost)) {
         all.insert(0, LOST.into());
     }

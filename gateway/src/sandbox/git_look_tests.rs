@@ -967,6 +967,27 @@ async fn a_dropped_run_in_a_project_too_large_is_said_later() {
     assert_eq!(lost_lines(&quiet_run(&ws).await), 1);
 }
 
+#[tokio::test]
+async fn a_look_of_a_project_too_large_to_list_does_not_cover_an_earlier_one() {
+    let (_t, ws) = project();
+    write(&ws.join("a"), "");
+    let too_large = || begin(Listing::take_capped(&ws, 0)).1;
+    // With no earlier missed look, nothing is said later.
+    let mut run = too_large();
+    last_look(&mut run, false, true);
+    drop(run);
+    assert_eq!(lost_lines(&quiet_run(&ws).await), 0);
+    // With one, it stays uncovered and the next result says so.
+    let mut going = too_large();
+    drop(too_large());
+    let mut later = too_large();
+    for run in [&mut later, &mut going] {
+        last_look(run, false, true);
+    }
+    drop((later, going));
+    assert_eq!(lost_lines(&quiet_run(&ws).await), 1);
+}
+
 /// A restart keeps only the marker.
 #[tokio::test]
 async fn a_restart_is_said_once_through_the_marker() {
