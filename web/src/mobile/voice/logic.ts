@@ -292,15 +292,20 @@ export function selectedEngineStatus(
 }
 
 export function isOfflineOnlyLocked(localOnly: boolean | null): boolean {
-  return localOnly === true;
+  // Not known counts as locked.
+  return localOnly !== false;
 }
 
 export function offlineOnlyDisplayValue(draftOfflineOnly: boolean, localOnly: boolean | null): boolean {
   return isOfflineOnlyLocked(localOnly) ? true : draftOfflineOnly;
 }
 
-export function prepareSettingsForSave(draft: VoiceSettings, localOnly: boolean | null): VoiceSettings {
-  if (isOfflineOnlyLocked(localOnly)) {
+/**
+ * What is stored. Only the Local Only lock writes into it: what Airplane Mode
+ * asks for holds while it is on, and leaves the stored choice alone.
+ */
+export function prepareSettingsForSave(draft: VoiceSettings, localOnly: boolean | null, airplane = false): VoiceSettings {
+  if (localOnly === true && !airplane) {
     return { ...draft, offline_only: true };
   }
   return { ...draft };

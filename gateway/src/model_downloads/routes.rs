@@ -1,7 +1,7 @@
 //! Owner-only routes. Agent, helper and phone tokens are refused by their
 //! route allowlists and, again, by `OwnerOnly`.
 
-use super::fetch::{blocked, Active, Engine, Slot, Stop};
+use super::fetch::{blocked, held_words, Active, Engine, Slot, Stop};
 use super::hub::{self, Listed};
 use super::names::{self, part_of, plain_len, IN_USE};
 use super::store::{self, Row};
@@ -77,7 +77,7 @@ fn fail(status: StatusCode, message: &str) -> Response {
 
 fn stopped(stop: Stop) -> Response {
     match stop {
-        Stop::Blocked(why) => fail(StatusCode::FORBIDDEN, why),
+        Stop::Blocked(cause) => fail(StatusCode::FORBIDDEN, &held_words(cause)),
         Stop::Cancelled => fail(StatusCode::CONFLICT, "Cancelled."),
         Stop::Pause(why) if why == NO_SPACE => fail(StatusCode::INSUFFICIENT_STORAGE, why),
         Stop::Pause(why) | Stop::Fail(why) | Stop::Discard(why) => fail(StatusCode::BAD_GATEWAY, why),
@@ -240,7 +240,8 @@ fn shown(state: &AppState, engine: &Engine) -> anyhow::Result<Vec<Row>> {
 
 async fn list(_: OwnerOnly, State(state): State<AppState>, Extension(engine): Extension<Engine>) -> Response {
     match settle(&state, &engine).and_then(|()| shown(&state, &engine)) {
-        Ok(rows) => Json(json!({ "downloads": rows })).into_response(),
+        // `held`: the words to show while nothing may be downloaded.
+        Ok(rows) => Json(json!({ "downloads": rows, "held": blocked(&state).map(held_words) })).into_response(),
         Err(e) => unreadable(e),
     }
 }
@@ -263,8 +264,8 @@ async fn start(
     if !body.accepted {
         return fail(StatusCode::BAD_REQUEST, "Accept the stated license first.");
     }
-    if let Some(why) = blocked(&state) {
-        return fail(StatusCode::FORBIDDEN, why);
+    if let Some(cause) = blocked(&state) {
+        return fail(StatusCode::FORBIDDEN, &held_words(cause));
     }
     let id = uuid::Uuid::new_v4().to_string();
     let Some(mut claim) = Claim::take(&engine, &id) else {
@@ -433,8 +434,8 @@ async fn resume(
         named.record(engine, state);
         return answer(now);
     }
-    if let Some(why) = blocked(&state) {
-        return fail(StatusCode::FORBIDDEN, why);
+    if let Some(cause) = blocked(&state) {
+        return fail(StatusCode::FORBIDDEN, &held_words(cause));
     }
     if let Err(e) = store::set_state(&state.db, &id, store::DOWNLOADING, "") {
         return unreadable(e);

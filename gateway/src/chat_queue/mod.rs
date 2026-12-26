@@ -31,7 +31,7 @@ use std::time::Duration;
 use store::{Item, MODE_INTERRUPT, MODE_QUEUE, MODE_SEND_NOW, QUEUED, SENDING, UNSURE};
 
 pub const MAX_ITEMS: usize = 20;
-const MAX_NOTE: usize = 300;
+const MAX_NOTE: usize = 600;
 const POLL: Duration = Duration::from_millis(100);
 
 /// Appended to a saved partial reply, so both people and the model see it.
@@ -546,12 +546,12 @@ fn view_after(state: &AppState, session_id: &str, saved: bool) -> Reply {
         .into_iter()
         .map(|i| {
             let now = send_class(db, &i.privacy_class, &chat);
-            // Not where the message or its chat is Local Only by itself.
-            let airplane = crate::privacy::lock_source(db) == Some(crate::privacy::AIRPLANE)
-                && crate::privacy::to_save(db, &[&i.privacy_class, &chat]) != crate::privacy::LOCAL_ONLY;
             let changed = (now != i.privacy_class).then(|| {
-                if airplane {
-                    return "Airplane Mode is on: only a model on this computer can answer this.".to_string();
+                let own = crate::privacy::to_save(db, &[&i.privacy_class, &chat]);
+                // A switch that holds it is named, with where it is turned off.
+                if now == crate::privacy::LOCAL_ONLY && crate::privacy::local_only_locked(db) {
+                    let cause = crate::privacy::cause(db, crate::privacy::Of::Chat, &own, own == crate::privacy::LOCAL_ONLY);
+                    return crate::privacy::sentence(cause, "only a model on this computer can answer this", "send it");
                 }
                 format!("Privacy is stricter than when you queued this: it will be sent as {}.", now.replace('_', " "))
             });

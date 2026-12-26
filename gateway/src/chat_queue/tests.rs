@@ -404,7 +404,7 @@ async fn privacy_tightened_after_queueing_is_enforced() {
     assert_eq!(v["items"][0]["privacy_class"], "api_ok");
     lock_local_only(&e, true).await;
     let v = view_of(&e, &sid).await;
-    assert!(v["items"][0]["changed"].as_str().unwrap().contains("local only"), "{v}");
+    assert!(v["items"][0]["changed"].as_str().unwrap().starts_with("Local Only is on, so only a model on this computer"), "{v}");
     m.release(100);
     refused_as_local_only(&e, &sid).await;
     assert_eq!(paid.hits(), 0, "nothing reached the paid model");

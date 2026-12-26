@@ -13,7 +13,7 @@ describe('a temporary chat refused before it was sent', () => {
   it('reads the lock again, so that one turned on elsewhere shows, and gives the words back', async () => {
     let lock = false;
     gateway({
-      'GET /api/settings/local-only': () => ({ enabled: lock, source: lock ? 'settings' : null }),
+      'GET /api/settings/local-only': () => ({ enabled: lock, source: lock ? 'settings' : null, airplane: false }),
       'GET /api/discovery': () => ({ runtimes: [], local_models: [], api_providers: [] }),
       'GET /api/model-picker/starting-model': () => ({ model: null, local_models: false, changed_only: false }),
       'GET /api/engine-host': () => answer(404, {}),

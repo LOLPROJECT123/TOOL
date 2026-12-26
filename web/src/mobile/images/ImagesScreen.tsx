@@ -623,7 +623,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               </label>
             </div>
 
-            {createError && <p className="m-problem" role="alert">{createError}</p>}
+            <p className={createError ? 'm-problem' : 'm-hidden'} role="alert">{createError}</p>
             {failuresFor(changes, 'new').map(([key, text]) => (
               <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
             ))}
@@ -726,7 +726,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               </select>
             </div>
 
-            {viewerError && <p className="m-problem" role="alert">{viewerError}</p>}
+            <p className={viewerError ? 'm-problem' : 'm-hidden'} role="alert">{viewerError}</p>
             {failuresFor(changes, selected.id).map(([key, text]) => (
               <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
             ))}

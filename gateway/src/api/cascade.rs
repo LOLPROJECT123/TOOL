@@ -181,6 +181,12 @@ pub(super) async fn cascade_solve(
         None => reason,
     });
 
+    let privacy_why = kept_out.map(|_| {
+        let own = keeps_paid_out(&chosen).is_some();
+        let cause = crate::privacy::cause(&state.db, crate::privacy::Of::Run, &chosen, own);
+        crate::privacy::sentence(cause, "the tests failed and the paid model was not used", "use it")
+    });
+
     let mut models: Vec<&str> = vec![&fast_model];
     if let Some((_, m)) = &strong {
         models.push(m);
@@ -225,7 +231,13 @@ pub(super) async fn cascade_solve(
                 let body = serde_json::json!({ "error": d.message(), "declined": d.to_json() });
                 return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
             }
-            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+            // Where the level asked for refuses by itself, it is the one named.
+            let own = e.downcast_ref::<crate::privacy::Refused>().and_then(|r| {
+                crate::providers::privacy_refusal_for(&chosen, &draft_req.provider, draft_req.endpoint.as_deref())
+                    .map(|own| crate::privacy::explain(&state.db, r.clone(), Some(own.of(crate::privacy::Of::Run))))
+            });
+            let error = own.map_or_else(|| e.to_string(), |why| why.to_string());
+            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": error }))).into_response();
         }
     };
     let draft_ms = g0.elapsed().as_secs_f64() * 1000.0;
@@ -335,6 +347,8 @@ pub(super) async fn cascade_solve(
             "verification": verification.verdict.as_str(),
             "sandbox_tier": verification.sandbox_tier,
             "stopped_reason": stopped_reason,
+            // The words, where the privacy level or a switch is why.
+            "stopped_why": privacy_why.filter(|_| kept_out == Some(stopped_reason)),
             "escalated": escalated,
             "escalation_error": escalation_error,
             "spend_refused": spend_refused,

@@ -33,7 +33,7 @@ function gateway() {
     if (own) return own(body);
     if (path === '/api/settings/local-only') {
       if (method === 'PUT') g.lock = body.enabled;
-      return json({ enabled: g.lock });
+      return json({ enabled: g.lock, airplane: false });
     }
     if (path === '/api/discovery') return json({ local_models: [] });
     if (path === '/api/model-picker/pin') return json(g.pin);
@@ -87,6 +87,20 @@ async function openApi(g) {
 }
 
 describe('the lock in the chat', () => {
+  it('holds sends here while Airplane Mode is not known, and keeps the choice', async () => {
+    const g = gateway();
+    await openApi(g);
+    g.answers['GET /api/settings/local-only'] = () => json({ enabled: false });
+    let chat = await read();
+    assert.equal(chat.airplane, 'unreadable');
+    assert.equal(chat.privacy, 'local_only');
+    assert.equal(chat.effective.level, 'local_only');
+    assert.equal(chat.chosen, 'api_ok');
+    delete g.answers['GET /api/settings/local-only'];
+    chat = await read();
+    assert.equal(chat.privacy, 'api_ok');
+  });
+
   it('starts as Local Only and says what the lock reads', async () => {
     const chat = await open(gateway());
     assert.equal(chat.privacy, 'local_only');
@@ -389,7 +403,7 @@ describe('the level a message goes with', () => {
       const g = sending();
       await open({ chatId });
       g.sent.length = 0;
-      const held = hold(g, LOCK, { enabled: false });
+      const held = hold(g, LOCK, { enabled: false, airplane: false });
       const done = press(how);
       // Only now was Send certainly pressed, and the message is being checked.
       await held.asked;
@@ -443,7 +457,7 @@ describe('the level a message goes with', () => {
           await press();
         } else {
           await picked();
-          held = hold(g, LOCK, { enabled: false });
+          held = hold(g, LOCK, { enabled: false, airplane: false });
           const done = press();
           await held.asked;
           await pick('api_ok');
@@ -618,7 +632,7 @@ describe('choosing a level and the lock', () => {
 
   for (const [lock, line] of [
     [false, 'Choose My own computers, then start a new chat.'],
-    [true, 'Local Only is locked for the whole gateway; turn the lock off first.'],
+    [true, 'Local Only is locked for the whole gateway; turn the lock off in Settings first.'],
   ]) {
     it(`names the way on under a refusal for the home network, lock ${lock ? 'on' : 'off'}`, async () => {
       const g = gateway();

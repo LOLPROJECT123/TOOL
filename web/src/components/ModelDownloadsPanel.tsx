@@ -83,6 +83,11 @@ const failure = (answer: Answer, unconfirmed: string): Notice =>
 export function ModelDownloadsPanel() {
   const [text, setText] = useState('');
   const [localOnly, setLocalOnly] = useState<boolean | null>(null);
+  const [offText, setOffText] = useState(LOCAL_ONLY_TEXT);
+  /** The gateway's own sentence, which names what holds. */
+  const [heldText, setHeldText] = useState('');
+  /** A read of the lock has come back, readable or not. */
+  const [lockSeen, setLockSeen] = useState(false);
   const [results, setResults] = useState<Found[] | null>(null);
   const [repository, setRepository] = useState<Repository | null>(null);
   const [ticked, setTicked] = useState('');
@@ -121,9 +126,11 @@ export function ModelDownloadsPanel() {
   const focusHere = useCallback((node: HTMLElement | null) => node?.focus(), []);
 
   const checkLocalOnly = async () => {
-    const on = await readLocalOnly(fetch);
+    const on = await readLocalOnly(fetch, setOffText);
     setLocalOnly(on);
-    return on === true;
+    setLockSeen(true);
+    // What could not be read counts as on.
+    return on !== false;
   };
 
   useEffect(() => {
@@ -143,6 +150,8 @@ export function ModelDownloadsPanel() {
         readings.current.set(row.id, now);
       }
       known.current = list;
+      const why = answer.kind === 'ok' ? (answer.data as { held?: unknown }).held : null;
+      setHeldText(typeof why === 'string' ? why : '');
       const told = news(lines.current, list);
       lines.current = told.lines;
       if (told.said) setSaid(told.said);
@@ -342,7 +351,7 @@ export function ModelDownloadsPanel() {
     }
   };
 
-  const off = localOnly === true;
+  const off = localOnly === true || (lockSeen && localOnly === null);
 
   return (
     <div className="card" style={wrap}>
@@ -352,7 +361,8 @@ export function ModelDownloadsPanel() {
       <p style={{ marginTop: 0 }}>
         Find a .gguf model on Hugging Face and download one file of it. TOOL uses no login and downloads only when you ask.
       </p>
-      {off && <p role="status">{LOCAL_ONLY_TEXT}</p>}
+      {/* Always there, so the words are announced when they come. */}
+      <div role="status">{off && <p>{(localOnly === true && heldText) || offText}</p>}</div>
 
       <form onSubmit={(e) => void search(e)}>
         <label htmlFor="model-search">Search Hugging Face</label>

@@ -3,7 +3,7 @@
 
 import { answerLost, GatewayProblem, onSignOut } from '../../mobile/shell/reach';
 import { askNow, readBalances, readLocalOnly, setEnabled, storeKey } from './api';
-import { cannotAsk, LOCAL_ONLY_WORDS, stateWords, takeKey, type Entry } from './logic';
+import { AIRPLANE_OFF_WORDS, cannotAsk, LOCAL_ONLY_WORDS, stateWords, takeKey, UNSURE_OFF_WORDS, type Entry } from './logic';
 
 export const KEY_PROVIDER = 'ollama_cloud';
 const READING = 'Reading the balances…';
@@ -16,6 +16,8 @@ export interface View {
   /** Why the last read failed. */
   problem: string;
   localOnly: boolean;
+  /** Why nothing is sent, when `localOnly`: it names the switch. */
+  offWords: string;
   /** When the list shown was read. */
   readAt: number | null;
   /** By provider: what is being done. */
@@ -26,7 +28,7 @@ export interface View {
   status: string;
 }
 
-const CLOSED = { open: false, reading: false, providers: null, problem: '', localOnly: false, readAt: null, status: '' };
+const CLOSED = { open: false, reading: false, providers: null, problem: '', localOnly: false, offWords: LOCAL_ONLY_WORDS, readAt: null, status: '' };
 
 /** How a change ended: what to say by the provider, and on the status line. */
 interface Ended {
@@ -77,9 +79,15 @@ export function createCard(now: () => number = Date.now) {
     const providers = list.value.map(
       (entry) => ((confirmed[entry.provider] ?? 0) > started && view.providers?.find((p) => p.provider === entry.provider)) || entry,
     );
-    const localOnly =
-      (lock.status === 'fulfilled' && lock.value) || providers.some((p) => p.state === LOCAL_ONLY_WORDS);
-    set({ reading: waiting > 0, providers, problem: '', localOnly, readAt: now() });
+    // A lock that could not be read counts as on.
+    const locked = lock.status === 'fulfilled' ? lock.value : 'unsure';
+    // The gateway's own sentence where it refused a provider.
+    const held = providers.find((p) => p.held);
+    const localOnly = Boolean(locked) || Boolean(held);
+    const offWords = held
+      ? held.state
+      : locked === 'airplane' ? AIRPLANE_OFF_WORDS : locked === 'unsure' ? UNSURE_OFF_WORDS : LOCAL_ONLY_WORDS;
+    set({ reading: waiting > 0, providers, problem: '', localOnly, offWords, readAt: now() });
   }
 
   const nameOf = (provider: string) => view.providers?.find((p) => p.provider === provider)?.name ?? provider;

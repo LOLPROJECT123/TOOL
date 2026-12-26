@@ -161,30 +161,31 @@ pub fn cost_label_for(backend: &str) -> &'static str {
     }
 }
 
+fn byok_held(cause: crate::privacy::Cause) -> String {
+    crate::privacy::sentence(cause, "BYOK image generation is blocked", "make this image")
+}
+
 /// Enforce Local Only and avoid faking remote generation for `fleet` or `byok`.
 pub fn check_create_backend(
     backend: &str,
     local_only: bool,
-) -> Result<(), (StatusCode, &'static str, &'static str)> {
+) -> Result<(), (StatusCode, &'static str, String)> {
     if backend == "byok" && local_only {
-        return Err((
-            StatusCode::CONFLICT,
-            "local_only",
-            "Local Only is on, so BYOK image generation is blocked.",
-        ));
+        let cause = crate::privacy::Cause::Own { of: crate::privacy::Of::Request, level: crate::privacy::LOCAL_ONLY };
+        return Err((StatusCode::CONFLICT, "local_only", byok_held(cause)));
     }
     if backend == "byok" {
         return Err((
             StatusCode::CONFLICT,
             "backend_unavailable",
-            "No remote BYOK image backend is configured on this gateway yet.",
+            "No remote BYOK image backend is configured on this gateway yet.".into(),
         ));
     }
     if backend == "fleet" {
         return Err((
             StatusCode::CONFLICT,
             "backend_unavailable",
-            "No fleet image server is configured yet.",
+            "No fleet image server is configured yet.".into(),
         ));
     }
     Ok(())
@@ -608,8 +609,8 @@ async fn create_image_handler(
     };
     let local_only = crate::privacy::local_only_locked(&state.db);
     if let Err((status, kind, mut error)) = check_create_backend(backend, local_only) {
-        if kind == "local_only" && crate::privacy::lock_source(&state.db) == Some(crate::privacy::AIRPLANE) {
-            error = "Airplane Mode is on, so BYOK image generation is blocked.";
+        if let Some(cause) = crate::privacy::held_by(&state.db).filter(|_| kind == "local_only") {
+            error = byok_held(cause);
         }
         return (status, Json(json!({ "error": error, "type": kind }))).into_response();
     }

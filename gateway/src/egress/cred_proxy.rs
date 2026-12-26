@@ -351,22 +351,10 @@ pub struct ProxyEnv<'a> {
 /// What a level that keeps a call on this computer says: of another host, and
 /// of a route on this computer that could leave it. `class` is the session's
 /// own level, so Airplane Mode is named only where that level would allow it.
-fn refusals(db: &Database, session_class: &str) -> (&'static str, &'static str) {
+fn refusals(db: &Database, session_class: &str) -> (String, String) {
     let class = crate::privacy::to_save(db, &[session_class]);
-    match class.as_str() {
-        "fleet" | "self_hosted" => (
-            "This chat's privacy does not allow the internet: only loopback hosts can be called.",
-            loopback::PRIVACY_REFUSAL,
-        ),
-        "api_ok" if crate::privacy::lock_source(db) == Some(crate::privacy::AIRPLANE) => (
-            "Airplane Mode is on: only loopback hosts can be called.",
-            loopback::AIRPLANE_REFUSAL,
-        ),
-        _ => (
-            "Local Only is on for this chat (or the whole gateway): only loopback hosts can be called.",
-            loopback::LOCAL_ONLY_REFUSAL,
-        ),
-    }
+    let cause = crate::privacy::cause(db, crate::privacy::Of::Chat, &class, class != crate::privacy::API_OK);
+    (loopback::host_refusal(cause), loopback::route_refusal(cause))
 }
 
 fn audit(db: &Database, session: &str, actor: &str, what: &str, outcome: &str, reason: &str) {
@@ -482,7 +470,7 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
     )
     .map_err(internal)?;
     if blocked {
-        return Err(deny(StatusCode::FORBIDDEN, host_refusal.into()));
+        return Err(deny(StatusCode::FORBIDDEN, host_refusal));
     }
     if check.canary_hit {
         return Err(deny(StatusCode::FORBIDDEN, "The request contains the workspace canary secret. Nothing was sent.".into()));
@@ -508,7 +496,7 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
             method: &req.method,
             body: req.body.as_deref(),
             content_type,
-            keep_here: (!internet).then_some(route_refusal),
+            keep_here: (!internet).then_some(route_refusal.as_str()),
         })
         .await
         .map_err(|msg| deny(StatusCode::FORBIDDEN, msg))?;
@@ -539,7 +527,7 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
     if internet && !crate::privacy::may_send(&now, crate::providers::Destination::Internet, false) {
         let (host_refusal, route_refusal) = refusals(env.db, &session.privacy_class);
         if !loopback {
-            return Err(deny(StatusCode::FORBIDDEN, host_refusal.into()));
+            return Err(deny(StatusCode::FORBIDDEN, host_refusal));
         }
         loopback::check(&loopback::Request {
             origin: &format!("{}://{}", c.url.scheme(), c.host_port),
@@ -547,7 +535,7 @@ pub async fn proxy(env: &ProxyEnv<'_>, who: &Principal, req: &EgressProxyRequest
             method: &req.method,
             body: req.body.as_deref(),
             content_type,
-            keep_here: Some(route_refusal),
+            keep_here: Some(route_refusal.as_str()),
         })
         .await
         .map_err(|msg| deny(StatusCode::FORBIDDEN, msg))?;

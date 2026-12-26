@@ -389,13 +389,27 @@ pub(super) async fn openai_v1_chat_completions(
             .into_response();
     }
 
-    let privacy_class = crate::privacy::effective(
+    let (privacy_class, own) = crate::privacy::levels(
         &state.db,
         &[req.privacy_class.as_deref().unwrap_or(crate::privacy::API_OK)],
     );
+    // Where the caller's own level refuses by itself, it is the one named.
+    let own_refusal = crate::providers::privacy_refusal_for(&own, &provider, None).map(|own| {
+        let in_force = crate::providers::privacy_refusal_for(&privacy_class, &provider, None).unwrap_or_else(|| own.clone());
+        crate::privacy::explain(&state.db, in_force, Some(own)).to_string()
+    });
     // Trace (#48): one turn, ended on every way out.
     let (db, class, named, model) = (state.db.clone(), privacy_class.clone(), provider.clone(), req.model.clone());
-    let call = v1_call(state, principal, req, provider, privacy_class);
+    let call = async {
+        match own_refusal {
+            Some(why) => (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": { "message": why, "type": "upstream_error" } })),
+            )
+                .into_response(),
+            None => v1_call(state, principal, req, provider, privacy_class).await,
+        }
+    };
     let (v1, asked) = (crate::trace_log::Origin::V1, Some((named.as_str(), model.as_str())));
     crate::trace_log::traced(v1, &db, "", asked, &class, crate::trace_log::answered, call).await
 }

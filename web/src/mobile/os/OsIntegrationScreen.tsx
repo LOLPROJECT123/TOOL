@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../shell/icons';
 import { Sheet } from '../shell/Sheet';
 import { getJson, messageOf } from '../shell/reach';
+import { AIRPLANE_BADGE, TREATED_AS_ON, airplaneHolds, airplaneOf } from '../../components/airplane';
 import {
   INTENT_DEFINITIONS,
   MAX_SHARE_TEXT_INPUT_LENGTH,
@@ -59,7 +60,7 @@ type ApprovalsState =
 
 type LocalOnlyState =
   | { kind: 'loading' }
-  | { kind: 'ok'; enabled: boolean }
+  | { kind: 'ok'; enabled: boolean; airplane: boolean }
   | { kind: 'error'; message: string };
 
 function readInitialWatchLater(): WatchLaterItem[] {
@@ -154,7 +155,11 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
     const nextLocalOnly: LocalOnlyState = (() => {
       if (localOnlyResult.status === 'fulfilled') {
         const enabled = localOnlyResult.value?.enabled;
-        if (typeof enabled === 'boolean') return { kind: 'ok', enabled };
+        // Held by Airplane Mode alone, the Local Only lock itself is off.
+        const held = airplaneHolds(localOnlyResult.value);
+        const airplane = airplaneOf(localOnlyResult.value) === 'on';
+        // Without both answers it is not said to be off.
+        if (typeof enabled === 'boolean' && airplaneOf(localOnlyResult.value) !== 'unreadable') return { kind: 'ok', enabled: enabled && !held, airplane };
         return { kind: 'error', message: 'Local Only setting could not be read.' };
       }
       return {
@@ -327,16 +332,19 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               <strong>{widgetState.waiting}</strong> waiting for you · <strong>{widgetState.working}</strong> working
             </p>
           )}
-          <p style={{ margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }}>
+          <p role="status" style={{ margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }}>
             Local Only lock:{' '}
             {localOnlyState.kind === 'loading'
-              ? 'Checking…'
+              ? TREATED_AS_ON
               : localOnlyState.kind === 'error'
-                ? localOnlyState.message
+                ? `${TREATED_AS_ON}. ${localOnlyState.message}`
                 : localOnlyState.enabled
                   ? 'On (read-only)'
                   : 'Off (read-only)'}
           </p>
+          {localOnlyState.kind === 'ok' && localOnlyState.airplane && (
+            <p style={{ margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }}>{AIRPLANE_BADGE}</p>
+          )}
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>

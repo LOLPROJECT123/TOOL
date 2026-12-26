@@ -479,7 +479,7 @@ export function EvalArenaPanel() {
           {provider && !local && (
             <label style={{ display: 'block', marginBottom: 10 }}>
               <input type="checkbox" checked={allowSend} onChange={(e) => edit(setAllowSend)(e.target.checked)} /> Allow
-              this run to send the test prompts to this provider. Local Only, when on, still blocks it.
+              this run to send the test prompts to this provider. Local Only or Airplane Mode, when on, still blocks it.
             </label>
           )}
           <div style={row}>

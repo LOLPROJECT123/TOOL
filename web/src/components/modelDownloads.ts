@@ -1,8 +1,14 @@
 // What the model downloads page works out and asks. No page code here, so it
 // can be tested on its own. The routes are those of docs/model-downloads.md.
 
+import { airplaneHolds } from './airplane.ts';
+
 export const SEARCH_NOTE = 'Your search words are sent to huggingface.co.';
-export const LOCAL_ONLY_TEXT = 'Local Only is on, so TOOL downloads nothing.';
+export const LOCAL_ONLY_TEXT =
+  'Local Only is on, so TOOL downloads nothing. Turn it off in Settings → Privacy → Local Only lock (on a phone: Home, the privacy button) to download.';
+export const UNSURE_TEXT =
+  'TOOL could not tell whether Local Only or Airplane Mode is on, so it is treated as on and nothing is downloaded. Come back to this window to check again.';
+export const AIRPLANE_TEXT = 'Airplane Mode is on, so TOOL downloads nothing. Turn it off in Settings → Airplane Mode to download.';
 export const TERMS_TEXT = 'This model asks you to accept terms on Hugging Face first. TOOL cannot download it yet.';
 export const CLOSED_TEXT =
   'This model is gated or private, or Hugging Face did not say that it is open. TOOL cannot download it yet.';
@@ -88,12 +94,21 @@ export async function ask(fetcher: Fetch, path: string, method = 'GET', body?: u
   }
 }
 
-/** `null`: it could not be read. The gateway refuses by itself either way. */
-export async function readLocalOnly(fetcher: Fetch): Promise<boolean | null> {
+/**
+ * `null`: it could not be read. The gateway refuses by itself either way.
+ * `said` hears the words that name the switch.
+ */
+export async function readLocalOnly(fetcher: Fetch, said?: (words: string) => void): Promise<boolean | null> {
   const answer = await ask(fetcher, '/api/settings/local-only', 'GET', undefined, 10000);
-  if (answer.kind !== 'ok') return null;
-  const enabled = (answer.data as { enabled?: unknown }).enabled;
-  return typeof enabled === 'boolean' ? enabled : null;
+  const data = (answer.kind === 'ok' ? answer.data : null) as { enabled?: unknown; airplane?: unknown } | null;
+  const enabled = data?.enabled;
+  // "Not locked" counts only with Airplane Mode said to be off.
+  if (typeof enabled !== 'boolean' || (!enabled && typeof data?.airplane !== 'boolean')) {
+    said?.(UNSURE_TEXT);
+    return null;
+  }
+  said?.(airplaneHolds(data) ? AIRPLANE_TEXT : LOCAL_ONLY_TEXT);
+  return enabled;
 }
 
 /** Numbers the requests of one kind, so that a late answer can be dropped. */
@@ -282,7 +297,7 @@ export function hubLink(repo: string, revision?: string): string | null {
 export const tickKey = (repo: Repository) => JSON.stringify([repo.repo, repo.revision, repo.license]);
 
 export function canStart(repo: Repository, file: ListedFile, ticked: string, localOnly: boolean | null, busy: boolean) {
-  return !busy && localOnly !== true && !repo.gated_or_private && !file.refused && ticked === tickKey(repo);
+  return !busy && localOnly === false && !repo.gated_or_private && !file.refused && ticked === tickKey(repo);
 }
 
 export const startBody = (repo: Repository, file: ListedFile) => ({

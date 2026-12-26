@@ -176,13 +176,21 @@ fn other_computer(e: &Env) -> String {
 
 /// Every way in: (name, address, body).
 fn ways(e: &Env) -> Vec<(&'static str, String, Value)> {
+    ways_at(e, "api_ok")
+}
+
+/// The same, with `level` as the level of each chat and request.
+fn ways_at(e: &Env, level: &str) -> Vec<(&'static str, String, Value)> {
+    let chat = |e: &Env, provider: &str, model: &str| {
+        e.state.db.create_session("c", level, model, provider, "Auto", "Simple", "native").unwrap().id
+    };
     let bot = e
         .state
         .superbot
         .create_bot("Paid", "help", None, None, None, Some("openai"), Some(PAID), None)
         .unwrap();
-    let paid = json!({ "text": "hi", "privacy_class": "api_ok" });
-    let lan = json!({ "text": "hi", "privacy_class": "api_ok", "provider": "ollama", "model_id": "m",
+    let paid = json!({ "text": "hi", "privacy_class": level });
+    let lan = json!({ "text": "hi", "privacy_class": level, "provider": "ollama", "model_id": "m",
         "endpoint": other_computer(e) });
     vec![
         ("chat", format!("/api/sessions/{}/messages", chat(e, "openai", PAID)), paid.clone()),
@@ -190,19 +198,19 @@ fn ways(e: &Env) -> Vec<(&'static str, String, Value)> {
         ("chat to another computer", format!("/api/sessions/{}/messages", chat(e, "ollama", "m")), lan.clone()),
         ("stream to another computer", format!("/api/sessions/{}/messages/stream", chat(e, "ollama", "m")), lan),
         ("v1", "/v1/chat/completions".into(),
-            json!({ "model": PAID, "provider": "openai", "messages": [{ "role": "user", "content": "hi" }] })),
+            json!({ "model": PAID, "provider": "openai", "privacy_class": level, "messages": [{ "role": "user", "content": "hi" }] })),
         ("bot", format!("/api/bots/{}/messages", bot.id), json!({ "content": "hi" })),
         ("temporary chat", "/api/temp-chat/reply".into(),
-            json!({ "provider": "openai", "model_id": PAID, "privacy_class": "api_ok", "allow_paid": true,
+            json!({ "provider": "openai", "model_id": PAID, "privacy_class": level, "allow_paid": true,
                 "messages": [{ "role": "user", "content": "hi" }] })),
         ("team", "/api/teams/run".into(),
-            json!({ "task": "t", "strategy": "solo", "privacy_class": "api_ok",
+            json!({ "task": "t", "strategy": "solo", "privacy_class": level,
                 "participants": [{ "id": "p1", "display_name": "P1", "provider": "openai",
                     "model_id": PAID, "role": "implementer", "muted": false }] })),
         ("cascade", "/api/cascade/solve".into(),
-            json!({ "prompt": "p", "test_code": "", "fast_provider": "openai", "fast_model": PAID })),
+            json!({ "prompt": "p", "test_code": "", "fast_provider": "openai", "fast_model": PAID, "privacy_class": level })),
         ("council", "/api/council/sessions".into(),
-            json!({ "submission": "fn a() {}", "privacy_class": "api_ok", "allow_paid": true,
+            json!({ "submission": "fn a() {}", "privacy_class": level, "allow_paid": true,
                 "reviewers": [reviewer(), reviewer(), reviewer()] })),
         ("side question", "/api/btw/ask".into(),
             json!({ "session_id": chat(e, "openai", PAID), "question": "what now?", "provider": "openai",
@@ -249,6 +257,47 @@ async fn an_api_ok_chat_takes_in_no_local_only_notes_while_on() {
     assert!(took(&e));
 }
 
+/// The Local Only lock turned on just after the level of a send was read, and
+/// off again before it leaves: the request stays api_ok, with no Local Only
+/// note in it.
+#[tokio::test]
+async fn a_switch_during_the_send_lets_no_local_only_note_out() {
+    let e = env().await;
+    let sid = chat(&e, "ollama", "m");
+    let say = |class: &str| json!({ "text": "hi", "endpoint": e.base, "privacy_class": class });
+    let send = format!("/api/sessions/{sid}/messages");
+    let (st, out) = call(&e, "POST", &send, ROOT, Some(say("local_only"))).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let note = json!({ "content": "ZZLOCALNOTE", "session_id": sid });
+    let (st, out) = call(&e, "POST", "/api/memory/curated/propose", ROOT, Some(note)).await;
+    assert!(st.is_success(), "{out}");
+    let id = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().to_string();
+    let yes = json!({ "approve": true, "scope": "this_chat" });
+    let (st, out) = call(&e, "POST", &format!("/api/memory/curated/{id}/decide"), ROOT, Some(yes)).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+
+    let lock = |db: &crate::db::Database, on: bool| {
+        db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": on }), true).unwrap();
+    };
+    for uri in [send.clone(), format!("{send}/stream")] {
+        e.seen.lock().unwrap().clear();
+        let db = e.state.db.clone();
+        let turned = std::cell::Cell::new(false);
+        crate::privacy::set_test_after_lock_read(Some(Box::new(move || {
+            if !turned.replace(true) {
+                lock(&db, true);
+            }
+        })));
+        let db = e.state.db.clone();
+        crate::providers::set_test_before_send(Some(Box::new(move || lock(&db, false))));
+        call(&e, "POST", &uri, ROOT, Some(say("api_ok"))).await;
+        crate::privacy::set_test_after_lock_read(None);
+        crate::providers::set_test_before_send(None);
+        lock(&e.state.db, false);
+        assert!(!e.seen.lock().unwrap().iter().any(|r| r.contains("ZZLOCALNOTE")), "{uri} took in the note");
+    }
+}
+
 /// A chat that is Local Only itself says so, not Airplane Mode.
 #[tokio::test]
 async fn a_level_that_refuses_by_itself_is_named() {
@@ -260,7 +309,7 @@ async fn a_level_that_refuses_by_itself_is_named() {
     for (sid, airplane_named) in [(own, false), (wide, true)] {
         let (_, out) = call(&e, "POST", &format!("/api/sessions/{sid}/messages"), ROOT, Some(say.clone())).await;
         assert_eq!(out.contains("Airplane Mode"), airplane_named, "{out}");
-        assert_eq!(out.contains("Local Only is on"), !airplane_named, "{out}");
+        assert_eq!(out.contains("is set to Local Only"), !airplane_named, "{out}");
         let ask = json!({ "session_id": sid, "question": "what now?", "provider": "openai", "model_id": PAID, "allow_paid": true });
         let (_, out) = call(&e, "POST", "/api/btw/ask", ROOT, Some(ask)).await;
         assert_eq!(out.contains("Airplane Mode"), airplane_named, "{out}");
@@ -277,6 +326,88 @@ async fn a_level_that_refuses_by_itself_is_named() {
     }
 }
 
+/// The same for /v1 and a team run.
+#[tokio::test]
+async fn a_level_asked_for_is_named_on_the_other_paths_too() {
+    let e = env().await;
+    airplane(&e, true).await;
+    for (class, airplane_named) in [("local_only", false), ("api_ok", true)] {
+        let v1 = json!({ "model": PAID, "provider": "openai", "privacy_class": class,
+            "messages": [{ "role": "user", "content": "hi" }] });
+        let (_, out) = call(&e, "POST", "/v1/chat/completions", ROOT, Some(v1)).await;
+        assert_eq!(out.contains("Airplane Mode"), airplane_named, "v1 {class}: {out}");
+        let team = json!({ "task": "t", "strategy": "solo", "privacy_class": class,
+            "participants": [{ "id": "p1", "display_name": "P1", "provider": "openai",
+                "model_id": PAID, "role": "implementer", "muted": false }] });
+        let (_, out) = call(&e, "POST", "/api/teams/run", ROOT, Some(team)).await;
+        assert_eq!(out.contains("Airplane Mode"), airplane_named, "team {class}: {out}");
+    }
+}
+
+/// Each way in, under each cause: the refusal names it, and where it is changed.
+/// Airplane Mode is never named for what would be refused anyway.
+#[tokio::test]
+async fn every_path_names_the_cause_and_where() {
+    use crate::privacy::{AIRPLANE_PLACE, LOCAL_ONLY_PLACE, LOCK_ENV_VAR};
+    // (cause, Airplane Mode, the setting, the environment, the level)
+    let causes = [
+        ("airplane", true, false, false, "api_ok"),
+        ("setting", false, true, false, "api_ok"),
+        ("environment", false, false, true, "api_ok"),
+        ("both", true, true, false, "api_ok"),
+        ("own level", false, false, false, "local_only"),
+        ("own level under airplane", true, false, false, "local_only"),
+    ];
+    let mut wrong = Vec::new();
+    for (cause, air, setting, environment, level) in causes {
+        let e = env().await;
+        let mut ways = ways_at(&e, level);
+        if level == "local_only" {
+            // These have no level of their own.
+            ways.retain(|w| !["bot", "web search"].contains(&w.0));
+        } else {
+            ways.push(("downloads", "/api/model-downloads/search".into(), json!({ "text": "tiny" })));
+        }
+        if cause == "airplane" {
+            ways.push(("price list", "/api/pricing/sync".into(), json!({})));
+        }
+        airplane(&e, air).await;
+        e.state.db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": setting }), true).unwrap();
+        crate::privacy::TEST_ENV_LOCK.set(environment);
+        for (name, uri, body) in ways {
+            let (_, out) = call(&e, "POST", &uri, ROOT, Some(body)).await;
+            let says = |words: &str| out.contains(words);
+            let right = match cause {
+                "airplane" => says("Airplane Mode is on") && says(AIRPLANE_PLACE) && !says("Local Only is on"),
+                "setting" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && !says("Airplane"),
+                "environment" => says("Local Only is on") && says(LOCK_ENV_VAR) && !says("Airplane"),
+                "both" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && says("Airplane Mode is on as well"),
+                _ => says("is set to Local Only") && !says("Airplane") && !says("Local Only is on"),
+            };
+            if !right {
+                wrong.push(format!("{cause} / {name}: {out}"));
+            }
+        }
+        crate::privacy::TEST_ENV_LOCK.set(false);
+        assert_eq!(e.hits.load(Ordering::SeqCst), 0, "{cause}: something was sent");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A voice setting saved while it is on keeps what was chosen.
+#[tokio::test]
+async fn saving_a_voice_setting_stores_what_was_chosen() {
+    let e = env().await;
+    airplane(&e, true).await;
+    let chosen = json!({ "enabled": false, "stt_provider_id": "whisper_cpp",
+        "tts_provider_id": "windows_sapi_offline", "offline_only": false });
+    let (st, out) = call(&e, "PUT", "/api/voice/settings", ROOT, Some(chosen)).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    airplane(&e, false).await;
+    let (_, out) = call(&e, "GET", "/api/voice/settings", ROOT, None).await;
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["offline_only"], false, "{out}");
+}
+
 #[tokio::test]
 async fn nothing_is_sent_while_on_and_everything_works_again_after() {
     let e = env().await;
@@ -286,6 +417,7 @@ async fn nothing_is_sent_while_on_and_everything_works_again_after() {
         let (_, out) = call(&e, "POST", uri, ROOT, Some(body.clone())).await;
         assert_eq!(e.hits.load(Ordering::SeqCst), 0, "{name} sent something: {out}");
         assert!(out.contains("Airplane Mode"), "{name} does not say why: {out}");
+        assert!(out.contains("Settings → Airplane Mode"), "{name} does not say where it is turned off: {out}");
         assert!(!out.contains("Local Only is on"), "{name}: {out}");
     }
     // Off again: each of them reaches the stand-in.
@@ -322,6 +454,73 @@ async fn a_model_on_this_computer_still_answers() {
         .with_conn(|c| Ok(c.query_row("SELECT origin_privacy FROM memory_curation", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(origin, "api_ok");
+}
+
+/// A stored switch that cannot be read counts as on, is shown as on so that
+/// "Turn off" is offered, and turning it off works.
+#[tokio::test]
+async fn a_switch_that_cannot_be_read_can_be_turned_off() {
+    let e = env().await;
+    for broken in [json!("yes"), json!({}), json!(null)] {
+        e.state.db.set_setting(crate::privacy::AIRPLANE_SETTING_KEY, &broken, true).unwrap();
+        let (_, out) = call(&e, "GET", "/api/settings/airplane-mode", ROOT, None).await;
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["enabled"], true, "{broken}: {out}");
+        assert_eq!(lock_status(&e).await["airplane"], true, "{broken}");
+        // A refusal says the switch could not be read, and where it is.
+        let (_, out) = call(&e, "POST", "/api/pricing/sync", ROOT, None).await;
+        assert!(out.contains("could not read whether Airplane Mode is on") && out.contains("Settings → Airplane Mode"), "{broken}: {out}");
+        airplane(&e, false).await;
+        assert_eq!(lock_status(&e).await["airplane"], false, "{broken}");
+    }
+    // A row that is not text at all.
+    e.state
+        .db
+        .with_conn(|c| Ok(c.execute("UPDATE settings SET value_json = x'ff00' WHERE key = ?1", [crate::privacy::AIRPLANE_SETTING_KEY])?))
+        .unwrap();
+    assert_eq!(lock_status(&e).await["airplane"], true);
+    airplane(&e, false).await;
+    assert_eq!(lock_status(&e).await["airplane"], false);
+}
+
+/// Off, on, something used, off: every stored setting is as it was, but the
+/// switch's own, and a chat made meanwhile keeps the level asked for.
+#[tokio::test]
+async fn turning_it_on_and_off_leaves_every_other_setting_as_it_was() {
+    let e = env().await;
+    let rows = |e: &Env| -> Vec<(String, String)> {
+        e.state
+            .db
+            .with_conn(|c| {
+                // `bot_…` rows are a bot's own run marks, not settings.
+                let mut q = c.prepare("SELECT key, value_json FROM settings WHERE key <> ?1 AND substr(key, 1, 4) <> 'bot_' ORDER BY key")?;
+                let found = q.query_map([crate::privacy::AIRPLANE_SETTING_KEY], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(found.collect::<Result<_, _>>()?)
+            })
+            .unwrap()
+    };
+    let voice = json!({ "enabled": false, "stt_provider_id": "whisper_cpp",
+        "tts_provider_id": "windows_sapi_offline", "offline_only": false });
+    let (st, out) = call(&e, "PUT", "/api/voice/settings", ROOT, Some(voice.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let (st, out) = call(&e, "PUT", "/api/settings/local-only", ROOT, Some(json!({ "enabled": false }))).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let before = rows(&e);
+
+    airplane(&e, true).await;
+    let (st, out) = call(&e, "PUT", "/api/voice/settings", ROOT, Some(voice)).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let new = json!({ "title": "t", "privacy_class": "api_ok", "provider": "openai", "model_id": PAID,
+        "efficiency_mode": "Auto", "explanation_level": "Simple", "runtime_adapter": "native" });
+    let (st, out) = call(&e, "POST", "/api/sessions", ROOT, Some(new)).await;
+    assert!(st.is_success(), "{out}");
+    let id = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().to_string();
+    for (_, uri, body) in ways(&e) {
+        call(&e, "POST", &uri, ROOT, Some(body)).await;
+    }
+    airplane(&e, false).await;
+
+    assert_eq!(rows(&e), before);
+    assert_eq!(e.state.db.get_session(&id).unwrap().unwrap().privacy_class, "api_ok");
 }
 
 #[tokio::test]

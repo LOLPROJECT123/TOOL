@@ -124,7 +124,12 @@ describe('Local Only lock vs offline_only', () => {
   it('locks offline_only on when Local Only is enabled', () => {
     assert.equal(isOfflineOnlyLocked(true), true);
     assert.equal(isOfflineOnlyLocked(false), false);
-    assert.equal(isOfflineOnlyLocked(null), false);
+    // Not known counts as locked.
+    assert.equal(isOfflineOnlyLocked(null), true);
+    // What Airplane Mode asks for is not stored, and neither is a guess.
+    const stored = { ...sampleSettings, offline_only: false };
+    assert.equal(prepareSettingsForSave(stored, true, true).offline_only, false);
+    assert.equal(prepareSettingsForSave(stored, null).offline_only, false);
 
     assert.equal(offlineOnlyDisplayValue(false, true), true);
     assert.equal(offlineOnlyDisplayValue(false, false), false);

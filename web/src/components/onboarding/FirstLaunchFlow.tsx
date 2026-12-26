@@ -20,6 +20,7 @@ import {
   type StartingModelStatus,
   type StepIndex,
 } from './logic';
+import { AIRPLANE_BADGE } from '../airplane';
 import './onboarding.css';
 
 export interface FirstLaunchFlowProps {
@@ -296,7 +297,9 @@ export function FirstLaunchFlow({
                   <div className="onb-status-copy">
                     <span className="onb-status-name">Local Only lock</span>
                     <span className="onb-status-detail">
-                      {readiness.localOnly === 'locked_by_host'
+                      {readiness.localOnlyLabel === AIRPLANE_BADGE
+                        ? 'TOOL itself sends nothing off this computer while Airplane Mode is on.'
+                        : readiness.localOnly === 'locked_by_host'
                         ? 'Enforced by the host environment and cannot be turned off here.'
                         : readiness.localOnly === 'on'
                           ? 'Third-party API providers are blocked while this is on.'

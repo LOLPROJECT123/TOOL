@@ -57,7 +57,7 @@ export function BlackboardAndOfflineView() {
       body: JSON.stringify({
         idempotency_key: 'flight_demo_001',
         operation: 'send_message',
-        payload: 'Queued while in airplane mode — execute exactly once on reconnect',
+        payload: 'Test entry for the outbox',
       }),
     });
     load();
@@ -104,16 +104,16 @@ export function BlackboardAndOfflineView() {
 
           <div className="card">
             <div className="card-header">
-              <h3 className="card-title">Offline Mode 3 &amp; Idempotent Outbox (Phase 8)</h3>
+              <h3 className="card-title">Idempotent Outbox (Phase 8)</h3>
               <div className="control-group">
                 <button className="btn sm" onClick={runPreflight}>1-Tap Pre-Flight</button>
-                <button className="btn sm" onClick={queueOffline}>Queue Offline</button>
+                <button className="btn sm" onClick={queueOffline}>Queue test item</button>
                 <button className="btn sm primary" onClick={reconnectFlush}>Reconnect Flush</button>
               </div>
             </div>
             {preflight && (
               <div className="badge local" style={{ marginBottom: 10 }}>
-                Pre-Flight Ready · {String(preflight.cached_sessions_count)} cached ({String(preflight.cached_size_mb)} MB) · {String(preflight.offline_fallback_label)}
+                Pre-Flight ran · {String(preflight.cached_sessions_count)} chats counted
               </div>
             )}
             <table className="data-table">
@@ -122,7 +122,7 @@ export function BlackboardAndOfflineView() {
               </thead>
               <tbody>
                 {outbox.length === 0 ? (
-                  <tr><td colSpan={3} style={{ color: 'var(--text-muted)' }}>Outbox empty. Click &quot;Queue Offline&quot; then &quot;Reconnect Flush&quot; to test exactly-once replay.</td></tr>
+                  <tr><td colSpan={3} style={{ color: 'var(--text-muted)' }}>Outbox empty. Click &quot;Queue test item&quot; then &quot;Reconnect Flush&quot; to test exactly-once replay. Nothing is sent.</td></tr>
                 ) : (
                   outbox.map((item, i) => (
                     <tr key={i}>

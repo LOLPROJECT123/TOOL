@@ -269,13 +269,9 @@ pub fn check_egress(db: &Database, req: &EgressCheckRequest) -> Result<EgressChe
     let (redacted_payload, redactions) = redact_secrets_and_pii(&req.payload_preview);
 
     let (allowed, reason) = if req.airplane_mode {
-        (
-            false,
-            format!(
-                "Blocked by Airplane Mode or the privacy level: nothing may go out to '{}'.",
-                host
-            ),
-        )
+        let cause = crate::privacy::held_by(db)
+            .unwrap_or(crate::privacy::Cause::Own { of: crate::privacy::Of::Request, level: crate::privacy::LOCAL_ONLY });
+        (false, crate::privacy::sentence(cause, &format!("nothing may go out to '{host}'"), "send this"))
     } else if canary_hit {
         (
             false,

@@ -4,6 +4,7 @@ import { Icon } from '../shell/icons';
 import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { LOCK_RULES, LOCK_WORDS } from '../../components/privacyLevel';
+import { AirplaneSwitch } from '../../components/AirplaneSwitch';
 import {
   formatCount,
   formatTimestamp,
@@ -172,7 +173,13 @@ export default function SettingsScreen(_props: ScreenProps) {
       void refreshSpend();
       void refreshAbout();
     });
+    // Coming back to the screen: the switches may have been turned meanwhile.
+    const back = () => {
+      if (document.visibilityState === 'visible') void refreshLocalOnly();
+    };
+    globalThis.document?.addEventListener?.('visibilitychange', back);
     return () => {
+      globalThis.document?.removeEventListener?.('visibilitychange', back);
       cancelled = true;
       mountedRef.current = false;
       localOnlySeqRef.current += 1;
@@ -214,7 +221,11 @@ export default function SettingsScreen(_props: ScreenProps) {
   };
 
   const principalSummary = principals.data ? summarizePrincipals(principals.data) : null;
-  const localBadge = localOnlyStateLabel(localOnly.data, localOnly.loading);
+  // After a failed read the older answer is not shown as current.
+  const localData = localOnly.error ? null : localOnly.data;
+  const localBadge = localOnlyStateLabel(localData, localOnly.loading);
+  // Off only where this read says so.
+  const airplaneSeen = localOnly.loading ? 'loading' : localData?.airplane === true ? 'on' : localData?.airplane === false ? 'off' : 'unreadable';
   const traceBadge = traceStateLabel(trace.data, trace.loading, traceBusy);
 
   return (
@@ -235,29 +246,40 @@ export default function SettingsScreen(_props: ScreenProps) {
               <span className="ms-item-label">Local Only lock</span>
               {localOnly.loading ? (
                 <span className="ms-item-sub">{LOCK_WORDS.loading}</span>
-              ) : !localOnly.data ? (
+              ) : !localData ? (
                 <span role="alert" className="ms-item-error">
-                  {LOCK_WORDS.unreadable}
+                  {localOnly.error ?? LOCK_WORDS.unreadable}
                 </span>
               ) : (
                 <span className="ms-item-sub">
-                  {localOnly.data.lockedByEnv
-                    ? `Locked on by ${localOnly.data.envVar ?? 'environment'}.`
-                    : localOnly.data.enabled
+                  {localData.lockedByEnv
+                    ? `Locked on by ${localData.envVar ?? 'environment'}.`
+                    : localData.enabled
                       ? LOCK_RULES
-                      : "The lock is off. Each chat's own level decides where its messages go; bots may use online models."}
+                      : localData.airplane === true
+                        ? 'The lock is off. Airplane Mode is on, so TOOL itself sends nothing off this computer.'
+                        : localData.airplane === false
+                          ? "The lock is off. Each chat's own level decides where its messages go; bots may use online models."
+                          : 'The lock is off. TOOL could not tell whether Airplane Mode is on, so it is treated as on.'}
                 </span>
               )}
               <span className="ms-item-sub">Change it on Home, under the privacy button.</span>
             </div>
             <span
-              className={`ms-badge ${
-                localOnly.data?.enabled ? 'ms-badge-ok' : localOnly.error || !localOnly.data ? 'ms-badge-warn' : ''
-              }`}
+              role="status"
+              className={`ms-badge ${localData?.enabled ? 'ms-badge-ok' : !localData ? 'ms-badge-warn' : ''}`}
             >
               {localBadge}
             </span>
           </div>
+
+          <AirplaneSwitch
+            className="ms-item"
+            bodyClass="ms-item-main"
+            seen={airplaneSeen}
+            failed={airplaneSeen === 'unreadable'}
+            onChanged={() => void refreshLocalOnly()}
+          />
 
           <div className="ms-item">
             <div className="ms-item-main">

@@ -11,7 +11,8 @@ import { Composer } from './Composer';
 import { Messages } from './Messages';
 import { NeedsYou } from './NeedsYou';
 import { ChatRows } from './Sidebar';
-import { LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, badgeWords, choiceName, type LockState } from '../../components/privacyLevel';
+import { AIRPLANE_NOTE, AIRPLANE_WORDS } from '../../components/airplane';
+import { LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, choiceName, mayChoose, phoneBadge, type LockState } from '../../components/privacyLevel';
 import { lockLine } from './normalize';
 import type { Chat } from './useChat';
 import { useReadOnOpen } from './useReadOnOpen';
@@ -61,10 +62,11 @@ export function HomeScreen(props: Props) {
   const fresh = !chatId && chat.streamingText === null;
   const known = chat.ready && !chat.lockUnknown;
   const lockState: LockState = chat.gatewayLock !== 'unknown' ? chat.gatewayLock : chat.lockUnknown ? 'unreadable' : 'loading';
-  const privacyName = known ? badgeWords(chat.effective.level, lockState, sessions?.find((s) => s.id === chatId)?.privacy_class) : 'Privacy unknown';
+  const privacyName = phoneBadge(known, chat.effective.level, lockState, chat.airplane, sessions?.find((s) => s.id === chatId)?.privacy_class);
   const stricter = known && chat.effective.level !== chat.privacy;
   // Said as long as it holds, also before the models have been found.
-  const offLine = lockLine(chat.privacy, chat.gatewayLock, chat.lockWarn);
+  // With Airplane Mode on nothing leaves, so this is not said then.
+  const offLine = chat.airplane === 'on' ? null : lockLine(chat.privacy, chat.gatewayLock, chat.lockWarn);
   const { auto, autoOn, picked } = chat;
   const effortWord = EFFORTS.find(([value]) => value === (auto.effort === 'auto' ? 'medium' : auto.effort))?.[1];
   // A failure is said once: not here while the error below says it.
@@ -253,6 +255,7 @@ export function HomeScreen(props: Props) {
 
             {chat.lockUnknown && <p>The lock can't be read right now. Messages go as Local Only.</p>}
             {offLine && <p>{lockLine(chat.privacy, chat.gatewayLock, true)}</p>}
+            {chat.airplane === 'on' && <p>{AIRPLANE_NOTE}</p>}
             {stricter && <p>This chat is {chat.effective.name}, which is stricter than your choice here, so that is what it is sent with.</p>}
             {OFFERED.map((value) => (
               <button
@@ -260,7 +263,7 @@ export function HomeScreen(props: Props) {
                 type="button"
                 className="m-row"
                 aria-pressed={!chat.lockUnknown && chat.privacy === value}
-                disabled={lockState === 'on'}
+                disabled={lockState === 'on' || !mayChoose(value, chat.privacy, lockState, chat.airplane)}
                 onClick={() => {
                   chat.chooseLevel(value);
                   setPrivacyOpen(false);
@@ -271,11 +274,12 @@ export function HomeScreen(props: Props) {
             ))}
             <p>{ONLY_HERE}</p>
             <p role="status">Local Only lock: {LOCK_WORDS[lockState]}</p>
+            <p role="status">Airplane Mode: {AIRPLANE_WORDS[chat.airplane]}</p>
             {lockState === 'on' && <p>{LOCK_RULES}</p>}
             {chat.lockSource === 'env' && <p>Local Only is locked on by that computer and cannot be turned off here.</p>}
-            {(lockState === 'on' || lockState === 'off') && chat.lockSource !== 'env' && (
-              <button type="button" className="m-pill" onClick={() => void chat.setLock(lockState === 'off')}>
-                {LOCK_BUTTON[lockState]}
+            {chat.lockSource !== 'env' && (
+              <button type="button" className="m-pill" onClick={() => void chat.setLock(lockState !== 'on')}>
+                {LOCK_BUTTON[lockState === 'on' ? 'on' : 'off']}
               </button>
             )}
             {lockState === 'unreadable' && (

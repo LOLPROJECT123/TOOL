@@ -406,7 +406,7 @@ async fn a_lock_turned_on_during_a_run_stops_the_paid_steps() {
     lock(&e.state, true);
     let v = finished(&e.app, "run-lock").await;
     assert_eq!(v["run"]["state"], "ended", "{v}");
-    assert!(why(&v).contains("Local Only mode blocks"), "{v}");
+    assert!(why(&v).contains("Local Only is on"), "{v}");
     assert_eq!(api.hits(), 1);
 }
 

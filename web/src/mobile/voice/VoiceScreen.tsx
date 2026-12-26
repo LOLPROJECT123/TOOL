@@ -31,6 +31,7 @@ import {
   shouldApplyLoadedSettings,
 } from './logic';
 import type { VoiceProviderInfo, VoiceSettings, VoiceSttResult, VoiceTtsResult } from './logic';
+import { AIRPLANE_BADGE, airplaneHolds } from '../../components/airplane';
 import './voice.css';
 
 const MIC_PATH = 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3ZM6 11a6 6 0 0 0 12 0M12 17v4M8 21h8';
@@ -40,6 +41,8 @@ export default function VoiceScreen(_props: ScreenProps) {
   const [settings, setSettings] = useState<VoiceSettings | null>(null);
   const [localOnly, setLocalOnly] = useState<boolean | null>(null);
   const [localOnlyError, setLocalOnlyError] = useState<string | null>(null);
+  // Airplane Mode is what holds: offline voices only, and it is named.
+  const [airplane, setAirplane] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -96,6 +99,7 @@ export default function VoiceScreen(_props: ScreenProps) {
       const value = await getJson<unknown>('/api/settings/local-only', 'Could not read Local Only setting');
       if (!mountedRef.current || seq !== localOnlySeqRef.current) return;
       const parsedLocalOnly = parseLocalOnlyStatus(value);
+      setAirplane(airplaneHolds(value));
       if (parsedLocalOnly === null) {
         setLocalOnly(null);
         setLocalOnlyError('Could not read the Local Only setting.');
@@ -142,6 +146,7 @@ export default function VoiceScreen(_props: ScreenProps) {
       if (readLocalOnlySeq === localOnlySeqRef.current) {
         if (localOnlyRes.status === 'fulfilled') {
           const parsedLocalOnly = parseLocalOnlyStatus(localOnlyRes.value);
+          setAirplane(airplaneHolds(localOnlyRes.value));
           if (parsedLocalOnly === null) {
             setLocalOnly(null);
             setLocalOnlyError('Could not read the Local Only setting.');
@@ -299,7 +304,7 @@ export default function VoiceScreen(_props: ScreenProps) {
     if (!draft) return;
     setSettingsErr(null);
     setSettingsMsg(null);
-    const payload = prepareSettingsForSave(draft, localOnly);
+    const payload = prepareSettingsForSave(draft, localOnly, airplane);
     const invalid = canSaveSettings(payload, providers);
     if (invalid) {
       setSettingsErr(invalid);
@@ -339,7 +344,7 @@ export default function VoiceScreen(_props: ScreenProps) {
     } finally {
       if (mountedRef.current) setSavingSettings(false);
     }
-  }, [draft, localOnly, providers, refreshLocalOnly, updateDraftDirty]);
+  }, [draft, localOnly, airplane, providers, refreshLocalOnly, updateDraftDirty]);
 
   const handleResetDraft = useCallback(() => {
     setDraft(settings);
@@ -359,7 +364,9 @@ export default function VoiceScreen(_props: ScreenProps) {
       <div className="m-voice-top">
         <div className="m-voice-badges">
           <span className="m-voice-badge" data-tone={localOnly === true ? 'ok' : undefined}>
-            {localOnly === true
+            {localOnly === true && airplane
+              ? AIRPLANE_BADGE
+              : localOnly === true
               ? 'Local Only lock on'
               : localOnly === false
                 ? 'Local Only lock off'
@@ -587,14 +594,14 @@ export default function VoiceScreen(_props: ScreenProps) {
                     onChange={(e) => editDraft({ offline_only: e.target.checked })}
                   />
                 </label>
-                {offlineLocked && (
+                {localOnly === true && (
                   <p className="m-voice-meta">
-                    Local Only mode is on, so only offline voices can be used.
+                    {airplane ? 'Airplane Mode is on' : 'Local Only mode is on'}, so only offline voices can be used.
                   </p>
                 )}
                 {localOnly === null && (
                   <p className="m-problem" role="alert">
-                    {localOnlyError || 'Local Only status unknown — the computer may block online voices.'}
+                    {localOnlyError || 'Local Only: unknown — treating as on.'}
                   </p>
                 )}
 

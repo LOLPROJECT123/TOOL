@@ -2,6 +2,7 @@
 // status of 200 on one means the answer could not be understood.
 
 import { GatewayProblem, getJson, postJson } from '../../mobile/shell/reach';
+import { airplaneHolds } from '../airplane';
 import { bounded, parseEntry, parseList, type Entry } from './logic';
 
 const BASE = '/api/provider-balances';
@@ -30,10 +31,13 @@ export async function readBalances(): Promise<Entry[]> {
   return list;
 }
 
-/** Whether Local Only is on for the gateway. Nothing is sent to a provider. */
-export async function readLocalOnly(): Promise<boolean> {
-  const answer = await ask<{ enabled?: unknown }>('/api/settings/local-only', 'Could not read Local Only');
+/** Whether Local Only is on for the gateway, or `airplane` when Airplane Mode is what holds. Nothing is sent to a provider. */
+export async function readLocalOnly(): Promise<boolean | 'airplane'> {
+  const answer = await ask<{ enabled?: unknown; airplane?: unknown }>('/api/settings/local-only', 'Could not read Local Only');
   if (typeof answer.enabled !== 'boolean') throw unreadable();
+  if (airplaneHolds(answer)) return 'airplane';
+  // "Not locked" counts only with Airplane Mode said to be off.
+  if (!answer.enabled && typeof answer.airplane !== 'boolean') throw unreadable();
   return answer.enabled;
 }
 

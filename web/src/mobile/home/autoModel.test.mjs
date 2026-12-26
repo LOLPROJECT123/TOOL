@@ -63,7 +63,7 @@ function gatewayStand({ settings = {}, pins = {}, route, typing = false } = {}) 
     const own = await route?.(request);
     if (own) return own;
     const at = `${method} ${url.pathname}`;
-    if (at === 'GET /api/settings/local-only') return reply(200, { enabled: false });
+    if (at === 'GET /api/settings/local-only') return reply(200, { enabled: false, airplane: false });
     if (at === 'GET /api/discovery') return reply(200, { local_models: [] });
     if (at === 'GET /api/model-picker/starting-model') return reply(404, {});
     if (at === 'GET /api/model-picker/predictive') return reply(200, { predictive: typing });
@@ -536,7 +536,7 @@ describe('Stop and a chat switch on the phone', () => {
     ['the setting', { settings: { a: AUTO } }, '/model-picker/chat', reply.bind(null, 200, AUTO)],
     ['the pin', { settings: { a: AUTO } }, '/model-picker/pin', reply.bind(null, 200, { pin: null })],
     ['the pin of a pinned chat', { pins: { a: PIN } }, '/model-picker/pin', reply.bind(null, 200, { pin: PIN })],
-    ['the lock', { settings: { a: AUTO } }, '/settings/local-only', reply.bind(null, 200, { enabled: false })],
+    ['the lock', { settings: { a: AUTO } }, '/settings/local-only', reply.bind(null, 200, { enabled: false, airplane: false })],
     ['the pick',{ settings: { a: AUTO } }, '/model-picker/resolve', reply.bind(null, 200, RESOLVED)],
     ['the check of the picked model', { settings: { a: AUTO } }, '/model-picker/use', reply.bind(null, 200, PICK)],
     ['the check of a pinned model', { pins: { a: PIN } }, '/model-picker/use', reply.bind(null, 200, PICK)],
