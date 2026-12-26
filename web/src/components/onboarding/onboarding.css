@@ -321,11 +321,7 @@
 
 .onb-btn-primary {
   background: var(--accent);
-  color: #ffffff;
-}
-
-[data-theme='dark'] .onb-btn-primary {
-  color: #0b192e;
+  color: var(--on-accent);
 }
 
 .onb-btn-primary:hover:not(:disabled) {

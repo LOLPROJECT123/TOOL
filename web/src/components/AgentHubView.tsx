@@ -640,7 +640,7 @@ export const AgentHubView: React.FC = () => {
                       {b.name}
                     </span>
                     {b.is_main && (
-                      <span style={{ fontSize: 10, padding: '1px 6px', borderRadius: 999, background: 'rgba(26,115,232,0.12)', color: '#1a73e8', fontWeight: 600 }}>
+                      <span style={{ fontSize: 10, padding: '1px 6px', borderRadius: 999, background: 'rgba(26,115,232,0.12)', color: 'var(--accent-text)', fontWeight: 600 }}>
                         Main
                       </span>
                     )}

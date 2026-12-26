@@ -23,7 +23,7 @@ const lum = (c) =>
 const ratio = (a, b) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
 
 const fields = rule((r) => r.selector.startsWith(':where(') && r.body.includes('background-color'));
-const hints = rule((r) => r.selector.includes('::placeholder'));
+const hints = rule((r) => r.selector === '::placeholder');
 
 test('the dark look tells the browser it is dark', () => {
   assert.match(dark, /color-scheme:\s*dark;/);
