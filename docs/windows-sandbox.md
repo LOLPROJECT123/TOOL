@@ -171,6 +171,14 @@ network drive, a WSL folder, a folder inside a volume named by number or a
 device, and through more links than TOOL follows. Links to folders on this
 computer's own drives, and volumes mounted at a folder, work.
 
+The tools that read, write and edit a file open each folder on the way from the
+one before it, and check the file they opened before they read or change it.
+Links inside the project work. Refused are a link that leads out of the project
+(also one that leaves and comes back), a full path that names the project folder
+some third way (through another link, a short name or a `subst` drive), and a
+file more than 64 folders below the project folder. If a name is taken while a
+tool makes it, the tool says "changed while TOOL was opening it": try again.
+
 Git settings are read from your own settings files, from the usual places Git
 for Windows is installed, and from each git on `PATH` as TOOL was started, so a
 `core.hooksPath` set in any of them counts. A git somewhere else is not looked

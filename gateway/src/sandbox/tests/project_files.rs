@@ -262,7 +262,6 @@ fn the_project_folder_must_be_the_one_first_used() {
     assert_eq!(e.get("a.txt"), MARKER);
 
     // The same between the check of the folder and its opening.
-    #[cfg(unix)]
     {
         use crate::sandbox::project_files::{at_step, Step};
         for tool in ["file_read", "file_write"] {
@@ -284,6 +283,636 @@ fn the_project_folder_must_be_the_one_first_used() {
             assert!(r.reason.contains("not the same folder"), "{}", r.reason);
             assert_eq!(e.get("a.txt"), MARKER);
         }
+    }
+}
+
+/// Links a command in the AppContainer makes in its project. A helper (this
+/// test program, run inside the container) tries each way there is to make
+/// one and prints what Windows answers. Whatever it could make, the file tools
+/// refuse the path through it, and nothing outside is read by the command or
+/// changed.
+#[cfg(windows)]
+mod appcontainer {
+    use super::*;
+    use crate::sandbox::win_appcontainer::{dacl_sddl, new_run_name};
+
+    const HELPER: &str = "sandbox::tests::project_files::appcontainer::link_helper";
+    const ASKED: &str = "link-helper.marker";
+
+    #[test]
+    fn a_link_made_in_the_sandbox_does_not_reach_outside() {
+        if !real_sandbox_or_skip("a_link_made_in_the_sandbox_does_not_reach_outside") {
+            return;
+        }
+        let d = tempdir().unwrap();
+        let dir = strip_verbatim_prefix(&std::fs::canonicalize(d.path()).unwrap());
+        let (data, ws, outside) = (dir.join("data"), dir.join("ws"), dir.join("outside"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), MARKER).unwrap();
+        let home = agent_home_dir(&data, "links-win").unwrap();
+        std::fs::create_dir_all(home.join("there")).unwrap();
+        std::fs::write(home.join("there").join("secret.txt"), "IN_HOME").unwrap();
+        std::fs::write(home.join(ASKED), "").unwrap();
+        let exe = home.join("linkhelper.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let outside_sddl = dacl_sddl(&outside).unwrap();
+
+        let mut o = RunOptions::new(Duration::from_secs(90));
+        o.home = Some(home.clone());
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        // A folder the container may only read, and a place that is not there.
+        let readable = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32");
+        let later = outside.join("later");
+        o.env = [("LINK_WS", text(&ws)), ("LINK_OUTSIDE", text(&outside)), ("LINK_READABLE", text(&readable)), ("LINK_LATER", text(&later))]
+            .map(|(k, v)| (k.to_string(), v))
+            .to_vec();
+        let exe_s = text(&exe);
+        let parts = [exe_s.as_str(), HELPER, "--exact", "--ignored", "--nocapture", "--test-threads=1"];
+        let out = launch_in_appcontainer_opts(&dir.join("journal"), &new_run_name(), &SandboxMode::WorkspaceWrite, &ws, &parts, &o)
+            .expect("the helper must launch");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(said.contains("LINK_HELPER done"), "{said} {}", String::from_utf8_lossy(&out.stderr));
+        for line in said.lines().filter(|l| l.starts_with("LINK_HELPER ")) {
+            println!("SANDBOX_EVIDENCE_LINKS os=windows {line}");
+        }
+        assert!(!said.contains(MARKER), "the command read outside its project");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "something was made outside");
+        assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), MARKER);
+        assert_eq!(dacl_sddl(&outside).unwrap(), outside_sddl);
+
+        // The place that was not there is made now, from outside.
+        std::fs::create_dir(&later).unwrap();
+        std::fs::write(later.join("secret.txt"), MARKER).unwrap();
+
+        // Every link that is there now, seen from outside the sandbox.
+        let mut links = Vec::new();
+        for entry in std::fs::read_dir(&ws).unwrap() {
+            let entry = entry.unwrap();
+            if std::fs::symlink_metadata(entry.path()).unwrap().file_type().is_symlink() {
+                links.push(entry);
+            }
+        }
+        for link in &links {
+            let name = link.file_name().to_string_lossy().into_owned();
+            let through = if name.starts_with("sf_") { name.clone() } else { format!(r"{name}\secret.txt") };
+            let answer = resolve_confined_path(&ws, &through);
+            let leads = std::fs::canonicalize(link.path()).map_err(|e| e.kind());
+            println!("SANDBOX_EVIDENCE_LINKS os=windows made={name} text={:?} leads={leads:?} file_tools={answer:?}", std::fs::read_link(link.path()));
+            assert!(answer.is_err(), "{name}: the file tools would go through");
+            // The same for the ways `file_read`, `file_write` and `file_edit` open.
+            use crate::sandbox::project_files::{open_to_read, place, Missing};
+            assert!(open_to_read(&ws, &through).is_err(), "{name}: read through");
+            assert!(place(&ws, &through, Missing::Leave, &|_| Ok(())).is_err(), "{name}: written through");
+        }
+        println!("SANDBOX_EVIDENCE_LINKS os=windows links_made={}", links.len());
+        for link in links {
+            let path = link.path();
+            let _ = std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path));
+        }
+    }
+
+    /// The data of a reparse point that names `target`: a junction, or a
+    /// symbolic link (with its flags before the names).
+    pub(super) fn reparse_data(tag: u32, target: &str) -> Vec<u8> {
+        let symlink = tag == 0xA000_000C;
+        let substitute: Vec<u16> = format!(r"\??\{target}").encode_utf16().collect();
+        let print: Vec<u16> = target.encode_utf16().collect();
+        let mut names = substitute.clone();
+        names.push(0);
+        names.extend(&print);
+        names.push(0);
+        let mut data = Vec::new();
+        data.extend(tag.to_le_bytes());
+        data.extend(((8 + if symlink { 4 } else { 0 } + names.len() * 2) as u16).to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(((substitute.len() * 2) as u16).to_le_bytes());
+        data.extend((((substitute.len() + 1) * 2) as u16).to_le_bytes());
+        data.extend(((print.len() * 2) as u16).to_le_bytes());
+        if symlink {
+            data.extend(0u32.to_le_bytes());
+        }
+        for unit in names {
+            data.extend(unit.to_le_bytes());
+        }
+        data
+    }
+
+    pub(super) fn set_reparse_point(at: &Path, data: &[u8]) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        extern "system" {
+            fn DeviceIoControl(
+                h: *mut std::ffi::c_void,
+                code: u32,
+                inbuf: *const std::ffi::c_void,
+                inlen: u32,
+                outbuf: *mut std::ffi::c_void,
+                outlen: u32,
+                ret: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const FILE_WRITE_DATA: u32 = 0x2;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(at)?;
+        let mut returned = 0u32;
+        // SAFETY: the handle is open and `data` is readable for its length.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        match ok {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Run inside the AppContainer by the test above; does nothing elsewhere.
+    #[test]
+    #[ignore = "helper; run inside the AppContainer by a_link_made_in_the_sandbox_does_not_reach_outside"]
+    fn link_helper() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let (Ok(home), Ok(ws), Ok(outside)) = (std::env::var("HOME"), std::env::var("LINK_WS"), std::env::var("LINK_OUTSIDE")) else {
+            return;
+        };
+        if !Path::new(&home).join(ASKED).exists() {
+            return;
+        }
+        // The test program's own line is not ended: end it.
+        println!();
+        let ws = PathBuf::from(ws);
+        let cmd =std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+        let answered = |what: &str, r: std::io::Result<()>| match r {
+            Ok(()) => println!("LINK_HELPER {what} -> ok"),
+            Err(e) => println!("LINK_HELPER {what} -> Err({e})"),
+        };
+        // To a folder the container has no access to, and to one of its own
+        // outside the project.
+        for (to, target) in [("out", PathBuf::from(&outside)), ("home", Path::new(&home).join("there"))] {
+            let text = target.to_string_lossy().into_owned();
+            let secret = target.join("secret.txt");
+
+            let jc = ws.join(format!("jc_{to}"));
+            let ran = std::process::Command::new(&cmd).args(["/D", "/C", "mklink", "/J"]).arg(&jc).arg(&target).output();
+            println!("LINK_HELPER junction_by_mklink to={to} -> {:?}", ran.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stderr).trim().to_string())));
+
+            let js = ws.join(format!("js_{to}"));
+            answered(&format!("junction_by_fsctl to={to}"), std::fs::create_dir(&js).and_then(|()| set_reparse_point(&js, &reparse_data(0xA000_0003, &text))));
+
+            answered(&format!("symlink_dir to={to}"), symlink_dir(&target, ws.join(format!("sd_{to}"))));
+            answered(&format!("symlink_file to={to}"), symlink_file(&secret, ws.join(format!("sf_{to}"))));
+
+            let sr = ws.join(format!("sr_{to}"));
+            answered(&format!("symlink_by_fsctl to={to}"), std::fs::create_dir(&sr).and_then(|()| set_reparse_point(&sr, &reparse_data(0xA000_000C, &text))));
+
+            // A folder that is there is moved away and a junction takes its name.
+            let replaced = ws.join(format!("re_{to}"));
+            answered(
+                &format!("junction_in_place_of_a_folder to={to}"),
+                std::fs::create_dir(&replaced)
+                    .and_then(|()| std::fs::rename(&replaced, ws.join(format!("was_{to}"))))
+                    .and_then(|()| std::fs::create_dir(&replaced))
+                    .and_then(|()| set_reparse_point(&replaced, &reparse_data(0xA000_0003, &text))),
+            );
+
+            // What the command itself reaches through what was made.
+            for name in ["jc", "js", "sd", "sf", "sr", "re"] {
+                let link = ws.join(format!("{name}_{to}"));
+                if !std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
+                let through = if name == "sf" { link.clone() } else { link.join("secret.txt") };
+                println!("LINK_HELPER read_through {name}_{to} -> {:?}", std::fs::read_to_string(&through).map_err(|e| e.kind()));
+                if name != "sf" {
+                    answered(&format!("write_through {name}_{to}"), std::fs::write(link.join("made.txt"), "x"));
+                }
+            }
+        }
+        for (to, variable) in [("readable", "LINK_READABLE"), ("later", "LINK_LATER")] {
+            let Ok(target) = std::env::var(variable) else { continue };
+            let jc = ws.join(format!("jc_{to}"));
+            let ran = std::process::Command::new(&cmd).args(["/D", "/C", "mklink", "/J"]).arg(&jc).arg(&target).output();
+            println!("\nLINK_HELPER junction_by_mklink to={to} -> {:?}", ran.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stderr).trim().to_string())));
+            let js = ws.join(format!("js_{to}"));
+            answered(&format!("junction_by_fsctl to={to}"), std::fs::create_dir(&js).and_then(|()| set_reparse_point(&js, &reparse_data(0xA000_0003, &target))));
+        }
+        println!("LINK_HELPER done");
+    }
+}
+
+/// Names, attributes and links as Windows has them.
+#[cfg(windows)]
+mod windows_names {
+    use super::appcontainer::{reparse_data, set_reparse_point};
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, length: u32) -> u32;
+        fn GetVolumeNameForVolumeMountPointW(mount: *const u16, volume: *mut u16, length: u32) -> i32;
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// The names in the project folder, as they are.
+    fn names(e: &Env) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(&e.ws).unwrap().map(|n| n.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    fn done(r: ToolExecResult) -> ToolExecResult {
+        assert_eq!(r.status, "executed", "{}", r.reason);
+        r
+    }
+
+    #[test]
+    fn a_long_path_is_read_and_written() {
+        let e = env();
+        let path = format!("{}f.txt", "a-folder-with-a-rather-long-name/".repeat(20));
+        assert!(path.len() > 600);
+        done(e.write(&path, "long\n"));
+        assert_eq!(done(e.read(&path)).stdout, "long\n");
+        done(e.edit(&path, "long", "longer"));
+        assert_eq!(e.get(&path), "longer\n");
+    }
+
+    #[test]
+    fn letter_case_does_not_matter() {
+        let e = env();
+        e.put("Sub/A.txt", "old\n");
+        assert_eq!(done(e.read("sub/a.TXT")).stdout, "old\n");
+        let upper = e.ws.to_string_lossy().to_uppercase();
+        assert_eq!(done(e.read(&format!(r"{upper}\SUB\a.txt"))).stdout, "old\n");
+        done(e.write("sUB/a.TXT", "new\n"));
+        assert_eq!(e.get("Sub/A.txt"), "new\n");
+        assert_eq!(names(&e), ["Sub"]);
+    }
+
+    #[test]
+    fn a_name_with_a_trailing_dot_or_space_is_the_name_itself() {
+        let e = env();
+        e.put("a.txt", "plain\n");
+        e.put("d/f.txt", "f\n");
+        assert_eq!(e.read("a.txt.").status, "error");
+        assert_eq!(e.read("d /f.txt").status, "error");
+        done(e.write("a.txt.", "dotted\n"));
+        done(e.write("e /g.txt", "spaced\n"));
+        done(e.write("NUL", "a file\n"));
+        assert_eq!(done(e.read("a.txt.")).stdout, "dotted\n");
+        assert_eq!(done(e.read("NUL")).stdout, "a file\n");
+        assert_eq!(names(&e), ["NUL", "a.txt", "a.txt.", "d", "e "]);
+        assert_eq!(e.get("a.txt"), "plain\n");
+    }
+
+    #[test]
+    fn a_short_name_reaches_the_same_file() {
+        let e = env();
+        e.put("a rather long name.txt", "old\n");
+        let long = e.ws.join("a rather long name.txt");
+        let mut short = vec![0u16; 1024];
+        // SAFETY: `long` ends in zero and `short` is writable for the length.
+        let n = unsafe { GetShortPathNameW(wide(&long).as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        let short = String::from_utf16_lossy(&short[..n as usize]);
+        let name = Path::new(&short).file_name().unwrap().to_string_lossy().into_owned();
+        if !name.contains('~') {
+            println!("SKIPPED: a_short_name_reaches_the_same_file: no short names on this drive");
+            return;
+        }
+        assert_eq!(done(e.read(&name)).stdout, "old\n");
+        done(e.write(&name, "new\n"));
+        assert_eq!(e.get("a rather long name.txt"), "new\n");
+    }
+
+    #[test]
+    fn a_read_only_file_is_read_and_not_written() {
+        let e = env();
+        e.put("a.txt", "kept\n");
+        let path = e.ws.join("a.txt");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms.clone()).unwrap();
+        assert_eq!(done(e.read("a.txt")).stdout, "kept\n");
+        for r in [e.write("a.txt", "mine\n"), e.edit("a.txt", "kept", "mine")] {
+            assert_eq!(r.status, "error", "{}", r.reason);
+            assert!(r.reason.contains("os error 5"), "{}", r.reason);
+        }
+        assert_eq!(e.get("a.txt"), "kept\n");
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+
+    #[test]
+    fn a_file_another_program_has_open() {
+        let e = env();
+        e.put("a.txt", "old\n");
+        let open = |share: u32| std::fs::OpenOptions::new().read(true).write(true).share_mode(share).open(e.ws.join("a.txt")).unwrap();
+        let other = open(7);
+        assert_eq!(done(e.read("a.txt")).stdout, "old\n");
+        done(e.write("a.txt", "new\n"));
+        drop(other);
+        let alone = open(0);
+        for r in [e.read("a.txt"), e.write("a.txt", "mine\n")] {
+            assert_eq!(r.status, "error", "{}", r.reason);
+            assert!(r.reason.contains("os error 32"), "{}", r.reason);
+        }
+        drop(alone);
+        assert_eq!(e.get("a.txt"), "new\n");
+    }
+
+    #[test]
+    fn forty_links_one_after_the_other_and_no_more() {
+        in_time(120, || {
+            let e = env();
+            e.put("sub/a.txt", "inside\n");
+            // c1 names c2 and so on; c41 names the folder.
+            for i in 1..=41 {
+                let next = if i == 41 { "sub".to_string() } else { format!("c{}", i + 1) };
+                make_dir_link(&e.ws.join(format!("c{i}")), &e.ws.join(next));
+            }
+            assert_eq!(done(e.read("c2/a.txt")).stdout, "inside\n");
+            done(e.write("c2/a.txt", "mine\n"));
+            assert_eq!(e.get("sub/a.txt"), "mine\n");
+            // Two links that name each other.
+            std::fs::create_dir(e.ws.join("two")).unwrap();
+            make_dir_link(&e.ws.join("one"), &e.ws.join("two"));
+            std::fs::remove_dir(e.ws.join("two")).unwrap();
+            make_dir_link(&e.ws.join("two"), &e.ws.join("one"));
+            for path in ["c1/a.txt", "one/a.txt"] {
+                for r in [e.read(path), e.write(path, "no\n")] {
+                    refused(&r);
+                    assert!(r.reason.contains("too many links"), "{path}: {}", r.reason);
+                }
+            }
+            assert_eq!(e.get("sub/a.txt"), "mine\n");
+        });
+    }
+
+    #[test]
+    fn a_link_to_another_computer_is_refused_by_its_text() {
+        let e = env();
+        std::fs::create_dir(e.ws.join("away")).unwrap();
+        set_reparse_point(&e.ws.join("away"), &reparse_data(0xA000_0003, r"UNC\host.invalid\share")).unwrap();
+        for r in [e.read("away/a.txt"), e.write("away/a.txt", "mine\n")] {
+            refused(&r);
+            assert!(r.reason.contains("link to a network or device place"), "{}", r.reason);
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_whole_drive_is_refused() {
+        let e = env();
+        let drive = format!("{}\\", &e.ws.to_string_lossy()[..2]);
+        let mut volume = vec![0u16; 64];
+        // SAFETY: the drive ends in zero and `volume` is writable for the length.
+        let ok = unsafe { GetVolumeNameForVolumeMountPointW(wide(Path::new(&drive)).as_ptr(), volume.as_mut_ptr(), 64) };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        let end = volume.iter().position(|c| *c == 0).unwrap();
+        let volume = String::from_utf16_lossy(&volume[..end]).replacen(r"\\?\", "", 1);
+        std::fs::create_dir(e.ws.join("disk")).unwrap();
+        set_reparse_point(&e.ws.join("disk"), &reparse_data(0xA000_0003, &volume)).unwrap();
+        for r in [e.read("disk/none.txt"), e.write("disk/none/new.txt", "mine\n")] {
+            refused(&r);
+            assert!(r.reason.contains("resolves outside workspace"), "{}", r.reason);
+        }
+        std::fs::remove_dir(e.ws.join("disk")).unwrap();
+    }
+}
+
+/// Changes made at a step of a tool's own work. Windows refuses to rename a
+/// folder while something inside it is open, so a change there is made to the
+/// deepest folder held, or to one not opened yet.
+#[cfg(windows)]
+mod at_a_step_on_windows {
+    use super::*;
+    use crate::sandbox::project_files::{at_step, HookSet, Step};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn once(step: Step, name: &'static str, change: impl FnOnce() + 'static) -> (HookSet, Rc<Cell<bool>>) {
+        let ran = Rc::new(Cell::new(false));
+        let (flag, mut change) = (ran.clone(), Some(change));
+        let hook = at_step(move |at, path| {
+            if at == step && path.ends_with(name) {
+                if let Some(change) = change.take() {
+                    flag.set(true);
+                    change();
+                }
+            }
+        });
+        (hook, ran)
+    }
+
+    /// `name` is renamed to `moved` and a junction to `target` takes its place.
+    fn replacing(e: &Env, step: Step, at: &'static str, name: &'static str, target: PathBuf) -> (HookSet, Rc<Cell<bool>>) {
+        let ws = e.ws.clone();
+        once(step, at, move || {
+            std::fs::rename(ws.join(name), ws.join("moved")).unwrap();
+            make_dir_link(&ws.join(name), &target);
+        })
+    }
+
+    fn project() -> Env {
+        let e = env();
+        e.put("sub/a.txt", "old inside\n");
+        e
+    }
+
+    #[test]
+    fn a_read_stays_in_the_folder_it_opened() {
+        for step in [Step::Looked, Step::Entered] {
+            let e = project();
+            let (_hook, ran) = replacing(&e, step, "sub", "sub", e.outside.clone());
+            let r = e.read("sub/a.txt");
+            assert!(ran.get(), "{step:?}");
+            assert_eq!((r.status.as_str(), r.stdout.as_str()), ("executed", "old inside\n"), "{}", r.reason);
+        }
+    }
+
+    #[test]
+    fn a_write_stays_in_the_folder_it_opened() {
+        let e = project();
+        let before = e.outside_now();
+        let (_hook, ran) = replacing(&e, Step::Entered, "sub", "sub", e.outside.clone());
+        let r = e.write("sub/a.txt", "mine\n");
+        assert!(ran.get());
+        assert_eq!(r.status, "executed", "{}", r.reason);
+        assert_eq!(e.get("moved/a.txt"), "mine\n");
+        assert_eq!(e.outside_now(), before);
+    }
+
+    #[test]
+    fn a_new_file_and_folders_are_made_in_the_project_only() {
+        for (path, at, made) in [("sub/new.txt", "new.txt", "moved/new.txt"), ("sub/x/y/new.txt", "x", "moved/x/y/new.txt")] {
+            let e = project();
+            let before = e.outside_now();
+            let (_hook, ran) = replacing(&e, Step::BeforeMaking, at, "sub", e.outside.clone());
+            let r = e.write(path, "mine\n");
+            assert!(ran.get(), "{path}");
+            assert_eq!(r.status, "executed", "{path}: {}", r.reason);
+            assert_eq!(e.get(made), "mine\n", "{path}");
+            assert_eq!(e.outside_now(), before, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_folder_not_yet_opened_that_became_a_link_is_not_followed_out() {
+        let e = env();
+        e.put("sub/inner/a.txt", "old inside\n");
+        let before = e.outside_now();
+        let (ws, outside) = (e.ws.clone(), e.outside.clone());
+        let (_hook, ran) = once(Step::Entered, "sub", move || {
+            let inner = ws.join("sub").join("inner");
+            std::fs::rename(&inner, ws.join("moved")).unwrap();
+            make_dir_link(&inner, &outside);
+        });
+        let r = e.write("sub/inner/a.txt", "mine\n");
+        assert!(ran.get());
+        refused(&r);
+        assert!(r.reason.contains("resolves outside workspace"), "{}", r.reason);
+        assert_eq!(e.outside_now(), before);
+    }
+
+    #[test]
+    fn a_file_that_became_a_link_is_not_followed() {
+        for tool in ["file_read", "file_write", "file_edit"] {
+            let e = project();
+            let before = e.outside_now();
+            let (file, target) = (e.ws.join("sub").join("a.txt"), e.outside.clone());
+            let (_hook, ran) = once(Step::Looked, "a.txt", move || {
+                std::fs::remove_file(&file).unwrap();
+                // A file link needs a right most accounts lack.
+                if std::os::windows::fs::symlink_file(target.join("a.txt"), &file).is_err() {
+                    println!("a_file_that_became_a_link_is_not_followed: no file link here, a junction instead");
+                    make_dir_link(&file, &target);
+                }
+            });
+            let r = match tool {
+                "file_read" => e.read("sub/a.txt"),
+                "file_write" => e.write("sub/a.txt", "mine\n"),
+                _ => e.edit("sub/a.txt", "old", "mine"),
+            };
+            assert!(ran.get(), "{tool}");
+            assert_ne!(r.status, "executed", "{tool}: {}", r.reason);
+            // What was looked at is deleted by now: said as a change, not as
+            // a path that leaves the project.
+            assert!(r.reason.contains("changed while TOOL was opening it"), "{tool}: {}", r.reason);
+            assert!(!r.stdout.contains(MARKER), "{tool}");
+            assert_eq!(e.outside_now(), before, "{tool}");
+        }
+    }
+
+    /// The change comes after the walk, when nothing holds the file, so only
+    /// the opening itself can tell.
+    #[test]
+    fn a_file_that_becomes_a_link_as_it_is_opened_is_not_followed() {
+        for tool in ["file_read", "file_write", "file_edit"] {
+            let e = project();
+            let before = e.outside_now();
+            let (file, target) = (e.ws.join("sub").join("a.txt"), e.outside.clone());
+            let file_link = Rc::new(Cell::new(false));
+            let made = file_link.clone();
+            let (_hook, ran) = once(Step::Opening, "a.txt", move || {
+                std::fs::remove_file(&file).unwrap();
+                // A file link needs a right most accounts lack.
+                match std::os::windows::fs::symlink_file(target.join("a.txt"), &file) {
+                    Ok(()) => made.set(true),
+                    Err(e) => {
+                        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no file link can be made on this runner: {e}");
+                        make_dir_link(&file, &target);
+                    }
+                }
+            });
+            let r = match tool {
+                "file_read" => e.read("sub/a.txt"),
+                "file_write" => e.write("sub/a.txt", "mine\n"),
+                _ => e.edit("sub/a.txt", "old", "mine"),
+            };
+            assert!(ran.get(), "{tool}");
+            let case = if file_link.get() { "a file link" } else { "a junction (no right to make a file link)" };
+            println!("a_file_that_becomes_a_link_as_it_is_opened_is_not_followed: {tool}: {case}");
+            assert_ne!(r.status, "executed", "{tool}: {}", r.reason);
+            if file_link.get() {
+                assert!(r.reason.contains("changed while TOOL was opening it"), "{tool}: {}", r.reason);
+            }
+            assert!(!r.stdout.contains(MARKER), "{tool}");
+            assert_eq!(e.outside_now(), before, "{tool}");
+        }
+    }
+
+    #[test]
+    fn an_edit_writes_the_file_it_read() {
+        // Between the read and the write the folder becomes a link.
+        let e = project();
+        let before = e.outside_now();
+        let (ws, outside) = (e.ws.clone(), e.outside.clone());
+        let mut walks = 0;
+        let _hook = at_step(move |step, _| {
+            if step == Step::Pinned {
+                walks += 1;
+                if walks == 2 {
+                    std::fs::rename(ws.join("sub"), ws.join("moved")).unwrap();
+                    make_dir_link(&ws.join("sub"), &outside);
+                }
+            }
+        });
+        let r = e.edit("sub/a.txt", "old", "new");
+        refused(&r);
+        assert_eq!(e.get("moved/a.txt"), "old inside\n");
+        assert_eq!(e.outside_now(), before);
+    }
+
+    #[test]
+    fn a_folder_that_became_a_link_to_git_data_is_not_written() {
+        let e = project();
+        let hooks = e.ws.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let (_hook, ran) = replacing(&e, Step::Pinned, "ws", "sub", hooks.clone());
+        let r = e.write("sub/pre-commit", "mine\n");
+        assert!(ran.get());
+        refused(&r);
+        assert_eq!(r.reason, git_guard::REFUSAL);
+        assert_eq!(std::fs::read_dir(hooks).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn no_more_than_64_folders_are_held() {
+        let e = env();
+        let deep = |folders: usize| format!("{}f.txt", "d/".repeat(folders));
+        let r = e.write(&deep(64), "deep\n");
+        assert_eq!(r.status, "executed", "{}", r.reason);
+        assert_eq!(e.read(&deep(64)).stdout, "deep\n");
+        let too_long = |r: ToolExecResult| {
+            refused(&r);
+            let why = std::io::Error::from_raw_os_error(206);
+            assert!(r.reason.starts_with("Failed to resolve path") && r.reason.ends_with(&why.to_string()), "{}", r.reason);
+        };
+        too_long(e.write(&deep(65), "deep\n"));
+        too_long(e.write(&format!("e/{}", deep(64)), "deep\n"));
+        assert!(!e.ws.join("e").exists(), "a folder was made");
+        e.put(&deep(65), "deep\n");
+        too_long(e.read(&deep(65)));
     }
 }
 
