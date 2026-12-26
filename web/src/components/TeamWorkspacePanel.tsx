@@ -56,8 +56,6 @@ interface Ticket {
   status: string;
   assignee_handle: string;
   assignee_kind: string;
-  budget_usd: number;
-  spent_usd: number;
 }
 
 export const TeamWorkspacePanel: React.FC = () => {
@@ -293,7 +291,6 @@ export const TeamWorkspacePanel: React.FC = () => {
         title: newTicketTitle,
         assignee_handle: newTicketAssignee,
         assignee_kind: newTicketAssignee === 'you' ? 'human' : 'agent',
-        budget_usd: 1.0,
       }),
     });
     setNewTicketTitle('');
@@ -585,7 +582,7 @@ export const TeamWorkspacePanel: React.FC = () => {
             </form>
           </div>
 
-          {/* Goal & Ticket Board with Cost-Per-Ticket */}
+          {/* Goal & Ticket Board */}
           <div className="card">
             <div className="card-header">
               <h3 className="card-title">Team Goal &amp; Ticket Board</h3>
@@ -629,7 +626,7 @@ export const TeamWorkspacePanel: React.FC = () => {
                   <div>
                     <strong>{t.id}</strong> · {t.title}
                     <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                      Assignee: @{t.assignee_handle} · Cost: ${t.spent_usd.toFixed(4)} / ${t.budget_usd.toFixed(2)}
+                      Assignee: @{t.assignee_handle}
                     </div>
                   </div>
                   <button type="button" className="btn sm" onClick={() => advanceTicket(t)}>

@@ -3739,10 +3739,9 @@ async fn run_bot_turn(
     if simulate_only {
         return Ok((
             format!(
-                "**{}** ({} via `{}`) received your request.\n\n**Job:** {}\n**Active Memories:** {}\n**Routines:** {}",
+                "**{}** ({}) received your request.\n\n**Job:** {}\n**Active Memories:** {}\n**Routines:** {}",
                 bot.name,
                 bot.model,
-                bot.harness_adapter,
                 bot.job,
                 memories.len(),
                 routines.len()
@@ -4688,12 +4687,10 @@ async fn post_channel_message_handler(
 async fn list_tickets_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.collab.list_tickets() {
         Ok(tickets) => {
-            let total_spent_usd: f64 = tickets.iter().map(|t| t.spent_usd).sum();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "total_tickets": tickets.len(),
-                    "total_spent_usd": total_spent_usd,
                     "tickets": tickets
                 })),
             )
@@ -4742,7 +4739,6 @@ async fn create_ticket_handler(
 struct UpdateTicketReq {
     status: Option<String>,
     assignee_handle: Option<String>,
-    add_spent_usd: Option<f64>,
 }
 
 async fn update_ticket_handler(
@@ -4754,7 +4750,6 @@ async fn update_ticket_handler(
         &id,
         req.status.as_deref(),
         req.assignee_handle.as_deref(),
-        req.add_spent_usd,
     ) {
         Ok(t) => (StatusCode::OK, Json(t)).into_response(),
         Err(e) => (
@@ -5969,6 +5964,36 @@ mod security_tests {
         assert_eq!(metrics["tok_per_sec_source"], "estimated");
     }
 
+    /// The answers carry only what the gateway has: no money figures on the
+    /// ticket board, only the runtime it runs, and a simulated bot reply that
+    /// names no harness adapter.
+    #[tokio::test]
+    async fn answers_carry_nothing_the_gateway_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(test_state(dir.path()));
+
+        let new = serde_json::json!({ "title": "Ship", "assignee_handle": "developer" });
+        let (_, made) = send(&app, authed_json("POST", "/api/tickets", new)).await;
+        let id = made["id"].as_str().unwrap().to_string();
+        let change = serde_json::json!({ "status": "review", "add_spent_usd": 5.0 });
+        let (_, changed) = send(&app, authed_json("POST", &format!("/api/tickets/{id}/update"), change)).await;
+        assert_eq!(changed["status"], "review", "{changed}");
+        let (_, list) = send(&app, authed_get("/api/tickets")).await;
+        assert!(list.get("total_spent_usd").is_none(), "{list}");
+        for ticket in [&made, &changed, &list["tickets"][0]] {
+            assert!(ticket.get("spent_usd").is_none() && ticket.get("budget_usd").is_none(), "{ticket}");
+        }
+
+        let (_, adapters) = send(&app, authed_get("/api/runtime/adapters")).await;
+        let shown: Vec<_> = adapters.as_array().unwrap().iter().map(|a| (&a["id"], &a["status"])).collect();
+        assert_eq!(shown, [(&serde_json::json!("native"), &serde_json::json!("active_default"))]);
+
+        let ask = serde_json::json!({ "content": "hello", "simulate_only": true });
+        let (_, reply) = send(&app, authed_json("POST", "/api/bots/developer/messages", ask)).await;
+        let text = reply.to_string();
+        assert!(text.contains("received your request") && !text.contains("codex_cli"), "{text}");
+    }
+
     /// The usage list says how each row's first words were timed: a streamed
     /// reply when they came, a reply in one piece only the whole time.
     #[tokio::test]
@@ -6037,7 +6062,12 @@ mod security_tests {
         const STOP: &str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
         const FILTERED: &str = r#"{"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#;
         const WORDS: &str = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
-        let cases: [(&str, &[&str], &str); 8] = [
+        let cases: [(&str, &[&str], &str); 9] = [
+            (
+                "white space, then words",
+                &[r#"{"choices":[{"delta":{"content":" \n "}}]}"#, WORDS, STOP],
+                "measured",
+            ),
             ("no text", &[STOP], WHOLE),
             ("thinking never closed", &[r#"{"choices":[{"delta":{"content":"<think>hmm"}}]}"#, STOP], WHOLE),
             ("thinking, then nothing", &[r#"{"choices":[{"delta":{"content":"<think>hmm</think>\n"}}]}"#, STOP], WHOLE),
@@ -6090,6 +6120,11 @@ mod security_tests {
                 let source = if shown.trim().is_empty() { serde_json::Value::Null } else { "measured".into() };
                 assert_eq!(delta.data["ttft_source"], source, "{name}: {}", delta.data);
             }
+            // White space before the words is not sent as a piece of its own.
+            if name == "white space, then words" {
+                let sources: Vec<_> = events.iter().filter(|e| e.event == "delta").map(|e| &e.data["ttft_source"]).collect();
+                assert!(!sources.is_empty() && sources.iter().all(|s| *s == "measured"), "{name}: {events:?}");
+            }
             if name.starts_with("declined") {
                 assert!(events.iter().any(|e| e.event == "error"), "{name}: {events:?}");
             } else {
@@ -6097,6 +6132,63 @@ mod security_tests {
                 let metrics = &done.data["metrics"];
                 assert_eq!(metrics["ttft_source"], want, "{name}: {metrics}");
                 assert_eq!(metrics["ttft_ms"], rows[0]["ttft_ms"], "{name}: {metrics}");
+            }
+        }
+    }
+
+    /// "measured" is the time to the first words, not to the end. With no
+    /// words it is the whole reply's time. The stand-in pauses in between.
+    #[tokio::test]
+    async fn the_first_words_are_timed_when_they_come_not_at_the_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PAUSE: u64 = 1000;
+        let cases = [("words", "hi", "measured"), ("thinking only", "<think>hmm</think>", "upper_bound_full_response")];
+        for (name, content, want) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let first = format!("data: {}\n\n", serde_json::json!({ "choices": [{ "delta": { "content": content } }] }));
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = sock.read(&mut buf).await;
+                    // No length: the reply ends when the connection closes.
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(format!("{head}{first}").as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(PAUSE)).await;
+                    let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let _ = sock.write_all(end.as_bytes()).await;
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let app = build_router(test_state(dir.path()));
+            let sid = new_ollama_session(&app).await;
+            let asked = std::time::Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(authed_json(
+                    "POST",
+                    &format!("/api/sessions/{sid}/messages/stream"),
+                    serde_json::json!({
+                        "text": "hello",
+                        "provider": "ollama",
+                        "model_id": "llama3",
+                        "endpoint": format!("http://{addr}"),
+                        "privacy_class": "local_only"
+                    }),
+                ))
+                .await
+                .unwrap();
+            read_sse_to_end(&mut resp.into_body()).await;
+            let whole_ms = asked.elapsed().as_secs_f64() * 1000.0;
+            let (_, rows) = send(&app, authed_get(&format!("/api/usage?session_id={sid}"))).await;
+            assert_eq!(rows[0]["ttft_source"], want, "{name}: {rows}");
+            let ttft = rows[0]["ttft_ms"].as_f64().unwrap();
+            if want == "measured" {
+                // Against this request's own length, so a slow computer is fine.
+                assert!(ttft < whole_ms - 200.0, "{name}: {ttft} of {whole_ms}");
+            } else {
+                assert!(ttft >= PAUSE as f64, "{name}: {ttft}");
             }
         }
     }

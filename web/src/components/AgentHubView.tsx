@@ -14,12 +14,10 @@ interface BotProfile {
   job: string;
   avatar_shape: string;
   avatar_color: string;
-  harness_adapter: string;
   provider: string;
   model: string;
   status: string;
   is_main: boolean;
-  screen_enabled: boolean;
   created_at: string;
 }
 
@@ -59,15 +57,6 @@ const AVATAR_SHAPES = [
 const AVATAR_COLORS = [
   '#1a73e8', '#10a37f', '#8e44ad', '#e67e22', '#e74c3c',
   '#00acc1', '#f39c12', '#2ecc71', '#ec407a', '#5c6bc0', '#455a64',
-];
-
-const HARNESS_ADAPTERS = [
-  { id: 'native_gateway', label: 'Harness Native (Rust)' },
-  { id: 'claude_code', label: 'Claude Code CLI' },
-  { id: 'codex_cli', label: 'Codex CLI' },
-  { id: 'pi_agent', label: 'Pi Agent' },
-  { id: 'hermes_agent', label: 'Hermes / OMH' },
-  { id: 'grok_build', label: 'Grok Build' },
 ];
 
 /** Squish-style cute robot SVG avatar (12 shapes x 11 colors) inspired by SuperBot */
@@ -150,7 +139,7 @@ export const AgentHubView: React.FC = () => {
   const running = useRef<{ run: Run; botId: string; stopped: string } | null>(null);
   const composerRef = useRef<HTMLInputElement>(null);
   const [detailsOpen, setDetailsOpen] = useState(true);
-  const [detailsTab, setDetailsTab] = useState<'overview' | 'memory' | 'routines' | 'screen'>('overview');
+  const [detailsTab, setDetailsTab] = useState<'overview' | 'memory' | 'routines'>('overview');
 
   // New Bot modal (Grok Bot / SuperBot style)
   const [showNewBotModal, setShowNewBotModal] = useState(false);
@@ -158,7 +147,6 @@ export const AgentHubView: React.FC = () => {
   const [newJob, setNewJob] = useState('');
   const [newShape, setNewShape] = useState('waddle');
   const [newColor, setNewColor] = useState('#1a73e8');
-  const [newHarness, setNewHarness] = useState('native_gateway');
   // Null until a model is picked in the dialog.
   const [newModel, setNewModel] = useState<string | null>(null);
   // The model picker's list. Null while it is read, or if it cannot be.
@@ -398,10 +386,8 @@ export const AgentHubView: React.FC = () => {
         job: newJob || 'General purpose teammate Bot',
         avatar_shape: newShape,
         avatar_color: newColor,
-        harness_adapter: newHarness,
         provider: picked.provider,
         model: picked.model,
-        screen_enabled: true,
       }),
     });
     if (res.ok) {
@@ -411,7 +397,6 @@ export const AgentHubView: React.FC = () => {
       setNewJob('');
       setNewShape('waddle');
       setNewColor('#1a73e8');
-      setNewHarness('native_gateway');
       setNewModel(null);
       await loadBots();
       setActiveBotId(created.id);
@@ -600,7 +585,7 @@ export const AgentHubView: React.FC = () => {
         </div>
 
         <div style={{ padding: 10, borderTop: '1px solid var(--border)', fontSize: 11.5, color: 'var(--text-secondary)' }}>
-          Shared workspace · Files &amp; memory persist across Bots
+          Each Bot keeps its own memory.
         </div>
       </aside>
 
@@ -646,17 +631,6 @@ export const AgentHubView: React.FC = () => {
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span className="pill-subtle" style={{ fontSize: 11.5 }}>{modelName(activeBot.provider, activeBot.model)}</span>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setDetailsOpen(true);
-                    setDetailsTab('screen');
-                  }}
-                  style={{ fontSize: 12, padding: '6px 12px', borderRadius: 999 }}
-                >
-                  {activeBot.screen_enabled ? 'Watch Screen' : 'Screen Off'}
-                </button>
                 <button
                   type="button"
                   className="btn"
@@ -849,7 +823,7 @@ export const AgentHubView: React.FC = () => {
                 </div>
 
                 <div style={{ textAlign: 'center', fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                  SuperBot coordinates your Bots on one shared workspace · Draft-before-send &amp; Optimus secret guardrails active
+                  A message that looks like it holds a password or key is held back.
                 </div>
               </div>
             </div>
@@ -857,7 +831,7 @@ export const AgentHubView: React.FC = () => {
         )}
       </section>
 
-      {/* RIGHT DRAWER: SuperBot Details (Overview, Memory, Routines, Live Screen) */}
+      {/* RIGHT DRAWER: SuperBot Details (Overview, Memory, Routines) */}
       {detailsOpen && activeBot && (
         <aside
           style={{
@@ -870,7 +844,7 @@ export const AgentHubView: React.FC = () => {
           }}
         >
           <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--border)', display: 'flex', gap: 6 }}>
-            {(['overview', 'memory', 'routines', 'screen'] as const).map((tab) => (
+            {(['overview', 'memory', 'routines'] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -926,18 +900,6 @@ export const AgentHubView: React.FC = () => {
                     {listFailed ? LIST_UNREAD : STILL_LOOKING}
                   </div>
                 )}
-                <label style={{ fontSize: 12, fontWeight: 600, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  Harness Adapter
-                  <select
-                    value={activeBot.harness_adapter}
-                    onChange={(e) => updateBotConfig({ harness_adapter: e.target.value })}
-                    style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-surface-subtle)', fontSize: 12.5 }}
-                  >
-                    {HARNESS_ADAPTERS.map((h) => (
-                      <option key={h.id} value={h.id}>{h.label}</option>
-                    ))}
-                  </select>
-                </label>
                 <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
                   <strong>Role:</strong> {activeBot.job}
                 </div>
@@ -975,7 +937,10 @@ export const AgentHubView: React.FC = () => {
             {detailsTab === 'routines' && (
               <>
                 <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  Scheduled cron routines owned by <strong>{activeBot.name}</strong>:
+                  Routines saved for <strong>{activeBot.name}</strong>:
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  TOOL doesn't run these by itself yet. The bot is told about them when you write to it.
                 </div>
                 <form onSubmit={handleAddRoutine} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <input
@@ -989,7 +954,7 @@ export const AgentHubView: React.FC = () => {
                     type="text"
                     value={newRoutineCron}
                     onChange={(e) => setNewRoutineCron(e.target.value)}
-                    placeholder="Cron (e.g. 0 9 * * 1-5)"
+                    placeholder="Schedule to note, as cron (e.g. 0 9 * * 1-5)"
                     className="mono"
                     style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12 }}
                   />
@@ -1000,7 +965,7 @@ export const AgentHubView: React.FC = () => {
                     placeholder="What should the Bot do?"
                     style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
                   />
-                  <button type="submit" className="btn primary" style={{ fontSize: 12 }}>Add Routine</button>
+                  <button type="submit" className="btn primary" style={{ fontSize: 12 }}>Save Routine</button>
                 </form>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {routines.map((rt) => (
@@ -1016,54 +981,12 @@ export const AgentHubView: React.FC = () => {
                     </div>
                   ))}
                   {routines.length === 0 && (
-                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>No routines scheduled yet.</div>
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>No routines saved yet.</div>
                   )}
                 </div>
               </>
             )}
 
-            {detailsTab === 'screen' && (
-              <>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: 13 }}>Bot Computer Screen</strong>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => updateBotConfig({ screen_enabled: !activeBot.screen_enabled })}
-                    style={{ fontSize: 11.5, padding: '4px 10px' }}
-                  >
-                    {activeBot.screen_enabled ? 'Disable' : 'Enable'}
-                  </button>
-                </div>
-                <div
-                  style={{
-                    borderRadius: 12,
-                    border: '1px solid var(--border)',
-                    background: '#131314',
-                    color: '#e3e3e3',
-                    padding: 14,
-                    fontFamily: 'var(--font-mono)',
-                    fontSize: 11.5,
-                    minHeight: 160,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                  }}
-                >
-                  <div>
-                    <div style={{ color: '#8ab4f8', marginBottom: 6 }}>
-                      ● {activeBot.name} Virtual Screen ({activeBot.screen_enabled ? 'ACTIVE' : 'PAUSED'})
-                    </div>
-                    <div>Harness: {activeBot.harness_adapter}</div>
-                    <div>State: {activeBot.status}</div>
-                    <div>Safety Rail: Optimus Reversible Split ON</div>
-                  </div>
-                  <div style={{ fontSize: 10.5, color: '#9aa0a6', marginTop: 12 }}>
-                    Move mouse or press Pause to take back control instantly. Passwords &amp; 2FA always route to Owner Tasks.
-                  </div>
-                </div>
-              </>
-            )}
           </div>
         </aside>
       )}
@@ -1102,7 +1025,7 @@ export const AgentHubView: React.FC = () => {
                 <RobotAvatar shape={newShape} color={newColor} size={40} />
                 <div>
                   <h3 style={{ margin: 0, fontSize: 16 }}>Create New Bot</h3>
-                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>12 robot shapes · 11 colors · any harness</span>
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>12 robot shapes · 11 colors</span>
                 </div>
               </div>
               <button type="button" onClick={() => setShowNewBotModal(false)} style={{ border: 'none', background: 'none', fontSize: 18, cursor: 'pointer', color: 'var(--text-secondary)' }}>
@@ -1170,17 +1093,7 @@ export const AgentHubView: React.FC = () => {
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <select
-                aria-label="Harness Adapter"
-                value={newHarness}
-                onChange={(e) => setNewHarness(e.target.value)}
-                style={{ padding: 8, borderRadius: 8, border: '1px solid var(--border)', fontSize: 12.5 }}
-              >
-                {HARNESS_ADAPTERS.map((h) => (
-                  <option key={h.id} value={h.id}>{h.label}</option>
-                ))}
-              </select>
+            <div style={{ display: 'grid', gap: 8 }}>
               <select
                 aria-label="Model"
                 value={choiceKey(chosen(models, newModel))}

@@ -225,7 +225,6 @@ describe('version and health normalization', () => {
       status: 'ok',
       ok: true,
       bind: '127.0.0.1:8080',
-      telemetry: false,
       ts: null,
     });
     assert.equal(normalizeHealth({}), null);

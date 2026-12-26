@@ -1,5 +1,7 @@
 # Pluggable Agent Runtime Adapters
 
+The gateway runs only its own runtime and doesn't start these adapters.
+
 This harness ships a **Native Durable Runtime** inside `gateway/` (Rust + SQLite WAL hash-chained event log) and exposes a shared event/checkpoint contract so two additional runtimes plug in cleanly without rewriting UI or storage:
 
 1. **Native Durable Runtime (`native`, default, Apache-2.0)** — In-process Rust loop with SQLite WAL event log, resumable replay (`after_seq`), idempotency keys, approvals, warm pool, and auto-compactor.

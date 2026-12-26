@@ -570,6 +570,11 @@ async fn the_invented_local_names_are_gone_and_the_diagnostic_says_what_it_is() 
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["harness_telemetry"]["diagnostic"], true);
     assert_eq!(body["harness_telemetry"]["provider_used"], "local_builtin");
+    // The answer and the usage row say the same about how the time was taken.
+    let (st, rows) = send(&e, "GET", "/api/usage?session_id=external-v1-proxy", "application/json", String::new()).await;
+    assert_eq!(st, StatusCode::OK, "{rows}");
+    assert_eq!(body["harness_telemetry"]["ttft_source"], rows[0]["ttft_source"], "{body}\n{rows}");
+    assert!(body["harness_telemetry"]["ttft_source"].is_string(), "{body}");
     // Its cost stays zero and known without a list entry.
     let cost = crate::pricing::PricingRegistry::new_with_defaults().estimate_cost("local_builtin", "qwen3-4b-local", 1000, 0, 0, 1000, 0);
     assert_eq!(cost, Some((0.0, "local_zero_cost".to_string())));

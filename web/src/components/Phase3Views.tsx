@@ -15,7 +15,6 @@ interface ToolExecResult {
 interface RedTeamReport {
   all_passed: boolean;
   outbound_connections_in_airplane_test: number;
-  telemetry_off: boolean;
   probes: Array<{ name: string; passed: boolean; detail: string }>;
 }
 
@@ -253,18 +252,19 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
               </button>
             </div>
             <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-              Verifies deny-by-default egress, cloud metadata SSRF block, phone-home bucket block, canary secret trap, secret redaction, and zero outbound connections in Airplane Mode.
+              Verifies deny-by-default egress, cloud metadata SSRF block, phone-home bucket block, canary secret trap, secret redaction, and the Airplane Mode rule.
             </p>
             {redTeam && (
               <div>
                 <div className="control-group" style={{ marginBottom: 8 }}>
                   <span className={`badge ${redTeam.all_passed ? 'local' : 'warn'}`}>
-                    {redTeam.all_passed ? 'ALL 5 PROBES PASSED' : 'ISSUES FOUND'}
+                    {redTeam.all_passed ? `ALL ${redTeam.probes.length} PROBES PASSED` : 'ISSUES FOUND'}
                   </span>
                   <span className="mono">
-                    Airplane outbound: {redTeam.outbound_connections_in_airplane_test} · Telemetry: OFF
+                    Airplane mode rule: {redTeam.outbound_connections_in_airplane_test === 0 ? 'refused the test request' : "didn't refuse the test request"}
                   </span>
                 </div>
+                <p style={{ margin: '0 0 8px', fontSize: 12.5 }}>TOOL has no telemetry.</p>
                 {redTeam.probes.map((p, i) => (
                   <div className="kv-row" key={i} style={{ padding: '6px 0' }}>
                     <span style={{ fontSize: 12.5 }}>{p.name}</span>
@@ -371,7 +371,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
         <div className="grid-2">
           <div className="card">
             <div className="card-header">
-              <h3 className="card-title">Tool Audit Log (Immutable)</h3>
+              <h3 className="card-title">Tool audit log</h3>
               <span className="badge">{auditLog.length} entries</span>
             </div>
             <table className="data-table">

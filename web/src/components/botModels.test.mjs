@@ -256,13 +256,35 @@ test('after a failed read the edit list says so, and focus reads again', async (
   assert.ok(words(storedList(view)).includes('GPT-4.1 (OpenRouter) (paid)'));
 });
 
-test('the screen on and off button sends nothing about the model', async () => {
+test('the routines tab says that routines are saved and not run', async () => {
+  const { view } = await page(read);
+  button(view.tree, 'routines').props.onClick();
+  await view.settle();
+  const shown = words(view.tree);
+  assert.match(shown, /Routines saved for/);
+  assert.ok(shown.includes("TOOL doesn't run these by itself yet. The bot is told about them when you write to it."), shown);
+  assert.match(shown, /No routines saved yet\./);
+  button(view.tree, 'Save Routine');
+  assert.doesNotMatch(shown, /scheduled|cron routines|Add Routine/i);
+});
+
+test('the page says only what is done about secrets and memory', async () => {
+  const { view } = await page(read);
+  const shown = words(view.tree);
+  assert.ok(shown.includes('A message that looks like it holds a password or key is held back.'), shown);
+  assert.ok(shown.includes('Each Bot keeps its own memory.'), shown);
+  assert.doesNotMatch(shown, /draft-before-send|guardrails|files (&|and) memory/i);
+});
+
+test('the page shows no bot screen and no screen switch', async () => {
   const { view, seen } = await page(read);
-  button(view.tree, 'screen').props.onClick();
-  await view.settle();
-  button(view.tree, 'Disable').props.onClick();
-  await view.settle();
-  assert.deepEqual(seen.posts.map((p) => p.body), [{ screen_enabled: false }]);
+  const buttons = () => elements(view.tree).filter((e) => e.type === 'button').map(words);
+  assert.ok(!buttons().some((label) => /screen|^Disable$|^Enable$/i.test(label)), buttons().join('|'));
+  // The details drawer is open: its tabs are the three it has something for.
+  button(view.tree, 'Hide Details');
+  button(view.tree, 'routines');
+  assert.doesNotMatch(words(view.tree), /screen|safety rail|take back control/i);
+  assert.deepEqual(seen.posts, []);
 });
 
 test('an unfinished look is said as such, and read again on focus and when the dialog opens', async () => {
@@ -292,11 +314,23 @@ test('the edit list sends the provider and model of the line chosen', async () =
   assert.deepEqual(seen.posts.map((p) => p.body), [{ provider: 'lmstudio', model: 'same' }]);
 });
 
-test('changing the harness adapter sends nothing about the model', async () => {
-  const { view, seen } = await page(read);
-  find(view.tree, (e) => e.type === 'select' && e.props.value === 'native_gateway').props.onChange(event('codex_cli'));
+test('a bot is made and edited without a harness adapter or a screen setting, and no adapter is shown', async () => {
+  const { view, seen } = await page(read, { ...bot, harness_adapter: 'codex_cli' });
+  const absent = () => {
+    assert.ok(!selects(view).some((e) => e.props['aria-label'] === 'Harness Adapter'));
+    assert.doesNotMatch(words(view.tree), /harness|codex|claude code|hermes|grok build/i);
+  };
+  absent();
+  storedList(view).props.onChange(event(choiceKey({ provider: 'ollama', model: 'a' })));
   await view.settle();
-  assert.deepEqual(seen.posts.map((p) => p.body), [{ harness_adapter: 'codex_cli' }]);
+  await open(view);
+  absent();
+  await create(view);
+  assert.equal(seen.posts.length, 2);
+  for (const post of seen.posts) {
+    assert.ok(!('harness_adapter' in post.body), JSON.stringify(post.body));
+    assert.ok(!('screen_enabled' in post.body), JSON.stringify(post.body));
+  }
 });
 
 test('an older read that answers last is ignored', async () => {
