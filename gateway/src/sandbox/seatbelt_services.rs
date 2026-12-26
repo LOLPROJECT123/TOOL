@@ -32,7 +32,8 @@ pub(crate) const RULES: [&str; 14] = [
     // started it may still look at.
     "(deny process-info*)",
     "(allow process-info* (target same-sandbox))",
-    "(deny sysctl-read (sysctl-name \"kern.procargs2\") (sysctl-name \"kern.procargs\"))",
+    // By prefix: the name asked for can carry the number of a program.
+    "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))",
     "(deny mach-priv*)",
 ];
 

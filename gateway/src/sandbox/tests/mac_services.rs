@@ -269,6 +269,136 @@ mod macos {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "x\n", "{out:?}");
     }
 
+    fn drained(pipe: Option<impl std::io::Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut all);
+            }
+            let _ = send.send(all);
+        });
+        receive
+    }
+
+    /// Runs `command` for at most `seconds`. `None` when it did not start or
+    /// did not end in time; it is then ended.
+    fn bounded(mut command: Command, seconds: u64) -> Option<Output> {
+        use std::process::Stdio;
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().ok()?;
+        let (stdout, stderr) = (drained(child.stdout.take()), drained(child.stderr.take()));
+        let end = std::time::Instant::now() + Duration::from_secs(seconds);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let text = |from: std::sync::mpsc::Receiver<Vec<u8>>| from.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+                    return Some(Output { status, stdout: text(stdout), stderr: text(stderr) });
+                }
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// `parts` under `profile` in `ws`, started directly, with the folder as
+    /// the home and the temporary folder.
+    fn under(profile: &str, ws: &Path, parts: &[&str]) -> Command {
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.arg("-p").arg(profile).args(parts).current_dir(ws).env_clear();
+        command.env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", ws).env("TMPDIR", ws);
+        command
+    }
+
+    /// The profile of a run in `ws`.
+    fn of_a_run(ws: &Path) -> String {
+        profile(SandboxMode::WorkspaceWrite, ws.to_str().unwrap()).unwrap()
+    }
+
+    /// Asks the system for the environment of the program `pid` and looks for
+    /// the mark in it.
+    const READ: &str = "import ctypes, sys\n\
+        mib = (ctypes.c_int * 3)(1, 49, int(sys.argv[1]))\n\
+        size = ctypes.c_size_t(1 << 20)\n\
+        text = ctypes.create_string_buffer(size.value)\n\
+        done = ctypes.CDLL(None).sysctl(mib, 3, text, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0\n\
+        print('read' if done and sys.argv[2].encode() in text.raw[:size.value] else 'none')\n";
+
+    /// Only reports, fails nothing: which written forms of the rule about
+    /// program details this macOS takes, which of them hold, and which tools
+    /// run under each.
+    #[test]
+    fn forms_for_the_details_rule_are_reported() {
+        if !sandbox_required_for_test() || !real_sandbox_or_skip("forms_for_the_details_rule_are_reported") {
+            return;
+        }
+        let (_t, ws, _outside) = fixture();
+        let run = of_a_run(&ws);
+        let base = run.replacen(RULES[12], "", 1);
+        let mark = format!("mark-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos());
+        let other = Sleeping::start(&mark);
+        let pid = other.0.id().to_string();
+        std::fs::write(ws.join("read.py"), READ).unwrap();
+        let program = ws.join("read.py");
+        let reader = ["/usr/bin/python3", program.to_str().unwrap(), &pid, &mark];
+        let mut control = Command::new(reader[0]);
+        control.args(&reader[1..]);
+        let readable = bounded(control, 60).is_some_and(|o| o.stdout == b"read\n");
+        if !readable {
+            println!("EVIDENCE details forms: holds is not decided on this machine");
+        }
+
+        let forms = [
+            "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))",
+            "(deny sysctl-read (sysctl-name-prefix \"kern.procargs2.\"))",
+            "(deny sysctl-read (sysctl-name-regex #\"^kern\\.procargs\"))",
+            "(deny sysctl-read)",
+        ];
+        let compile = "printf 'int main(){return 0;}' > t.c && cc t.c -o t && ./t && echo ran";
+        let count = "import os,platform;print(os.cpu_count(),platform.machine())";
+        let tools: [(&str, &[&str]); 6] = [
+            ("sh", &["/bin/sh", "-c", "echo ok"]),
+            ("cc", &["/bin/sh", "-c", compile]),
+            ("python3", &["python3", "-c", count]),
+            ("git", &["git", "--version"]),
+            ("make", &["make", "-v"]),
+            ("uname", &["uname", "-m"]),
+        ];
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        for (n, form) in forms.iter().enumerate() {
+            let text = format!("{base}{form}");
+            let taken = accepted(&text);
+            let holds = readable && bounded(under(&text, &ws, &reader), 60).is_some_and(|o| o.stdout == b"none\n");
+            let ran: String = tools
+                .iter()
+                .map(|(name, parts)| {
+                    let _ = std::fs::remove_file(ws.join("t"));
+                    let done = bounded(under(&text, &ws, parts), 120).is_some_and(|o| o.status.success());
+                    format!(" {name} {}", if done { "y" } else { "n" })
+                })
+                .collect();
+            println!("EVIDENCE details form {}: accepted {}, holds {}, tools{ran}", n + 1, yes(taken), yes(holds));
+        }
+
+        // Whether `ps` shows the shell that asks, without the service rules and
+        // with them.
+        let shows = |text: &str| {
+            let parts = ["/bin/sh", "-c", "echo $$; ps -o pid= -p $$; :"];
+            bounded(under(text, &ws, &parts), 60).is_some_and(|o| {
+                let said = String::from_utf8_lossy(&o.stdout);
+                let mut lines = said.lines().map(str::trim);
+                let shell = lines.next();
+                shell.is_some() && lines.next() == shell
+            })
+        };
+        let main = run.replacen(&rules(), "", 1);
+        println!("EVIDENCE ps: main {}, rules {}", if shows(&main) { "y" } else { "n" }, if shows(&run) { "y" } else { "n" });
+    }
+
     /// Makes the default device and compiles a compute function from source.
     const METAL: &str = "#import <Foundation/Foundation.h>\n\
         #import <Metal/Metal.h>\n\
@@ -278,44 +408,94 @@ mod macos {
             NSError *error = nil;\n\
             id<MTLLibrary> library = [device newLibraryWithSource:@\"kernel void nothing(device float *x [[buffer(0)]]) { x[0] = 1; }\" options:nil error:&error];\n\
             id<MTLFunction> function = [library newFunctionWithName:@\"nothing\"];\n\
-            BOOL compiled = function != nil && [device newComputePipelineStateWithFunction:function error:&error] != nil;\n\
-            printf(\"device %s, compiled %s\\n\", device ? \"yes\" : \"no\", compiled ? \"yes\" : \"no\");\n\
+            BOOL pipeline = function != nil && [device newComputePipelineStateWithFunction:function error:&error] != nil;\n\
+            printf(\"device %s, library %s, pipeline %s\", device ? \"yes\" : \"no\", library ? \"yes\" : \"no\", pipeline ? \"yes\" : \"no\");\n\
+            if (!pipeline && error != nil) printf(\", error %s %ld\", [[error domain] UTF8String], (long)[error code]);\n\
+            printf(\"\\n\");\n\
           }\n\
           return 0;\n\
         }\n";
 
-    /// Only reports: the outcome is for a person to read, and fails nothing.
-    #[tokio::test]
-    async fn the_graphics_processor_is_reported() {
+    /// The name the program is built under, which the system's log shows.
+    const PROBE: &str = "tool-metal-probe";
+
+    /// Only reports, fails nothing: whether a program can use the graphics
+    /// processor without the service rules, with them, and with a name added.
+    #[test]
+    fn the_graphics_processor_is_reported() {
         if !sandbox_required_for_test() || !real_sandbox_or_skip("the_graphics_processor_is_reported") {
             return;
         }
         let (_t, ws, _outside) = fixture();
         std::fs::write(ws.join("metal.m"), METAL).unwrap();
-        let program = ws.join("metal");
-        let built = Command::new("/usr/bin/cc")
-            .args(["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreGraphics", "metal.m", "-o", "metal"])
-            .current_dir(&ws)
-            .output()
-            .unwrap();
-        if !built.status.success() {
-            let errors = String::from_utf8_lossy(&built.stderr);
-            let last = errors.lines().rev().find(|l| l.contains("error")).unwrap_or_default();
-            println!("EVIDENCE metal: not decided on this machine: {last}");
+        let mut build = Command::new("/usr/bin/cc");
+        build.args(["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreGraphics", "metal.m", "-o", PROBE]);
+        build.current_dir(&ws);
+        if !bounded(build, 120).is_some_and(|o| o.status.success()) {
+            println!("EVIDENCE metal: not decided on this machine: the program was not built");
             return;
         }
-        if own(program.to_str().unwrap(), &[]).stdout != b"device yes, compiled yes\n" {
+        let program = ws.join(PROBE);
+        let program = program.to_str().unwrap();
+        let said = |o: Option<Output>| match o {
+            Some(o) if !o.stdout.is_empty() => String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
+            Some(o) => format!("no answer, {}", o.status),
+            None => "no answer in time".to_string(),
+        };
+        let control = said(bounded(Command::new(program), 60));
+        println!("EVIDENCE metal control: {control}");
+        if control != "device yes, library yes, pipeline yes" {
             println!("EVIDENCE metal: not decided on this machine");
             return;
         }
-        let out = asked(&ws, &["./metal"], None).await;
-        let said = String::from_utf8_lossy(&out.stdout);
-        if !said.contains("device ") {
-            println!("EVIDENCE metal: no answer, exit code {:?}, timed_out {}", out.exit_code, out.timed_out);
-            return;
+
+        let run = of_a_run(&ws);
+        let main = run.replacen(&rules(), "", 1);
+        println!("EVIDENCE metal main: {}", said(bounded(under(&main, &ws, &[program]), 60)));
+        println!("EVIDENCE metal rules: {}", said(bounded(under(&run, &ws, &[program]), 60)));
+        report_refused(PROBE);
+        for (label, rule) in [
+            ("xpc name", "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))"),
+            ("global name", "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))"),
+        ] {
+            let text = format!("{run}{rule}");
+            let what = match accepted(&text) {
+                true => said(bounded(under(&text, &ws, &[program]), 60)),
+                false => "not accepted".to_string(),
+            };
+            println!("EVIDENCE metal rules + {label}: {what}");
         }
-        let word = |yes: bool| if yes { "yes" } else { "no" };
-        println!("EVIDENCE metal: device {}, compiled {}", word(said.contains("device yes")), word(said.contains("compiled yes")));
+    }
+
+    /// What the system's log says was refused to `program`, at most 40 lines:
+    /// the operation and the name. What names the user is left out.
+    fn report_refused(program: &str) {
+        // The log is written a moment later.
+        std::thread::sleep(Duration::from_secs(3));
+        let wanted = format!("eventMessage CONTAINS \"{program}\" AND eventMessage CONTAINS \"deny\"");
+        let mut log = Command::new("/usr/bin/log");
+        log.args(["show", "--last", "2m", "--style", "compact", "--predicate", &wanted]);
+        let Some(out) = bounded(log, 90).filter(|o| o.status.success()) else {
+            println!("EVIDENCE metal refused: log not read");
+            return;
+        };
+        let own: Vec<String> = ["HOME", "USER"].iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.is_empty()).collect();
+        let of_it = format!("{program}(");
+        let mut refused = std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            // "... <program>(<number>) deny(1) <operation> <name>"
+            let Some((_, after)) = line.split_once(&of_it).and_then(|(_, rest)| rest.split_once(" deny")) else { continue };
+            let Some((_, what)) = after.split_once(' ') else { continue };
+            let (operation, name) = what.split_once(' ').unwrap_or((what, ""));
+            let named = name.contains("/Users/") || own.iter().any(|v| name.contains(v.as_str()));
+            refused.insert(format!("{operation} {}", if named { "(left out)" } else { name }));
+        }
+        if refused.is_empty() {
+            println!("EVIDENCE metal refused: nothing in the log");
+        }
+        for line in refused.iter().take(40) {
+            println!("EVIDENCE metal refused: {line}");
+        }
     }
 
     /// A program of the test's own that sleeps, ended when dropped.
@@ -437,16 +617,7 @@ mod macos {
         }
 
         // By the system call, from a program that any user's command can start.
-        std::fs::write(
-            ws.join("read.py"),
-            "import ctypes, sys\n\
-             mib = (ctypes.c_int * 3)(1, 49, int(sys.argv[1]))\n\
-             size = ctypes.c_size_t(1 << 20)\n\
-             text = ctypes.create_string_buffer(size.value)\n\
-             done = ctypes.CDLL(None).sysctl(mib, 3, text, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0\n\
-             print('read' if done and sys.argv[2].encode() in text.raw[:size.value] else 'none')\n",
-        )
-        .unwrap();
+        std::fs::write(ws.join("read.py"), READ).unwrap();
         let program = ws.join("read.py");
         let control = own("/usr/bin/python3", &[program.to_str().unwrap(), &pid, &mark]);
         if String::from_utf8_lossy(&control.stdout) != "read\n" {
