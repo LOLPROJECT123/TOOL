@@ -456,7 +456,7 @@ pub fn compile_capped(
     Ok((messages, compaction_result, compiled_tokens, history))
 }
 
-/// Pluggable Agent Runtime Adapter registry (user requested all 3: Native SQLite Durable, LangGraph, Pi/Hermes).
+/// An agent runtime the gateway runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeAdapterInfo {
     pub id: String,
@@ -476,22 +476,6 @@ pub fn available_runtime_adapters() -> Vec<RuntimeAdapterInfo> {
             license: "Apache-2.0".into(),
             execution_model: "Rust in-process, hash-chained SQLite WAL event log, resumable replay".into(),
             description: "Default zero-dependency durable runtime with checkpoints, approvals, and instant client reconnect.".into(),
-        },
-        RuntimeAdapterInfo {
-            id: "langgraph".into(),
-            name: "LangGraph Adapter (Python Sidecar)".into(),
-            status: "pluggable_ready".into(),
-            license: "MIT".into(),
-            execution_model: "Stateful graph execution over stdio/HTTP sidecar with shared SQLite checkpoint bridge".into(),
-            description: "Optional stateful graph workflows and HITL interrupts bridged into the same event log.".into(),
-        },
-        RuntimeAdapterInfo {
-            id: "pi_hermes".into(),
-            name: "Pi / Hermes Pattern Adapter (Node/TS Sidecar)".into(),
-            status: "pluggable_ready".into(),
-            license: "MIT".into(),
-            execution_model: "Minimal 4-tool core, progressive SKILL.md disclosure, session-tree branching, gateway cron".into(),
-            description: "TypeScript sidecar bridge for JS/TS extensions, Playwright, Yjs CRDT, and MCP servers.".into(),
         },
     ]
 }

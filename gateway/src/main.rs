@@ -203,7 +203,7 @@ async fn main() -> anyhow::Result<()> {
         bind = %addr,
         db = %cfg.db_path.display(),
         telemetry = cfg.telemetry_enabled,
-        "harnessd gateway started (loopback-only, Phases 0-9 ready)"
+        "harnessd gateway started (loopback-only)"
     );
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;

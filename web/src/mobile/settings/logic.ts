@@ -56,7 +56,6 @@ export interface HealthInfo {
   status: string;
   ok: boolean;
   bind: string | null;
-  telemetry: boolean | null;
   ts: string | null;
 }
 
@@ -276,7 +275,6 @@ export function normalizeHealth(raw: unknown): HealthInfo | null {
     status,
     ok: status.toLowerCase() === 'ok',
     bind: nonEmptyString(raw.bind),
-    telemetry: typeof raw.telemetry === 'boolean' ? raw.telemetry : null,
     ts: nonEmptyString(raw.ts),
   };
 }

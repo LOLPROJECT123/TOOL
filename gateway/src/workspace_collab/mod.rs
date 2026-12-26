@@ -42,7 +42,11 @@ pub struct WorkspaceTicket {
     pub assignee_handle: String,
     pub assignee_kind: String, // "human" | "agent"
     pub channel_id: Option<String>,
+    /// Kept in the database, not sent: nothing holds a ticket to this figure.
+    #[serde(default, skip_serializing)]
     pub budget_usd: f64,
+    /// Kept in the database, not sent: TOOL never measured it.
+    #[serde(default, skip_serializing)]
     pub spent_usd: f64,
     pub created_at: String,
     pub updated_at: String,
@@ -404,7 +408,6 @@ impl CollabStore {
         ticket_id: &str,
         status: Option<&str>,
         assignee_handle: Option<&str>,
-        add_spent_usd: Option<f64>,
     ) -> Result<WorkspaceTicket> {
         let mut t = self
             .list_tickets()?
@@ -421,14 +424,11 @@ impl CollabStore {
         if let Some(a) = assignee_handle {
             t.assignee_handle = a.trim().trim_start_matches('@').to_lowercase();
         }
-        if let Some(cost) = add_spent_usd {
-            t.spent_usd += cost.max(0.0);
-        }
         t.updated_at = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE workspace_tickets SET status=?1, assignee_handle=?2, spent_usd=?3, updated_at=?4 WHERE id=?5",
-            params![t.status, t.assignee_handle, t.spent_usd, t.updated_at, t.id],
+            "UPDATE workspace_tickets SET status=?1, assignee_handle=?2, updated_at=?3 WHERE id=?4",
+            params![t.status, t.assignee_handle, t.updated_at, t.id],
         )?;
         Ok(t)
     }
@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn ticket_board_tracks_status_reassignment_and_cost_per_ticket() {
+    fn ticket_board_tracks_status_and_reassignment_and_sends_no_money_figures() {
         let db = std::env::temp_dir().join(format!("harness_collab_tkt_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&db);
         let store = CollabStore::open(&db).unwrap();
@@ -469,12 +469,15 @@ mod tests {
             .unwrap();
         assert_eq!(t.status, "todo");
 
-        let updated = store
-            .update_ticket(&t.id, Some("review"), Some("you"), Some(0.042))
-            .unwrap();
+        // A figure an older version stored stays in the database through an edit.
+        store.conn.lock().unwrap().execute("UPDATE workspace_tickets SET spent_usd = 0.042", []).unwrap();
+        let updated = store.update_ticket(&t.id, Some("review"), Some("you")).unwrap();
         assert_eq!(updated.status, "review");
         assert_eq!(updated.assignee_handle, "you");
-        assert!((updated.spent_usd - 0.042).abs() < 1e-6);
+        let kept = store.list_tickets().unwrap().remove(0);
+        assert_eq!((kept.budget_usd, kept.spent_usd), (1.0, 0.042));
+        let sent = serde_json::to_value(&kept).unwrap();
+        assert!(sent.get("budget_usd").is_none() && sent.get("spent_usd").is_none(), "{sent}");
         let _ = std::fs::remove_file(&db);
     }
 }

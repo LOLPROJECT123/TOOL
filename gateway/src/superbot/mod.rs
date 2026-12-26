@@ -233,7 +233,7 @@ impl SuperBotStore {
             "superbot",
             "bot",
             "SuperBot",
-            "Hi! I'm **SuperBot**, your main coordinator. Message me like a teammate—I can handle tasks directly or hand work off to **Developer**, **Researcher**, or **Inbox** on your shared workspace. Click my name above anytime to inspect my memory, routines, model, or live screen.",
+            "Hi! I'm **SuperBot**, your main coordinator. Message me like a teammate—I can answer you directly, and you can hand work to another bot with the Hand off buttons. Click my name above anytime to inspect my memory, routines or model.",
             None,
             Some(BUILTIN_MODEL),
             Some(0.0),
@@ -1006,6 +1006,37 @@ mod tests {
         for (id, provider, model) in paid {
             assert_eq!(pair(&store.get_bot(id).unwrap().unwrap()), (provider, model), "{id}");
         }
+    }
+
+    /// A new store's welcome message names only what the page has.
+    #[test]
+    fn the_welcome_message_names_no_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SuperBotStore::open(&dir.path().join("bots.db")).unwrap();
+        let said = store.list_messages("superbot").unwrap().remove(0).content;
+        assert!(said.ends_with("inspect my memory, routines or model."), "{said}");
+        assert!(!said.contains("screen"), "{said}");
+        assert!(said.contains("I can answer you directly, and you can hand work to another bot with the Hand off buttons."), "{said}");
+    }
+
+    /// The page names no harness adapter and no screen setting. An edit keeps the
+    /// stored ones.
+    #[test]
+    fn an_edit_without_a_harness_adapter_or_screen_setting_keeps_the_stored_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SuperBotStore::open(&dir.path().join("bots.db")).unwrap();
+        let made = make(&store, None, None).unwrap();
+        assert_eq!(made.harness_adapter, "native_gateway");
+        let stored = || {
+            let bot = store.get_bot("developer").unwrap().unwrap();
+            (bot.harness_adapter, bot.screen_enabled)
+        };
+        // As preset, then with the setting off: neither edit names either one.
+        store.update_bot_config("developer", None, None, None, None, Some("idle")).unwrap();
+        assert_eq!(stored(), ("codex_cli".to_string(), true));
+        store.update_bot_config("developer", None, None, None, Some(false), None).unwrap();
+        store.update_bot_config("developer", None, None, None, None, Some("idle")).unwrap();
+        assert_eq!(stored(), ("codex_cli".to_string(), false));
     }
 
     #[test]

@@ -483,6 +483,8 @@ async fn v1_call(
                 "resolved_model": gen_resp.metrics.model_answered,
                 "tok_per_sec": gen_resp.metrics.tok_per_sec,
                 "ttft_ms": gen_resp.metrics.ttft_ms,
+                // How that time was taken, as the usage row keeps it.
+                "ttft_source": usage.cache.ttft_source,
                 "ignored_fields": ignored
             });
             if ignored_more > 0 {

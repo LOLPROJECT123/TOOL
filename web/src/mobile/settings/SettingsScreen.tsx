@@ -431,16 +431,7 @@ export default function SettingsScreen(_props: ScreenProps) {
             </span>
           </div>
           <div className="ms-item">
-            <span className="ms-item-label">Telemetry</span>
-            <span className="ms-item-value">
-              {health.loading
-                ? 'Reading…'
-                : health.data && health.data.telemetry !== null
-                  ? health.data.telemetry
-                    ? 'On'
-                    : 'Off'
-                  : 'Unknown'}
-            </span>
+            <span className="ms-item-sub">TOOL has no telemetry.</span>
           </div>
         </div>
       </section>
