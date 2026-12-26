@@ -879,6 +879,73 @@ mod searching {
     }
 
     #[test]
+    fn a_list_says_how_it_ended() {
+        use crate::sandbox::project_files::{fail_listing, End};
+        let e = env();
+        // More than the system hands over in one part.
+        for n in 0..1500 {
+            e.put(&format!("many/file-{n:04}.txt"), "");
+        }
+        let folder = open_folder(&e.ws, "many").unwrap();
+        for (limit, listed, more) in [(0, 0, true), (7, 7, true), (1499, 1499, true), (1500, 1500, false), (usize::MAX, 1500, false)] {
+            let list = folder.list(limit).unwrap();
+            assert_eq!(list.names.len(), listed, "{limit}");
+            assert!(matches!(list.end, End::More) == more && matches!(list.end, End::Whole) != more, "{limit}: {:?}", list.end);
+        }
+        let _fail = fail_listing("many");
+        let list = folder.list(usize::MAX).unwrap();
+        assert!(matches!(list.end, End::Failed(_)), "{:?}", list.end);
+        assert!(!list.names.is_empty() && list.names.len() < 1500, "{}", list.names.len());
+    }
+
+    /// What a walk tells a search that has room for `room` names.
+    struct Told {
+        room: usize,
+        listed: usize,
+        unlisted: Vec<PathBuf>,
+    }
+
+    impl Search for Told {
+        fn listed(&mut self, _name: &std::ffi::OsStr) -> std::ops::ControlFlow<(), bool> {
+            self.listed += 1;
+            std::ops::ControlFlow::Continue(true)
+        }
+        fn folder(&mut self, _rel: &Path) -> bool {
+            true
+        }
+        fn file(&mut self, _rel: &Path, _file: std::fs::File) -> std::ops::ControlFlow<()> {
+            std::ops::ControlFlow::Continue(())
+        }
+        fn room(&self) -> usize {
+            self.room
+        }
+        fn unlisted(&mut self, rel: &Path) {
+            self.unlisted.push(rel.to_path_buf());
+        }
+    }
+
+    #[test]
+    fn a_walk_lists_for_the_room_there_is_and_says_what_it_could_not_list() {
+        use crate::sandbox::project_files::fail_listing;
+        let e = env();
+        for n in 0..10 {
+            e.put(&format!("sub/{n}.txt"), "");
+        }
+        let told = |room| {
+            let mut told = Told { room, listed: 0, unlisted: Vec::new() };
+            walk_folder(open_folder(&e.ws, ".").unwrap(), Order::WhereListed, &mut told).unwrap();
+            told
+        };
+        let few = told(3);
+        assert_eq!((few.listed, few.unlisted.len()), (4, 0));
+        let _fail = fail_listing("sub");
+        let failed = told(usize::MAX);
+        assert_eq!(failed.unlisted, [PathBuf::from("sub")]);
+        // What was listed is still walked.
+        assert!(failed.listed > 1, "{}", failed.listed);
+    }
+
+    #[test]
     fn code_mode_opens_no_file_it_may_not_edit() {
         let e = env();
         e.put("sub/a.txt", "old inside\n");

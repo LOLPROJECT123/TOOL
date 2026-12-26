@@ -53,6 +53,39 @@ pub(crate) enum Order {
     WhereListed,
 }
 
+/// Which folder a held one is, as the system tells it: disk, number, and on
+/// unix the time it was made.
+pub(crate) type Identity = (u64, u64, u128);
+
+/// How a list of names ended.
+#[derive(Debug)]
+pub(crate) enum End {
+    /// Every name of the folder is in the list.
+    Whole,
+    /// The folder has more names than were asked for.
+    More,
+    /// The system reported an error part way: names may be missing.
+    Failed(#[allow(dead_code)] io::Error),
+}
+
+/// The names of a folder and how the list ended.
+pub(crate) struct Listing {
+    pub(crate) names: Vec<OsString>,
+    pub(crate) end: End,
+}
+
+impl Listing {
+    /// At most `limit` of `names`; `More` when some were left out.
+    fn new(mut names: Vec<OsString>, limit: usize, end: End) -> Self {
+        let end = match end {
+            End::Whole if names.len() > limit => End::More,
+            end => end,
+        };
+        names.truncate(limit);
+        Listing { names, end }
+    }
+}
+
 /// What a name is, asked without the right to read it.
 pub(crate) enum Seen {
     Folder,
@@ -84,14 +117,18 @@ pub(crate) trait Search {
     fn unopened(&mut self, _rel: &Path, _size: u64) -> ControlFlow<()> {
         ControlFlow::Continue(())
     }
-    /// A folder that could not be opened or listed.
+    /// How many names the next folder is listed for.
+    fn room(&self) -> usize {
+        usize::MAX
+    }
+    /// A folder that could not be opened, or not listed to its end.
     fn unlisted(&mut self, _rel: &Path) {}
 }
 
 /// Walk what is below `top`. Only the folders from `top` to the one being
 /// listed are held. `Err` means that `top` itself could not be listed.
 pub(crate) fn walk_folder(top: Held, order: Order, search: &mut dyn Search) -> io::Result<()> {
-    let names = top.names()?;
+    let names = names_to_walk(&top, Path::new(""), search)?;
     let _ = walk_names(&top, Path::new(""), names, order, search);
     Ok(())
 }
@@ -153,13 +190,23 @@ fn walk_names(folder: &Held, rel: &Path, names: Vec<OsString>, order: Order, sea
 }
 
 fn walk_held(folder: &Held, rel: &Path, order: Order, search: &mut dyn Search) -> ControlFlow<()> {
-    match folder.names() {
+    match names_to_walk(folder, rel, search) {
         Ok(names) => walk_names(folder, rel, names, order, search),
         Err(_) => {
             search.unlisted(rel);
             ControlFlow::Continue(())
         }
     }
+}
+
+/// The names a search meets in `folder`. A list that stopped part way is
+/// searched as far as it goes, and the search is told.
+fn names_to_walk(folder: &Held, rel: &Path, search: &mut dyn Search) -> io::Result<Vec<OsString>> {
+    let listing = folder.list(search.room())?;
+    if let End::Failed(_) = listing.end {
+        search.unlisted(rel);
+    }
+    Ok(listing.names)
 }
 
 /// The folder a search starts at, held, and its path. No folder when there is
@@ -284,6 +331,34 @@ impl Drop for HookSet {
     fn drop(&mut self) {
         HOOK.with(|h| h.borrow_mut().take());
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_LISTING: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// On this thread, listings of a folder whose path ends in `folder` stop with
+/// an error part way, until the result is dropped.
+#[cfg(test)]
+pub(crate) fn fail_listing(folder: &str) -> FailedListing {
+    FAIL_LISTING.with(|f| *f.borrow_mut() = Some(PathBuf::from(folder)));
+    FailedListing
+}
+
+#[cfg(test)]
+pub(crate) struct FailedListing;
+
+#[cfg(test)]
+impl Drop for FailedListing {
+    fn drop(&mut self) {
+        FAIL_LISTING.with(|f| f.borrow_mut().take());
+    }
+}
+
+#[cfg(test)]
+fn listing_fails(path: &Path) -> Option<io::Error> {
+    FAIL_LISTING.with(|f| f.borrow().as_ref().filter(|folder| path.ends_with(folder)).map(|_| io::Error::other("made to fail")))
 }
 
 /// Run `run` at every step of the file tools on this thread.

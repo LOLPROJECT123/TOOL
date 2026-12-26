@@ -175,6 +175,11 @@ impl project_files::Search for Walk<'_, '_> {
         (self.reads)(rel)
     }
 
+    /// One more than may still be counted, so that going over is seen.
+    fn room(&self) -> usize {
+        MAX_ENTRIES_VISITED.saturating_sub(self.entries_seen) + 1
+    }
+
     fn unopened(&mut self, rel: &Path, size: u64) -> ControlFlow<()> {
         (self.visit)(rel, size, None);
         ControlFlow::Continue(())
@@ -1050,6 +1055,35 @@ pub(crate) mod tests {
         let bucket = measure_workspace(&ws);
         assert!(!bucket.readable);
         assert!(bucket.error.unwrap_or_default().contains("incomplete"));
+    }
+
+    #[test]
+    fn a_folder_listed_part_way_makes_the_total_incomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(ws.join("sub").join(name), "a").unwrap();
+        }
+        let _fail = project_files::fail_listing("sub");
+        let bucket = measure_workspace(&ws);
+        assert_eq!(bucket.error.as_deref(), Some("Could not read 1 subfolder(s); workspace total is incomplete."));
+        assert!(search_files(&ws, "", 20).unwrap().1);
+    }
+
+    /// As many entries as are counted, over two folders, are not too many.
+    #[test]
+    fn as_many_entries_as_are_counted_are_a_complete_total() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        for i in 1..MAX_ENTRIES_VISITED {
+            fs::write(ws.join("sub").join(format!("f{i}.txt")), "a").unwrap();
+        }
+        let bucket = measure_workspace(&ws);
+        assert_eq!((bucket.readable, bucket.count), (true, Some((MAX_ENTRIES_VISITED - 1) as _)), "{:?}", bucket.error);
+        fs::write(ws.join("sub").join("one-more.txt"), "a").unwrap();
+        assert!(!measure_workspace(&ws).readable);
     }
 
     #[test]
