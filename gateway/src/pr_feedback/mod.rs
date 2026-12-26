@@ -390,7 +390,7 @@ pub async fn ingest(state: &AppState, snap: Snapshot, source: &str) -> Result<In
         let (class, by) = match c.fixed {
             Some(k) => (k, "structured"),
             None => {
-                let (k, by, _) = classify::classify_comment(state, &c.raw).await;
+                let (k, by, _) = classify::classify_comment(state, &c.raw, crate::decide::ROUTER_LANE_TIMEOUT).await;
                 (k, by)
             }
         };

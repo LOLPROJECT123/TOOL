@@ -31,6 +31,10 @@ pub(super) struct ResolveReq {
     session_id: String,
     privacy_class: String,
     prompt: String,
+    /// Only asking why: the answer is the same, and it is not kept as the
+    /// chat's last model, so it has no effect on later messages.
+    #[serde(default)]
+    explain: bool,
 }
 
 pub(super) async fn resolve(
@@ -39,7 +43,7 @@ pub(super) async fn resolve(
     Extension(engines): Extension<Engines>,
     body: Result<Json<ResolveReq>, JsonRejection>,
 ) -> Response {
-    let req = match typed(body, "Send session_id, privacy_class and prompt, and nothing else.") {
+    let req = match typed(body, "Send session_id, privacy_class, prompt and, only to ask why, explain, and nothing else.") {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -110,7 +114,7 @@ pub(super) async fn resolve(
         return fail(StatusCode::CONFLICT, why);
     };
     // A pinned answer is the pin's choice, not Automatic's.
-    if choice.status != "pinned" && remember::keep_last(&state, id, pick).is_err() {
+    if !req.explain && choice.status != "pinned" && remember::keep_last(&state, id, pick).is_err() {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "The choice could not be saved.");
     }
     let mut reasons = choice.reasons.clone();
