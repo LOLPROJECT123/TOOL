@@ -531,7 +531,7 @@ export function AgentWorktreesPanel() {
         <div style={{ display: 'grid', gap: 8, alignItems: 'start', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
           <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
             <span>Sandbox limit</span>
-            <select style={FIELD} value={sandboxMode}onChange={(e) => setSandboxMode(e.target.value)}>
+            <select style={FIELD} value={sandboxMode} onChange={(e) => setSandboxMode(e.target.value)}>
               {SANDBOX_MODES.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}

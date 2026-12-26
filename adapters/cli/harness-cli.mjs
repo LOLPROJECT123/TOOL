@@ -19,6 +19,7 @@
  *   node harness-cli.mjs airplane-test
  */
 
+import dns from "node:dns";
 import { realpathSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -26,6 +27,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_BASE = "http://127.0.0.1:7700";
+const DELEGATE_PATH = "/api/principals/agents/delegate";
 const VALID_MODES = new Set(["read_only", "workspace_write", "container"]);
 const VALID_CAPS = new Set([
   "tools.call",
@@ -43,23 +45,42 @@ const INVALID_BASE_URL_ERROR =
   "HARNESS_URL must be a loopback http(s) origin (localhost, 127.x.x.x, or [::1]) with no credentials, path, query, or fragment.";
 const NO_AGENT_TOKEN_ERROR =
   "delegate needs the agent's own token in HARNESS_AGENT_TOKEN. Set it to the token issued to that agent. HARNESS_TOKEN is not used by delegate.";
-// The limits Node's `fetch` has: this long without a byte, and the request ends.
+// As long as Node's `fetch` waits without a byte before the request ends.
 const IDLE_LIMIT_MS = 300_000;
+// Our own limit on the size of an answer.
 const MAX_ANSWER_BYTES = 16 * 1024 * 1024;
+const NOT_THIS_COMPUTER = "the name does not resolve to this computer";
+
+/** A DNS lookup whose answer counts only if every address is on this computer. */
+function loopbackOnly(lookup) {
+  return (hostname, options, callback) =>
+    lookup(hostname, options, (err, address, family) => {
+      if (err) return callback(err);
+      const found = Array.isArray(address) ? address : [{ address }];
+      const here = found.length > 0 && found.every((a) => a.address === "::1" || IPV4_LOOPBACK_RE.test(a.address));
+      if (!here) return callback(Object.assign(new Error(NOT_THIS_COMPUTER), { plain: NOT_THIS_COMPUTER }));
+      return callback(null, address, family);
+    });
+}
 
 /**
  * One request straight to the address, over a connection of its own. Every
- * accepted address is on this computer, so no proxy belongs in between: the
- * agent made here has none, whatever Node's settings say about a proxy from
- * the environment. A redirect is an error. Errors name no address.
+ * accepted address is on this computer (a name is checked once it is looked
+ * up), so no proxy belongs in between: the agent made here has none, whatever
+ * Node's settings say about a proxy from the environment. A redirect is an
+ * error. Errors name no address; `sent` on one says the request may have
+ * arrived, and `status` is the answer's, if it got that far.
  */
-export function directFetch(url, init, limits = {}) {
-  const { idleMs = IDLE_LIMIT_MS, maxBytes = MAX_ANSWER_BYTES } = limits;
+export function directFetch(url, init, options = {}) {
+  const { idleMs = IDLE_LIMIT_MS, maxBytes = MAX_ANSWER_BYTES, lookup = dns.lookup } = options;
   const target = new URL(url);
   const transport = target.protocol === "https:" ? https : http;
-  const agent = new transport.Agent();
+  const agent = new transport.Agent({ lookup: loopbackOnly(lookup) });
   return new Promise((resolve, reject) => {
-    const failed = (err) => reject(new Error(err.code ?? "the connection failed"));
+    let sent = false;
+    let status;
+    const fail = (reason) => reject(Object.assign(new Error(reason), { sent, status }));
+    const failed = (err) => fail(err.plain ?? err.code ?? "the connection failed");
     const req = transport.request(target, {
       method: init.method,
       headers: init.headers,
@@ -67,13 +88,15 @@ export function directFetch(url, init, limits = {}) {
       autoSelectFamily: true,
     });
     const stop = (reason) => {
-      reject(new Error(reason));
+      fail(reason);
       req.destroy();
     };
+    // Only from here on can any of the request have arrived.
+    req.on("socket", (socket) => socket.once(transport === https ? "secureConnect" : "connect", () => (sent = true)));
     req.setTimeout(idleMs, () => stop("no answer in time"));
     req.on("error", failed);
     req.on("response", (res) => {
-      const status = res.statusCode;
+      status = res.statusCode;
       if ([301, 302, 303, 307, 308].includes(status)) {
         stop("the answer was a redirect, which is not followed");
         return;
@@ -276,25 +299,37 @@ export async function call(reqPath, method = "GET", body, token, opts = {}) {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (err) {
+    if (err.status >= 200 && err.status < 300) return unreadable(reqPath, err.status);
+    const what = err.sent ? "No usable answer from the gateway" : "Could not reach gateway";
+    // A redirect is not followed, so nothing was made through it.
+    const redirected = err.status >= 300 && err.status < 400;
+    const note = err.sent && !redirected ? mayHaveMade(reqPath) : "";
     return {
       ok: false,
       status: 0,
-      data: { error: `Could not reach gateway: ${errorDetail(err, rawToken)}` },
+      data: { error: `${what}: ${errorDetail(err, rawToken)}${note && `.${note}`}` },
     };
   }
 
+  // Every route the command calls answers 2xx with JSON, so anything else there is not success.
   const text = await res.text();
   let data;
-  if (text.length === 0) {
-    data = res.ok ? null : { error: `Request failed (HTTP ${res.status}).` };
-  } else {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: text };
-    }
+  try {
+    data = JSON.parse(text);
+  } catch {
+    if (res.ok) return unreadable(reqPath, res.status);
+    data = { error: text || `Request failed (HTTP ${res.status}).` };
   }
   return { ok: res.ok, status: res.status, data };
+}
+
+/** After a request for a token that got no usable answer. */
+function mayHaveMade(reqPath) {
+  return reqPath === DELEGATE_PATH ? " A token may have been made; check the list and revoke it." : "";
+}
+
+function unreadable(reqPath, status) {
+  return { ok: false, status, data: { error: `The answer could not be read.${mayHaveMade(reqPath)}` } };
 }
 
 export async function runDelegate(args, opts = {}) {
@@ -310,7 +345,7 @@ export async function runDelegate(args, opts = {}) {
   if (!parsed.ok) {
     return { ok: false, status: 0, data: { error: parsed.error } };
   }
-  return call("/api/principals/agents/delegate", "POST", parsed.body, token, {
+  return call(DELEGATE_PATH, "POST", parsed.body, token, {
     baseUrl: opts.baseUrl,
     fetchImpl: opts.fetchImpl,
     token,

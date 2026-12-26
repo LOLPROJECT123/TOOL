@@ -211,7 +211,7 @@ describe('the direct connection', () => {
       });
       const done = await run(['sessions'], env(url));
       assert.equal(done.code, 1, String(status));
-      assert.match(done.stderr, /redirect/);
+      assert.match(done.stderr, /No usable answer from the gateway: the answer was a redirect/);
     }
     assert.deepEqual(elsewhere.seen, []);
   });
@@ -225,6 +225,63 @@ describe('the direct connection', () => {
       assert.equal(done.code, 1);
       assert.match(done.stderr, /Could not reach gateway: ECONNREFUSED/);
       for (const part of [port, '127.0.0.1', 'localhost', 'owner-stand-in']) assert.ok(!done.stderr.includes(part), done.stderr);
+    }
+  });
+
+  it('takes a name only when it resolves to this computer', async () => {
+    const gw = await stand(200, {});
+    const url = gw.url.replace('127.0.0.1', 'localhost');
+    const answers = (...found) => (name, options, done) =>
+      options.all ? done(null, found) : done(null, found[0].address, found[0].family);
+    const there = { address: '192.0.2.1', family: 4 };
+    const here = { address: '127.0.0.1', family: 4 };
+    for (const found of [[there], [here, there]]) {
+      await assert.rejects(directFetch(`${url}/x`, { method: 'GET' }, { lookup: answers(...found), idleMs: 500 }), {
+        message: 'the name does not resolve to this computer',
+        sent: false,
+      });
+    }
+    assert.deepEqual(gw.seen, []);
+    const got = await directFetch(`${url}/x`, { method: 'GET' }, { lookup: answers(here) });
+    assert.equal(got.status, 200);
+  });
+
+  /** A gateway that starts to answer and then goes away. */
+  const cutOff = (status, headers = {}) =>
+    serve((req, res) => {
+      req.resume();
+      res.writeHead(status, headers);
+      res.write('{"token":', () => res.socket.destroy());
+    });
+  const agent = (url) => ({ HARNESS_URL: url, HARNESS_AGENT_TOKEN: 'hpa_agent_stand_in' });
+  const MADE = ' A token may have been made; check the list and revoke it.';
+
+  for (const [how, gateway] of [
+    ['empty', () => serve((req, res) => res.end())],
+    ['not JSON', () => serve((req, res) => res.end('<html>'))],
+    ['a 204', () => serve((req, res) => res.writeHead(204).end())],
+    ['cut off', () => cutOff(201)],
+    ['cut off and ends like a whole one', () => serve((req, res) => res.writeHead(200, { Connection: 'close' }).end('{"a":'))],
+  ]) {
+    it(`does not count an answer that is ${how} as success`, async () => {
+      for (const args of EVERY_COMMAND) {
+        const done = await run(args, agent(await gateway()));
+        assert.equal(done.code, 1, args[0]);
+        assert.equal(done.stdout, '');
+        const made = args[0] === 'delegate' ? MADE : '';
+        assert.deepEqual(JSON.parse(done.stderr), { error: `The answer could not be read.${made}` }, args[0]);
+      }
+    });
+  }
+
+  it('says there was no usable answer when the request may have arrived', async () => {
+    for (const gateway of [() => serve((req) => req.socket.destroy()), () => cutOff(500)]) {
+      for (const args of [['sessions'], DELEGATE]) {
+        const done = await run(args, agent(await gateway()));
+        assert.equal(done.code, 1);
+        const made = args[0] === 'delegate' ? `.${MADE}` : '';
+        assert.deepEqual(JSON.parse(done.stderr), { error: `No usable answer from the gateway: ECONNRESET${made}` });
+      }
     }
   });
 
