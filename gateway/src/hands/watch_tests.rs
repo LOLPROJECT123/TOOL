@@ -88,6 +88,7 @@ fn a_hot_key_proves_only_what_a_keyboard_just_pressed() {
     let mut t = after(&[real]).0;
     assert!(key_proves(&mut t));
     assert!(!key_proves(&mut t), "used up");
+    t.take_in(owner(What::KeyUp));
     t.take_in(real);
     assert!(key_proves(&mut t));
 
@@ -161,6 +162,7 @@ fn a_proof_is_for_its_own_answer_and_counts_for_one_second() {
         let mut r = rig();
         r.s.arm(vec![notepad()], Limits::default()).unwrap();
         r.draw();
+        r.clock.advance(millis(1));
         let proof = FakeWatch::real(SignAnswer::Start, r.s.now());
         r.clock.advance(millis(late));
         let answered = r.answered(Answered::Real(proof));
@@ -208,6 +210,7 @@ fn only_what_the_sign_has_shown_can_be_answered() {
     let id = r.card(vec![r.press("Save")]).unwrap();
     let early = FakeWatch::real(SignAnswer::Yes(id), r.s.now());
     assert_eq!(r.answered(Answered::Real(early)), Err(Refusal::NeedsRealHand));
+    r.clock.advance(millis(1));
     let proof = FakeWatch::real(SignAnswer::Yes(id), r.s.now());
     assert_eq!(r.answered(Answered::Real(proof)), Ok(()), "that answer drew the card");
 
@@ -244,6 +247,7 @@ fn a_card_not_painted_yet_takes_no_yes() {
     r.sign.not_painted(false);
     r.tick();
     assert_eq!(r.answered(Answered::Real(again)), Err(Refusal::NeedsRealHand), "given before it was painted");
+    r.clock.advance(millis(1));
     let proof = FakeWatch::real(SignAnswer::Yes(id), r.s.now());
     assert_eq!(r.answered(Answered::Real(proof)), Ok(()));
 }
@@ -253,10 +257,139 @@ fn drawing_the_same_thing_again_keeps_a_proof() {
     let mut r = on();
     let id = r.card(vec![r.press("Save")]).unwrap();
     r.tick();
+    r.clock.advance(millis(1));
     let proof = FakeWatch::real(SignAnswer::Yes(id), r.s.now());
     r.clock.advance(millis(100));
     r.tick();
     assert_eq!(r.answered(Answered::Real(proof)), Ok(()));
+}
+
+/// A click on the card's Yes, made at this moment.
+fn click(t: &mut Tracker) {
+    t.take_in(owner(What::ButtonDown { x: 1, y: 1 }));
+    t.take_in(owner(What::ButtonUp { x: 1, y: 1 }));
+}
+
+const ON_YES: Rect = Rect { x: 0, y: 0, width: 10, height: 10 };
+
+#[test]
+fn a_key_or_click_older_than_the_question_answers_nothing() {
+    for by_click in [false, true] {
+        let mut r = on();
+        let mut t = Tracker::new(r.clock.clone());
+        let press = |t: &mut Tracker| {
+            if by_click {
+                click(t);
+            } else {
+                t.take_in(owner(What::KeyUp));
+                t.take_in(owner(What::KeyDown));
+            }
+        };
+        let answer = |t: &mut Tracker, id| {
+            if by_click {
+                t.by_click(SignAnswer::Yes(id), ON_YES)
+            } else {
+                t.by_key(SignAnswer::Yes(id))
+            }
+        };
+
+        // Pressed, then asked: the proof is as old as the press.
+        r.clock.advance(millis(5));
+        press(&mut t);
+        r.clock.advance(millis(100));
+        let id = r.card(vec![r.press("Save")]).unwrap();
+        r.draw();
+        r.clock.advance(millis(100));
+        let proven = answer(&mut t, id);
+        assert!(matches!(proven, Answered::Real(_)), "{by_click}");
+        assert_eq!(r.answered(proven), Err(Refusal::NeedsRealHand), "{by_click}");
+
+        // Pressed at the moment the question is shown: not after it.
+        r.s.pause();
+        r.draw();
+        r.sign(SignAnswer::Continue).unwrap();
+        r.go();
+        r.look();
+        let id = r.card(vec![r.press("Save")]).unwrap();
+        r.draw();
+        press(&mut t);
+        let proven = answer(&mut t, id);
+        assert_eq!(r.answered(proven), Err(Refusal::NeedsRealHand), "the same moment, {by_click}");
+
+        r.clock.advance(millis(1));
+        press(&mut t);
+        let proven = answer(&mut t, id);
+        assert_eq!(r.answered(proven), Ok(()), "after it, {by_click}");
+    }
+}
+
+#[test]
+fn a_button_down_before_the_question_and_up_after_it_answers_nothing() {
+    let mut r = on();
+    let mut t = Tracker::new(r.clock.clone());
+    r.clock.advance(millis(5));
+    t.take_in(owner(What::ButtonDown { x: 1, y: 1 }));
+    r.clock.advance(millis(100));
+    let id = r.card(vec![r.press("Save")]).unwrap();
+    r.draw();
+    r.clock.advance(millis(100));
+    t.take_in(owner(What::ButtonUp { x: 1, y: 1 }));
+    let proven = t.by_click(SignAnswer::Yes(id), ON_YES);
+    assert!(matches!(proven, Answered::Real(_)));
+    assert_eq!(r.answered(proven), Err(Refusal::NeedsRealHand));
+}
+
+#[test]
+fn a_key_held_from_one_question_to_the_next_answers_nothing() {
+    let down = owner(What::KeyDown);
+    // Answered, or a new text shown, while the key is down.
+    for shown_anew in [false, true] {
+        let (mut t, clock) = after(&[down, down, down]);
+        if shown_anew {
+            t.new_text();
+        } else {
+            assert!(key_proves(&mut t));
+        }
+        clock.advance(millis(40));
+        t.take_in(down);
+        assert!(!key_proves(&mut t), "it repeats, {shown_anew}");
+        // A program letting go counts for nothing.
+        t.take_in(program(What::KeyUp));
+        t.take_in(down);
+        assert!(!key_proves(&mut t), "{shown_anew}");
+        t.take_in(owner(What::KeyUp));
+        t.take_in(down);
+        assert!(key_proves(&mut t), "a new press, {shown_anew}");
+    }
+    // With nothing held, the next press counts at once.
+    let (mut t, _) = after(&[down, owner(What::KeyUp)]);
+    t.new_text();
+    assert!(!key_proves(&mut t), "pressed before the text");
+    t.take_in(down);
+    assert!(key_proves(&mut t));
+}
+
+#[test]
+fn a_key_or_click_that_answered_nothing_is_used_up() {
+    // A click beside the button.
+    let beside = Rect { x: 50, y: 50, width: 10, height: 10 };
+    let id = Uuid::new_v4();
+    let mut t = tracker().0;
+    click(&mut t);
+    assert!(matches!(t.by_click(SignAnswer::Yes(id), beside), Answered::Unproven(_)));
+    assert!(matches!(t.by_click(SignAnswer::Yes(id), ON_YES), Answered::Unproven(_)));
+    // A click before a new text.
+    click(&mut t);
+    t.new_text();
+    assert!(matches!(t.by_click(SignAnswer::Yes(id), ON_YES), Answered::Unproven(_)));
+
+    // A key that came too soon after a program typed: still unproven later.
+    let (mut t, clock) = after(&[program(What::KeyDown)]);
+    clock.advance(millis(TYPED_BY_A_PROGRAM_MS - 100));
+    t.take_in(owner(What::KeyDown));
+    assert!(!key_proves(&mut t));
+    clock.advance(millis(200));
+    assert!(!key_proves(&mut t), "used up");
 }
 
 #[test]
@@ -471,10 +604,13 @@ fn the_memory_has_no_place_for_a_key_or_any_text() {
         "typed_by_program_ms: u64,",
         "last_key_real: bool,",
         "last_key_ms: u64,",
+        "down: bool,",
+        "held: bool,",
         "ours_seen: u64,",
         "pressed: bool,",
         "press_x: i32,",
         "press_y: i32,",
+        "press_ms: u64,",
         "released: bool,",
         "release_x: i32,",
         "release_y: i32,",

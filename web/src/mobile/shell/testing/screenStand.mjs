@@ -13,7 +13,7 @@ import { transformSync } from 'rolldown/utils';
 
 const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 const STUBS = {
-  react: 'export const { useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore, useId } = globalThis.standInReact;',
+  react: 'export const { useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore, useId } = globalThis.standInReact; export default globalThis.standInReact;',
   'react-dom': 'export const flushSync = (f) => f();',
   'react/jsx-runtime':
     'export const Fragment = "fragment"; export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;',

@@ -387,7 +387,8 @@ impl Session {
             return Err(problem);
         }
         // Only what the sign has shown can be answered.
-        let proof = proof.filter(|p| self.shown_since.is_some_and(|shown| p.at() >= shown));
+        // The key or the button went down after that; the same moment is not.
+        let proof = proof.filter(|p| self.shown_since.is_some_and(|shown| p.at() > shown));
         if needs_hand && proof.is_none() {
             return Err(Refusal::NeedsRealHand);
         }

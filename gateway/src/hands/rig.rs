@@ -100,6 +100,7 @@ impl Rig {
     /// A real answer, given once the sign has shown what there is to answer.
     pub fn sign(&mut self, answer: SignAnswer) -> Result<(), Refusal> {
         self.draw();
+        self.clock.advance(Duration::from_millis(1));
         let proof = FakeWatch::real(answer, self.s.now());
         self.answered(Answered::Real(proof))
     }

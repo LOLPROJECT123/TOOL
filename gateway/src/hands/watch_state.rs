@@ -45,12 +45,18 @@ pub struct Memory {
     /// The last key that went down came from a keyboard, and when.
     last_key_real: bool,
     last_key_ms: u64,
+    /// A key from a keyboard went down and none has come up since.
+    down: bool,
+    /// That key was used up while down: until a key comes up, what follows is
+    /// it repeating.
+    held: bool,
     /// How many of TOOL's own events were seen.
     ours_seen: u64,
     /// The mouse button that last went down on a real mouse, and where.
     pressed: bool,
     press_x: i32,
     press_y: i32,
+    press_ms: u64,
     /// It came up again on a real mouse, where and when.
     released: bool,
     release_x: i32,
@@ -78,13 +84,19 @@ impl Memory {
                 self.key_down(event.injected, now);
                 true
             }
-            What::KeyUp => false,
+            What::KeyUp => {
+                if !event.injected {
+                    (self.down, self.held) = (false, false);
+                }
+                false
+            }
             What::ButtonDown { x, y } => {
                 self.forget_click();
                 if !event.injected {
                     self.pressed = true;
                     self.press_x = x;
                     self.press_y = y;
+                    self.press_ms = now;
                 }
                 true
             }
@@ -119,6 +131,13 @@ impl Memory {
     }
 
     fn key_down(&mut self, by_program: bool, now: u64) {
+        if !by_program {
+            // A key that repeats is not a new press.
+            if self.held {
+                return;
+            }
+            self.down = true;
+        }
         self.last_key_real = !by_program;
         self.last_key_ms = now;
         if by_program {
@@ -127,9 +146,20 @@ impl Memory {
         }
     }
 
-    /// The last key-down has proved its answer.
+    /// The last key-down proves nothing from here on, nor does it by repeating.
     pub fn use_key(&mut self) {
         self.last_key_real = false;
+        self.held = self.down;
+    }
+
+    /// When the last key went down.
+    pub fn key_ms(&self) -> u64 {
+        self.last_key_ms
+    }
+
+    /// When the mouse button last went down.
+    pub fn press_ms(&self) -> u64 {
+        self.press_ms
     }
 
     /// The last click proves nothing from here on.

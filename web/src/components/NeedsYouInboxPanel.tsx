@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { NoticesSection } from './notices/NoticesSection';
+import { lists, readNote, useRead } from './readOrSay';
 
 interface InboxCard {
   id: string;
@@ -92,52 +93,48 @@ const LanesView: React.FC<{ lanes: Lane[] }> = ({ lanes }) => (
 );
 
 /// Phones that may see approvals and approve or deny them with the code.
-const PhonesSection: React.FC = () => {
-  const [phones, setPhones] = useState<Phone[]>([]);
+export const PhonesSection: React.FC = () => {
+  const listed = useRead<Phone[]>('/api/principals', Array.isArray);
+  const phones = listed.data?.filter((r) => r.kind === 'device') ?? null;
+  const load = listed.again;
   const [name, setName] = useState('');
   const [canDecide, setCanDecide] = useState(true);
   const [days, setDays] = useState(7);
   const [newToken, setNewToken] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
-  const load = async () => {
-    try {
-      const res = await fetch('/api/principals');
-      if (res.ok) {
-        const rows: Phone[] = await res.json();
-        setPhones(rows.filter((r) => r.kind === 'device'));
-      }
-    } catch {
-      // gateway offline
-    }
-  };
-
-  useEffect(() => {
-    load();
-  }, []);
-
   const add = async () => {
     setNewToken(null);
     const scopes = canDecide ? ['read_approvals', 'decide_approvals'] : ['read_approvals'];
-    const res = await fetch('/api/principals/devices', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: name.trim(), scopes, ttl_days: days }),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (res.ok) {
-      setNewToken(d.token);
-      setName('');
-      setMsg('Phone added. Copy the token now: it is shown only once.');
-    } else {
-      setMsg(d.error || 'Could not add the phone.');
+    // Stays when the answer, or the code in it, is lost.
+    let said = `Could not confirm that ${name.trim()} was added. It may be in the list with a code nobody saw: if so, remove it there.`;
+    try {
+      const res = await fetch('/api/principals/devices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: name.trim(), scopes, ttl_days: days }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) said = d.error || 'Could not add the phone.';
+      else if (d.token) {
+        setNewToken(d.token);
+        setName('');
+        said = 'Phone added. Copy the token now: it is shown only once.';
+      }
+    } catch {
+      // said below
     }
+    setMsg(said);
     await load();
   };
 
   const remove = async (p: Phone) => {
-    const res = await fetch(`/api/principals/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
-    setMsg(res.ok ? `${p.name} removed. Its token stopped working now.` : 'Could not remove the phone.');
+    try {
+      const res = await fetch(`/api/principals/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+      setMsg(res.ok ? `${p.name} removed. Its token stopped working now.` : 'Could not remove the phone.');
+    } catch {
+      setMsg(`Could not confirm that ${p.name} was removed. Check the list.`);
+    }
     setNewToken(null);
     await load();
   };
@@ -189,10 +186,13 @@ const PhonesSection: React.FC = () => {
           {newToken}
         </div>
       )}
-      {phones.length === 0 ? (
-        <p className="muted" style={{ fontSize: 12 }}>
-          No phones added.
-        </p>
+      {readNote([['the list of phones', listed]], !!phones?.length)}
+      {!phones?.length ? (
+        !listed.problem && (
+          <p className="muted" style={{ fontSize: 12 }}>
+            {phones ? 'No phones added.' : 'Reading the list of phones…'}
+          </p>
+        )
       ) : (
         <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12 }}>
           {phones.map((p) => (
@@ -252,37 +252,24 @@ export const InboxApprovalControls: React.FC<{
 
 export const NeedsYouInboxPanel: React.FC = () => {
   const [bucket, setBucket] = useState<'needs_you' | 'working' | 'unread'>('needs_you');
-  const [snapshot, setSnapshot] = useState<InboxSnapshot>({
-    counts: { needs_you: 0, working: 0, unread: 0 },
-    needs_you: [],
-    working: [],
-    unread: [],
-  });
   const [liveCounts, setLiveCounts] = useState<InboxCounts | null>(null);
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const [lanes, setLanes] = useState<Lane[]>([]);
-
+  // The two reads fail or succeed on their own.
+  const inbox = useRead<InboxSnapshot>(
+    '/api/inbox',
+    (b) => lists(b, 'needs_you', 'working', 'unread') && typeof (b as InboxSnapshot).counts?.needs_you === 'number',
+    (data) => setLiveCounts(data?.counts ?? null),
+  );
+  const overview = useRead<{ lanes: Lane[] }>('/api/inbox/lanes', (b) => lists(b, 'lanes'));
+  // Old lanes are taken off: their counts would read as current.
+  const lanes = overview.problem ? [] : (overview.data?.lanes ?? []);
   const loadInbox = async () => {
-    try {
-      const [res, lr] = await Promise.all([fetch('/api/inbox'), fetch('/api/inbox/lanes')]);
-      if (res.ok) {
-        const data: InboxSnapshot = await res.json();
-        setSnapshot(data);
-        setLiveCounts(data.counts);
-      }
-      if (lr.ok) {
-        const l: { lanes: Lane[] } = await lr.json();
-        setLanes(l.lanes);
-      }
-    } catch {
-      // gateway offline
-    }
+    await Promise.all([inbox.again(), overview.again()]);
   };
 
   useEffect(() => {
-    loadInbox();
     const controller = new AbortController();
     (async () => {
       try {
@@ -322,13 +309,10 @@ export const NeedsYouInboxPanel: React.FC = () => {
     return () => controller.abort();
   }, []);
 
-  const counts = liveCounts ?? snapshot.counts;
-  const activeCards =
-    bucket === 'needs_you'
-      ? snapshot.needs_you
-      : bucket === 'working'
-        ? snapshot.working
-        : snapshot.unread;
+  // A count from before a failed read is not shown; the stream may send newer ones.
+  const counts = liveCounts ?? (inbox.problem ? null : (inbox.data?.counts ?? null));
+  const count = (which: keyof InboxCounts) => counts?.[which] ?? 'unknown';
+  const activeCards = inbox.data?.[bucket] ?? [];
 
   const handleApprovalDecision = async (card: InboxCard, code: string, decision: 'approved' | 'denied') => {
     if (!code.trim()) {
@@ -403,19 +387,19 @@ export const NeedsYouInboxPanel: React.FC = () => {
             className={`btn sm ${bucket === 'needs_you' ? 'primary' : ''}`}
             onClick={() => setBucket('needs_you')}
           >
-            Needs You ({counts.needs_you})
+            Needs You ({count('needs_you')})
           </button>
           <button
             className={`btn sm ${bucket === 'working' ? 'primary' : ''}`}
             onClick={() => setBucket('working')}
           >
-            Working ({counts.working})
+            Working ({count('working')})
           </button>
           <button
             className={`btn sm ${bucket === 'unread' ? 'primary' : ''}`}
             onClick={() => setBucket('unread')}
           >
-            Unread ({counts.unread})
+            Unread ({count('unread')})
           </button>
           <button className="btn sm" onClick={loadInbox}>
             Refresh
@@ -425,6 +409,7 @@ export const NeedsYouInboxPanel: React.FC = () => {
 
       <NoticesSection />
 
+      {readNote([['the inbox', inbox], ['the overview of chats', overview]], !!inbox.problem && activeCards.length > 0)}
       {lanes.length > 0 && <LanesView lanes={lanes} />}
 
       {feedback && (
@@ -434,7 +419,7 @@ export const NeedsYouInboxPanel: React.FC = () => {
       )}
 
       {activeCards.length === 0 ? (
-        <p className="muted">No items in this bucket.</p>
+        !inbox.problem && <p className="muted">{inbox.data ? 'No items in this bucket.' : 'Reading the inbox…'}</p>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12 }}>
           {activeCards.map((card) => (

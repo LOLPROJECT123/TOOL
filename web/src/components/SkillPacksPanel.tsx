@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 // Skills (#41). Owner-only screen.
 // A skill is a folder with SKILL.md in a git repository in your workspace,
@@ -95,32 +96,23 @@ const danger = { color: 'var(--danger, #b42318)' };
 const small = { fontSize: 12, opacity: 0.8 };
 
 export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string | null }) {
-  const [skills, setSkills] = useState<Skill[]>([]);
-  const [chat, setChat] = useState<ChatSkill[]>([]);
+  const listed = useRead<{ skills: Skill[] }>('/api/skill-packs', (b) => lists(b, 'skills'));
+  const forChat = useRead<{ skills: ChatSkill[] }>(
+    activeSessionId ? `/api/skill-packs/session/${encodeURIComponent(activeSessionId)}` : null,
+    (b) => lists(b, 'skills'),
+  );
+  const skills = listed.data?.skills ?? [];
+  // Which skills are on in this chat; null while that is not known.
+  const chat = forChat.problem ? null : (forChat.data?.skills ?? null);
   const [open, setOpen] = useState<Detail | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({ repo_path: '', commit: '', path: '', own_work: false });
 
-  const load = useCallback(async () => {
-    const res = await fetch('/api/skill-packs');
-    if (!res.ok) {
-      setError(`Could not load skills: ${await errorText(res)}`);
-      return;
-    }
-    setSkills((await res.json()).skills ?? []);
-    if (!activeSessionId) {
-      setChat([]);
-      return;
-    }
-    const forChat = await fetch(`/api/skill-packs/session/${encodeURIComponent(activeSessionId)}`);
-    setChat(forChat.ok ? ((await forChat.json()).skills ?? []) : []);
-  }, [activeSessionId]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const load = async () => {
+    await Promise.all([listed.again(), forChat.again()]);
+  };
 
   const show = async (id: string) => {
     const res = await fetch(`/api/skill-packs/versions/${encodeURIComponent(id)}`);
@@ -350,9 +342,10 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
         </div>
       </div>
 
-      {skills.length === 0 && <p>No skills yet.</p>}
+      {readNote([['the list of skills', listed], ['the skills of this chat', forChat]], listed.problem === 'failed' && skills.length > 0)}
+      {!listed.problem && listed.data?.skills.length === 0 && <p>No skills yet.</p>}
       {skills.map((s) => {
-        const mine = chat.find((c) => c.name === s.name);
+        const mine = chat?.find((c) => c.name === s.name);
         return (
           <div key={s.name} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
             <strong>{s.name}</strong>
@@ -365,7 +358,7 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
                 <input
                   type="checkbox"
                   checked={mine?.on ?? false}
-                  disabled={busy || (!s.active_version_id && !mine?.on)}
+                  disabled={busy || !chat || (!s.active_version_id && !mine?.on)}
                   onChange={(e) =>
                     void run(
                       () =>
@@ -378,7 +371,7 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
                     )
                   }
                 />{' '}
-                Use in this chat
+                Use in this chat{chat ? '' : ' (not known whether it is on)'}
               </label>
             )}
             {mine?.on && mine.last_result && <div style={small}>{LAST_RESULT[mine.last_result] ?? mine.last_result}</div>}

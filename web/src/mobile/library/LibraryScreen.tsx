@@ -43,6 +43,8 @@ export default function LibraryScreen(_props: ScreenProps) {
   const [searchErrors, setSearchErrors] = useState<string[]>([]);
   const [truncated, setTruncated] = useState(false);
   const [searching, setSearching] = useState(false);
+  // False until a search has answered: nothing can be said to be missing before.
+  const [searched, setSearched] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [storage, setStorage] = useState<StorageResponse | null>(null);
@@ -88,6 +90,7 @@ export default function LibraryScreen(_props: ScreenProps) {
       setResults(data.results);
       setSearchErrors(data.errors);
       setTruncated(Boolean(data.truncated));
+      setSearched(true);
     } catch (e) {
       if (controller.signal.aborted || seq !== reqSeqRef.current || !mountedRef.current) return;
       setResults([]);
@@ -249,9 +252,13 @@ export default function LibraryScreen(_props: ScreenProps) {
 
       {searching && <p className="m-note">Searching…</p>}
 
-      {!searching && !error && results.length === 0 && (
+      {searched && !searching && !error && results.length === 0 && (
         <div className="m-center" style={{ padding: '1.5rem 1rem' }}>
-          <p>{truncated ? 'Nothing found in what was searched.' : 'No matching items found.'}</p>
+          {/* The gateway names in `errors` what it could not search. */}
+          <p>
+            {searchErrors.length > 0 ? 'Nothing found in what could be searched.'
+              : truncated ? 'Nothing found in what was searched.' : 'No matching items found.'}
+          </p>
         </div>
       )}
 

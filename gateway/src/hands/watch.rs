@@ -73,7 +73,8 @@ pub trait Watch {
 }
 
 /// The proof that one answer on the sign came from a real key or click. It
-/// holds that answer and when it was given, and cannot be copied.
+/// holds that answer and when the key or the button went down, and cannot be
+/// copied.
 #[derive(Debug)]
 pub struct RealInput {
     answer: SignAnswer,
@@ -126,26 +127,41 @@ impl Tracker {
         self.memory.take_in(event, now);
     }
 
+    /// The clock's time at `ms` after the watch started.
+    fn at(&self, ms: u64) -> Instant {
+        self.since + Duration::from_millis(ms)
+    }
+
+    /// A new text is on the sign: what was pressed or clicked before answers
+    /// nothing of it.
+    fn new_text(&mut self) {
+        self.memory.use_key();
+        self.memory.forget_click();
+    }
+
     /// An answer given by a hot key: proven if the key was just pressed on a
-    /// keyboard. That key proves no second answer.
+    /// keyboard. The key is used up either way.
     fn by_key(&mut self, answer: SignAnswer) -> Answered {
-        if self.memory.key_was_real(self.ms()) {
-            self.memory.use_key();
-            Answered::Real(RealInput::new(answer, self.clock.now()))
+        let real = self.memory.key_was_real(self.ms());
+        let pressed = self.at(self.memory.key_ms());
+        self.memory.use_key();
+        if real {
+            Answered::Real(RealInput::new(answer, pressed))
         } else {
             Answered::Unproven(answer)
         }
     }
 
     /// An answer given by a click on the sign, on the area that stands for it.
-    /// Starting takes the keys, so a click never proves a start. A click proves
-    /// no second answer.
+    /// Starting takes the keys, so a click never proves a start. The click is
+    /// used up either way.
     fn by_click(&mut self, answer: SignAnswer, area: Rect) -> Answered {
         let (right, bottom) = (area.x.saturating_add(area.width), area.y.saturating_add(area.height));
         let inside = self.memory.clicked(area.x, area.y, right, bottom, self.ms());
+        let pressed = self.at(self.memory.press_ms());
+        self.memory.forget_click();
         if inside && answer != SignAnswer::Start {
-            self.memory.forget_click();
-            Answered::Real(RealInput::new(answer, self.clock.now()))
+            Answered::Real(RealInput::new(answer, pressed))
         } else {
             Answered::Unproven(answer)
         }
