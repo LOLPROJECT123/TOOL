@@ -70,6 +70,16 @@ const answerNow = async (g, view) => {
   await view.settle();
 };
 
+test('loading is shown as unknown on the voice screen and in the first-run checks', async () => {
+  const g = gateway();
+  g.slow = held();
+  const voice = await show(VoiceScreen, {});
+  assert.match(words(voice.tree), new RegExp(`Local Only lock: ${UNKNOWN}`));
+  const first = await show(FirstLaunchFlow, { forceOpen: true });
+  assert.match(words(first.tree), new RegExp(UNKNOWN));
+  g.slow.give();
+});
+
 test('the voice screen does not keep the old lock words', async () => {
   const g = gateway();
   const view = await show(VoiceScreen, {});
@@ -142,6 +152,51 @@ test('the bots page reads its list of models again, and keeps a picked model fro
   await view.settle();
   assert.equal(create().props.disabled, false);
   assert.equal(picker().props.value, other);
+});
+
+/** The bots page with New Bot open; `list` answers the read of the models. */
+const newBot = async (list) => {
+  gateway({ '/api/bots': () => ({ bots: [] }), '/api/channels': () => ({ channels: [] }), '/api/model-picker': list });
+  const view = await show(AgentHubView, {});
+  find(view.tree, (e) => e.type === 'button' && /New Bot/.test(words(e))).props.onClick();
+  await view.settle();
+  return view;
+};
+const createOff = (view) => find(view.tree, (e) => e.type === 'button' && words(e) === 'Create Bot').props.disabled;
+const builtin = { provider: 'local_builtin', model_id: 'qwen3-4b-local', name: 'Built-in diagnostic' };
+
+test('no bot is made while the first list is on its way, and one can be after it', async () => {
+  const slow = held();
+  const view = await newBot(async () => {
+    await slow.promise;
+    return { entries: [builtin], privacy_class: 'api_ok' };
+  });
+  assert.equal(createOff(view), true);
+  assert.match(words(view.tree), /The list of models is being read\./);
+  slow.give();
+  await view.settle();
+  assert.equal(createOff(view), false);
+});
+
+test('a bot can be made with the built-in model when the list cannot be read', async () => {
+  const view = await newBot(() => {
+    throw new TypeError('lost');
+  });
+  assert.equal(createOff(view), false);
+});
+
+test('a picked model and a list that is not ready say to open New Bot again', async () => {
+  const mine = { provider: 'ollama', model_id: 'Small', name: 'Small', running: true, endpoint: 'http://127.0.0.1:11434/v1' };
+  let entries = [mine, builtin];
+  const view = await newBot(() => ({ entries, privacy_class: 'api_ok' }));
+  const picker = find(view.tree, (e) => e.type === 'select' && e.props['aria-label'] === 'Model');
+  picker.props.onChange({ target: { value: elements(picker).find((e) => e.type === 'option').props.value } });
+  await view.settle();
+  entries = [mine];
+  shownAgain();
+  await view.settle();
+  assert.equal(createOff(view), true);
+  assert.match(words(view.tree), /Close this and open New Bot to try again\./);
 });
 
 test('the strategist asks for its list again, and an older list does not win', async () => {

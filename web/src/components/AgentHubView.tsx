@@ -462,9 +462,9 @@ export const AgentHubView: React.FC = () => {
     setNewModel(null);
   };
 
-  // A picked model cannot be checked without the list, and the built-in test
-  // model must not take its place.
-  const pickUnchecked = !models?.ready && newModel !== null && newModel !== choiceKey(BUILTIN);
+  // While the list is on its way, and for a picked model without a full list,
+  // the built-in test model must not take another's place.
+  const pickUnchecked = newModel === choiceKey(BUILTIN) ? false : newModel === null ? !models && !listFailed : !models?.ready;
 
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1261,9 +1261,11 @@ export const AgentHubView: React.FC = () => {
               <button type="button" className="btn" onClick={closeNewBot}>Cancel</button>
               {pickUnchecked && (
                 <span role="status" style={{ alignSelf: 'center', fontSize: 12, color: 'var(--text-secondary)' }}>
-                  {listFailed
+                  {listFailed || models
                     ? 'The model you picked cannot be checked. Close this and open New Bot to try again.'
-                    : 'The model you picked is being checked again.'}
+                    : newModel === null
+                      ? 'The list of models is being read.'
+                      : 'The model you picked is being checked again.'}
                 </span>
               )}
               <button type="submit" className="btn primary" disabled={beingMade !== null || pickUnchecked}>{beingMade ? 'Creating…' : 'Create Bot'}</button>

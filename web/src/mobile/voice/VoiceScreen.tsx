@@ -383,9 +383,7 @@ export default function VoiceScreen(_props: ScreenProps) {
               ? 'Local Only lock on'
               : localOnly === false
                 ? 'Local Only lock off'
-                : loading
-                  ? 'Checking…'
-                  : `Local Only lock: ${TREATED_AS_ON}`}
+                : `Local Only lock: ${TREATED_AS_ON}`}
           </span>
           {settings && !settings.enabled && (
             <span className="m-voice-badge" data-tone="warn">Voice off</span>
