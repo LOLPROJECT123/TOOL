@@ -2404,7 +2404,28 @@ pub struct ExternalAgentCli {
     pub protocol: String,
 }
 
+/// The known agent CLIs, each marked installed when it is found on `PATH`.
+/// Nothing is started.
 pub fn detect_external_agents() -> Vec<ExternalAgentCli> {
+    external_agents_on(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// Where `bin` is in the folders of `path`. Relative entries are passed over.
+/// On Windows the name takes one of the endings a program or script has there.
+fn find_on_path(bin: &str, path: &std::ffi::OsStr) -> Option<String> {
+    let names: Vec<String> = if cfg!(windows) {
+        ["exe", "cmd", "bat", "com"].iter().map(|end| format!("{bin}.{end}")).collect()
+    } else {
+        vec![bin.to_string()]
+    };
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|file| crate::detect::is_program(file))
+        .map(|file| file.to_string_lossy().into_owned())
+}
+
+fn external_agents_on(path: &std::ffi::OsStr) -> Vec<ExternalAgentCli> {
     let candidates = [
         ("claude-code", "Claude Code", "claude", "cli/acp"),
         ("codex", "OpenAI Codex CLI", "codex", "cli/acp"),
@@ -2420,13 +2441,7 @@ pub fn detect_external_agents() -> Vec<ExternalAgentCli> {
     candidates
         .iter()
         .map(|(id, name, bin, proto)| {
-            let resolved = crate::sandbox::scrubbed_host_command("which")
-                .arg(bin)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty());
+            let resolved = find_on_path(bin, path);
             ExternalAgentCli {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -2443,6 +2458,43 @@ pub fn detect_external_agents() -> Vec<ExternalAgentCli> {
 mod tests {
     use super::*;
     use crate::harness_engine::{hashline_apply, HashlineEdit};
+
+    #[test]
+    fn agent_clis_are_found_in_the_absolute_folders_of_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder under the current one, named in PATH without its full path.
+        let near = tempfile::tempdir_in(".").unwrap();
+        let relative = PathBuf::from(near.path().file_name().unwrap());
+        let file = |at: &std::path::Path, name: &str, runs: bool| {
+            let path = at.join(name);
+            std::fs::write(&path, "made up, never started").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if runs { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let _ = runs;
+            path
+        };
+        // Windows: an npm install is a `.cmd`. Elsewhere the plain name.
+        let (first, second) = if cfg!(windows) { ("claude.cmd", "codex.exe") } else { ("claude", "codex") };
+        let found = [("claude", file(dir.path(), first, true)), ("codex", file(dir.path(), second, true))];
+        // Not a program: no such ending on Windows, not executable elsewhere.
+        file(dir.path(), "aider", false);
+        // A folder of that name is not one either.
+        std::fs::create_dir(dir.path().join(if cfg!(windows) { "goose.exe" } else { "goose" })).unwrap();
+        file(near.path(), if cfg!(windows) { "opencode.exe" } else { "opencode" }, true);
+        assert!(relative.join(if cfg!(windows) { "opencode.exe" } else { "opencode" }).is_file(), "reachable from here");
+
+        let path = std::env::join_paths([relative.as_path(), dir.path()]).unwrap();
+        for agent in external_agents_on(&path) {
+            let want = found.iter().find(|(bin, _)| *bin == agent.binary).map(|(_, at)| at.to_string_lossy().into_owned());
+            assert_eq!(agent.installed, want.is_some(), "{}", agent.binary);
+            assert_eq!(agent.resolved_path, want, "{}", agent.binary);
+        }
+        assert!(external_agents_on(std::ffi::OsStr::new("")).iter().all(|a| !a.installed));
+    }
 
     #[tokio::test]
     async fn the_search_route_searches_the_project_folder_only() {

@@ -12,6 +12,8 @@ import {
 // The full layout also uses a layout effect, which the stand lacks.
 registerHooks({
   resolve(specifier, context, next) {
+    // The bot page's focus trap needs a real page.
+    if (specifier === '../i18n/a11y') return { url: 'data:text/javascript,export const useFocusTrap = () => {};', shortCircuit: true };
     if (specifier !== 'react') return next(specifier, context);
     const code = 'export const createElement = (type, props) => ({ type, props: props ?? {} }); const r = globalThis.standInReact; export default r; export const { useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore, useId } = r; export const useLayoutEffect = r.useEffect;';
     return { url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true };

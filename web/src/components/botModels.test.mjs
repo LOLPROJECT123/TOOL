@@ -7,9 +7,13 @@ import test from 'node:test';
 import { button, elements, find, held, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 
 const react = 'export default {}; export const { useState, useRef, useEffect } = globalThis.standInReact;';
+// The focus trap needs a real page; newBotDialog.test.mjs looks at how it is used.
+const trap = 'export const useFocusTrap = () => {};';
 registerHooks({
-  resolve: (specifier, context, next) =>
-    specifier === 'react' ? { url: `data:text/javascript,${encodeURIComponent(react)}`, shortCircuit: true } : next(specifier, context),
+  resolve: (specifier, context, next) => {
+    const stand = specifier === 'react' ? react : specifier === '../i18n/a11y' ? trap : null;
+    return stand ? { url: `data:text/javascript,${encodeURIComponent(stand)}`, shortCircuit: true } : next(specifier, context);
+  },
 });
 
 const { AgentHubView } = await import('./AgentHubView.tsx');
