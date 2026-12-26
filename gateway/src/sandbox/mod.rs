@@ -343,6 +343,18 @@ fn expected_action_summary(req: &ToolExecRequest, audit_cmd: &str, head: &crate:
     }
 }
 
+/// Shown beside an approval that is tied to a git state.
+pub const HEAD_BINDING_NOTE: &str = "This approval is for the git state the folder was in when this was asked. File changes that aren't committed, before or after you approve, don't cancel it.";
+
+/// The note for an approval, from the workspace HEAD marker recorded with it
+/// (`HeadState::hash_marker`, kept by `set_approval_head`). `None` when no git
+/// state is recorded.
+pub fn binding_note(recorded_head: Option<&str>) -> Option<&'static str> {
+    recorded_head
+        .filter(|h| h.starts_with("git:") || h.starts_with("git-unborn:"))
+        .map(|_| HEAD_BINDING_NOTE)
+}
+
 fn sha256_hex(parts: &[&[u8]]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -3959,6 +3971,9 @@ pub(crate) fn authorize(
             let mut approval_public = approval.clone();
             if let Some(obj) = approval_public.as_object_mut() {
                 obj.remove("code");
+                if let Some(note) = binding_note(Some(&head.hash_marker())) {
+                    obj.insert("binding_note".into(), note.into());
+                }
             }
             return Ok(Authz::Refused(ToolExecResult {
                 status: "approval_required".into(),

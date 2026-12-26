@@ -79,6 +79,10 @@ pub struct PhoneApprovalCard {
     /// this computer; deny works here.
     pub can_approve_here: bool,
     pub note: Option<&'static str>,
+    /// See `crate::sandbox::binding_note`. Omitted when no git state is
+    /// recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_note: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,6 +218,7 @@ pub fn phone_cards(state: &AppState, pending: &[PendingApproval], now: DateTime<
                 requested_by: a.requested_by.as_deref().map(label),
                 can_approve_here: block.is_none(),
                 note: block,
+                binding_note: card.binding_note,
             }
         })
         .collect()

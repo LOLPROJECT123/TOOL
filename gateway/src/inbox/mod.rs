@@ -78,6 +78,9 @@ pub struct InboxCard {
     pub status: String, // open | resolved | expired
     pub answer: Option<String>,
     pub created_at: String,
+    /// Approval cards only: see `crate::sandbox::binding_note`. Not stored.
+    #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub binding_note: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -274,6 +277,7 @@ impl InboxState {
             status: "open".to_string(),
             answer: None,
             created_at,
+            binding_note: None,
         })
     }
 
@@ -304,6 +308,7 @@ impl InboxState {
                 status,
                 answer: r.get(9)?,
                 created_at: r.get(10)?,
+                binding_note: None,
             })
         })?;
         match rows.next() {
@@ -521,6 +526,7 @@ impl InboxState {
             status: "open".into(),
             answer: None,
             created_at: a.created_at.clone(),
+            binding_note: crate::sandbox::binding_note(a.workspace_head.as_deref()),
         }
     }
 
@@ -567,6 +573,7 @@ impl InboxState {
                     status,
                     answer: r.get(9)?,
                     created_at: r.get(10)?,
+                    binding_note: None,
                 })
             })
             .ok()
@@ -612,6 +619,7 @@ impl InboxState {
                         status: "running".into(),
                         answer: None,
                         created_at: s.updated_at.clone(),
+                        binding_note: None,
                     });
                 } else if s.status == "idle" {
                     let id = format!("sess-unread-{}", s.id);
@@ -637,6 +645,7 @@ impl InboxState {
                         status: "unread".into(),
                         answer: None,
                         created_at: s.updated_at.clone(),
+                        binding_note: None,
                     });
                 }
             }

@@ -3,6 +3,7 @@
 //! that fails when the guard is removed; the PR lists the mutation runs.
 
 use super::*;
+use crate::sandbox::HEAD_BINDING_NOTE;
 use crate::principal::{sha256_hex, AgentPrincipal, DevicePrincipal, OwnerPrincipal, Principal};
 use axum::body::Body;
 use axum::extract::Request;
@@ -884,6 +885,91 @@ async fn hidden_characters_are_approved_only_on_this_computer() {
     }
 }
 
+/// Ask the exec route to run `command`; returns the `approval` object of the
+/// answer that asks the owner.
+async fn exec_asks(e: &Env, command: &str) -> Value {
+    let body = json!({ "session_id": "s1", "actor": "owner", "tool_name": "shell_exec", "command": command, "source_trust": "user",
+                       "sandbox_mode": "workspace_write", "approval_policy": "untrusted" });
+    let (st, resp) = call(&e.app, "POST", "/api/sandbox/exec", Some(ROOT), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(j(&resp)["status"], "approval_required", "{resp}");
+    j(&resp)["approval"].clone()
+}
+
+/// The phone card and the inbox card of one approval, as the routes send them.
+async fn both_cards(e: &Env, tok: &str, id: &str) -> [Value; 2] {
+    let phone_card = list(e, tok).await.into_iter().find(|c| c["id"] == id).unwrap();
+    let (st, body) = call(&e.app, "GET", "/api/inbox", Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let inbox_card = j(&body)["needs_you"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    [phone_card, inbox_card]
+}
+
+fn workspace_git(ws: &std::path::Path, args: &[&str]) -> String {
+    let out = crate::sandbox::scrubbed_host_command("git").arg("-C").arg(ws).args(args).output().expect("git installed");
+    assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// #107: a repository with no commit yet records a git state too, so the
+/// exec answer and both cards carry the note.
+#[tokio::test]
+async fn unborn_head_approval_carries_the_note() {
+    let e = env();
+    let ws = e.state.config.data_dir.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    workspace_git(&ws, &["init", "-q"]);
+    let (tok, _) = phone(&e, BOTH).await;
+
+    let asked = exec_asks(&e, "echo hi").await;
+    assert_eq!(asked["binding_note"], HEAD_BINDING_NOTE, "{asked}");
+    let id = asked["id"].as_str().unwrap();
+    for card in both_cards(&e, &tok, id).await {
+        assert_eq!(card["binding_note"], HEAD_BINDING_NOTE, "{card}");
+        assert!(card["summary"].as_str().unwrap().ends_with(" @ HEAD (no commits yet)"), "{card}");
+    }
+}
+
+/// #107: the note comes from the recorded git state, not from the summary. A
+/// folder without git gets none, even when the command ends like a HEAD suffix.
+#[tokio::test]
+async fn no_git_state_means_no_note_whatever_the_command_says() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+
+    let asked = exec_asks(&e, "echo hi @ HEAD 0123456789ab").await;
+    assert!(asked.get("binding_note").is_none(), "{asked}");
+    let id = asked["id"].as_str().unwrap();
+    for card in both_cards(&e, &tok, id).await {
+        assert!(card["summary"].as_str().unwrap().ends_with(" @ HEAD 0123456789ab"), "{card}");
+        assert!(card.get("binding_note").is_none(), "{card}");
+    }
+}
+
+/// #107: a row stored before this note existed (plain summary, git state
+/// recorded) gets it; the same summary with no recorded state does not.
+#[tokio::test]
+async fn stored_rows_get_the_note_from_the_recorded_state_only() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let summary = "shell_exec (WorkspaceWrite): echo hi @ HEAD 0123456789ab";
+    let (recorded, _) = approval(&e, "s1", summary, "low", 10);
+    e.state.db.set_approval_head(&recorded, "git:0123456789abcdef0123456789abcdef01234567").unwrap();
+    let (unrecorded, _) = approval(&e, "s1", summary, "low", 10);
+
+    // The list `/api/approvals` sends carries it too.
+    let rows = e.state.db.list_approvals().unwrap();
+    let row = rows.iter().find(|r| r["id"] == recorded.as_str()).unwrap();
+    assert_eq!(row["binding_note"], HEAD_BINDING_NOTE, "{row}");
+
+    for card in both_cards(&e, &tok, &recorded).await {
+        assert_eq!(card["binding_note"], HEAD_BINDING_NOTE, "{card}");
+    }
+    for card in both_cards(&e, &tok, &unrecorded).await {
+        assert!(card.get("binding_note").is_none(), "{card}");
+    }
+}
+
 /// #27: sandbox approvals in a git workspace end with ` @ HEAD <12 hex>`.
 /// Such a summary is shown exactly and stays approvable from the phone;
 /// after a commit, the approved request no longer matches and nothing runs.
@@ -907,12 +993,18 @@ async fn head_bound_approval_is_approvable_from_the_phone() {
 
     let (tok, _) = phone(&e, BOTH).await;
     let (id, code, stored) = sandbox_approval(&e, "s1", "shell_exec", "echo hi").await;
-    assert!(stored.ends_with(&format!(" @ HEAD {}", &head[..12])), "{stored}");
+    // Nothing is added to the stored summary, so the phone's length limit is
+    // spent on the request itself.
+    assert_eq!(stored, format!("shell_exec (WorkspaceWrite): echo hi @ HEAD {}", &head[..12]));
     assert!(phone_text(&stored).1, "{stored}");
     let cards = list(&e, &tok).await;
     let card = cards.iter().find(|c| c["id"] == id.as_str()).unwrap();
     assert_eq!(card["can_approve_here"], true, "{card}");
     assert!(card["summary"].as_str().unwrap().contains(&head[..12]), "{card}");
+    for card in both_cards(&e, &tok, &id).await {
+        assert_eq!(card["binding_note"], HEAD_BINDING_NOTE, "{card}");
+    }
+    assert_eq!(exec_asks(&e, "echo again").await["binding_note"], HEAD_BINDING_NOTE);
     let h = hash_in(&cards, &id);
     let (st, resp) = decide(&e, &tok, &id, json!({ "payload_hash": h, "code": code, "decision": "approved" })).await;
     assert_eq!(st, StatusCode::OK, "{resp}");

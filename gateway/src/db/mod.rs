@@ -112,6 +112,9 @@ pub struct PendingApproval {
     /// Server-derived requester the approval is bound to (`owner` /
     /// `agent:<id>`); `None` for approvals that record none.
     pub requested_by: Option<String>,
+    /// Workspace HEAD marker recorded with a sandbox approval (#27); `None`
+    /// for approvals that record none.
+    pub workspace_head: Option<String>,
 }
 
 impl PendingApproval {
@@ -124,7 +127,7 @@ impl PendingApproval {
     }
 }
 
-const PENDING_APPROVAL_COLS: &str = "id, session_id, action_summary, risk_level, expires_at, created_at, workspace, requested_by";
+const PENDING_APPROVAL_COLS: &str = "id, session_id, action_summary, risk_level, expires_at, created_at, workspace, requested_by, workspace_head";
 
 fn map_pending_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingApproval> {
     Ok(PendingApproval {
@@ -136,6 +139,7 @@ fn map_pending_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingApprov
         created_at: r.get(5)?,
         workspace: r.get(6)?,
         requested_by: r.get(7)?,
+        workspace_head: r.get(8)?,
     })
 }
 
@@ -1550,12 +1554,12 @@ impl Database {
     pub fn list_approvals(&self) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at, requested_by
+            "SELECT id, session_id, action_summary, risk_level, code, status, decided_by, expires_at, created_at, consumed_at, requested_by, workspace_head
              FROM approvals ORDER BY created_at DESC LIMIT 50",
         )?;
         let rows = stmt
             .query_map([], |r| {
-                Ok(serde_json::json!({
+                let mut row = serde_json::json!({
                     "id": r.get::<_, String>(0)?,
                     "session_id": r.get::<_, String>(1)?,
                     "action_summary": r.get::<_, String>(2)?,
@@ -1570,7 +1574,12 @@ impl Database {
                     // (`owner` / `agent:<id>`); null for approvals not made
                     // by the tool sandbox.
                     "requested_by": r.get::<_, Option<String>>(10)?
-                }))
+                });
+                let head = r.get::<_, Option<String>>(11)?;
+                if let Some(note) = crate::sandbox::binding_note(head.as_deref()) {
+                    row["binding_note"] = note.into();
+                }
+                Ok(row)
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
