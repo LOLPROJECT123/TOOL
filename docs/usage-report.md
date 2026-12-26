@@ -17,6 +17,10 @@ The Metrics & Usage page has a card with two lists for the last 7, 30 or 90 days
 - A stored amount or token count that cannot be read is counted as "not readable", not as 0.
 - All temporary chats are one line. Calls that belong to no saved chat (bots, the `/v1` interface) are "Other calls".
 
+## On the phone
+
+The phone layout has a screen "Usage and limits" (under More). It shows what is left under each cap, provider balances with their age, your notes on account end dates, the two lists above for the last 30 days, and spend per day for 30 days. It reads the same routes as the desktop and changes nothing. Balances are read only after "Show balances". Opening them, and each question there, asks the providers you switched on; each is asked at most every 15 minutes, unless you press "Ask now". Nothing is sent on a timer. It needs a browser paired as the owner: a phone approval token can only see and decide approvals.
+
 ## Limits
 
 - Only the newest 20,000 records of each kind are read. The card says when calls of the period may be older than those.
