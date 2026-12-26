@@ -5,11 +5,11 @@
 //! paused), and the only way back into On is a real answer on the sign
 //! followed by a hand-back. Any state can go to Off.
 
+use super::cards::Card;
 use super::desk::{Clock, Desk, Record, Sign};
-use super::gate::{may_touch, resolve, Gate};
+use super::gate::Gate;
 use super::never::{why_never, why_never_program};
-use super::rules::{describe, needs_yes, Ask};
-use super::run::Run;
+use super::run::{Head, Run};
 use super::state::*;
 use super::types::*;
 use super::watch::{Halt, RealInput, Watch};
@@ -32,6 +32,10 @@ pub struct Session {
     acts: u32,
     look: Option<Look>,
     looks: u64,
+    /// The steps the owner said no to.
+    refused: Vec<String>,
+    /// Noes in a row.
+    noes: u32,
     unanswered: u32,
     /// The steps running now.
     run: Option<Run>,
@@ -52,6 +56,8 @@ impl Session {
             acts: 0,
             look: None,
             looks: 0,
+            refused: Vec::new(),
+            noes: 0,
             unanswered: 0,
             run: None,
             notice: None,
@@ -111,9 +117,81 @@ impl Session {
     /// The gate let `step` through: count it and take it off the list.
     pub(in crate::hands) fn step_let_through(&mut self, step: &Step) {
         self.acts += 1;
-        if let Some(run) = &mut self.run {
+        // A step that is not the next of the list may move the cursor or change
+        // the screen, so the rest of the list is dropped.
+        if self.head(step).is_none() {
+            self.run = None;
+        } else if let Some(run) = &mut self.run {
             run.used(step);
         }
+    }
+
+    pub(in crate::hands) fn app_of(&self, exe: &Path) -> Option<AppRef> {
+        self.apps.iter().find(|a| a.exe == exe).cloned()
+    }
+
+    /// The running step at the head of the list, if it is exactly `step`.
+    pub(in crate::hands) fn head(&self, step: &Step) -> Option<Head<'_>> {
+        self.run.as_ref()?.head(step)
+    }
+
+    pub(in crate::hands) fn said_no(&self, key: &str) -> bool {
+        self.refused.iter().any(|k| k == key)
+    }
+
+    /// Remember the refused steps; returns how many noes there were in a row.
+    pub(in crate::hands) fn count_no(&mut self, keys: Vec<String>) -> u32 {
+        self.refused.extend(keys);
+        self.noes += 1;
+        self.noes
+    }
+
+    pub(in crate::hands) fn forget_noes(&mut self) {
+        self.noes = 0;
+    }
+
+    pub(in crate::hands) fn open_card_mut(&mut self, id: Uuid) -> Option<&mut Card> {
+        match &mut self.state {
+            State::Held { pending: Some(Pending::Card(card)), .. } if card.id() == id => Some(card),
+            _ => None,
+        }
+    }
+
+    /// Take the open card out. A card cannot be copied, so this is the one there
+    /// is.
+    pub(in crate::hands) fn take_card(&mut self) -> Option<Card> {
+        let State::Held { pending, .. } = &mut self.state else { return None };
+        match pending.take() {
+            Some(Pending::Card(card)) => Some(card),
+            other => {
+                *pending = other;
+                None
+            }
+        }
+    }
+
+    /// Take card `id` out of a hand-back that is about to run its steps.
+    pub(in crate::hands) fn take_next_card(&mut self, id: Uuid) -> Option<Card> {
+        let State::HandBack { next, .. } = &mut self.state else { return None };
+        match next.take() {
+            Some(Pending::Card(card)) if card.id() == id => Some(card),
+            other => {
+                *next = other;
+                None
+            }
+        }
+    }
+
+    /// A no while steps are running, or about to go on, stops them, whichever
+    /// card it names. `false` if there is nothing to stop.
+    pub(in crate::hands) fn stop_by_no(&mut self) -> bool {
+        let about_to_go_on = matches!(self.state, State::HandBack { next: Some(_), .. });
+        if !self.has_next() && !about_to_go_on {
+            return false;
+        }
+        self.hold(Why::OwnerPause, None);
+        self.notice = Some(Refusal::StoppedByNo);
+        true
     }
 
     pub(in crate::hands) fn has_next(&self) -> bool {
@@ -211,7 +289,9 @@ impl Session {
     }
 
     pub fn pause(&mut self) {
-        if matches!(self.state, State::On | State::HandBack { .. }) {
+        // Held with a card or a waiting step, a pause drops it: the owner's
+        // pause beats what was still to be answered.
+        if matches!(self.state, State::On | State::HandBack { .. } | State::Held { pending: Some(_), .. }) {
             self.hold(Why::OwnerPause, None);
         }
     }
@@ -223,34 +303,8 @@ impl Session {
         }
     }
 
-    /// A step asked in the owner's page. A free step waits for the answer on
-    /// the sign and replaces an older waiting step. A step that needs a yes is
-    /// answered with `NeedsYes`.
-    pub fn ask_step(&mut self, step: Step, desk: &dyn Desk) -> Result<(), Refusal> {
-        match self.state {
-            State::On | State::Held { .. } => {}
-            State::Off => return Err(Refusal::Off),
-            _ => return Err(Refusal::Waiting),
-        }
-        self.check_time()?;
-        let (window, element) = resolve(self.look.as_ref(), desk, &step)?;
-        may_touch(self, &window)?;
-        if element.as_ref().is_some_and(|e| e.password || e.kind == Kind::PasswordField) {
-            return Err(Refusal::Password);
-        }
-        match needs_yes(&step, element.as_ref()) {
-            Ask::Free => {}
-            Ask::Never => return Err(Refusal::CopyPaste),
-            Ask::InList | Ask::Alone => return Err(Refusal::NeedsYes),
-        }
-        let line = format!("Next: {}.", describe(&step, element.as_ref(), &app_name(&window.app.exe)));
-        let waiting = Waiting { step, window: window.id, line };
-        self.hold(Why::StepWaiting, Some(Pending::Free(waiting)));
-        Ok(())
-    }
-
-    /// An answer given on the sign. Start and continue need the proof of a
-    /// real key or click.
+    /// An answer given on the sign. Start, yes and continue need the proof of
+    /// a real key or click.
     pub fn on_sign(
         &mut self,
         answer: SignAnswer,
@@ -258,7 +312,8 @@ impl Session {
         desk: &dyn Desk,
         watch: &dyn Watch,
     ) -> Result<(), Refusal> {
-        if answer != SignAnswer::End && proof.is_none() {
+        let needs_hand = matches!(answer, SignAnswer::Start | SignAnswer::Yes(_) | SignAnswer::Continue);
+        if needs_hand && proof.is_none() {
             return Err(Refusal::NeedsRealHand);
         }
         if matches!(self.state, State::Off) {
@@ -290,8 +345,21 @@ impl Session {
                 }
                 _ => return Err(Refusal::Waiting),
             },
+            SignAnswer::Yes(id) => {
+                let proof = proof.ok_or(Refusal::NeedsRealHand)?;
+                Some(Pending::Card(self.answer_yes(id, proof)?))
+            }
+            SignAnswer::No(id) => {
+                if !self.answer_no(id, proof.is_some())? {
+                    return Ok(());
+                }
+                None
+            }
             SignAnswer::Continue => {
                 let State::Held { pending, .. } = &mut self.state else { return Err(Refusal::Waiting) };
+                if matches!(pending, Some(Pending::Card(_))) {
+                    return Err(Refusal::Waiting);
+                }
                 pending.take()
             }
             SignAnswer::End => return Ok(()),
@@ -303,6 +371,7 @@ impl Session {
     /// The window that must be in front before `next` can run.
     fn target_of(next: &Option<Pending>) -> Option<u64> {
         match next {
+            Some(Pending::Card(card)) => card.front(),
             Some(Pending::Free(waiting)) => Some(waiting.window),
             None => None,
         }
@@ -342,7 +411,7 @@ impl Session {
         self.notice = Some(problem);
     }
 
-    /// Time passing: limits and the hand-back.
+    /// Time passing: limits, the card's wait and the hand-back.
     pub fn tick(&mut self, desk: &dyn Desk, watch: &dyn Watch) {
         if matches!(self.state, State::Off) {
             return;
@@ -359,6 +428,12 @@ impl Session {
         let now = self.now();
         match &self.state {
             State::Armed { since } if now.duration_since(*since) >= ARMED_FOR => self.end(None),
+            State::Held { pending: Some(Pending::Card(card)), .. }
+                if now.duration_since(card.made()) >= CARD_WAITS =>
+            {
+                self.hold(Why::OwnerPause, None);
+                self.notice = Some(Refusal::CardExpired);
+            }
             State::On => {
                 if let Some(halt) = watch.halted() {
                     self.halted(halt);
@@ -385,20 +460,34 @@ impl Session {
                 if !ready() || watch.halted().is_some() {
                     return;
                 }
-                self.go_on();
+                self.go_on(desk);
             }
             _ => {}
         }
     }
 
     /// The end of a hand-back. The only place a session becomes On.
-    fn go_on(&mut self) {
+    fn go_on(&mut self, desk: &dyn Desk) {
         let State::HandBack { next, .. } = &mut self.state else { return };
         let next = next.take();
         self.state = State::On;
         self.notice = None;
-        if let Some(Pending::Free(waiting)) = next {
-            self.run = Some(Run::free(waiting.step, self.look.as_ref()));
+        match next {
+            Some(Pending::Card(card)) => {
+                let looked = self.look(desk, Asker::Model);
+                // A look can end the session; its reason stays as it is.
+                if matches!(self.state, State::Off) {
+                    return;
+                }
+                let now = self.now();
+                let run = looked.ok().and_then(|()| Gate.still_fits(card, self.look.as_ref()?, now));
+                if run.is_none() {
+                    self.notice = Some(Refusal::Changed);
+                }
+                self.run = run;
+            }
+            Some(Pending::Free(waiting)) => self.run = Some(Run::free(waiting.step, self.look.as_ref())),
+            None => {}
         }
     }
 
@@ -415,13 +504,15 @@ impl Session {
             State::HandBack { .. } => GOES_ON.to_string(),
             State::On => format!("TOOL is controlling {apps}"),
             State::Held { why, pending } => {
-                if let Some(Pending::Free(waiting)) = pending {
-                    lines.push(waiting.line.clone());
+                match pending {
+                    Some(Pending::Card(card)) => lines.push(card.shown().to_string()),
+                    Some(Pending::Free(waiting)) => lines.push(waiting.line.clone()),
+                    None => {}
                 }
                 match why {
-                    Why::StepWaiting | Why::AskedOwner | Why::NotInFront => Refusal::Waiting.to_string(),
+                    Why::Card | Why::StepWaiting | Why::AskedOwner | Why::NotInFront => Refusal::Waiting.to_string(),
                     Why::OwnerInput | Why::HandBackTooLong => Refusal::UsingComputer.to_string(),
-                    Why::OwnerPause => "Paused".to_string(),
+                    Why::OwnerPause | Why::ThreeNos => "Paused".to_string(),
                 }
             }
         };

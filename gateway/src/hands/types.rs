@@ -308,6 +308,7 @@ pub enum Refusal {
     FocusUnknown,
     NotRecorded,
     RecordIncomplete,
+    StoppedByNo,
     FocusElsewhere(String),
     NotInFront(String),
     ClickToFront(String),
@@ -347,6 +348,7 @@ impl fmt::Display for Refusal {
             Refusal::FocusUnknown => "TOOL cannot tell where the cursor is, so it does not press the key.",
             Refusal::NotRecorded => "TOOL could not write its record, so it did not act.",
             Refusal::RecordIncomplete => "TOOL could not write how the step ended. Stopped.",
+            Refusal::StoppedByNo => "Stopped. The step that was under way may have been done.",
             Refusal::FocusElsewhere(app) => return write!(f, "The cursor is not in {app}'s window."),
             Refusal::NotInFront(app) => return write!(f, "{app} is not in front."),
             Refusal::ClickToFront(app) => {

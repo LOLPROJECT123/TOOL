@@ -1,5 +1,6 @@
 //! A session with the stand-in desktop around it, for the tests.
 
+use super::cards::Asked;
 use super::fake::*;
 use super::gate::Gate;
 use super::samples::*;
@@ -9,9 +10,14 @@ use super::types::*;
 use super::watch::stand_in::FakeWatch;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 pub fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+
+pub fn named(kind: Kind, name: &str) -> Target {
+    Target::Named { exe: EXE.into(), kind, name: name.into() }
 }
 
 pub struct Rig {
@@ -59,11 +65,16 @@ pub fn on() -> Rig {
 }
 
 /// Every state the tests can put a session in.
-pub const STATES: [&str; 6] = ["off", "armed", "hand-back", "on", "free", "paused"];
+pub const STATES: [&str; 7] = ["off", "armed", "hand-back", "on", "card", "free", "paused"];
 
 pub fn in_state(name: &str) -> Rig {
     if name == "off" {
         return rig();
+    }
+    if name == "card" {
+        let mut r = on();
+        r.card(vec![r.press("Save")]).unwrap();
+        return r;
     }
     if name == "armed" {
         let mut r = rig();
@@ -121,8 +132,34 @@ impl Rig {
     pub fn clear(&mut self, step: &Step) -> Result<(), Refusal> {
         Gate.step(&mut self.s, &self.desk, &*self.watch, step).map(|_| ())
     }
+    /// One step asked in the page.
     pub fn ask(&mut self, step: Step) -> Result<(), Refusal> {
-        self.s.ask_step(step, &self.desk)
+        match self.request(Asker::Owner, vec![step])? {
+            Asked::Waiting => Ok(()),
+            Asked::Card(_) => panic!("not a waiting step"),
+        }
+    }
+    /// Steps asked by the model, on a card.
+    pub fn card(&mut self, steps: Vec<Step>) -> Result<Uuid, Refusal> {
+        match Gate.ask(&mut self.s, &self.desk, Asker::Model, steps)? {
+            Asked::Card(id) => Ok(id),
+            Asked::Waiting => panic!("no card"),
+        }
+    }
+    pub fn request(&mut self, who: Asker, steps: Vec<Step>) -> Result<Asked, Refusal> {
+        Gate.ask(&mut self.s, &self.desk, who, steps)
+    }
+    /// A card, read to its end, answered yes, and the hand-back run.
+    pub fn yes(&mut self, steps: Vec<Step>) -> Uuid {
+        let id = self.card(steps).unwrap();
+        self.s.card_read(id);
+        self.sign(SignAnswer::Yes(id)).unwrap();
+        self.go();
+        assert_eq!(*self.s.state(), State::On);
+        id
+    }
+    pub fn typing(&self, text: &str) -> Step {
+        Step::Type { target: self.seen("File name"), text: text.into() }
     }
     /// A free step asked in the page, continued and handed back: it is next.
     pub fn waiting_next(&mut self, step: Step) {

@@ -86,6 +86,8 @@ pub struct World {
     pub before_act: Option<Change>,
     /// The owner touches something between the gate's check and the act.
     pub touch_before_act: bool,
+    /// Elements that exist once the element with this name was acted on.
+    pub appears: Vec<(String, Element)>,
 }
 
 pub struct FakeDesk {
@@ -178,6 +180,11 @@ impl Desk for FakeDesk {
                 world.front = Some(window);
             }
             return Ok(Done::Front { came: !world.front_refused });
+        }
+        if let Some(name) = cleared.element().map(|e| e.name.clone()) {
+            let (now, later): (Vec<_>, Vec<_>) = world.appears.drain(..).partition(|(n, _)| *n == name);
+            world.appears = later;
+            world.elements.extend(now.into_iter().map(|(_, e)| e));
         }
         Ok(Done::Did)
     }

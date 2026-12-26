@@ -6,15 +6,24 @@ use super::types::*;
 use super::watch::{Halt, Watch};
 use std::cell::RefCell;
 use std::time::Duration;
+use uuid::Uuid;
 
 #[test]
 fn on_is_reached_only_through_the_hand_back() {
     for state in STATES {
-        for mv in 0..15 {
+        for mv in 0..19 {
             let mut r = in_state(state);
             let was_on = matches!(r.s.state(), State::On);
             let was_handed_back = matches!(r.s.state(), State::HandBack { .. });
+            let id = match r.s.state() {
+                State::Held { pending: Some(Pending::Card(card)), .. } => card.id(),
+                _ => Uuid::new_v4(),
+            };
             match mv {
+                15 => drop(r.sign(SignAnswer::Yes(id))),
+                16 => drop(r.sign(SignAnswer::No(id))),
+                17 => drop(r.sign_without_hand(SignAnswer::Yes(id))),
+                18 => drop(r.sign_without_hand(SignAnswer::No(id))),
                 0 => drop(r.sign(SignAnswer::Start)),
                 1 => drop(r.sign(SignAnswer::Continue)),
                 2 => drop(r.sign(SignAnswer::End)),
@@ -41,7 +50,7 @@ fn on_is_reached_only_through_the_hand_back() {
 
 #[test]
 fn owner_input_changes_nothing_while_armed_or_held() {
-    for state in ["armed", "free", "paused"] {
+    for state in ["armed", "card", "free", "paused"] {
         let mut r = in_state(state);
         let before = format!("{:?}", r.s.state());
         r.watch.owner_touches();
@@ -238,7 +247,7 @@ fn a_lost_watch_a_stop_or_an_unseen_act_ends_the_session() {
     r.watch.clear_halt();
     assert_eq!(r.watch.halted(), Some(Halt::StopKey));
 
-    for state in ["armed", "on", "free", "hand-back"] {
+    for state in ["armed", "on", "card", "free", "hand-back"] {
         let mut r = in_state(state);
         r.watch.set(|w| w.alive = false);
         r.tick();

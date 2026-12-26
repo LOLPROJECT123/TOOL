@@ -1,9 +1,13 @@
 //! The states of a session, the answers the sign can give and the limits.
 
+use super::cards::Card;
 use super::types::Step;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 pub const ARMED_FOR: Duration = Duration::from_secs(60);
+pub const CARD_WAITS: Duration = Duration::from_secs(120);
+pub const NOES_PAUSE: u32 = 3;
 pub const QUIET: Duration = Duration::from_millis(1500);
 pub const HAND_BACK_LIMIT: Duration = Duration::from_secs(20);
 pub const MAX_TIME: Duration = Duration::from_secs(60 * 60);
@@ -24,6 +28,8 @@ impl Default for Limits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
+    Card,
+    ThreeNos,
     StepWaiting,
     OwnerInput,
     OwnerPause,
@@ -54,6 +60,7 @@ pub struct Waiting {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pending {
+    Card(Card),
     Free(Waiting),
 }
 
@@ -70,6 +77,8 @@ pub enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignAnswer {
     Start,
+    Yes(Uuid),
+    No(Uuid),
     Continue,
     End,
 }
