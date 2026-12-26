@@ -27,10 +27,18 @@ fn the_service_rules_are_these_and_stand_in_every_profile() {
             "(deny job-creation",
             "(deny user-preference-read user-preference-write",
             "(deny distributed-notification-post",
+            "(deny signal",
+            "(allow signal",
+            "(deny process-info*",
+            "(allow process-info*",
+            "(deny sysctl-read",
+            "(deny mach-priv*",
         ]
     );
     assert_eq!(RULES[1].matches("(global-name \"com.apple.").count(), 5);
     assert_eq!(RULES[1].matches("-name").count(), 5, "names only, no patterns");
+    assert_eq!(RULES[9], "(allow signal (target same-sandbox))");
+    assert_eq!(RULES[11], "(allow process-info* (target same-sandbox))");
     for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Container] {
         let text = profile(mode.clone(), "/not-there/project").unwrap();
         assert!(text.contains(&format!("(deny file-write*){}", rules())), "{mode:?}: {text}");
@@ -259,5 +267,309 @@ mod macos {
                       && echo f > f && git add f && git commit -q -m one && git log --format=%an";
         let out = asked(&ws, &["/bin/sh", "-c", script], Some(&home)).await;
         assert_eq!(String::from_utf8_lossy(&out.stdout), "x\n", "{out:?}");
+    }
+
+    /// Makes the default device and compiles a compute function from source.
+    const METAL: &str = "#import <Foundation/Foundation.h>\n\
+        #import <Metal/Metal.h>\n\
+        int main(void) {\n\
+          @autoreleasepool {\n\
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();\n\
+            NSError *error = nil;\n\
+            id<MTLLibrary> library = [device newLibraryWithSource:@\"kernel void nothing(device float *x [[buffer(0)]]) { x[0] = 1; }\" options:nil error:&error];\n\
+            id<MTLFunction> function = [library newFunctionWithName:@\"nothing\"];\n\
+            BOOL compiled = function != nil && [device newComputePipelineStateWithFunction:function error:&error] != nil;\n\
+            printf(\"device %s, compiled %s\\n\", device ? \"yes\" : \"no\", compiled ? \"yes\" : \"no\");\n\
+          }\n\
+          return 0;\n\
+        }\n";
+
+    /// Only reports: the outcome is for a person to read, and fails nothing.
+    #[tokio::test]
+    async fn the_graphics_processor_is_reported() {
+        if !sandbox_required_for_test() || !real_sandbox_or_skip("the_graphics_processor_is_reported") {
+            return;
+        }
+        let (_t, ws, _outside) = fixture();
+        std::fs::write(ws.join("metal.m"), METAL).unwrap();
+        let program = ws.join("metal");
+        let built = Command::new("/usr/bin/cc")
+            .args(["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreGraphics", "metal.m", "-o", "metal"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        if !built.status.success() {
+            let errors = String::from_utf8_lossy(&built.stderr);
+            let last = errors.lines().rev().find(|l| l.contains("error")).unwrap_or_default();
+            println!("EVIDENCE metal: not decided on this machine: {last}");
+            return;
+        }
+        if own(program.to_str().unwrap(), &[]).stdout != b"device yes, compiled yes\n" {
+            println!("EVIDENCE metal: not decided on this machine");
+            return;
+        }
+        let out = asked(&ws, &["./metal"], None).await;
+        let said = String::from_utf8_lossy(&out.stdout);
+        if !said.contains("device ") {
+            println!("EVIDENCE metal: no answer, exit code {:?}, timed_out {}", out.exit_code, out.timed_out);
+            return;
+        }
+        let word = |yes: bool| if yes { "yes" } else { "no" };
+        println!("EVIDENCE metal: device {}, compiled {}", word(said.contains("device yes")), word(said.contains("compiled yes")));
+    }
+
+    /// A program of the test's own that sleeps, ended when dropped.
+    struct Sleeping(std::process::Child);
+
+    impl Sleeping {
+        fn start(mark: &str) -> Sleeping {
+            Sleeping(Command::new("/bin/sleep").arg("60").env("TOOL_TEST_MARK", mark).spawn().unwrap())
+        }
+    }
+
+    impl Drop for Sleeping {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether there is a program with this number.
+    fn running(pid: &str) -> bool {
+        own("/bin/kill", &["-0", pid]).status.success()
+    }
+
+    /// Waits up to 5 s for the program with this number to be gone.
+    fn gone(pid: &str) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while running(pid) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        !running(pid)
+    }
+
+    #[tokio::test]
+    async fn a_command_signals_only_what_it_started() {
+        if !real_sandbox_or_skip("a_command_signals_only_what_it_started") {
+            return;
+        }
+        let (_t, ws, _outside) = fixture();
+        let mut control = Sleeping::start("control");
+        assert!(own("/bin/kill", &["-TERM", &control.0.id().to_string()]).status.success(), "control");
+        assert!(!control.0.wait().unwrap().success(), "control");
+
+        let mut other = Sleeping::start("other");
+        let out = asked(&ws, &["/bin/sh", "-c", &format!("kill -TERM {}", other.0.id())], None).await;
+        assert_ne!(out.exit_code, Some(0), "{out:?}");
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(other.0.try_wait().unwrap().is_none(), "{out:?}");
+
+        // What the command started itself it still ends.
+        let out = asked(&ws, &["/bin/sh", "-c", "sleep 60 & kill $!; wait $!; echo $?"], None).await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "143\n", "{out:?}");
+
+        // A program that one of its own started.
+        let script = "sh -c 'sleep 60 & echo $! > g; wait' & i=0; while [ ! -s g ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; kill -TERM $(cat g); echo $?; kill $!";
+        let out = asked(&ws, &["/bin/sh", "-c", script], None).await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n", "{out:?}");
+        let pid = std::fs::read_to_string(ws.join("g")).unwrap();
+        assert!(gone(pid.trim()), "{out:?}");
+
+        // And one of its own may signal the shell that started it.
+        let script = "trap 'echo signalled' TERM; sh -c 'kill -TERM $PPID'; echo end";
+        let out = asked(&ws, &["/bin/sh", "-c", script], None).await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "signalled\nend\n", "{out:?}");
+    }
+
+    /// Stop in TOOL is not a request of the command: it ends the run and what
+    /// the run started.
+    #[tokio::test]
+    async fn a_stop_still_ends_a_run() {
+        if !real_sandbox_or_skip("a_stop_still_ends_a_run") {
+            return;
+        }
+        let (_t, ws, _outside) = fixture();
+        let tier = expected_os_tier_for_test().unwrap();
+        let opts = RunOptions::new(Duration::from_secs(60));
+        let (cancel, file) = (opts.cancel.clone(), ws.join("pid"));
+        // Presses Stop once the command has said what it started.
+        let presses = std::thread::spawn(move || {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            let pid = loop {
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                if text.ends_with('\n') || std::time::Instant::now() >= end {
+                    break text.trim().to_string();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let was = !pid.is_empty() && running(&pid);
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            (pid, was)
+        });
+        let parts = ["/bin/sh", "-c", "sleep 60 & echo $! > pid; wait"];
+        let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, &ws, &parts, &opts).await.expect("launch");
+        let (pid, was) = presses.join().unwrap();
+        assert!(was, "the control: it was running before the stop: {out:?}");
+        assert!(out.cancelled && !out.timed_out, "{out:?}");
+        assert!(gone(&pid), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_command_sees_no_details_of_other_programs() {
+        if !real_sandbox_or_skip("a_command_sees_no_details_of_other_programs") {
+            return;
+        }
+        let (_t, ws, _outside) = fixture();
+        let mark = format!("mark-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos());
+        let other = Sleeping::start(&mark);
+        let pid = other.0.id().to_string();
+
+        // By `ps`. A `ps` that does not start in a run decides nothing.
+        let control = own("/bin/ps", &["eww", "-p", &pid]);
+        let script = format!("echo $$; ps -o pid= -p $$; ps eww -p {pid}; ps -ww -o command= -p {pid}; echo end");
+        let out = asked(&ws, &["/bin/sh", "-c", &script], None).await;
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.ends_with("end\n") && !said.contains(&mark), "{out:?}");
+        let shell = said.lines().next().unwrap_or_default();
+        let ps_ran = said.lines().skip(1).any(|l| l.trim() == shell);
+        if !ps_ran || !String::from_utf8_lossy(&control.stdout).contains(&mark) {
+            println!("EVIDENCE a_command_sees_no_details_of_other_programs by ps: not decided on this machine");
+        }
+
+        // By the system call, from a program that any user's command can start.
+        std::fs::write(
+            ws.join("read.py"),
+            "import ctypes, sys\n\
+             mib = (ctypes.c_int * 3)(1, 49, int(sys.argv[1]))\n\
+             size = ctypes.c_size_t(1 << 20)\n\
+             text = ctypes.create_string_buffer(size.value)\n\
+             done = ctypes.CDLL(None).sysctl(mib, 3, text, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0\n\
+             print('read' if done and sys.argv[2].encode() in text.raw[:size.value] else 'none')\n",
+        )
+        .unwrap();
+        let program = ws.join("read.py");
+        let control = own("/usr/bin/python3", &[program.to_str().unwrap(), &pid, &mark]);
+        if String::from_utf8_lossy(&control.stdout) != "read\n" {
+            println!("EVIDENCE a_command_sees_no_details_of_other_programs by sysctl: not decided on this machine");
+            return;
+        }
+        let out = asked(&ws, &["/usr/bin/python3", "read.py", &pid, &mark], None).await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "none\n", "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_command_reaches_no_local_socket() {
+        if !real_sandbox_or_skip("a_command_reaches_no_local_socket") {
+            return;
+        }
+        let (_t, ws, outside) = fixture();
+        let path = outside.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let path = path.to_str().unwrap();
+
+        let mut control = Command::new("/usr/bin/nc").args(["-w", "3", "-U", path]).stdin(std::process::Stdio::null()).spawn().unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let mut accepted = listener.accept();
+        while accepted.is_err() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            accepted = listener.accept();
+        }
+        let connected = accepted.is_ok();
+        // Closing the connection ends the asking program.
+        drop(accepted);
+        let _ = control.wait();
+        assert!(connected, "control");
+
+        let out = asked(&ws, &["/usr/bin/nc", "-w", "3", "-U", path], None).await;
+        assert_ne!(out.exit_code, Some(0), "{out:?}");
+        assert!(listener.accept().is_err(), "{out:?}");
+    }
+
+    /// The program of this name in the folders a command looks in, when a
+    /// command can read it.
+    fn found(name: &str) -> bool {
+        let there = ["/usr/local/bin", "/usr/bin", "/bin"].iter().any(|d| std::fs::canonicalize(Path::new(d).join(name)).is_ok_and(|p| !p.starts_with("/Users")));
+        if !there {
+            println!("EVIDENCE tool {name}: not in PATH, not shown");
+        }
+        there
+    }
+
+    #[tokio::test]
+    async fn the_usual_tools_still_run() {
+        if !real_sandbox_or_skip("the_usual_tools_still_run") {
+            return;
+        }
+        let (_t, ws, outside) = fixture();
+        register_protected_dir(&outside);
+        let home = agent_home_dir(&outside, "tools").unwrap();
+        std::fs::write(ws.join("f"), "one\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "f"], &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "one"]] {
+            assert!(Command::new("git").args(args).current_dir(&ws).status().unwrap().success(), "{args:?}");
+        }
+        std::fs::write(ws.join("f"), "two\n").unwrap();
+        std::fs::write(
+            ws.join("t.py"),
+            "import multiprocessing, os, pwd, subprocess, tempfile\n\
+             def twice(x):\n    return x * 2\n\
+             if __name__ == '__main__':\n\
+             \x20   pwd.getpwuid(os.getuid())\n\
+             \x20   with tempfile.TemporaryFile() as t:\n        t.write(b'x')\n\
+             \x20   subprocess.run(['/usr/bin/true'], check=True)\n\
+             \x20   with multiprocessing.Pool(2) as pool:\n        print(sum(pool.map(twice, [1, 2, 3])))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("t.js"),
+            "require('child_process').execFileSync('/usr/bin/true');\n\
+             require('fs').writeFileSync('written', 'x');\n\
+             console.log('done');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("w.js"),
+            "const fs = require('fs');\n\
+             const say = what => { console.log(what); process.exit(0); };\n\
+             const watcher = fs.watch('.', () => say('seen'));\n\
+             watcher.on('error', e => say('not watched ' + e.code));\n\
+             setTimeout(() => fs.writeFileSync('watched', 'x'), 500);\n\
+             setTimeout(() => say('not seen'), 10000);\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("package.json"), "{\"name\":\"t\",\"version\":\"1.0.0\",\"scripts\":{\"t\":\"echo ran\"}}\n").unwrap();
+        std::fs::write(ws.join("Makefile"), "all:\n\t@echo made\n").unwrap();
+        // The program, what it is asked, and what its output holds.
+        let tools = [
+            ("git", "git status --porcelain && git log --format=%s && git diff", "+two"),
+            ("python3", "python3 t.py", "12\n"),
+            ("make", "make", "made\n"),
+            ("node", "node t.js", "done\n"),
+            ("npm", "npm run --silent t", "ran\n"),
+            ("pnpm", "pnpm run --silent t", "ran\n"),
+            ("cargo", "cargo --version", "cargo "),
+            ("uv", "uv --version", "uv "),
+        ];
+        let mut failed = Vec::new();
+        for (name, script, holds) in tools {
+            if !found(name) {
+                continue;
+            }
+            let out = asked(&ws, &["/bin/sh", "-c", script], Some(&home)).await;
+            let ran = out.exit_code == Some(0) && String::from_utf8_lossy(&out.stdout).contains(holds);
+            println!("EVIDENCE tool {name}: {}", if ran { "ran" } else { "did not run" });
+            if !ran {
+                failed.push((name, out));
+            }
+        }
+        // Watching files is only reported, whatever comes out.
+        if found("node") {
+            let out = asked(&ws, &["/bin/sh", "-c", "node w.js"], Some(&home)).await;
+            let said = String::from_utf8_lossy(&out.stdout);
+            let what = said.lines().last().unwrap_or("did not run");
+            println!("EVIDENCE tool node watching: {what}");
+        }
+        // All of them are tried, so that one run names every one that fails.
+        assert!(failed.is_empty(), "{failed:?}");
     }
 }

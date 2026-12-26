@@ -1,9 +1,10 @@
-//! macOS: which requests to the system's services a sandboxed command may
-//! make. Whole kinds of request are refused, and what build tools need is
-//! allowed by name, so a service nobody listed is refused as well.
+//! macOS: which requests to the system a sandboxed command may make: of its
+//! services and of other programs. Whole kinds of request are refused, and
+//! what build tools need is allowed by name, so what nobody listed is refused
+//! as well.
 
 /// The rules, in the order they stand in the profile (later rules win).
-pub(crate) const RULES: [&str; 8] = [
+pub(crate) const RULES: [&str; 14] = [
     "(deny mach-lookup)",
     // Names of users and groups (git's author, `whoami`, `id`, `~user`), and
     // the notification and log services the C library asks for in nearly
@@ -22,6 +23,17 @@ pub(crate) const RULES: [&str; 8] = [
     "(deny job-creation)",
     "(deny user-preference-read user-preference-write)",
     "(deny distributed-notification-post)",
+    // Signals: to what the command itself started, so that shells and test
+    // runners still end their own children. TOOL's Stop is not a request of
+    // the command.
+    "(deny signal)",
+    "(allow signal (target same-sandbox))",
+    // Arguments and environment of other programs; what the command itself
+    // started it may still look at.
+    "(deny process-info*)",
+    "(allow process-info* (target same-sandbox))",
+    "(deny sysctl-read (sysctl-name \"kern.procargs2\") (sysctl-name \"kern.procargs\"))",
+    "(deny mach-priv*)",
 ];
 
 /// The part of the profile these rules make.
