@@ -1883,8 +1883,6 @@ const MAX_SEARCHED_BYTES: u64 = 2 * 1024 * 1024;
 struct Found {
     needle: String,
     case_sensitive: bool,
-    /// Match and return lines as their file is shown.
-    as_shown: bool,
     limit: usize,
     started: Instant,
     files_scanned: usize,
@@ -1893,14 +1891,13 @@ struct Found {
 }
 
 impl Found {
-    fn new(query: &str, case_sensitive: bool, max_matches: usize, as_shown: bool) -> Result<Self> {
+    fn new(query: &str, case_sensitive: bool, max_matches: usize) -> Result<Self> {
         if query.trim().is_empty() {
             return Err(anyhow!("Search query cannot be empty"));
         }
         Ok(Self {
             needle: if case_sensitive { query.to_string() } else { query.to_lowercase() },
             case_sensitive,
-            as_shown,
             limit: max_matches.clamp(1, 500),
             started: Instant::now(),
             files_scanned: 0,
@@ -1932,7 +1929,7 @@ impl Found {
                 continue;
             }
             // Before the limit, so that a hit on hidden text takes no place.
-            let line = if self.as_shown { crate::egress::shown_line(&mut shown, text, idx) } else { line };
+            let line = crate::egress::shown_line(&mut shown, text, idx);
             if holds(line) {
                 let h = line_hash(line);
                 let ln = idx + 1;
@@ -1988,51 +1985,20 @@ impl crate::sandbox::project_files::Search for Found {
     }
 }
 
-pub fn fast_search(
-    root: &Path,
+/// The search of `/api/tools/search`: the model's search of the project
+/// `workspace`, or of the folder `root` in it, with its answer redacted as
+/// that one's is. `Err` is the sentence to show.
+pub(crate) fn fast_search_project(
+    workspace: &Path,
+    root: Option<&str>,
     query: &str,
     case_sensitive: bool,
     max_matches: usize,
-) -> Result<FastSearchResult> {
-    let mut found = Found::new(query, case_sensitive, max_matches, false)?;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            if path.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_ref()) {
-                    stack.push(path);
-                }
-                continue;
-            }
-            // Skip files > 2 MB or binary files
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.len() > MAX_SEARCHED_BYTES {
-                continue;
-            }
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            found.look_in(path.strip_prefix(root).unwrap_or(&path), &bytes);
-            if found.truncated {
-                break;
-            }
-        }
-        if found.truncated {
-            break;
-        }
-    }
-    Ok(found.result(query, root))
+) -> std::result::Result<FastSearchResult, String> {
+    let (top, real) = crate::sandbox::project_files::search_start(workspace, root.unwrap_or("."))?;
+    let mut res = fast_search_no_links(top, &real, query, case_sensitive, max_matches).map_err(|e| e.to_string())?;
+    crate::sandbox::redact_search_result(&mut res);
+    Ok(res)
 }
 
 /// The search of the model's tools, of the folder `top` held open (`root` is
@@ -2047,7 +2013,7 @@ pub(crate) fn fast_search_no_links(
     max_matches: usize,
 ) -> Result<FastSearchResult> {
     use crate::sandbox::project_files::{walk_folder, Order};
-    let mut found = Found::new(query, case_sensitive, max_matches, true)?;
+    let mut found = Found::new(query, case_sensitive, max_matches)?;
     if let Some(top) = top {
         // A folder that cannot be listed holds nothing to find.
         let _ = walk_folder(top, Order::FoldersLast, &mut found);
@@ -2478,6 +2444,71 @@ mod tests {
     use super::*;
     use crate::harness_engine::{hashline_apply, HashlineEdit};
 
+    #[tokio::test]
+    async fn the_search_route_searches_the_project_folder_only() {
+        use crate::library::tests::{test_state, TEST_OWNER_TOKEN};
+        use tower::ServiceExt;
+        const MARKER: &str = "OUTSIDE_MARKER_4418";
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, outside) = (dir.path().join("workspace"), dir.path().join("outside"));
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.txt"), format!("needle {MARKER}\n")).unwrap();
+        // Made-up: a token, put together while the test runs.
+        let token = ["gh", "p_", &"a1B2".repeat(9)].concat();
+        std::fs::write(ws.join("sub").join("a.txt"), format!("needle {token}\n")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, ws.join("out")).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(ws.join("out"))
+            .arg(&outside)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let app = crate::api::build_router(test_state(dir.path()));
+        let ask = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/tools/search")
+                    .header("authorization", format!("Bearer {TEST_OWNER_TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let answer = app.oneshot(request).await.unwrap();
+                let status = answer.status().as_u16();
+                let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            }
+        };
+
+        // No root: the project folder, links passed over, lines as shown.
+        for (body, file) in [
+            (serde_json::json!({ "query": "needle" }), std::path::Path::new("sub").join("a.txt")),
+            (serde_json::json!({ "query": "needle", "root": "sub" }), "a.txt".into()),
+        ] {
+            let (status, text) = ask(body).await;
+            assert_eq!(status, 200, "{text}");
+            assert!(!text.contains(MARKER) && !text.contains(&token), "{text}");
+            let found: FastSearchResult = serde_json::from_str(&text).unwrap();
+            assert_eq!(found.matches.len(), 1, "{text}");
+            assert_eq!(std::path::Path::new(&found.matches[0].file), file);
+            assert_eq!(found.matches[0].text, "needle [REDACTED_SECRET]");
+        }
+        let full = outside.to_string_lossy().into_owned();
+        for root in ["out", "../outside", full.as_str()] {
+            let (status, text) = ask(serde_json::json!({ "query": "needle", "root": root })).await;
+            assert_eq!(status, 400, "{root}: {text}");
+            assert!(text.contains("resolves outside workspace") && !text.contains(MARKER), "{root}: {text}");
+        }
+        let (status, text) = ask(serde_json::json!({ "query": " " })).await;
+        assert_eq!((status, text.as_str()), (400, r#"{"error":"Search query cannot be empty"}"#));
+    }
+
     #[test]
     fn fast_search_returns_hashline_anchors_ready_for_edit() {
         let dir = std::env::temp_dir().join(format!("harness_search_test_{}", std::process::id()));
@@ -2487,7 +2518,7 @@ mod tests {
         let content = "pub fn multiply(a: i32, b: i32) -> i32 {\n    a + b // bug\n}\n";
         std::fs::write(&file, content).unwrap();
 
-        let res = fast_search(&dir, "bug", false, 50).unwrap();
+        let res = fast_search_project(&dir, None, "bug", false, 50).unwrap();
         assert_eq!(res.matches.len(), 1);
         let m = &res.matches[0];
         assert_eq!(m.line, 2);

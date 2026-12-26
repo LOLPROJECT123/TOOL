@@ -15,14 +15,18 @@ use crate::api::AppState;
 use crate::db::Database;
 use crate::images::redact_delimited_secrets;
 use crate::principal::OwnerOnly;
+use crate::sandbox::project_files::{self, NotOpened};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::path::Path;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -132,10 +136,59 @@ fn make_snippet_from_redacted(redacted_text: &str, needle: &str) -> String {
     raw.replace(['\r', '\n'], " ").trim().to_string()
 }
 
-fn walk_workspace(
-    root: &Path,
-    visit: &mut impl FnMut(&Path, &str, &fs::Metadata),
-) -> Result<WalkStats, String> {
+/// What the library does with a file: its path below the workspace, its size,
+/// and the file when it could be opened for reading.
+type Visit<'a> = dyn FnMut(&Path, u64, Option<fs::File>) + 'a;
+
+/// One walk of the workspace: links are passed over, a file whose content is
+/// not wanted is not opened, and one that cannot be opened keeps its name and
+/// size.
+struct Walk<'a, 'b> {
+    reads: &'a dyn Fn(&Path) -> bool,
+    visit: &'a mut Visit<'b>,
+    entries_seen: usize,
+    stats: WalkStats,
+}
+
+impl project_files::Search for Walk<'_, '_> {
+    fn listed(&mut self, name: &OsStr) -> ControlFlow<(), bool> {
+        if self.entries_seen >= MAX_ENTRIES_VISITED {
+            self.stats.truncated = true;
+            return ControlFlow::Break(());
+        }
+        self.entries_seen += 1;
+        ControlFlow::Continue(!should_skip_name(&name.to_string_lossy()))
+    }
+
+    fn folder(&mut self, rel: &Path) -> bool {
+        rel.components().count() <= MAX_DEPTH
+    }
+
+    fn file(&mut self, rel: &Path, file: fs::File) -> ControlFlow<()> {
+        if let Ok(meta) = file.metadata() {
+            (self.visit)(rel, meta.len(), Some(file));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn reads(&self, rel: &Path) -> bool {
+        (self.reads)(rel)
+    }
+
+    fn unopened(&mut self, rel: &Path, size: u64) -> ControlFlow<()> {
+        (self.visit)(rel, size, None);
+        ControlFlow::Continue(())
+    }
+
+    fn unlisted(&mut self, rel: &Path) {
+        if rel.components().count() <= MAX_DEPTH {
+            self.stats.unreadable_dirs += 1;
+        }
+    }
+}
+
+/// Walk the workspace; `reads` says of which files the content is wanted.
+fn walk_workspace(root: &Path, reads: &dyn Fn(&Path) -> bool, visit: &mut Visit<'_>) -> Result<WalkStats, String> {
     let root_meta = fs::symlink_metadata(root)
         .map_err(|e| format!("Workspace folder could not be accessed: {e}"))?;
     if root_meta.file_type().is_symlink() {
@@ -144,79 +197,23 @@ fn walk_workspace(
     if !root_meta.is_dir() {
         return Err("Workspace path is not a directory.".into());
     }
-    let canon_root = root
-        .canonicalize()
-        .map_err(|e| format!("Could not resolve workspace folder: {e}"))?;
+    let unread = |e: std::io::Error| format!("Could not read workspace folder: {e}");
+    let top = project_files::open_folder(root, ".").map_err(|e| match e {
+        NotOpened::Refused(why) => why,
+        NotOpened::Failed(e) => unread(e),
+    })?;
 
-    let mut stack: Vec<(PathBuf, usize)> = vec![(canon_root.clone(), 0)];
-    let mut entries_seen = 0usize;
-    let mut truncated = false;
-    let mut unreadable_dirs = 0usize;
-
-    while let Some((dir, depth)) = stack.pop() {
-        if truncated {
-            break;
-        }
-        let entries = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) => {
-                if depth == 0 {
-                    return Err(format!("Could not read workspace folder: {e}"));
-                }
-                unreadable_dirs += 1;
-                continue;
-            }
-        };
-        for entry in entries {
-            if entries_seen >= MAX_ENTRIES_VISITED {
-                truncated = true;
-                break;
-            }
-            entries_seen += 1;
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => {
-                    unreadable_dirs += 1;
-                    continue;
-                }
-            };
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            if should_skip_name(&name) {
-                continue;
-            }
-            let path = entry.path();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let canon_path = match path.canonicalize() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if !canon_path.starts_with(&canon_root) {
-                continue;
-            }
-            if meta.is_dir() {
-                if depth < MAX_DEPTH {
-                    stack.push((canon_path, depth + 1));
-                }
-            } else if meta.is_file() {
-                let rel = canon_path
-                    .strip_prefix(&canon_root)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| name.to_string());
-                visit(&canon_path, &rel, &meta);
-            }
-        }
-    }
-    Ok(WalkStats {
-        truncated,
-        unreadable_dirs,
-    })
+    let mut walk = Walk {
+        reads,
+        visit,
+        entries_seen: 0,
+        stats: WalkStats {
+            truncated: false,
+            unreadable_dirs: 0,
+        },
+    };
+    project_files::walk_folder(top, project_files::Order::FoldersLast, &mut walk).map_err(unread)?;
+    Ok(walk.stats)
 }
 
 pub fn search_files(
@@ -229,31 +226,43 @@ pub fn search_files(
     let mut truncated = false;
     let mut total_bytes_read = 0u64;
 
-    let stats = walk_workspace(workspace_root, &mut |path, rel, meta| {
+    // Empty query never reads file contents.
+    let reads = |path: &Path| !q.is_empty() && is_text_like(path);
+    let stats = walk_workspace(workspace_root, &reads, &mut |path, size, file| {
         if items.len() >= limit {
             truncated = true;
             return;
         }
-        let redacted_rel = redact_delimited_secrets(rel);
+        let rel = path.to_string_lossy().replace('\\', "/");
+        let redacted_rel = redact_delimited_secrets(&rel);
         let rel_match = q.is_empty() || redacted_rel.to_ascii_lowercase().contains(&q);
         let mut snippet = String::new();
         let mut content_match = false;
 
-        // Empty query never reads file contents.
-        if !q.is_empty() && is_text_like(path) {
-            if meta.len() > MAX_FILE_READ_BYTES {
+        if reads(path) {
+            if size > MAX_FILE_READ_BYTES {
                 truncated = true;
-            } else if total_bytes_read.saturating_add(meta.len()) > MAX_TOTAL_READ_BYTES {
+            } else if total_bytes_read.saturating_add(size) > MAX_TOTAL_READ_BYTES {
                 truncated = true;
-            } else if let Ok(raw_text) = fs::read_to_string(path) {
-                total_bytes_read = total_bytes_read.saturating_add(meta.len());
-                // Redact FULL text BEFORE matching or slicing.
-                let redacted_text = redact_delimited_secrets(&raw_text);
-                if redacted_text.to_ascii_lowercase().contains(&q) {
-                    content_match = true;
-                }
-                if rel_match || content_match {
-                    snippet = make_snippet_from_redacted(&redacted_text, &q);
+            } else if let Some(file) = file {
+                #[cfg(test)]
+                project_files::at(project_files::Step::Checked, path);
+                // The read stops at the limit too: the file may grow meanwhile.
+                let mut raw_text = String::new();
+                if file.take(MAX_FILE_READ_BYTES + 1).read_to_string(&mut raw_text).is_ok() {
+                    if raw_text.len() as u64 > MAX_FILE_READ_BYTES {
+                        truncated = true;
+                    } else {
+                        total_bytes_read = total_bytes_read.saturating_add(raw_text.len() as u64);
+                        // Redact FULL text BEFORE matching or slicing.
+                        let redacted_text = redact_delimited_secrets(&raw_text);
+                        if redacted_text.to_ascii_lowercase().contains(&q) {
+                            content_match = true;
+                        }
+                        if rel_match || content_match {
+                            snippet = make_snippet_from_redacted(&redacted_text, &q);
+                        }
+                    }
                 }
             }
         }
@@ -268,7 +277,7 @@ pub fn search_files(
                 title,
                 subtitle: redacted_rel,
                 snippet,
-                bytes: Some(meta.len()),
+                bytes: Some(size),
                 updated_at: None,
             });
         }
@@ -412,8 +421,8 @@ pub fn search_chats(
 pub fn measure_workspace(workspace_root: &Path) -> StorageBucket {
     let mut total_bytes = 0u64;
     let mut count = 0usize;
-    match walk_workspace(workspace_root, &mut |_path, _rel, meta| {
-        total_bytes = total_bytes.saturating_add(meta.len());
+    match walk_workspace(workspace_root, &|_| false, &mut |_path, size, _file| {
+        total_bytes = total_bytes.saturating_add(size);
         count += 1;
     }) {
         Ok(stats) if stats.truncated || stats.unreadable_dirs > 0 => {
@@ -629,7 +638,7 @@ async fn storage_handler(_o: OwnerOnly, State(state): State<AppState>) -> Respon
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::{build_router, AppState};
     use crate::config::GatewayConfig;
@@ -638,9 +647,9 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use tower::ServiceExt;
 
-    const TEST_OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123";
+    pub(crate) const TEST_OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123";
 
-    fn test_state(dir: &Path) -> AppState {
+    pub(crate) fn test_state(dir: &Path) -> AppState {
         let mut cfg = GatewayConfig::default();
         cfg.data_dir = dir.to_path_buf();
         cfg.db_path = dir.join("test.db");
@@ -770,6 +779,248 @@ mod tests {
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].subtitle, "ok.txt");
         }
+    }
+
+    /// Makes a file or a folder one that cannot be opened for reading, while
+    /// the result is held. `None` where that cannot be done: the unix way does
+    /// not hold for root.
+    fn unopenable(path: &Path) -> Option<Box<dyn std::any::Any>> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            // Another program that shares it with nobody.
+            let held = fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).unwrap();
+            Some(Box::new(held))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            struct Restore(std::path::PathBuf, fs::Permissions);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, self.1.clone());
+                }
+            }
+            let was = fs::metadata(path).unwrap().permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+            let held = Restore(path.to_path_buf(), was);
+            if fs::File::open(path).is_ok() {
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "this runner opens what it may not read");
+                println!("SKIPPED: everything can be read here");
+                return None;
+            }
+            Some(Box::new(held))
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_keeps_its_name_and_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("locked.txt"), "needle inside").unwrap();
+        fs::write(ws.join("open.txt"), "needle").unwrap();
+        let Some(_held) = unopenable(&ws.join("locked.txt")) else { return };
+
+        let (all, truncated) = search_files(&ws, "", 20).unwrap();
+        let mut names: Vec<(&str, Option<u64>)> = all.iter().map(|i| (i.subtitle.as_str(), i.bytes)).collect();
+        names.sort();
+        assert_eq!(names, [("locked.txt", Some(13)), ("open.txt", Some(6))]);
+        assert!(!truncated);
+        let storage = measure_workspace(&ws);
+        assert_eq!((storage.readable, storage.bytes, storage.count), (true, Some(19), Some(2)));
+        // Found by name, not by what is in it.
+        let (by_name, _) = search_files(&ws, "locked", 20).unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert!(by_name[0].snippet.is_empty());
+        let (by_text, _) = search_files(&ws, "needle", 20).unwrap();
+        assert_eq!(by_text.iter().map(|i| i.subtitle.as_str()).collect::<Vec<_>>(), ["open.txt"]);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_opened_makes_the_total_incomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(ws.join("locked")).unwrap();
+        fs::write(ws.join("a.txt"), "a").unwrap();
+        {
+            let Some(_held) = unopenable(&ws.join("locked")) else { return };
+            let storage = measure_workspace(&ws);
+            assert_eq!(storage.error.as_deref(), Some("Could not read 1 subfolder(s); workspace total is incomplete."));
+            assert_eq!((storage.bytes, storage.count), (Some(1), Some(1)));
+            assert!(search_files(&ws, "", 20).unwrap().1);
+        }
+        // The workspace itself.
+        let Some(_held) = unopenable(&ws) else { return };
+        let error = measure_workspace(&ws).error.unwrap_or_default();
+        assert!(error.starts_with("Could not read workspace folder: "), "{error}");
+        assert!(search_files(&ws, "", 20).is_err());
+    }
+
+    #[test]
+    fn names_and_sizes_are_taken_without_opening_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("a.txt"), "needle").unwrap();
+        fs::write(ws.join("sub").join("b.bin"), "needle").unwrap();
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let saw = opened.clone();
+        let _hook = project_files::at_step(move |step, path| {
+            if matches!(step, project_files::Step::Opened | project_files::Step::Checked) {
+                saw.borrow_mut().push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        });
+        assert_eq!(search_files(&ws, "", 20).unwrap().0.len(), 2);
+        assert_eq!(measure_workspace(&ws).bytes, Some(12));
+        assert!(opened.borrow().is_empty(), "{:?}", opened.borrow());
+        // A search of the content opens the files it reads, and only those.
+        assert_eq!(search_files(&ws, "needle", 20).unwrap().0.len(), 1);
+        assert_eq!(*opened.borrow(), ["a.txt", "a.txt"]);
+    }
+
+    /// A link to a file or folder outside, named `name`, is not listed.
+    #[test]
+    fn a_link_is_not_listed_or_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, outside) = (tmp.path().join("workspace"), tmp.path().join("outside"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("a.txt"), "needle outside").unwrap();
+        file_link(&ws.join("link.txt"), &outside);
+        for query in ["", "link", "needle"] {
+            let (items, _) = search_files(&ws, query, 20).unwrap();
+            assert!(items.is_empty(), "{query:?}: {items:?}");
+        }
+        let storage = measure_workspace(&ws);
+        assert_eq!((storage.bytes, storage.count), (Some(0), Some(0)));
+    }
+
+    /// A link at `link` to the file `a.txt` of `folder`; where no file link can
+    /// be made, a junction to `folder`.
+    fn file_link(link: &Path, folder: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder.join("a.txt"), link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(folder.join("a.txt"), link) {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no file link can be made on this runner: {e}");
+            println!("no file link here, a junction instead");
+            dir_link(link, folder);
+        }
+    }
+
+    /// A name becomes a link between its listing and its opening, on unix also
+    /// between the look at it and its opening, or once a file is open: nothing
+    /// from outside is read.
+    #[test]
+    fn a_name_that_became_a_link_is_not_read_through() {
+        use project_files::Step;
+        let mut steps = vec![Step::Listed, Step::Checked];
+        if cfg!(unix) {
+            steps.push(Step::Looked);
+        }
+        for (step, folder) in steps.into_iter().flat_map(|step| [(step, false), (step, true)]) {
+            // Windows renames no folder while a file in it is open.
+            if cfg!(windows) && step == Step::Checked && folder {
+                continue;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let (ws, outside) = (tmp.path().join("workspace"), tmp.path().join("outside"));
+            fs::create_dir_all(ws.join("sub")).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("a.txt"), "needle outside").unwrap();
+            fs::write(ws.join("sub").join("a.txt"), "needle inside").unwrap();
+            let (sub, aside, out) = (ws.join("sub"), ws.join("target"), outside.clone());
+            // Once the file is open its folder is past: the change is made to
+            // the name the step is about.
+            let name = if folder && step != Step::Checked { "sub" } else { "a.txt" };
+            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+            let done = ran.clone();
+            let _hook = project_files::at_step(move |at, path| {
+                if done.get() || at != step || !path.ends_with(name) {
+                    return;
+                }
+                done.set(true);
+                if folder {
+                    fs::rename(&sub, &aside).unwrap();
+                    dir_link(&sub, &out);
+                } else {
+                    let file = sub.join("a.txt");
+                    fs::remove_file(&file).unwrap();
+                    file_link(&file, &out);
+                }
+            });
+            let (items, _) = search_files(&ws, "needle", 20).unwrap();
+            assert!(ran.get(), "{step:?} {folder}");
+            let found: Vec<&str> = items.iter().map(|i| i.snippet.as_str()).collect();
+            // What was open already is read; nothing else is found.
+            let wanted: &[&str] = if step == Step::Checked { &["needle inside"] } else { &[] };
+            assert_eq!(found, wanted, "{step:?} folder {folder}");
+        }
+    }
+
+    fn dir_link(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Another file takes the name once the file is open: what is read is what
+    /// was opened.
+    #[test]
+    fn a_file_is_read_as_it_was_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "needle first").unwrap();
+        let file = ws.join("a.txt");
+        let _hook = project_files::at_step(move |step, _| {
+            if step == project_files::Step::Checked {
+                fs::remove_file(&file).unwrap();
+                fs::write(&file, "needle another").unwrap();
+            }
+        });
+        let (items, _) = search_files(&ws, "needle", 20).unwrap();
+        assert_eq!(items.iter().map(|i| i.snippet.as_str()).collect::<Vec<_>>(), ["needle first"]);
+    }
+
+    #[test]
+    fn a_file_that_grows_past_the_limit_is_not_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("grow.txt"), "needle").unwrap();
+        let grow = ws.join("grow.txt");
+        let _hook = project_files::at_step(move |step, path| {
+            if step == project_files::Step::Checked && path.ends_with("grow.txt") {
+                fs::write(&grow, "needle ".repeat(MAX_FILE_READ_BYTES as usize)).unwrap();
+            }
+        });
+        let (items, truncated) = search_files(&ws, "needle", 20).unwrap();
+        assert!(items.is_empty() && truncated, "{items:?} {truncated}");
+    }
+
+    #[test]
+    fn the_walk_goes_8_folders_deep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        let deep = |folders: usize| format!("{}f.txt", "d/".repeat(folders));
+        fs::create_dir_all(ws.join("d/".repeat(MAX_DEPTH + 1))).unwrap();
+        for folders in [MAX_DEPTH, MAX_DEPTH + 1] {
+            fs::write(ws.join(deep(folders)), "needle").unwrap();
+        }
+        let (items, truncated) = search_files(&ws, "needle", 20).unwrap();
+        assert_eq!(items.iter().map(|i| i.subtitle.clone()).collect::<Vec<_>>(), [deep(MAX_DEPTH)]);
+        assert!(!truncated);
     }
 
     #[test]

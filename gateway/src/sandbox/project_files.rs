@@ -50,8 +50,15 @@ pub(crate) enum Order {
     /// first.
     FoldersLast,
     /// Into a folder where it is listed.
-    #[cfg_attr(not(test), allow(dead_code))]
     WhereListed,
+}
+
+/// What a name is, asked without the right to read it.
+pub(crate) enum Seen {
+    Folder,
+    /// An ordinary file, with its size.
+    File(u64),
+    Other,
 }
 
 /// What a search does with what a walk meets. `rel` is the path below the
@@ -66,9 +73,19 @@ pub(crate) trait Search {
     fn folder(&mut self, rel: &Path) -> bool;
     /// An ordinary file, open for reading. `Break` ends the walk.
     fn file(&mut self, rel: &Path, file: std::fs::File) -> ControlFlow<()>;
-    /// A folder that could not be opened or listed. Nothing else is told about
-    /// what was passed over.
-    fn unlisted(&mut self) {}
+    /// Whether the content of the file at `rel` is wanted, asked before it is
+    /// opened. A file whose content is not wanted goes to `unopened`.
+    fn reads(&self, _rel: &Path) -> bool {
+        true
+    }
+    /// An ordinary file that was not opened for reading, because its content
+    /// is not wanted or because it could not be: its name and size. `Break`
+    /// ends the walk.
+    fn unopened(&mut self, _rel: &Path, _size: u64) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+    /// A folder that could not be opened or listed.
+    fn unlisted(&mut self, _rel: &Path) {}
 }
 
 /// Walk what is below `top`. Only the folders from `top` to the one being
@@ -89,18 +106,33 @@ fn walk_names(folder: &Held, rel: &Path, names: Vec<OsString>, order: Order, sea
         let path = rel.join(&name);
         #[cfg(test)]
         at(Step::Listed, &folder.real.join(&name));
+        // Where no content is wanted only a folder is opened.
+        if !search.reads(&path) {
+            match folder.look_at(&name) {
+                Ok(Seen::File(size)) => {
+                    search.unopened(&path, size)?;
+                    continue;
+                }
+                Ok(Seen::Folder) => {}
+                Ok(Seen::Other) | Err(_) => continue,
+            }
+        }
         match folder.child(&name) {
-            Ok(Child::File(file)) => search.file(&path, file)?,
+            Ok(Child::File(file)) => {
+                #[cfg(test)]
+                at(Step::Opened, &folder.real.join(&name));
+                search.file(&path, file)?
+            }
             Ok(Child::Folder(inner)) if inner.depth <= MAX_DEPTH && search.folder(&path) => match order {
                 Order::WhereListed => walk_held(&inner, &path, order, search)?,
                 Order::FoldersLast => later.push(name),
             },
             Ok(Child::Folder(_) | Child::Link | Child::Other) => {}
-            Err(_) => {
-                if folder.is_folder(&name) {
-                    search.unlisted();
-                }
-            }
+            Err(_) => match folder.look_at(&name) {
+                Ok(Seen::Folder) => search.unlisted(&path),
+                Ok(Seen::File(size)) => search.unopened(&path, size)?,
+                Ok(Seen::Other) | Err(_) => {}
+            },
         }
     }
     while let Some(name) = later.pop() {
@@ -111,8 +143,8 @@ fn walk_names(folder: &Held, rel: &Path, names: Vec<OsString>, order: Order, sea
             Ok(Child::Folder(inner)) => walk_held(&inner, &rel.join(&name), order, search)?,
             Ok(_) => {}
             Err(_) => {
-                if folder.is_folder(&name) {
-                    search.unlisted();
+                if let Ok(Seen::Folder) = folder.look_at(&name) {
+                    search.unlisted(&rel.join(&name));
                 }
             }
         }
@@ -124,7 +156,7 @@ fn walk_held(folder: &Held, rel: &Path, order: Order, search: &mut dyn Search) -
     match folder.names() {
         Ok(names) => walk_names(folder, rel, names, order, search),
         Err(_) => {
-            search.unlisted();
+            search.unlisted(rel);
             ControlFlow::Continue(())
         }
     }

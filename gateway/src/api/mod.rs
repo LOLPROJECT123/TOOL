@@ -2897,23 +2897,24 @@ struct FastSearchReq {
     max_matches: Option<usize>,
 }
 
-async fn fast_search_handler(Json(req): Json<FastSearchReq>) -> impl IntoResponse {
-    let root = req
-        .root
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
-    match crate::worktrees::fast_search(
-        &root,
-        &req.query,
-        req.case_sensitive.unwrap_or(false),
-        req.max_matches.unwrap_or(50),
-    ) {
-        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
+/// Searches the project folder, as the model's search does.
+async fn fast_search_handler(State(state): State<AppState>, Json(req): Json<FastSearchReq>) -> impl IntoResponse {
+    let ws = state.config.data_dir.join("workspace");
+    let refused = |why: String| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": why }))).into_response();
+    let searched = tokio::task::spawn_blocking(move || {
+        crate::worktrees::fast_search_project(
+            &ws,
+            req.root.as_deref(),
+            &req.query,
+            req.case_sensitive.unwrap_or(false),
+            req.max_matches.unwrap_or(50),
         )
-            .into_response(),
+    })
+    .await;
+    match searched {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(why)) => refused(why),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
 

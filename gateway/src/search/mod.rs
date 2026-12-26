@@ -2,8 +2,8 @@
 //!
 //! - `LocalWorkspace`: searches local workspace files (skipping `.git`, `target`, `node_modules`,
 //!   `dist`, `.harness-worktrees`), redacting secrets/PII from snippets and returning `[N]` citations.
-//!   The walk never follows symlinks or Windows junctions, re-checks that every file's canonical
-//!   path stays inside the canonical workspace, and never reads `.env*` or key/credential files.
+//!   Each file is opened from the folder that lists it (`sandbox::project_files`): the walk never
+//!   follows symlinks or Windows junctions and never reads `.env*` or key/credential files.
 //! - `LocalSearxngLoopback` / `RustXngSidecar`: query a local loopback SearXNG-compatible
 //!   `/search?format=json` endpoint. The endpoint comes from **server configuration only**
 //!   (`HARNESS_SEARXNG_URL` / `HARNESS_RUSTXNG_URL`, default `http://127.0.0.1:8888` / `:8889`),
@@ -16,9 +16,13 @@
 //! These are gateway HTTP search channels. They are **not** MCP servers; nothing here speaks MCP.
 
 use crate::egress::{redact_secrets_and_pii, shown_line};
+use crate::sandbox::project_files;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,88 +259,22 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
     EXT.iter().any(|e| lower.ends_with(e))
 }
 
-fn collect_workspace_files(
-    root_canon: &Path,
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    cap: usize,
-) {
-    if out.len() >= cap {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= cap {
-            break;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(
-            name.as_str(),
-            ".git" | "target" | "node_modules" | "dist" | ".harness-worktrees"
-        ) {
-            continue;
-        }
-        // `DirEntry::file_type` does not follow links; on Windows `is_symlink` is also true
-        // for junctions and other name-surrogate reparse points.
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        // Defence in depth: the resolved path must stay inside the resolved workspace.
-        let Ok(canon) = std::fs::canonicalize(&path) else {
-            continue;
-        };
-        if !canon.starts_with(root_canon) {
-            continue;
-        }
-        if ft.is_dir() {
-            collect_workspace_files(root_canon, &path, out, cap);
-        } else if ft.is_file() {
-            if is_sensitive_file_name(&name) {
-                continue;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if meta.len() <= 512 * 1024 {
-                    out.push(path);
-                }
-            }
-        }
-    }
+/// Files one cited search reads.
+const MAX_CITED_FILES: usize = 500;
+/// Files larger than this are not read.
+const MAX_CITED_BYTES: u64 = 512 * 1024;
+
+/// What one cited search has read so far.
+struct Cited {
+    terms: Vec<String>,
+    files: usize,
+    /// Score, source, line number and snippet.
+    scored: Vec<(usize, String, usize, String)>,
 }
 
-fn search_workspace_blocking(
-    workspace: &Path,
-    query: &str,
-    max_results: usize,
-) -> Vec<CitedSearchHit> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    let Ok(root_canon) = std::fs::canonicalize(workspace) else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    collect_workspace_files(&root_canon, workspace, &mut files, 500);
-
-    // Score, source, line number and snippet.
-    let mut scored: Vec<(usize, String, usize, String)> = Vec::new();
-    for file in files {
-        let Ok(content) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        let rel = file
-            .strip_prefix(workspace)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+impl Cited {
+    fn score(&mut self, rel: &str, content: &str) {
+        let terms = &self.terms;
         let count = |line: &str| {
             let lower = line.to_ascii_lowercase();
             terms.iter().filter(|t| lower.contains(t.as_str())).count()
@@ -347,14 +285,77 @@ fn search_workspace_blocking(
                 continue;
             }
             // Only what the line as shown holds counts, before the hit limit.
-            let line = shown_line(&mut shown, &content, idx);
+            let line = shown_line(&mut shown, content, idx);
             let hits_count = count(line);
             if hits_count > 0 {
-                scored.push((hits_count, rel.clone(), idx + 1, line.trim().chars().take(200).collect()));
+                self.scored.push((hits_count, rel.to_string(), idx + 1, line.trim().chars().take(200).collect()));
             }
         }
     }
+}
 
+impl project_files::Search for Cited {
+    fn listed(&mut self, name: &OsStr) -> ControlFlow<(), bool> {
+        let left_out = matches!(
+            name.to_string_lossy().as_ref(),
+            ".git" | "target" | "node_modules" | "dist" | ".harness-worktrees"
+        );
+        ControlFlow::Continue(!left_out)
+    }
+
+    fn folder(&mut self, _rel: &Path) -> bool {
+        true
+    }
+
+    fn file(&mut self, rel: &Path, file: std::fs::File) -> ControlFlow<()> {
+        let sensitive = rel.file_name().is_some_and(|n| is_sensitive_file_name(&n.to_string_lossy()));
+        // The size is that of the open file, and the read stops at the limit
+        // too: the file may grow meanwhile.
+        if sensitive || !file.metadata().is_ok_and(|m| m.len() <= MAX_CITED_BYTES) {
+            return ControlFlow::Continue(());
+        }
+        self.files += 1;
+        #[cfg(test)]
+        project_files::at(project_files::Step::Checked, rel);
+        let mut content = String::new();
+        let read = file.take(MAX_CITED_BYTES + 1).read_to_string(&mut content);
+        if read.is_ok() && content.len() as u64 <= MAX_CITED_BYTES {
+            self.score(&rel.to_string_lossy().replace('\\', "/"), &content);
+        }
+        match self.files >= MAX_CITED_FILES {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// The hits of a workspace. Each file is opened from the folder that lists it
+/// and links are passed over. A workspace that is not there has no hits; `Err`
+/// is one that TOOL does not open.
+fn search_workspace_blocking(
+    workspace: &Path,
+    query: &str,
+    max_results: usize,
+) -> std::result::Result<Vec<CitedSearchHit>, String> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if !workspace.is_dir() {
+        return Ok(Vec::new());
+    }
+    let top = match project_files::open_folder(workspace, ".") {
+        Ok(top) => top,
+        Err(project_files::NotOpened::Refused(why)) => return Err(why),
+        Err(project_files::NotOpened::Failed(_)) => return Ok(Vec::new()),
+    };
+    let mut cited = Cited { terms, files: 0, scored: Vec::new() };
+    // A folder that cannot be listed has no hits.
+    let _ = project_files::walk_folder(top, project_files::Order::WhereListed, &mut cited);
+
+    let mut scored = cited.scored;
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
@@ -362,13 +363,13 @@ fn search_workspace_blocking(
     });
     scored.truncate(max_results);
 
-    scored
+    Ok(scored
         .into_iter()
         .enumerate()
         .map(|(i, (score, source, line_number, snippet))| {
             CitedSearchHit { citation_id: format!("[{}]", i + 1), source, line_number, snippet, score }
         })
-        .collect()
+        .collect())
 }
 
 /// Execute cited search strictly on the requested channel (never fakes one channel using another).
@@ -394,7 +395,8 @@ pub async fn run_cited_search(
                 search_workspace_blocking(&ws, &q, max_results)
             })
             .await
-            .map_err(|e| anyhow!("Workspace search task failed: {}", e))?;
+            .map_err(|e| anyhow!("Workspace search task failed: {}", e))?
+            .map_err(|why| anyhow!(why))?;
 
             let elapsed_ms = ((start.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
             Ok(CitedSearchResponse {
@@ -565,13 +567,13 @@ mod tests {
             ["-----END ", "PRIVATE KEY", "-----"].concat(),
         );
         std::fs::write(ws.path().join("notes.md"), text).unwrap();
-        let hits = search_workspace_blocking(ws.path(), "needle", 50);
+        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
         let shown: Vec<(usize, &str)> = hits.iter().map(|h| (h.line_number, h.snippet.as_str())).collect();
         // Line 3 holds the word only in hidden text.
         let wanted = vec![(1, "needle first"), (6, "token [REDACTED_SECRET] needle")];
         assert!(shown == wanted, "{} hits, or one is not the shown line", shown.len());
         // A hit on hidden text takes no place under the limit.
-        let first_two: Vec<usize> = search_workspace_blocking(ws.path(), "needle", 2).iter().map(|h| h.line_number).collect();
+        let first_two: Vec<usize> = search_workspace_blocking(ws.path(), "needle", 2).unwrap().iter().map(|h| h.line_number).collect();
         assert!(first_two == [1, 6], "a hidden hit took a place");
     }
 
@@ -588,7 +590,7 @@ mod tests {
             std::fs::write(ws.path().join(format!("f{n:03}.txt")), text).unwrap();
         }
         let started = std::time::Instant::now();
-        let hits = search_workspace_blocking(ws.path(), "needle", 500);
+        let hits = search_workspace_blocking(ws.path(), "needle", 500).unwrap();
         println!("500 files of 16 KB, a hit in each: {:?}", started.elapsed());
         assert!(hits.len() == 500, "{} hits", hits.len());
         assert!(hits.iter().all(|h| h.snippet == "token [REDACTED_SECRET] needle"), "a line is not marked");
@@ -602,7 +604,7 @@ mod tests {
         std::fs::write(ws.path().join("server.pem"), "needle pem\n").unwrap();
         std::fs::write(ws.path().join("id_ed25519"), "needle key\n").unwrap();
         std::fs::write(ws.path().join("notes.md"), "needle in notes\n").unwrap();
-        let hits = search_workspace_blocking(ws.path(), "needle", 50);
+        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
         let sources: Vec<_> = hits.iter().map(|h| h.source.as_str()).collect();
         assert_eq!(sources, vec!["notes.md"], "got {sources:?}");
     }
@@ -635,7 +637,7 @@ mod tests {
         assert!(make_dir_link(outside.path(), &link), "could not create dir link/junction");
         assert!(std::fs::metadata(link.join("leak.txt")).is_ok(), "link should resolve");
 
-        let hits = search_workspace_blocking(ws.path(), "needle", 50);
+        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
         let sources: Vec<_> = hits.iter().map(|h| h.source.as_str()).collect();
         assert_eq!(sources, vec!["inside.md"], "walk followed a link: {sources:?}");
     }
@@ -648,7 +650,7 @@ mod tests {
         std::fs::create_dir(ws.path().join("real")).unwrap();
         std::fs::write(ws.path().join("real").join("a.md"), "needle\n").unwrap();
         assert!(make_dir_link(&ws.path().join("real"), &ws.path().join("alias")));
-        let hits = search_workspace_blocking(ws.path(), "needle", 50);
+        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
         let sources: Vec<_> = hits.iter().map(|h| h.source.as_str()).collect();
         assert_eq!(sources, vec!["real/a.md"], "link was walked: {sources:?}");
     }
@@ -660,8 +662,151 @@ mod tests {
         std::fs::write(outside.path().join("creds.txt"), "needle outside\n").unwrap();
         let ws = tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path().join("creds.txt"), ws.path().join("notes.txt")).unwrap();
-        let hits = search_workspace_blocking(ws.path(), "needle", 50);
+        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
         assert!(hits.is_empty(), "file symlink followed: {hits:?}");
+    }
+
+    fn sources(ws: &Path) -> Vec<String> {
+        search_workspace_blocking(ws, "needle", 1000).unwrap().into_iter().map(|h| h.source).collect()
+    }
+
+    /// A name becomes a link between its listing and its opening, on unix also
+    /// between the look at it and its opening, or once a file is open: nothing
+    /// from outside is read.
+    #[test]
+    fn walk_reads_only_what_it_listed_in_place() {
+        use project_files::Step;
+        let mut steps = vec![Step::Listed, Step::Checked];
+        if cfg!(unix) {
+            steps.push(Step::Looked);
+        }
+        for (step, folder) in steps.into_iter().flat_map(|step| [(step, false), (step, true)]) {
+            // Windows renames no folder while a file in it is open.
+            if cfg!(windows) && step == Step::Checked && folder {
+                continue;
+            }
+            let outside = tempdir().unwrap();
+            std::fs::write(outside.path().join("a.txt"), "needle outside\n").unwrap();
+            let ws = tempdir().unwrap();
+            std::fs::create_dir(ws.path().join("sub")).unwrap();
+            std::fs::write(ws.path().join("sub").join("a.txt"), "needle inside\n").unwrap();
+            let sub = ws.path().join("sub");
+            let (aside, out) = (ws.path().join("target"), outside.path().to_path_buf());
+            // Once the file is open its folder is past: the change is made to
+            // the name the step is about.
+            let name = if folder && step != Step::Checked { "sub" } else { "a.txt" };
+            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+            let done = ran.clone();
+            let _hook = project_files::at_step(move |at, path| {
+                if done.get() || at != step || !path.ends_with(name) {
+                    return;
+                }
+                done.set(true);
+                if folder {
+                    std::fs::rename(&sub, &aside).unwrap();
+                    assert!(make_dir_link(&out, &sub));
+                } else {
+                    let file = sub.join("a.txt");
+                    std::fs::remove_file(&file).unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(out.join("a.txt"), &file).unwrap();
+                    // A file link needs a right most accounts lack.
+                    #[cfg(windows)]
+                    if let Err(e) = std::os::windows::fs::symlink_file(out.join("a.txt"), &file) {
+                        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no file link can be made on this runner: {e}");
+                        assert!(make_dir_link(&out, &file));
+                    }
+                }
+            });
+            let found: Vec<String> = search_workspace_blocking(ws.path(), "needle", 50).unwrap().into_iter().map(|h| h.snippet).collect();
+            assert!(ran.get(), "{step:?} {folder}");
+            // What was open already is read; nothing else is found.
+            let wanted: &[&str] = if step == Step::Checked { &["needle inside"] } else { &[] };
+            assert_eq!(found, wanted, "{step:?} folder {folder}");
+        }
+    }
+
+    /// Another file takes the name once the file is open: what is read is what
+    /// was opened.
+    #[test]
+    fn walk_reads_the_file_it_opened() {
+        let ws = tempdir().unwrap();
+        std::fs::write(ws.path().join("a.txt"), "needle first\n").unwrap();
+        let file = ws.path().join("a.txt");
+        let _hook = project_files::at_step(move |step, _| {
+            if step == project_files::Step::Checked {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::write(&file, "needle another\n").unwrap();
+            }
+        });
+        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
+        assert_eq!(hits.iter().map(|h| h.snippet.as_str()).collect::<Vec<_>>(), ["needle first"]);
+    }
+
+    #[test]
+    fn walk_has_limits_read_from_the_open_file() {
+        const LIMIT: usize = MAX_CITED_BYTES as usize;
+        let ws = tempdir().unwrap();
+        let of = |length: usize| format!("needle\n{}", "x".repeat(length - 7));
+        std::fs::write(ws.path().join("just.txt"), of(LIMIT)).unwrap();
+        std::fs::write(ws.path().join("over.txt"), of(LIMIT + 1)).unwrap();
+        std::fs::write(ws.path().join("grow.txt"), "needle\n").unwrap();
+        let grow = ws.path().join("grow.txt");
+        let _hook = project_files::at_step(move |step, path| {
+            if step == project_files::Step::Checked && path.ends_with("grow.txt") {
+                std::fs::write(&grow, "needle\n".repeat(LIMIT)).unwrap();
+            }
+        });
+        assert_eq!(sources(ws.path()), ["just.txt"]);
+    }
+
+    #[test]
+    fn walk_goes_64_folders_deep() {
+        let ws = tempdir().unwrap();
+        let deep = |folders: usize| format!("{}f.txt", "d/".repeat(folders));
+        std::fs::create_dir_all(ws.path().join("d/".repeat(65))).unwrap();
+        for folders in [64, 65] {
+            std::fs::write(ws.path().join(deep(folders)), "needle\n").unwrap();
+        }
+        assert_eq!(sources(ws.path()), [deep(64)]);
+    }
+
+    /// The first 500 files in the order of the walk: into a folder where it is
+    /// listed.
+    #[test]
+    fn walk_reads_500_files() {
+        let ws = tempdir().unwrap();
+        std::fs::create_dir(ws.path().join("a")).unwrap();
+        for n in 0..499 {
+            std::fs::write(ws.path().join("a").join(format!("{n:03}.txt")), "needle\n").unwrap();
+        }
+        // A sensitive name takes no place.
+        std::fs::write(ws.path().join("a.key"), "needle\n").unwrap();
+        std::fs::write(ws.path().join("b.txt"), "needle\n").unwrap();
+        std::fs::write(ws.path().join("c.txt"), "needle\n").unwrap();
+        let found = sources(ws.path());
+        assert_eq!(found.len(), 500);
+        // NTFS lists by name.
+        if cfg!(windows) {
+            assert!(found.iter().any(|s| s == "b.txt") && !found.iter().any(|s| s == "c.txt"), "{:?}", found.last());
+        }
+    }
+
+    #[tokio::test]
+    async fn cited_search_of_a_replaced_workspace_says_so() {
+        let dir = tempdir().unwrap();
+        let (ws, other) = (dir.path().join("ws"), dir.path().join("other"));
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("a.txt"), "needle outside\n").unwrap();
+        let none = SearchEndpoints::default();
+        let asked = req("needle", SearchChannel::LocalWorkspace);
+        assert!(run_cited_search(&ws, &asked, true, &none).await.unwrap().hits.is_empty());
+        std::fs::remove_dir(&ws).unwrap();
+        assert!(run_cited_search(&ws, &asked, true, &none).await.unwrap().hits.is_empty());
+        assert!(make_dir_link(&other, &ws));
+        let refused = run_cited_search(&ws, &asked, true, &none).await.unwrap_err().to_string();
+        assert!(refused.contains("refused"), "{refused}");
     }
 
     #[test]

@@ -184,7 +184,8 @@ name from that folder. It passes over links, files over 2 MiB, and folders more
 than 64 below the project folder. Reading and editing lines in Code Mode work as
 the read and edit tools do. While a search runs, Windows may refuse to rename a
 folder above the one it is listing, as it does for any program that has
-something open there.
+something open there. The pages' searches (cited search, the Library, the Codex
+page) open files the same way.
 
 Git settings are read from your own settings files, from the usual places Git
 for Windows is installed, and from each git on `PATH` as TOOL was started, so a
