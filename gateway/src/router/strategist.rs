@@ -6,6 +6,7 @@
 //! session has used is read from the spend ledger (money) and the step rows
 //! (tokens), and a session that has halted takes no more steps.
 
+mod run;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +46,7 @@ const MIN_TOTAL_TOKENS: usize = 256;
 const MIN_OUTPUT_TOKENS: usize = 512;
 const MAX_OUTPUT_TOKENS: usize = 2048;
 const MAX_SESSION_ID_CHARS: usize = 128;
+const MAX_ANSWER_CHARS: usize = 16_000;
 const MAX_PROMPT_CHARS: usize = 32_000;
 const MAX_MODEL_ID_LEN: usize = 200;
 const MAX_ENDPOINT_CHARS: usize = 300;
@@ -65,6 +67,7 @@ pub fn routes() -> Router<AppState> {
             post(step_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)),
         )
         .route("/router/strategist/ledger", get(ledger_handler))
+        .merge(run::routes())
 }
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -100,7 +103,15 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_strategist_step_trials_session
             ON strategist_step_trials(session_id);
         "#,
-    )
+    )?;
+    // Databases from before steps kept their answer.
+    let has_answer = conn
+        .prepare("SELECT 1 FROM pragma_table_info('strategist_step_trials') WHERE name = 'answer'")?
+        .exists([])?;
+    if !has_answer {
+        conn.execute("ALTER TABLE strategist_step_trials ADD COLUMN answer TEXT", [])?;
+    }
+    run::migrate(conn)
 }
 
 /// For the gateway's start only, not for every `Database::open`: a step still
@@ -109,6 +120,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 /// as possibly billed.
 pub fn fail_interrupted_steps(db: &crate::db::Database) -> anyhow::Result<usize> {
     db.with_conn(|conn| {
+        run::fail_unfinished(conn)?;
         Ok(conn.execute(
             "UPDATE strategist_step_trials
              SET status = 'cancelled', score_source = 'interrupted', decision = 'cancelled',
@@ -195,7 +207,7 @@ impl StrategistHardBudget {
 
 /// A budget as a request sends it. A field left out keeps the session's value,
 /// or the server's default for a new session.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetRequest {
     pub max_trials: Option<usize>,
@@ -294,6 +306,8 @@ pub struct TrialEntry {
     pub cost_usd: Option<f64>,
     /// False: `cost_usd` is what stays reserved, not a known charge.
     pub cost_confirmed: bool,
+    /// The text for the owner. `None`: the reply held none.
+    pub answer: Option<String>,
     pub wall_ms: Option<u64>,
     pub decision: Option<StrategistAction>,
     pub reason: String,
@@ -810,7 +824,7 @@ fn load_ledger(
     let sql = format!(
         "SELECT t.trial_id, t.session_id, t.strategist_model, t.provider, t.status, t.score,
                 t.score_source, t.tokens_used, t.tokens_reserved, t.wall_ms, t.decision,
-                t.reason, t.created_at, {COUNTED_SQL}, l.status
+                t.reason, t.created_at, {COUNTED_SQL}, l.status, t.answer
          FROM strategist_step_trials t LEFT JOIN spend_ledger l ON l.run_id = t.ledger_run_id
          WHERE (?1 IS NULL OR t.session_id = ?1) AND (?2 IS NULL OR t.trial_id = ?2)
          ORDER BY t.rowid DESC LIMIT ?3"
@@ -837,6 +851,7 @@ fn load_ledger(
             created_at: r.get(12)?,
             cost_usd: r.get(13)?,
             cost_confirmed: r.get::<_, Option<String>>(14)?.as_deref() == Some("settled"),
+            answer: r.get(15)?,
         })
     })?;
     rows.collect()
@@ -872,8 +887,15 @@ type Scored = (Option<f64>, &'static str, Option<String>, Option<String>);
 
 const UNPARSEABLE: Scored = (None, "unparseable_reply", None, None);
 
+/// The reply's `answer`, if it is text. Never made up from anything else.
+fn reply_answer(reply: &str) -> Option<String> {
+    let val = crate::tools::json::parse_strict(strip_fence(reply)).ok()?;
+    let answer = val.get("answer")?.as_str()?;
+    (!answer.trim().is_empty()).then(|| answer.to_string())
+}
+
 /// Strictly parses a model-stated JSON reply:
-/// `{"score": <0.0..=1.0>, "action_hint": "...", "plan": "..."}`
+/// `{"answer": "...", "score": <0.0..=1.0>, "action_hint": "...", "plan": "..."}`
 /// Extra or duplicate keys, a reply that is not an object, or a missing or
 /// out-of-range score give no score.
 fn parse_model_reply(reply: &str) -> Scored {
@@ -885,7 +907,7 @@ fn parse_model_reply(reply: &str) -> Scored {
     };
     if obj
         .keys()
-        .any(|k| !matches!(k.as_str(), "score" | "action_hint" | "plan"))
+        .any(|k| !matches!(k.as_str(), "answer" | "score" | "action_hint" | "plan"))
     {
         return UNPARSEABLE;
     }
@@ -947,10 +969,10 @@ fn decide_next(
         (
             StrategistAction::HaltConverged,
             format!(
-                "Target score {:.2} reached (score {:.2}, source {}).",
+                "Target score {:.2} reached (score {:.2}, {}).",
                 target_score,
                 score.unwrap_or_default(),
-                score_source
+                if has_tests { "the tests passed" } else { "the model's own estimate" }
             ),
         )
     } else if used_cost_usd > 0.0 && used_cost_usd >= eff.max_total_cost_usd - EPS_USD {
@@ -1175,6 +1197,23 @@ async fn step_handler(
             )
         }
     };
+    take_step(&state, &owner.label(), req).await
+}
+
+/// What an answered step also carries, for a run that repeats steps.
+#[derive(Clone)]
+struct Answered {
+    decision: StrategistAction,
+    reason: String,
+    answer: String,
+    /// The text for the owner, if the reply held one.
+    result: Option<String>,
+    /// What the answer's check found, as the next question tells it.
+    check: String,
+}
+
+/// One step with every gate. A request and a run both take steps here.
+async fn take_step(state: &AppState, owner: &str, req: StrategistStepRequest) -> Response {
     if let Err(msg) = validate_request(&req) {
         return err_resp(StatusCode::BAD_REQUEST, msg);
     }
@@ -1229,7 +1268,7 @@ async fn step_handler(
             0,
             ChatMessage {
                 role: "system".to_string(),
-                content: "Reply with one JSON object and nothing else: {\"score\": <0.0..=1.0>, \"action_hint\": \"...\", \"plan\": \"...\"}. No other keys.".to_string(),
+                content: "Reply with one JSON object and nothing else: {\"answer\": \"the full answer for the person who asked\", \"score\": <0.0..=1.0, how good you judge your answer>, \"action_hint\": \"...\", \"plan\": \"...\"}. No other keys.".to_string(),
             },
         );
     }
@@ -1337,7 +1376,7 @@ async fn step_handler(
     gen_req.max_tokens = max_output as u32;
 
     let remaining_usd = (eff.max_total_cost_usd - before.cost_usd).max(0.0);
-    let run = crate::spend::Run::start(&owner.label(), limits.lowered(Some(remaining_usd), Some(1)));
+    let run = crate::spend::Run::start(owner, limits.lowered(Some(remaining_usd), Some(1)));
     let noted = state.db.with_conn(|conn| {
         conn.execute(
             "UPDATE strategist_step_trials SET ledger_run_id = ?1 WHERE trial_id = ?2",
@@ -1386,7 +1425,15 @@ async fn step_handler(
         guard.discard();
         return unavailable("The spending reservation is missing.");
     };
-    let answer = generate_completion(&gen_req, permit, &state.vault, was_warm, cold).await;
+    // A step and a run have a Stop, so a local answer may take longer.
+    let answer = crate::providers::net::with_stop(generate_completion(
+        &gen_req,
+        permit,
+        &state.vault,
+        was_warm,
+        cold,
+    ))
+    .await;
     let wall_ms = t0.elapsed().as_millis() as u64;
     let mut resp = match answer {
         Ok(r) => r,
@@ -1456,17 +1503,28 @@ async fn step_handler(
     let tokens = measured_tokens(&resp.metrics);
     guard.tokens = tokens;
 
+    let mut check = String::new();
     let (score, score_source, action_hint, plan) = match test_code {
         Some(test_code) => {
             let code = extract_code_block(&resp.text);
-            match code_verify::verify_python_code(&code, test_code).await.verdict {
+            let verification = code_verify::verify_python_code(&code, test_code).await;
+            match verification.verdict {
                 Verdict::Passed => (Some(1.0), "sandbox_passed", None, None),
-                Verdict::Failed => (Some(0.0), "sandbox_failed", None, None),
+                Verdict::Failed => {
+                    check = format!("The tests failed: {}", verification.message);
+                    (Some(0.0), "sandbox_failed", None, None)
+                }
                 Verdict::NotVerified => (None, "sandbox_not_verified", None, None),
             }
         }
         None => parse_model_reply(&resp.text),
     };
+    if check.is_empty() {
+        check = match score {
+            Some(s) => format!("Score {s:.2} ({score_source})."),
+            None => "The answer could not be scored.".to_string(),
+        };
+    }
 
     // This step's money is already in the ledger; its tokens are not in the
     // row yet.
@@ -1490,6 +1548,24 @@ async fn step_handler(
         test_code.is_some(),
         classes.in_force != crate::privacy::API_OK,
     );
+    // With tests, the reply is the code that was checked. Without them it is
+    // the `answer` key; a reply without it has no answer.
+    let owners = match test_code {
+        Some(_) => Some(resp.text.clone()),
+        None => reply_answer(&resp.text),
+    };
+    if let Some(owners) = owners {
+        let owners: String = owners.chars().take(MAX_ANSWER_CHARS).collect();
+        let saved = state.db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE strategist_step_trials SET answer = ?1 WHERE trial_id = ?2",
+                params![owners, trial_id],
+            )?)
+        });
+        if let Err(e) = saved {
+            tracing::error!(error = %e, "a strategist step's answer could not be saved");
+        }
+    }
     if let Err(e) = guard.finish(
         &req.session_id,
         Ending {
@@ -1512,7 +1588,14 @@ async fn step_handler(
         Ok(None) => return unavailable_after_send("The step could not be read back."),
         Err(e) => return unavailable_after_send(e),
     };
-    (
+    let answered = Answered {
+        decision: decision.clone(),
+        reason: reason.clone(),
+        answer: resp.text,
+        result: entry.answer.clone(),
+        check,
+    };
+    let mut response = (
         StatusCode::OK,
         Json(StrategistStepOutput {
             entry,
@@ -1532,7 +1615,9 @@ async fn step_handler(
             plan,
         }),
     )
-        .into_response()
+        .into_response();
+    response.extensions_mut().insert(answered);
+    response
 }
 
 async fn ledger_handler(
@@ -1552,7 +1637,13 @@ async fn ledger_handler(
         .db
         .with_conn(|conn| Ok(load_ledger(conn, q.session_id.as_deref(), None)?))
     {
-        Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries }))).into_response(),
+        Ok(mut entries) => {
+            // Answers are long: they come only when one session is asked for.
+            if q.session_id.is_none() {
+                entries.iter_mut().for_each(|e| e.answer = None);
+            }
+            (StatusCode::OK, Json(json!({ "entries": entries }))).into_response()
+        }
         Err(e) => unavailable(e),
     }
 }
