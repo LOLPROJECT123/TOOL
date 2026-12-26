@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { lists, readNote, readOnce, useRead, type Problem } from './readOrSay';
 import { BOT_STOP_FAILED, CHANNEL_STOPPED, isStoppedReply, MAY_STILL_RUN, NOTHING_SENT, Run, STILL_RUNNING } from '../stops';
 import { arrived, clearAcceptedInput, notTaken, postMessage, silentBots } from './botSend';
 import { BAD_LIMIT, limitText, NO_LIMIT, readLimit, saveLimit, UNCONFIRMED_LIMIT, unconfirmedText, usedText, ZERO_NOTE } from './botLimit';
@@ -30,6 +31,14 @@ interface UnlimitedBot {
   unconfirmed_usd: number | null;
 }
 
+interface TeamRead {
+  members: Member[];
+  total_pool_budget_usd?: number | null;
+  total_pool_spent_usd?: number | null;
+  total_pool_unconfirmed_usd?: number | null;
+  bots_without_limit?: UnlimitedBot[];
+}
+
 interface Channel {
   id: string;
   name: string;
@@ -58,12 +67,13 @@ interface Ticket {
   assignee_kind: string;
 }
 
+const LOST_CHANNEL = 'Could not confirm that a channel was made. Your message was not sent.';
+
 export const TeamWorkspacePanel: React.FC = () => {
-  const [members, setMembers] = useState<Member[]>([]);
-  const [poolBudget, setPoolBudget] = useState<number | null>(0);
-  const [poolSpent, setPoolSpent] = useState<number | null>(0);
-  const [poolUnconfirmed, setPoolUnconfirmed] = useState<number | null>(0);
-  const [unlimitedBots, setUnlimitedBots] = useState<UnlimitedBot[]>([]);
+  // The channel whose messages were last read, and why reading them failed.
+  const [readChannel, setReadChannel] = useState('');
+  const [lost, setLost] = useState<{ problem: Problem | null; why: string; reading: boolean }>({ problem: null, why: '', reading: false });
+  const newestMessages = useRef(0);
   // Saved limits the list has not been read with yet.
   const [savedLimits, setSavedLimits] = useState<Record<string, number>>({});
   // By bot: what was typed (absent: the stored figure), what was said of the
@@ -71,12 +81,13 @@ export const TeamWorkspacePanel: React.FC = () => {
   const [limitDrafts, setLimitDrafts] = useState<Record<string, string>>({});
   const [limitNotes, setLimitNotes] = useState<Record<string, string>>({});
   const [savingLimit, setSavingLimit] = useState('');
-  const [channels, setChannels] = useState<Channel[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string>('');
   const [messages, setMessages] = useState<ChannelMsg[]>([]);
   const [msgInput, setMsgInput] = useState('Hey @developer and @researcher, summarize our release readiness.');
   // Why a post to a channel did not go, by channel.
   const [notices, setNotices] = useState<Record<string, string>>({});
+  // Said over whichever channel is then shown.
+  const [unsure, setUnsure] = useState('');
   // The channel on screen, for answers that arrive after it was left.
   const shownChannel = useRef('');
   // The lines of the channel on screen, as last read. Null when that is not known.
@@ -91,7 +102,6 @@ export const TeamWorkspacePanel: React.FC = () => {
   const running = useRef<{ run: Run; cid: string; sentText: string } | null>(null);
   const messageRef = useRef<HTMLInputElement>(null);
 
-  const [tickets, setTickets] = useState<Ticket[]>([]);
   const [newTicketTitle, setNewTicketTitle] = useState('');
   const [newTicketAssignee, setNewTicketAssignee] = useState('developer');
 
@@ -99,79 +109,84 @@ export const TeamWorkspacePanel: React.FC = () => {
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberCap, setNewMemberCap] = useState('5.00');
 
-  const loadAll = async () => {
-    try {
-      const [mRes, cRes, tRes] = await Promise.all([
-        fetch('/api/workspace/members'),
-        fetch('/api/channels'),
-        fetch('/api/tickets'),
-      ]);
-      if (mRes.ok) {
-        const md = await mRes.json();
-        setMembers(md.members || []);
-        setPoolBudget(md.total_pool_budget_usd ?? null);
-        setPoolSpent(md.total_pool_spent_usd ?? null);
-        setPoolUnconfirmed(md.total_pool_unconfirmed_usd ?? null);
-        setUnlimitedBots(md.bots_without_limit || []);
-        setSavedLimits({});
-      }
-      if (cRes.ok) {
-        const cd = await cRes.json();
-        const list: Channel[] = cd.channels || [];
-        setChannels(list);
-        if (list.length > 0 && !activeChannelId) {
-          setActiveChannelId(list[0].id);
-        }
-      }
-      if (tRes.ok) {
-        const td = await tRes.json();
-        setTickets(td.tickets || []);
-      }
-    } catch {
-      // ignore offline
-    }
-  };
+  // Each read fails or succeeds on its own. After a failure what was read
+  // before stays, marked as older; null means nothing has been read.
+  const team = useRead<TeamRead>(
+    '/api/workspace/members',
+    (b) => lists(b, 'members'),
+    (read) => read && setSavedLimits({}),
+  );
+  const rooms = useRead<{ channels: Channel[] }>(
+    '/api/channels',
+    (b) => lists(b, 'channels'),
+    (read) => read?.channels.length && setActiveChannelId((open) => open || read.channels[0].id),
+  );
+  const board = useRead<{ tickets: Ticket[] }>('/api/tickets', (b) => lists(b, 'tickets'));
+  const members = team.data?.members ?? null;
+  const poolBudget = team.data?.total_pool_budget_usd ?? null;
+  const poolSpent = team.data?.total_pool_spent_usd ?? null;
+  const poolUnconfirmed = team.data?.total_pool_unconfirmed_usd ?? null;
+  const unlimitedBots = team.data?.bots_without_limit ?? [];
+  const channels = rooms.data?.channels ?? null;
+  const tickets = board.data?.tickets ?? null;
 
-  useEffect(() => {
-    loadAll();
-  }, []);
+  const loadAll = async () => {
+    await Promise.all([team.again(), rooms.again(), board.again()]);
+  };
 
   useEffect(() => {
     shownChannel.current = activeChannelId;
     setMessages([]);
+    setReadChannel('');
+    setLost({ problem: null, why: '', reading: false });
     if (activeChannelId) void loadMessages(activeChannelId);
   }, [activeChannelId]);
 
   const loadMessages = async (cid: string) => {
-    try {
-      const r = await fetch(`/api/channels/${encodeURIComponent(cid)}/messages`);
-      if (!r.ok) return;
-      const data = await r.json();
-      // Another channel was opened meanwhile: these are not its messages.
-      if (shownChannel.current !== cid) return;
-      setMessages(data.messages || []);
-      known.current = { cid, ids: new Set((data.messages || []).map((m: ChannelMsg) => m.id)) };
-    } catch {
-      // ignore offline
-    }
+    // A post made in another channel can end now; its read must not count as
+    // the newest one, or the answer for the channel on screen would be dropped.
+    if (shownChannel.current !== cid) return;
+    const mine = ++newestMessages.current;
+    setLost((l) => ({ ...l, reading: true }));
+    const { data, problem, why } = await readOnce<{ messages: ChannelMsg[] }>(`/api/channels/${encodeURIComponent(cid)}/messages`, (b) => lists(b, 'messages'));
+    // Another channel was opened, or a newer read made, meanwhile.
+    if (shownChannel.current !== cid || mine !== newestMessages.current) return;
+    setLost({ problem, why, reading: false });
+    // Lines this browser may no longer see are taken off.
+    if (problem && problem !== 'failed') setMessages([]);
+    if (!data) return;
+    setMessages(data.messages);
+    setReadChannel(cid);
+    known.current = { cid, ids: new Set(data.messages.map((m) => m.id)) };
   };
 
   const setNotice = (cid: string, notice: string) => setNotices((all) => ({ ...all, [cid]: notice }));
 
   const ensureDefaultChannel = async (): Promise<string> => {
     if (activeChannelId) return activeChannelId;
-    const res = await fetch('/api/channels', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'general-team',
-        topic: 'Humans + Bots collaborating with @mentions',
-        owner_bot_id: 'superbot',
-        member_bot_ids: ['superbot', 'developer', 'researcher', 'inbox'],
-      }),
-    });
-    const created: Channel = await res.json();
-    if (!res.ok || !created.id) throw new Error('no channel');
+    let res: Response | null = null;
+    let created: Channel | null = null;
+    try {
+      res = await fetch('/api/channels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'general-team',
+          topic: 'Humans + Bots collaborating with @mentions',
+          owner_bot_id: 'superbot',
+          member_bot_ids: ['superbot', 'developer', 'researcher', 'inbox'],
+        }),
+      });
+      created = await res.json();
+    } catch {
+      // Lost, unless the status below says that it was refused.
+    }
+    if (!res?.ok || !created?.id) {
+      // It may have been made all the same: the list says, and a second post
+      // then goes to it instead of making another.
+      await loadAll();
+      throw new Error((!res || res.ok) && !created ? LOST_CHANNEL : 'Could not send: no channel could be opened.');
+    }
     await loadAll();
     shownChannel.current = created.id;
     // A channel just made has no lines yet.
@@ -193,6 +208,18 @@ export const TeamWorkspacePanel: React.FC = () => {
     e.preventDefault();
     const sentText = msgInput;
     if (!sentText.trim() || sending) return;
+    // With the channels not read, posting would make another "general-team".
+    if (!activeChannelId && (!rooms.data || rooms.problem)) {
+      // "Try again" is there only after a read that failed.
+      const why =
+        rooms.problem === 'signed-out' ? 'this browser is not signed in. Sign in again.'
+          : rooms.problem === 'not-allowed' ? 'you are not allowed to see the list of channels.'
+            : rooms.problem && !rooms.reading ? 'the list of channels has not been read. Try again above first.'
+              : 'the list of channels is still being read.';
+      setNotice('', `Could not send: ${why}`);
+      return;
+    }
+    setUnsure('');
     const run = new Run();
     const current = { run, cid: '', sentText };
     running.current = current;
@@ -204,8 +231,10 @@ export const TeamWorkspacePanel: React.FC = () => {
       let cid: string;
       try {
         cid = await ensureDefaultChannel();
-      } catch {
-        if (!run.over) setNotice(activeChannelId, 'Could not send: no channel could be opened.');
+      } catch (err) {
+        if (run.over) return;
+        if (err instanceof Error && err.message === LOST_CHANNEL) setUnsure(LOST_CHANNEL);
+        else setNotice(activeChannelId, 'Could not send: no channel could be opened.');
         return;
       }
       // Stopped before it was sent.
@@ -298,6 +327,9 @@ export const TeamWorkspacePanel: React.FC = () => {
   };
 
   const advanceTicket = async (t: Ticket) => {
+    // The next status is worked out from the list, which may be out of date
+    // after a failed read; the gateway stores what it is sent.
+    if (board.problem) return;
     const order = ['todo', 'in_progress', 'review', 'done'];
     const next = order[(order.indexOf(t.status) + 1) % order.length];
     await fetch(`/api/tickets/${encodeURIComponent(t.id)}/update`, {
@@ -356,7 +388,8 @@ export const TeamWorkspacePanel: React.FC = () => {
                 onChange={(e) => setLimitDrafts((all) => ({ ...all, [botId]: e.target.value }))}
               />
             </label>
-            <button type="submit" className="btn sm" disabled={savingLimit !== ''}>
+            {/* An untyped figure from before a failed read must not be saved over what is stored. */}
+            <button type="submit" className="btn sm" disabled={savingLimit !== '' || (draft === undefined && !!team.problem)}>
               {savingLimit === botId ? 'Saving…' : 'Save'}
             </button>
           </form>
@@ -388,6 +421,11 @@ export const TeamWorkspacePanel: React.FC = () => {
     await loadAll();
   };
 
+  // No channel at all is known to have no messages.
+  const noMessages = activeChannelId ? readChannel === activeChannelId && !lost.problem : !rooms.problem && channels?.length === 0;
+  const ticketsKnown = !!tickets && (tickets.length > 0 || !board.problem);
+  const thread = { data: null, ...lost, again: () => loadMessages(activeChannelId) };
+
   return (
     <div style={{ flex: 1, overflowY: 'auto', padding: 20 }}>
       <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -400,7 +438,7 @@ export const TeamWorkspacePanel: React.FC = () => {
                 Mention <code>@superbot</code>, <code>@developer</code>, <code>@researcher</code>, or <code>@inbox</code> in a group message to wake those Bots directly inside the thread.
               </p>
             </div>
-            {channels.length > 0 && (
+            {!!channels?.length && (
               <select
                 value={activeChannelId}
                 onChange={(e) => setActiveChannelId(e.target.value)}
@@ -416,9 +454,19 @@ export const TeamWorkspacePanel: React.FC = () => {
           </div>
 
           <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+            {readNote(
+              [['the list of channels', rooms], ['the messages of this channel', thread]],
+              // Only what failed to be read again is older.
+              (rooms.problem === 'failed' && !!channels?.length) ||
+                (lost.problem === 'failed' && readChannel === activeChannelId && messages.length > 0),
+            )}
             {messages.length === 0 ? (
               <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                No channel messages yet — send an <code>@developer</code> mention below to kick off a team thread.
+                {noMessages && (
+                  <>
+                    No channel messages yet — send an <code>@developer</code> mention below to kick off a team thread.
+                  </>
+                )}
               </div>
             ) : (
               messages.map((m) => (
@@ -441,7 +489,7 @@ export const TeamWorkspacePanel: React.FC = () => {
             )}
           </div>
 
-          {notices[activeChannelId] && (
+          {(notices[activeChannelId] || unsure) && (
             <div
               role="alert"
               style={{
@@ -454,7 +502,7 @@ export const TeamWorkspacePanel: React.FC = () => {
                 marginBottom: 8,
               }}
             >
-              {notices[activeChannelId]}
+              {notices[activeChannelId] || unsure}
             </div>
           )}
 
@@ -491,7 +539,7 @@ export const TeamWorkspacePanel: React.FC = () => {
           <div role="status" aria-live="polite" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
             {sending &&
               (workingChannel !== activeChannelId
-                ? `A post to #${channels.find((c) => c.id === workingChannel)?.name ?? 'another channel'} is still being answered. You can stop it there.`
+                ? `A post to #${channels?.find((c) => c.id === workingChannel)?.name ?? 'another channel'} is still being answered. You can stop it there.`
                 : stopping ? 'Stopping…' : 'Dispatching…')}
             {stopNote && (!stopNote.cid || stopNote.cid === activeChannelId) && (
               <span style={stopNote.failed ? { color: 'var(--danger-text)' } : undefined}> {stopNote.text}</span>
@@ -505,17 +553,24 @@ export const TeamWorkspacePanel: React.FC = () => {
             <div className="card-header">
               <h3 className="card-title">Shared Usage Pool &amp; Monthly Caps</h3>
               <span className="badge local">
-                {typeof poolSpent === 'number' ? `Spent ${usedText(poolSpent)}` : usedText(poolSpent)}
-                {' · '}
-                {typeof poolBudget === 'number' ? `limits add up to ${limitText(poolBudget)}` : 'a limit could not be read'}
+                {!members ? (
+                  'spend and limits not known'
+                ) : (
+                  <>
+                    {typeof poolSpent === 'number' ? `Spent ${usedText(poolSpent)}` : usedText(poolSpent)}
+                    {' · '}
+                    {typeof poolBudget === 'number' ? `limits add up to ${limitText(poolBudget)}` : 'a limit could not be read'}
+                  </>
+                )}
               </span>
             </div>
+            {readNote([['the team with its spend and limits', team]], !!members)}
             <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
               Spent this calendar month (UTC). {unconfirmedText(poolUnconfirmed) && `The total ${unconfirmedText(poolUnconfirmed)}. `}
               Limits hold for bots only. {ZERO_NOTE}
             </div>
             <div className="kv-list" style={{ marginBottom: 12 }}>
-              {members.map((m) => (
+              {members?.map((m) => (
                 <div className="kv-row" key={m.id} style={{ flexWrap: 'wrap' }}>
                   <span>
                     <strong>@{m.handle}</strong> ({m.display_name} · {m.role})
@@ -586,8 +641,9 @@ export const TeamWorkspacePanel: React.FC = () => {
           <div className="card">
             <div className="card-header">
               <h3 className="card-title">Team Goal &amp; Ticket Board</h3>
-              <span className="badge">{tickets.length} ticket(s)</span>
+              <span className="badge">{ticketsKnown ? tickets.length : 'unknown'} ticket(s)</span>
             </div>
+            {readNote([['the list of tickets', board]], !!tickets?.length)}
             <form onSubmit={createTicket} style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
               <input
                 type="text"
@@ -602,14 +658,19 @@ export const TeamWorkspacePanel: React.FC = () => {
                 onChange={(e) => setNewTicketAssignee(e.target.value)}
                 className="select-pill"
               >
-                {members.map((m) => (
+                {members?.map((m) => (
                   <option key={m.handle} value={m.handle}>@{m.handle}</option>
                 ))}
+                {/* With the team unread, who gets the ticket is still shown. */}
+                {!members && <option value={newTicketAssignee}>@{newTicketAssignee}</option>}
               </select>
               <button type="submit" className="btn sm primary">Add</button>
             </form>
+            {!!board.problem && !!tickets?.length && (
+              <p style={{ fontSize: 12, margin: '0 0 8px' }}>A ticket's status cannot be changed until the list has been read again.</p>
+            )}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {tickets.map((t) => (
+              {tickets?.map((t) => (
                 <div
                   key={t.id}
                   style={{
@@ -629,7 +690,7 @@ export const TeamWorkspacePanel: React.FC = () => {
                       Assignee: @{t.assignee_handle}
                     </div>
                   </div>
-                  <button type="button" className="btn sm" onClick={() => advanceTicket(t)}>
+                  <button type="button" className="btn sm" disabled={!!board.problem} onClick={() => advanceTicket(t)}>
                     {t.status} →
                   </button>
                 </div>

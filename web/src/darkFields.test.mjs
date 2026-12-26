@@ -64,6 +64,8 @@ test('the hint in an empty field can be read on light, grey and dark fields', ()
     [value('--text-primary'), value('--bg-surface')],
     [value('--text-primary'), value('--bg-surface-subtle')],
     ['#f8fafc', '#16191c'],
+    // The phone layout's light fields on its Device & OS page.
+    ['#3d3d3d', '#f2f2f2'],
   ];
   for (const [text, field] of pairs) {
     const under = rgb(field);

@@ -38,6 +38,8 @@ pub trait Clock {
 /// Who let a step happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decided {
+    /// The owner said yes on the sign.
+    OwnerYes,
     /// A step that is free by the rules.
     FreeStep,
 }
@@ -56,7 +58,7 @@ pub struct StepRecord {
     /// Kind and name of the element (for a key, the one with the cursor), the
     /// name as a card shows it, cut at 80 characters.
     pub element: Option<(Kind, String)>,
-    /// The text to type.
+    /// The text to type, as approved.
     pub text: Option<String>,
     pub decided: Decided,
 }

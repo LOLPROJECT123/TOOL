@@ -710,6 +710,11 @@ async fn local_only_refuses_before_lookup_for_both_kinds() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
     let log = serde_json::to_string(&e.db.list_egress_log().unwrap()).unwrap();
     assert!(b.contains("“My own computers”") && log.contains("“My own computers”"), "{b} / {log}");
+    crate::privacy::TEST_ENV_LOCK.set(true);
+    let (st, b) = proxy_call(&e.app, &tok3, &own, "GET", url, None).await;
+    crate::privacy::TEST_ENV_LOCK.set(false);
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("Ask the owner") && !b.contains("HARNESS_"), "{b}");
     e.db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": true }), true).unwrap();
     net::TEST_RESOLVER.with(|t| *t.borrow_mut() = None);
 

@@ -409,7 +409,7 @@ test('a channel just made has no lines, so a lost first post is found in it', as
       stored.push({ ...line('new', JSON.parse(init.body).content), sender_kind: 'human' });
       return lost();
     }
-    return json(200, url.endsWith('/messages') ? { messages: stored } : {});
+    return json(200, url.endsWith('/messages') ? { messages: stored } : { channels: [] });
   };
   const view = mount(TeamWorkspacePanel);
   await view.settle();
@@ -479,7 +479,7 @@ for (const [how, made] of [
   test(`a channel: when making the first one ${how}, that is said and nothing is posted`, async () => {
     const posts = [];
     globalThis.fetch = async (url, init) => {
-      if (init?.method !== 'POST') return json(200, {});
+      if (init?.method !== 'POST') return json(200, { channels: [] });
       posts.push(url);
       return url === '/api/channels' ? made() : json(200, {});
     };

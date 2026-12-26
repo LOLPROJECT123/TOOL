@@ -104,6 +104,40 @@ fn red_names_keys_and_what_is_unclear() {
     }
 }
 
+/// So a red step never goes into a list.
+#[test]
+fn a_red_step_always_needs_a_card_of_its_own() {
+    let target = seen;
+    let steps = [
+        Step::Front { window: 1 },
+        Step::Scroll { target: target(), dir: Dir::Down },
+        Step::Open { target: target() },
+        Step::Tab { target: target() },
+        Step::Focus { target: target() },
+        Step::Press { target: target() },
+        Step::Type { target: target(), text: "a".into() },
+        Step::Select { target: target() },
+        Step::Click { at: Spot::Target(target()) },
+        Step::Click { at: Spot::Point(Point { x: 1, y: 1 }) },
+        key(Key::Enter),
+        key(Key::Space),
+        key(Key::Delete),
+        key(Key::Tab),
+    ];
+    let kinds = [Kind::Button, Kind::Menu, Kind::Pane, Kind::Tab, Kind::TextField, Kind::Other];
+    let names = ["", "OK", "Delete", "Copy", "De\u{200B}lete"];
+    let mut elements: Vec<Option<Element>> = vec![None];
+    elements.extend(kinds.iter().flat_map(|k| names.iter().map(|n| Some(element(1, *k, n)))));
+    for step in &steps {
+        for element in &elements {
+            if red_step(step, element.as_ref()) {
+                let ask = needs_yes(step, element.as_ref());
+                assert!(matches!(ask, Ask::Alone | Ask::Never), "{step:?} {element:?} {ask:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn text_with_characters_that_do_not_show_is_refused() {
     for text in [

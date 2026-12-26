@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 // Curated memory (#35). Owner-only screen.
 // Notes reach the AI only after you approve them here. Nothing is written
@@ -78,28 +79,18 @@ function source(n: Note): string {
 }
 
 export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: string | null }) {
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  const saved = useRead<{ notes: Note[]; now?: number }>('/api/memory/curated', (b) => lists(b, 'notes'));
+  // Null while not known: not read yet, or the read failed.
+  const notes = saved.problem ? null : (saved.data?.notes ?? null);
+  const [opened] = useState(() => Math.floor(Date.now() / 1000));
+  const now = typeof saved.data?.now === 'number' ? saved.data.now : opened;
+  const load = saved.again;
+  // Why an action did not happen.
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [showDone, setShowDone] = useState(false);
   const [form, setForm] = useState({ title: '', content: '', thisChatOnly: true });
-
-  const load = useCallback(async () => {
-    const res = await fetch('/api/memory/curated');
-    if (!res.ok) {
-      setError(`Could not load notes: ${await errorText(res)}`);
-      return;
-    }
-    const d = await res.json();
-    setNotes(d.notes ?? []);
-    if (typeof d.now === 'number') setNow(d.now);
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   const run = async (what: () => Promise<Response>, done: string) => {
     setBusy(true);
@@ -148,9 +139,9 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
   };
 
   const isWaiting = (n: Note) => n.state === 'candidate' || n.state === 'review' || n.state === 'blocked';
-  const waiting = notes.filter(isWaiting);
-  const done = notes.filter((n) => !isWaiting(n));
-  const byId = new Map(notes.map((n) => [n.id, n]));
+  const waiting = (notes ?? []).filter(isWaiting);
+  const done = (notes ?? []).filter((n) => !isWaiting(n));
+  const byId = new Map((notes ?? []).map((n) => [n.id, n]));
 
   const row = (n: Note) => (
     <div key={n.id} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
@@ -210,7 +201,7 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
   return (
     <div className="card">
       <div className="card-header">
-        <h3 className="card-title">Memory to review ({waiting.length})</h3>
+        <h3 className="card-title">Memory to review ({notes ? waiting.length : 'unknown'})</h3>
         <button className="btn sm" onClick={() => void load()} disabled={busy}>
           Refresh
         </button>
@@ -219,8 +210,12 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
         Saved notes are given to the AI as background facts, but only after you approve them. Approved notes expire (after 90
         days unless set otherwise) and then stop being used.
       </p>
-      {error && <div style={{ color: 'var(--danger, #b42318)' }}>{error}</div>}
-      {notice && <div>{notice}</div>}
+      {/* Always there, so that what appears in it is announced. */}
+      <div role="status">
+        {error && <div style={{ color: 'var(--danger, #b42318)' }}>{error}</div>}
+        {notice && <div>{notice}</div>}
+      </div>
+      {readNote([['the notes', saved]])}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, margin: '8px 0' }}>
         <input
@@ -249,11 +244,11 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
         </div>
       </div>
 
-      {waiting.length === 0 ? <p>Nothing is waiting for review.</p> : waiting.map(row)}
+      {notes && waiting.length === 0 ? <p>Nothing is waiting for review.</p> : waiting.map(row)}
 
       <div className="control-group" style={{ marginTop: 8 }}>
         <button className="btn sm" onClick={() => setShowDone(!showDone)}>
-          {showDone ? 'Hide decided notes' : `Show decided notes (${done.length})`}
+          {showDone ? 'Hide decided notes' : `Show decided notes (${notes ? done.length : 'unknown'})`}
         </button>
         <button
           className="btn sm"

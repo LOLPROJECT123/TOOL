@@ -389,8 +389,9 @@ async fn every_path_names_the_cause_and_where() {
             let right = match cause {
                 "airplane" => says("Airplane Mode is on") && says(AIRPLANE_PLACE) && !says("Local Only is on"),
                 "setting" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && !says("Airplane") && !says("as well"),
-                "own level under the setting" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && says("is set to Local Only as well"),
-                "own level under the environment" => says("Local Only is on") && says(LOCK_ENV_VAR) && says("is set to Local Only as well"),
+                // A temporary chat records nothing: the page sends "Local Only" by itself.
+                "own level under the setting" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && says("is set to Local Only as well") != name.starts_with("temporary chat"),
+                "own level under the environment" => says("Local Only is on") && says(LOCK_ENV_VAR) && says("is set to Local Only as well") != name.starts_with("temporary chat"),
                 "environment" => says("Local Only is on") && says(LOCK_ENV_VAR) && !says("Airplane"),
                 "both" => says("Local Only is on") && says(LOCAL_ONLY_PLACE) && says("Airplane Mode is on as well"),
                 _ => says("is set to Local Only") && !says("Airplane") && !says("Local Only is on"),
@@ -403,6 +404,35 @@ async fn every_path_names_the_cause_and_where() {
         assert_eq!(e.hits.load(Ordering::SeqCst), 0, "{cause}: something was sent");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Beside a Local Only switch the page sends "Local Only" by itself: the chat
+/// is said to be set so only where that is what it has recorded.
+#[tokio::test]
+async fn beside_a_local_only_switch_only_a_recorded_level_is_the_chats_own() {
+    let e = env().await;
+    let recorded = |level: &str| e.state.db.create_session("c", level, PAID, "openai", "Auto", "Simple", "native").unwrap().id;
+    for environment in [false, true] {
+        e.state.db.set_setting(crate::privacy::LOCK_SETTING_KEY, &json!({ "enabled": !environment }), true).unwrap();
+        crate::privacy::TEST_ENV_LOCK.set(environment);
+        for (level, as_well) in [("api_ok", false), ("local_only", true)] {
+            let sid = recorded(level);
+            let say = json!({ "text": "hi", "privacy_class": "local_only" });
+            let ask = json!({ "session_id": sid, "question": "what now?", "provider": "openai", "model_id": PAID,
+                "privacy_class": "local_only", "allow_paid": true });
+            for (uri, body) in [
+                (format!("/api/sessions/{sid}/messages"), say.clone()),
+                (format!("/api/sessions/{sid}/messages/stream"), say),
+                ("/api/btw/ask".to_string(), ask),
+            ] {
+                let (_, out) = call(&e, "POST", &uri, ROOT, Some(body)).await;
+                assert!(out.contains("Local Only is on"), "{level} {uri}: {out}");
+                assert_eq!(out.contains("is set to Local Only as well"), as_well, "{level} {uri}: {out}");
+            }
+        }
+        crate::privacy::TEST_ENV_LOCK.set(false);
+    }
+    assert_eq!(e.hits.load(Ordering::SeqCst), 0);
 }
 
 /// A voice setting saved while it is on keeps what was chosen.

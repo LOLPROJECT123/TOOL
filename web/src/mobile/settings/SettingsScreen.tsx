@@ -5,6 +5,7 @@ import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { LOCK_RULES, LOCK_WORDS } from '../../components/privacyLevel';
 import { AirplaneSwitch } from '../../components/AirplaneSwitch';
+import { onShownAgain } from '../../components/shownAgain';
 import {
   formatCount,
   formatTimestamp,
@@ -174,12 +175,9 @@ export default function SettingsScreen(_props: ScreenProps) {
       void refreshAbout();
     });
     // Coming back to the screen: the switches may have been turned meanwhile.
-    const back = () => {
-      if (document.visibilityState === 'visible') void refreshLocalOnly();
-    };
-    globalThis.document?.addEventListener?.('visibilitychange', back);
+    const stopLooking = onShownAgain(() => void refreshLocalOnly());
     return () => {
-      globalThis.document?.removeEventListener?.('visibilitychange', back);
+      stopLooking();
       cancelled = true;
       mountedRef.current = false;
       localOnlySeqRef.current += 1;

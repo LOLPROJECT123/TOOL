@@ -10,9 +10,10 @@ import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { getJson, messageOf, onPaired, postJson } from '../shell/reach';
 import {
-  LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, phoneBadge, choiceName, lockNotTurned, lockStateOf, lockUnconfirmed, mayChoose, refusalHint, sendAs, unsureNote,
+  LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, phoneBadge, choiceName, lockNotTurned, lockStateOf, lockUnconfirmed, mayChoose, refusalHint, sendAs, unsureNote, type LockState,
 } from '../../components/privacyLevel';
 import { AIRPLANE_NOTE, AIRPLANE_WORDS, TREATED_AS_ON, airplaneOf, type AirplaneState } from '../../components/airplane';
+import { onShownAgain } from '../../components/shownAgain';
 import { Sheet } from '../shell/Sheet';
 import { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending, type Reply, type Turn } from './api';
 import './temp.css';
@@ -28,7 +29,7 @@ interface Setup {
   discovery: SystemDiscoveryReport;
   start: Selected;
   /** The Local Only lock of the computer running Harness. */
-  lock: 'on' | 'off' | 'unreadable';
+  lock: LockState;
   /** Set on that computer by its environment: no switch here can turn it off. */
   lockByEnv: boolean;
   /** Said apart from the lock: the level chosen here does not change with it. */
@@ -126,8 +127,12 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   const box = useRef<HTMLTextAreaElement>(null);
   const hosted = useHostedModel();
 
+  // Orders the reads of the two switches: only the newest is shown.
+  const lockAsked = useRef(0);
+
   useEffect(() => {
     let stale = false;
+    const before = lockAsked.current;
     (async () => {
       try {
         const [lock, discovery] = await Promise.all([
@@ -140,6 +145,8 @@ function Chat({ onLeft }: { onLeft: () => void }) {
         if (stale) return;
         setSetupProblem('');
         setSetup({ discovery, start, lock: lockStateOf(lock), lockByEnv: (lock as { source?: unknown }).source === 'env', airplane: airplaneOf(lock) });
+        // Shown again meanwhile: what this read said is from before.
+        if (before !== lockAsked.current) void readLock();
       } catch (e) {
         if (!stale) setSetupProblem(messageOf(e, 'Could not get ready to chat.'));
       }
@@ -220,14 +227,27 @@ function Chat({ onLeft }: { onLeft: () => void }) {
 
   const airplaneRead = useRef<AirplaneState>('loading');
   const readLock = async () => {
+    const mine = ++lockAsked.current;
     const answer = await getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.').catch(() => null);
     const lock = lockStateOf(answer);
+    if (mine !== lockAsked.current) return lock;
     // Seen on: the level here drops to Local Only and stays until chosen again.
     if (lock === 'on') setPrivacy('local_only');
     airplaneRead.current = airplaneOf(answer);
     setSetup((now) => now && { ...now, lock, lockByEnv: (answer as { source?: unknown } | null)?.source === 'env', airplane: airplaneOf(answer) });
     return lock;
   };
+
+  // Shown again: what was read before being away is not current.
+  useEffect(
+    () =>
+      onShownAgain(() => {
+        airplaneRead.current = 'loading';
+        setSetup((now) => now && { ...now, lock: 'loading', airplane: 'loading' });
+        void readLock();
+      }),
+    [],
+  );
 
   /** The computer's lock, by its own switch only. */
   const setLock = async (on: boolean) => {

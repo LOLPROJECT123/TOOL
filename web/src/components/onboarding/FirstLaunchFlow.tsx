@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { onShownAgain } from '../shownAgain';
 import { READ_MS } from '../../mobile/shell/reach';
 import { ErrorStateCard } from './ErrorStateCard';
 import {
@@ -145,6 +146,17 @@ export function FirstLaunchFlow({
     shouldFocusHeadingRef.current = false;
     headingRef.current?.focus();
   }, [step, hidden]);
+
+  // Shown again: the checks are made again, and nothing older stays as current.
+  useEffect(() => {
+    if (hidden) return;
+    return onShownAgain(() => {
+      setChecking(true);
+      setReadiness(createInitialReadiness());
+      setReadinessError(null);
+      setRefreshKey((k) => k + 1);
+    });
+  }, [hidden]);
 
   useEffect(() => {
     if (hidden) return;

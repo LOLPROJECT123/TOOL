@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 // Failure types and regression cases (#67). Owner-only screen.
 // Counts come from recorded runs by fixed rules. A case is saved only after
@@ -68,12 +69,16 @@ const small = { fontSize: 12, opacity: 0.8 };
 const wrap = { overflowWrap: 'anywhere' as const, whiteSpace: 'pre-wrap' as const };
 
 export function FailuresPanel() {
-  const [report, setReport] = useState<Report | null>(null);
-  const [cases, setCases] = useState<SavedCase[]>([]);
+  // The two reads fail or succeed on their own.
+  const found = useRead<Report>('/api/failures', (b) => lists(b, 'findings'));
+  const saved = useRead<{ cases: SavedCase[] }>('/api/failures/cases', (b) => lists(b, 'cases'));
+  // An older report stays, marked as older; the count of cases does not.
+  const report = found.data;
+  const cases = saved.problem ? null : (saved.data?.cases ?? null);
+  const busy = found.reading || saved.reading;
   const [open, setOpen] = useState<{ finding: Finding; draft: Draft; digest: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
 
   // The review opens below the lists, so bring it into view and focus it.
   const reviewRef = useRef<HTMLElement>(null);
@@ -88,25 +93,10 @@ export function FailuresPanel() {
     openedFrom.current?.focus();
   };
 
-  const load = useCallback(async () => {
+  const load = async () => {
     setError(null);
-    setBusy(true);
-    try {
-      const [r, c] = await Promise.all([fetch('/api/failures'), fetch('/api/failures/cases')]);
-      if (!r.ok) return setError(await errorText(r));
-      if (!c.ok) return setError(await errorText(c));
-      setReport(await r.json());
-      setCases((await c.json()).cases);
-    } catch {
-      setError('The gateway could not be reached.');
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+    await Promise.all([found.again(), saved.again()]);
+  };
 
   const nameOf = (id: string) => report?.types.find((t) => t.id === id)?.name ?? id;
 
@@ -200,6 +190,7 @@ export function FailuresPanel() {
           </p>
         )}
         {notice && <p role="status">{notice}</p>}
+        {readNote([['the report', found], ['the saved cases', saved]], !!found.problem && !!report)}
         {report && (
           <>
             {report.incomplete && (
@@ -255,9 +246,9 @@ export function FailuresPanel() {
           </section>
         )}
         <section style={{ marginTop: 16 }}>
-          <h4>Saved regression cases ({cases.length})</h4>
-          {cases.length === 0 && <p style={small}>Nothing is saved. Nothing is saved unless you choose it.</p>}
-          {cases.map((c) => (
+          <h4>Saved regression cases ({cases?.length ?? 'unknown'})</h4>
+          {cases?.length === 0 && <p style={small}>Nothing is saved. Nothing is saved unless you choose it.</p>}
+          {cases?.map((c) => (
             <details key={c.id} style={{ marginBottom: 6 }}>
               <summary>
                 {nameOf(c.type_id)} · {c.created_at}

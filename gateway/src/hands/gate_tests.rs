@@ -125,7 +125,6 @@ fn free_steps_are_let_through_and_asking_steps_need_a_yes() {
     ];
     for step in asking {
         assert_eq!(r.clear(&step), Err(Refusal::NeedsYes), "{step:?}");
-        assert_eq!(r.ask(step), Err(Refusal::NeedsYes));
     }
     let copy = r.press("Copy");
     assert_eq!(r.clear(&copy), Err(Refusal::CopyPaste));
@@ -374,21 +373,32 @@ fn a_waiting_step_is_refused_after_a_newer_look() {
     assert!(r.did().is_empty());
 }
 
-/// `Cleared`, the proof of a real hand, the state On, a list of running steps
-/// and the act each have one place. The compiler holds the first two through
+/// `Cleared`, the proof of a real hand, the state On, a yes and the act each
+/// have one place. The compiler holds the first two through
 /// private fields; a binary crate runs no doc tests, so this reads the source.
 #[test]
 fn cleared_the_real_hand_on_the_run_and_the_act_each_have_one_place() {
     let making = concat!("Cleared", " {");
     let proofs = [concat!("RealInput", "("), concat!("RealInput", "::new(")];
+    // A yes is given in one method and turned into running steps in one call:
+    // each of those two names has its definition and one caller.
     let counted = [
         concat!("self.state = State::", "On;"),
-        concat!(".run = ", "Some"),
         concat!("desk.", "act("),
         concat!("self.", "hand_back("),
         concat!("Waiting", " {"),
+        concat!(".run", " = "),
+        concat!(".run", " = None"),
+        concat!("mark_", "yes("),
+        concat!("still_", "fits("),
+        concat!("Run::", "approved("),
+        concat!("answer_", "yes("),
+        concat!("take_", "card("),
+        concat!("Pending::", "Card("),
+        concat!("take_next_", "card("),
     ];
-    let mut places = [0; 5];
+    let mut places = [0; 13];
+    let mut owner = 0;
     for (file, text) in sources() {
         if file != "gate.rs" {
             assert!(!text.contains(making), "{file} builds a Cleared");
@@ -398,12 +408,26 @@ fn cleared_the_real_hand_on_the_run_and_the_act_each_have_one_place() {
                 assert!(!text.contains(proof), "{file} makes the proof of a real hand");
             }
         }
-        for (place, word) in places.iter_mut().zip(counted) {
-            *place += text.matches(word).count();
+        // Counted in the product code and the stand-ins; tests may call these.
+        if !file.ends_with("_tests.rs") {
+            for (place, word) in places.iter_mut().zip(counted) {
+                *place += text.matches(word).count();
+            }
+            if file != "rig.rs" {
+                owner += text.matches(concat!("Asker::", "Owner")).count();
+            }
         }
     }
+    // Each of the four reads who asked; none says that the owner asks.
+    assert_eq!(owner, 4);
     // One call of the hand-back; the waiting step is declared and made once.
-    assert_eq!(places, [1, 1, 1, 1, 2]);
+    let [on, act, back, waiting, run, dropped, mark, fits, approved, yes, taken, cards, next] = places;
+    // A card is taken out for its yes, or for a no that takes the yes back,
+    // and each place that names a card is one of these eleven.
+    assert_eq!((yes, taken, cards, next), (2, 2, 11, 2));
+    assert_eq!((on, act, back, waiting), (1, 1, 1, 2));
+    assert_eq!((mark, fits, approved), (2, 2, 1));
+    assert_eq!(run - dropped, 2, "a list starts running only at the end of a hand-back");
     let gate = include_str!("gate.rs");
     assert!(gate.lines().any(|l| l.trim_end() == "    _private: (),"));
     // Clearing and acting are reached only through `Gate::step`.

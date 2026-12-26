@@ -421,6 +421,42 @@ test('an empty key is not sent', async () => {
   assert.equal(asked('POST /api/providers/key'), 0);
 });
 
+for (const [was, before, now] of [['Off', false, true], ['On', true, false]]) {
+  test(`shown again, an older "${was}" does not stay while the switches are read`, async () => {
+    const listeners = [];
+    globalThis.document = { visibilityState: 'visible', addEventListener: (type, run) => listeners.push(run), removeEventListener() {} };
+    try {
+      locked = before;
+      const card = createCard(() => 0);
+      const leave = card.subscribe(() => {});
+      await card.open();
+      assert.equal(card.get().localOnly, before);
+      const slow = held();
+      hold['GET /api/settings/local-only'] = slow;
+      locked = now;
+      calls = [];
+      for (const run of listeners) run();
+      assert.equal(card.get().localOnly, true);
+      assert.match(card.get().offWords, /Unknown|could not/i);
+      slow.release();
+      for (let i = 0; i < 10; i++) await settle();
+      assert.equal(card.get().localOnly, now);
+      // No provider is asked for this.
+      assert.deepEqual(calls.map((c) => c.what), ['GET /api/settings/local-only']);
+      leave();
+    } finally {
+      delete globalThis.document;
+    }
+  });
+}
+
+test('a switch that is on is shown even when the list of balances fails', async () => {
+  locked = true;
+  answers[`GET ${LIST}`] = () => json(500, {});
+  const card = await opened();
+  assert.equal(card.get().localOnly, true);
+});
+
 test('the key field is a password field that nothing keeps', () => {
   const folder = new URL('./', import.meta.url);
   const view = readFileSync(new URL('ProviderBalances.tsx', folder), 'utf8');

@@ -1072,7 +1072,7 @@ async fn answer_message(
     );
     // The privacy level, before the message is stored, anything reserved or
     // an engine asked. The provider layer asks again where it sends.
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen(&[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)]), req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), req.privacy_class.as_deref().unwrap_or(&session.privacy_class)), req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());
@@ -1688,7 +1688,7 @@ pub(crate) async fn stream_message(
         &[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)],
     );
     // The privacy level, before the message is stored (also for a queued one).
-    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen(&[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)]), req.endpoint.as_deref()) {
+    if let Some(refused) = refused_by_privacy(&state, &session_id, &provider, &model_id, &privacy_class, &crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), req.privacy_class.as_deref().unwrap_or(&session.privacy_class)), req.endpoint.as_deref()) {
         return refused;
     }
     let explanation_level = req.explanation_level.unwrap_or(session.explanation_level.clone());

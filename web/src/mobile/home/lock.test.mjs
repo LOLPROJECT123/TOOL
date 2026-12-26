@@ -192,6 +192,15 @@ describe('the lock in the chat', () => {
     assert.match(chat.error, /^The lock was not turned off\./);
   });
 
+  it('reads Airplane Mode again after the lock is turned on', async () => {
+    const g = gateway();
+    await open(g);
+    g.answers['GET /api/settings/local-only'] = () => json({ enabled: true, airplane: true, source: 'settings' });
+    const chat = await change('local_only');
+    assert.equal(chat.airplane, 'on');
+    assert.equal(chat.gatewayLock, 'on');
+  });
+
   it('takes a refusal as locked by the computer', async () => {
     const g = gateway();
     await open(g);

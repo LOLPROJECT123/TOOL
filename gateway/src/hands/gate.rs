@@ -1,12 +1,11 @@
 //! The only maker of `Cleared`, which a `Desk` needs for every act, and the
 //! one place an act is handed to the desktop.
-//!
-//! Only free steps are cleared here. A step that needs a yes is answered with
-//! `NeedsYes`.
 
+use super::cards::step_key;
 use super::desk::{Decided, Desk, Outcome, StepRecord};
 use super::never::why_never;
 use super::rules::{needs_yes, shown_name, text_problem, Ask};
+use super::run::Head;
 use super::session::Session;
 use super::state::{Asker, State, Why};
 use super::types::*;
@@ -117,10 +116,21 @@ pub(in crate::hands) fn may_touch(session: &Session, window: &WindowRef) -> Resu
     why_never(window).map_or(Ok(()), |never| Err(Refusal::Never(never)))
 }
 
+/// Enter, Space and Delete act on whatever has the cursor.
+pub(in crate::hands) fn presses_or_deletes(step: &Step) -> bool {
+    matches!(step, Step::Key { key: Key::Enter | Key::Space | Key::Delete, .. })
+}
+
+/// Whether the running step's yes is enough for `ask`. A key that presses or
+/// deletes also needs the place its card named.
+pub(in crate::hands) fn yes_covers(step: &Step, ask: Ask, head: Option<Head<'_>>) -> bool {
+    head.is_some_and(|h| h.yes && (ask != Ask::Alone || h.alone) && (!presses_or_deletes(step) || h.cursor.is_some()))
+}
+
 /// A key goes to whatever has the cursor, so that has to be known, be no
 /// password field and be in the window the key is for, and that window has to
 /// be in front. Returns the element with the cursor.
-fn check_focus(desk: &dyn Desk, window: &WindowRef) -> Result<Element, Refusal> {
+pub(in crate::hands) fn check_focus(desk: &dyn Desk, window: &WindowRef) -> Result<Element, Refusal> {
     let focused = desk.focused().ok_or(Refusal::FocusUnknown)?;
     if focused.password || focused.kind == Kind::PasswordField {
         return Err(Refusal::Password);
@@ -163,7 +173,12 @@ impl Gate {
     ) -> Result<Acted, Refusal> {
         let cleared = self.clear(session, desk, watch, step)?;
         let app = app_name(&cleared.window.app.exe);
-        Ok(Acted { app, result: perform(session, desk, cleared) })
+        let result = perform(session, desk, cleared);
+        // After an act that failed, what is left of a list is not done either.
+        if matches!(result, Err(_) | Ok(Done::Front { came: false })) {
+            session.drop_run();
+        }
+        Ok(Acted { app, result })
     }
 
     fn clear(
@@ -224,10 +239,26 @@ impl Gate {
             Step::Key { .. } => Some(check_focus(desk, &window)?),
             _ => None,
         };
-        match needs_yes(step, element.as_ref().or(focused.as_ref())) {
-            Ask::Free => {}
-            Ask::Never => return Err(Refusal::CopyPaste),
-            Ask::InList | Ask::Alone => return Err(Refusal::NeedsYes),
+        let kind = element.as_ref().map(|e| e.kind);
+        let name = element.as_ref().map_or("", |e| e.name.as_str());
+        if session.said_no(&step_key(step, kind, name, &program_name(&window.app.exe))) {
+            return Err(Refusal::SaidNo);
+        }
+        let ask = needs_yes(step, element.as_ref().or(focused.as_ref()));
+        if ask == Ask::Never {
+            return Err(Refusal::CopyPaste);
+        }
+        let head = session.head(step);
+        if head.is_some_and(|h| h.app.is_some_and(|a| *a != window.app)) {
+            return Err(Refusal::NotInFront(app_name(&window.app.exe)));
+        }
+        if let Some(named) = head.and_then(|h| h.cursor) {
+            if !focused.as_ref().is_some_and(|f| named.is(f)) {
+                return Err(Refusal::Changed);
+            }
+        }
+        if ask != Ask::Free && !yes_covers(step, ask, head) {
+            return Err(Refusal::NeedsYes);
         }
         // The last thing before the act is let through: write it down.
         let row = StepRecord {
@@ -245,7 +276,7 @@ impl Gate {
                 Step::Type { text, .. } => Some(text.clone()),
                 _ => None,
             },
-            decided: Decided::FreeStep,
+            decided: if ask == Ask::Free { Decided::FreeStep } else { Decided::OwnerYes },
         };
         session.record().before(&row).map_err(|()| Refusal::NotRecorded)?;
         session.step_let_through(step);
@@ -291,29 +322,26 @@ impl Gate {
                 Err(Refusal::ClickToFront(app))
             }
             Ok(done) => Ok(done),
-            Err(error) => {
-                session.drop_run();
-                Err(match error {
-                    DeskError::NotSeen => {
-                        session.end(Some(Refusal::NotSeen));
-                        Refusal::NotSeen
-                    }
-                    DeskError::NotInFront => {
-                        session.hold(Why::NotInFront, None);
-                        Refusal::NotInFront(app)
-                    }
-                    DeskError::Covered => {
-                        session.hold(Why::NotInFront, None);
-                        Refusal::Covered
-                    }
-                    DeskError::OtherDesktop => {
-                        session.hold(Why::NotInFront, None);
-                        Refusal::OtherDesktop(app)
-                    }
-                    DeskError::NotAnswering => Refusal::NotAnswering(app),
-                    DeskError::Gone | DeskError::Changed => Refusal::Changed,
-                })
-            }
+            Err(error) => Err(match error {
+                DeskError::NotSeen => {
+                    session.end(Some(Refusal::NotSeen));
+                    Refusal::NotSeen
+                }
+                DeskError::NotInFront => {
+                    session.hold(Why::NotInFront, None);
+                    Refusal::NotInFront(app)
+                }
+                DeskError::Covered => {
+                    session.hold(Why::NotInFront, None);
+                    Refusal::Covered
+                }
+                DeskError::OtherDesktop => {
+                    session.hold(Why::NotInFront, None);
+                    Refusal::OtherDesktop(app)
+                }
+                DeskError::NotAnswering => Refusal::NotAnswering(app),
+                DeskError::Gone | DeskError::Changed => Refusal::Changed,
+            }),
         };
         if let Some(halt) = watch.halted() {
             session.halted(halt);

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 // Timing of replies and other model requests (#48). Owner only. Times and
 // counts, never content; the file is downloaded to this computer and nothing is
@@ -338,28 +339,23 @@ function Export({ sessionId }: { sessionId: string | null }) {
 }
 
 export function Panel({ sessionId }: { sessionId: string | null }) {
-  const [status, setStatus] = useState<Status | null>(null);
-  const [turns, setTurns] = useState<Span[][]>([]);
-  // Requests that belong to no chat.
-  const [outside, setOutside] = useState<Span[][]>([]);
+  // Why the switch could not be changed.
   const [error, setError] = useState('');
+  const list = (chat: string) => `/api/trace/turns?session_id=${encodeURIComponent(chat)}`;
+  const hasTurns = (b: unknown) => lists(b, 'turns');
+  const state = useRead<Status>('/api/trace/status', (b) => typeof (b as Status | null)?.spans === 'number');
+  const chat = useRead<{ turns: Span[][] }>(sessionId ? list(sessionId) : null, hasTurns);
+  // An empty chat id lists the requests that belong to no chat.
+  const rest = useRead<{ turns: Span[][] }>(list(''), hasTurns);
+  // Each is null while it is not known: not read yet, or the read failed.
+  const status = state.problem ? null : state.data;
+  const turns = chat.problem ? null : (chat.data?.turns ?? null);
+  const outside = rest.problem ? [] : (rest.data?.turns ?? []);
 
-  const load = useCallback(async () => {
+  const load = async () => {
     setError('');
-    try {
-      setStatus(await getJson<Status>('/api/trace/status'));
-      const list = (chat: string) => getJson<{ turns: Span[][] }>(`/api/trace/turns?session_id=${encodeURIComponent(chat)}`);
-      if (sessionId) setTurns((await list(sessionId)).turns);
-      // An empty chat id lists the requests that belong to no chat.
-      setOutside((await list('')).turns);
-    } catch (e) {
-      setError(message(e));
-    }
-  }, [sessionId]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+    await Promise.all([state.again(), chat.again(), rest.again()]);
+  };
 
   const change = async (enabled: boolean) => {
     setError('');
@@ -383,6 +379,14 @@ export function Panel({ sessionId }: { sessionId: string | null }) {
         teams, and keeps them on this computer. Nothing is sent anywhere, which is why this is on unless you switch it
         off. Messages, replies and file names are not recorded, and temporary chats are never noted.
       </p>
+      {!status && (
+        <>
+          <label>
+            <input type="checkbox" checked={false} disabled readOnly /> Record timing
+          </label>
+          <p>{state.problem ? 'Whether timing is recorded is not known.' : 'Reading…'}</p>
+        </>
+      )}
       {status && (
         <>
           <label>
@@ -397,10 +401,11 @@ export function Panel({ sessionId }: { sessionId: string | null }) {
       )}
       <button className="btn sm" onClick={() => void load()}>Refresh</button>
       {error && <p role="alert">{error}</p>}
+      {readNote([['the recording status', state], ['the timing of this chat', chat], ['the requests outside any chat', rest]])}
       {!sessionId && <p>Open a chat to see the timing of its replies.</p>}
-      {sessionId && status && turns.length === 0 && <p>Nothing recorded for this chat yet.</p>}
-      {turns.length > 0 && <p>Up to 20 are shown, newest first.</p>}
-      {turns.map((spans, i) => (
+      {sessionId && status && turns?.length === 0 && <p>Nothing recorded for this chat yet.</p>}
+      {!!turns?.length && <p>Up to 20 are shown, newest first.</p>}
+      {turns?.map((spans, i) => (
         <TurnView key={spans[0]?.trace_id ?? i} spans={spans} open={i === 0} />
       ))}
       {outside.length > 0 && (

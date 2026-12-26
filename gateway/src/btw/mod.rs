@@ -130,7 +130,7 @@ fn choose(state: &AppState, session: &SessionRecord, req: &AskReq, class: &str) 
     if paid && class != crate::privacy::API_OK {
         // Airplane Mode is named only where the chosen level would allow it.
         let asked = req.privacy_class.as_deref().unwrap_or(&session.privacy_class);
-        let kept = crate::privacy::chosen(&[&session.privacy_class, asked]);
+        let kept = crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), asked);
         let why = crate::privacy::cause(&state.db, crate::privacy::Of::Chat, &kept, kept != crate::privacy::API_OK);
         let words = crate::privacy::sentence(why, "a paid or third-party model cannot be used", "ask it");
         return Err(Refusal(StatusCode::CONFLICT, "local_only", words));
@@ -352,7 +352,7 @@ async fn ask_model(
     class: String,
 ) -> Result<Value, Refusal> {
     // For the words of a refusal: the level as chosen, whatever a switch says.
-    let asked = crate::privacy::chosen(&[&session.privacy_class, req.privacy_class.as_deref().unwrap_or(&session.privacy_class)]);
+    let asked = crate::privacy::chosen_for_words(&state.db, Some(&session.privacy_class), req.privacy_class.as_deref().unwrap_or(&session.privacy_class));
     let choice = choose(state, &session, req, &class)?;
     if choice.paid && !req.allow_paid {
         return Err(Refusal(

@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ProviderBalances } from './provider-balances/ProviderBalances';
+import { lists, readNote, useRead } from './readOrSay';
 
 // Owner-only settings for #71: utility model slots, price rows and the
 // Pareto model suggestion. Agent tokens get 403 from all of these routes.
@@ -71,26 +72,21 @@ const pct = (v: number) => `${Math.round(v * 100)}%`;
 
 // How often the decision helper is right when it says it is X% sure.
 // Its percentages are its own guess, so this table is how to judge them.
-const DecisionCalibration: React.FC = () => {
-  const [cal, setCal] = useState<Calibration | null>(null);
-
-  useEffect(() => {
-    fetch('/api/decide/calibration')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => setCal(d))
-      .catch(() => setCal(null));
-  }, []);
-
-  if (!cal) return null;
-  const rows = cal.bins.filter((b) => b.n > 0);
+export const DecisionCalibration: React.FC = () => {
+  const read = useRead<Calibration>('/api/decide/calibration', (b) => lists(b, 'bins'));
+  const cal = read.problem ? null : read.data;
+  const rows = cal?.bins.filter((b) => b.n > 0) ?? [];
   return (
     <div style={{ marginTop: 14 }}>
       <div style={{ fontWeight: 600 }}>How sure the decision helper is, and how often it is right</div>
-      <div style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0' }}>
-        The helper says how sure it is; that is its own guess. You mark answers right or wrong, and this table compares the two.
-        Answers checked so far: {cal.n}.
-      </div>
-      {!cal.enough ? (
+      {readNote([['the table of how often the decision helper is right', read]])}
+      {cal && (
+        <div style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0' }}>
+          The helper says how sure it is; that is its own guess. You mark answers right or wrong, and this table compares the two.
+          Answers checked so far: {cal.n}.
+        </div>
+      )}
+      {!cal ? null : !cal.enough ? (
         <div style={{ fontSize: 13 }}>
           {cal.message || 'Not enough answers yet'} — at least {cal.min_n} marked answers are needed.
         </div>
@@ -141,27 +137,21 @@ const ends = (a: AccountNote) => {
 };
 
 // The owner's own notes about provider accounts (#48). TOOL checks nothing.
-const AccountNotes: React.FC = () => {
-  const [notes, setNotes] = useState<AccountNote[]>([]);
-  const [providers, setProviders] = useState<string[]>([]);
+export const AccountNotes: React.FC = () => {
+  const read = useRead<{ notes: AccountNote[]; providers: string[] }>('/api/spend/account-notes', (b) => lists(b, 'notes', 'providers'));
+  const notes = read.problem ? [] : (read.data?.notes ?? []);
+  const providers = read.data?.providers ?? [];
   const [provider, setProvider] = useState('');
   const [note, setNote] = useState('');
   const [endsOn, setEndsOn] = useState('');
   const [msg, setMsg] = useState('');
 
-  const show = async (res: Response) => {
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(d.error || `The gateway answered ${res.status}.`);
-    setNotes(d.notes ?? []);
-    setProviders(d.providers ?? []);
-  };
-  const failed = (e: unknown) => setMsg(e instanceof Error ? e.message : String(e));
-
-  useEffect(() => {
-    fetch('/api/spend/account-notes').then(show).catch(failed);
-  }, []);
+  // False while the stored notes are not known: not read, or a read failed.
+  const known = !!read.data && !read.problem;
 
   const pick = (p: string) => {
+    // Without the notes the fields would empty as if there were none.
+    if (!known) return;
     setProvider(p);
     const found = notes.find((n) => n.provider === p);
     setNote(found?.note ?? '');
@@ -171,28 +161,30 @@ const AccountNotes: React.FC = () => {
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!known) return;
     setMsg('');
     try {
-      await show(
-        await fetch(`/api/spend/account-notes/${provider}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ note, ends_on: endsOn || null }),
-        }),
-      );
+      const res = await fetch(`/api/spend/account-notes/${provider}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note, ends_on: endsOn || null }),
+      });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `The gateway answered ${res.status}.`);
       setMsg('Saved.');
+      await read.again();
     } catch (err) {
-      failed(err);
+      setMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
   return (
     <div style={{ marginTop: 14 }}>
-      <div style={{ fontWeight: 600 }}>Your notes on provider accounts</div>
+      <h4 style={{ fontWeight: 600, fontSize: 'inherit', margin: 0 }}>Your notes on provider accounts</h4>
       <div style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0' }}>
         Only what you type. TOOL looks nothing up and does not know what your account includes. Kept on this computer. To remove a
         note, clear both boxes and save.
       </div>
+      {readNote([['your notes on provider accounts', read]])}
       {notes.length > 0 && (
         <ul style={{ fontSize: 13, margin: '4px 0' }}>
           {notes.map((n) => (
@@ -203,7 +195,7 @@ const AccountNotes: React.FC = () => {
         </ul>
       )}
       <form onSubmit={(e) => void save(e)} style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-        <select className="text-input" aria-label="Provider" value={provider} onChange={(e) => pick(e.target.value)}>
+        <select className="text-input" aria-label="Provider" value={provider} disabled={!known} onChange={(e) => pick(e.target.value)}>
           <option value="">Choose a provider</option>
           {providers.map((p) => (
             <option key={p} value={p}>
@@ -215,28 +207,37 @@ const AccountNotes: React.FC = () => {
         <label style={{ fontSize: 12.5 }}>
           Ends on <input className="text-input" type="date" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
         </label>
-        <button type="submit" className="btn sm" disabled={!provider}>
+        <button type="submit" className="btn sm" disabled={!known || !provider}>
           Save
         </button>
         {msg && <span role="status" style={{ fontSize: 12.5 }}>{msg}</span>}
       </form>
+      {!known && <div style={{ fontSize: 12 }}>Saving is off until the stored notes have been read, so that one is not replaced unseen.</div>}
     </div>
   );
 };
 
 const money = (v: number | null | undefined, digits = 3) => (v == null ? 'not known' : `$${v.toFixed(digits)}`);
 
-const SlotEditor: React.FC<{ name: string; current?: Slot; onSaved: () => void }> = ({ name, current, onSaved }) => {
+// `current` is null when no model is set, and undefined while that is not known.
+export const SlotEditor: React.FC<{ name: string; current?: Slot | null; onSaved: () => void }> = ({ name, current, onSaved }) => {
   const [provider, setProvider] = useState(current?.provider || '');
   const [model, setModel] = useState(current?.model_id || '');
   const [endpoint, setEndpoint] = useState(current?.endpoint || '');
   const [msg, setMsg] = useState<string | null>(null);
 
+  // The fields take the stored slot only when it has changed: a read that failed,
+  // and the same slot read again after it, leave what is being typed alone.
+  const stored = current === undefined ? undefined : JSON.stringify([current?.provider || '', current?.model_id || '', current?.endpoint || '']);
+  const applied = useRef(stored);
   useEffect(() => {
-    setProvider(current?.provider || '');
-    setModel(current?.model_id || '');
-    setEndpoint(current?.endpoint || '');
-  }, [current?.provider, current?.model_id, current?.endpoint]);
+    if (stored === undefined || stored === applied.current) return;
+    applied.current = stored;
+    const [p, m, e] = JSON.parse(stored);
+    setProvider(p);
+    setModel(m);
+    setEndpoint(e);
+  }, [stored]);
 
   const save = async () => {
     setMsg(null);
@@ -258,12 +259,19 @@ const SlotEditor: React.FC<{ name: string; current?: Slot; onSaved: () => void }
         <input className="text-input" aria-label={`${name} provider`} placeholder="provider (e.g. ollama)" value={provider} onChange={(e) => setProvider(e.target.value)} style={{ width: 150 }} />
         <input className="text-input" aria-label={`${name} model`} placeholder="model" value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 180 }} />
         <input className="text-input" aria-label={`${name} address`} placeholder="address (optional)" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} style={{ width: 220 }} />
-        <button type="button" className="btn sm" onClick={save} disabled={!provider.trim() || !model.trim()}>
+        <button type="button" className="btn sm" onClick={save} disabled={current === undefined || !provider.trim() || !model.trim()}>
           Save
         </button>
       </div>
+      {current === undefined && (
+        <div style={{ fontSize: 12 }}>Saving is off until the stored setting has been read, so that it is not replaced unseen.</div>
+      )}
       <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-        {current ? `Now: ${current.provider} / ${current.model_id} (set by ${current.updated_by})` : 'Not set.'}
+        {current
+          ? `Now: ${current.provider} / ${current.model_id} (set by ${current.updated_by})`
+          : current === null
+            ? 'Not set.'
+            : 'Which model is set is not known.'}
         {msg ? ` ${msg}` : ''}
       </div>
     </div>
@@ -271,63 +279,38 @@ const SlotEditor: React.FC<{ name: string; current?: Slot; onSaved: () => void }
 };
 
 export const SpendSettingsPanel: React.FC = () => {
-  const [slots, setSlots] = useState<Slot[]>([]);
-  const [prices, setPrices] = useState<PriceRow[]>([]);
   const [priceFilter, setPriceFilter] = useState('');
-  const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
-  const [pickerNote, setPickerNote] = useState<string>('');
   const [floor, setFloor] = useState(0.8);
-  const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
-    try {
-      const [s, p] = await Promise.all([fetch('/api/utility-slots'), fetch('/api/spend/prices')]);
-      if (s.status === 403 || p.status === 403) {
-        setError('Only the owner can see these settings.');
-        return;
-      }
-      if (s.ok) setSlots((await s.json()).slots || []);
-      if (p.ok) setPrices((await p.json()).prices || []);
-    } catch {
-      // offline
-    }
-  };
+  const slotList = useRead<{ slots: Slot[] }>('/api/utility-slots', (b) => lists(b, 'slots'));
+  const priceList = useRead<{ prices: PriceRow[] }>('/api/spend/prices', (b) => lists(b, 'prices'));
+  const picker = useRead<{ suggestion: Suggestion | null; note?: string }>(`/api/router/pareto?floor=${floor}`, (b) => lists(b, 'candidates'));
+  // Null while not known: not read yet, or the read failed.
+  const slots = slotList.problem ? null : (slotList.data?.slots ?? null);
+  const prices = priceList.problem ? null : (priceList.data?.prices ?? null);
+  const picked = picker.problem ? null : picker.data;
+  const notOwner = [slotList, priceList, picker].some((r) => r.problem === 'not-allowed');
+  const load = () => void slotList.again();
 
-  const loadSuggestion = async (f = floor) => {
-    try {
-      const r = await fetch(`/api/router/pareto?floor=${f}`);
-      if (!r.ok) return;
-      const d = await r.json();
-      setSuggestion(d.suggestion || null);
-      setPickerNote(d.note || '');
-    } catch {
-      // offline
-    }
-  };
-
-  useEffect(() => {
-    load();
-    loadSuggestion();
-  }, []);
-
-  const shown = prices.filter((p) => `${p.provider} ${p.model_pattern}`.toLowerCase().includes(priceFilter.toLowerCase()));
+  const shown = (prices ?? []).filter((p) => `${p.provider} ${p.model_pattern}`.toLowerCase().includes(priceFilter.toLowerCase()));
 
   return (
     <div className="card">
       <div className="card-header">
         <h3 className="card-title">Utility models, prices and model suggestion</h3>
       </div>
-      {error && <div style={{ color: 'var(--danger-text)', fontSize: 13 }}>{error}</div>}
+      {notOwner && <div style={{ color: 'var(--danger-text)', fontSize: 13 }}>Only the owner can see these settings.</div>}
+      {readNote(notOwner ? [] : [['the utility models', slotList], ['the price rows', priceList], ['the model suggestion', picker]])}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {['draft', 'improve', 'decide'].map((name) => (
-          <SlotEditor key={name} name={name} current={slots.find((s) => s.slot === name)} onSaved={load} />
+          <SlotEditor key={name} name={name} current={slots ? (slots.find((s) => s.slot === name) ?? null) : undefined} onSaved={load} />
         ))}
       </div>
 
-      {!error && <DecisionCalibration />}
-      {!error && <AccountNotes />}
-      {!error && <ProviderBalances />}
+      {!notOwner && <DecisionCalibration />}
+      {!notOwner && <AccountNotes />}
+      {!notOwner && <ProviderBalances />}
 
       <div style={{ marginTop: 14 }}>
         <div style={{ fontWeight: 600 }}>Model suggestion</div>
@@ -340,27 +323,25 @@ export const SpendSettingsPanel: React.FC = () => {
             step={0.05}
             value={floor}
             aria-label="Lowest pass rate"
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              setFloor(v);
-              loadSuggestion(v);
-            }}
+            onChange={(e) => setFloor(Number(e.target.value))}
             className="text-input"
             style={{ width: 80 }}
           />
         </div>
         <div style={{ fontSize: 13, marginTop: 6 }}>
-          {suggestion ? (
+          {picked?.suggestion ? (
             <>
-              Suggestion: <strong>{suggestion.provider} / {suggestion.model_id}</strong> — passed {Math.round(suggestion.score * 100)}% of{' '}
-              {suggestion.samples} sandbox-checked tasks, about ${suggestion.mean_cost_usd.toFixed(5)} and{' '}
-              {Math.round(suggestion.median_latency_ms)} ms each.
+              Suggestion: <strong>{picked.suggestion.provider} / {picked.suggestion.model_id}</strong> — passed {Math.round(picked.suggestion.score * 100)}% of{' '}
+              {picked.suggestion.samples} sandbox-checked tasks, about ${picked.suggestion.mean_cost_usd.toFixed(5)} and{' '}
+              {Math.round(picked.suggestion.median_latency_ms)} ms each.
             </>
-          ) : (
+          ) : picked ? (
             'No suggestion yet.'
+          ) : (
+            'The suggestion is not known.'
           )}
         </div>
-        {pickerNote && <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{pickerNote}</div>}
+        {picked?.note && <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{picked.note}</div>}
       </div>
 
       <div style={{ marginTop: 14 }}>
@@ -386,6 +367,11 @@ export const SpendSettingsPanel: React.FC = () => {
               </tr>
             </thead>
             <tbody>
+              {!prices && (
+                <tr>
+                  <td colSpan={8}>The price rows are not known.</td>
+                </tr>
+              )}
               {shown.map((p) => (
                 <tr key={`${p.provider}/${p.model_pattern}`}>
                   <td>{p.provider}</td>

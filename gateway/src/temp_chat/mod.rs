@@ -154,7 +154,7 @@ fn build(state: &AppState, req: ReplyReq) -> Result<(GenerationRequest, bool, bo
     let refused = crate::providers::privacy_refusal_for(&class, &req.provider, endpoint.as_deref());
     if let Some(p) = refused.filter(|_| paid) {
         // The chosen level says why where it would refuse by itself.
-        let kept = crate::privacy::chosen(&[asked]);
+        let kept = crate::privacy::chosen_for_words(&state.db, None, asked);
         let own = crate::providers::privacy_refusal_for(&kept, &req.provider, endpoint.as_deref()).map(|r| r.of(crate::privacy::Of::Chat));
         let why = crate::privacy::cause(&state.db, crate::privacy::Of::Chat, &kept, own.is_some());
         let words = crate::privacy::sentence(why, "a paid or third-party model cannot be used and nothing was sent", "send this");
@@ -258,7 +258,7 @@ fn upstream_status(error: &str) -> Option<&str> {
 /// A future dropped here (the page stopped waiting) drops the permit, which
 /// leaves a sent call's reservation counted as unconfirmed spend.
 async fn reply(state: &AppState, principal: &str, req: ReplyReq) -> Result<Value, Refusal> {
-    let asked = crate::privacy::chosen(&[req.privacy_class.as_deref().unwrap_or(crate::privacy::LOCAL_ONLY)]);
+    let asked = crate::privacy::chosen_for_words(&state.db, None, req.privacy_class.as_deref().unwrap_or(crate::privacy::LOCAL_ONLY));
     let (gen, paid, allow_paid) = build(state, req)?;
     if paid && !allow_paid {
         return Err(refuse(

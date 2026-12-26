@@ -66,6 +66,8 @@ pub enum Cause {
     Own { of: Of, level: &'static str },
     /// The chat's level could not be read.
     UnreadableChat,
+    /// A switch held it when it was checked and no longer does.
+    SwitchedSince,
 }
 
 /// The one builder of every sentence that refuses for Local Only, Airplane
@@ -94,6 +96,7 @@ pub fn sentence(cause: Cause, so: &str, to: &str) -> String {
             format!("{what} is set to {}, so {so}. {fix} to {to}.", level_name(level))
         }
         Cause::UnreadableChat => format!("TOOL could not read this chat's privacy level, so it counts as Local Only and {so}. Open another chat to {to}."),
+        Cause::SwitchedSince => format!("A privacy switch was on when this was checked, so {so}. Try again to {to}."),
     }
 }
 
@@ -131,6 +134,7 @@ pub fn ask_owner(cause: Cause, so: &str, to: &str) -> String {
             return format!("{what} is set to {}, so {so}. Ask the owner for another level to {to}.", level_name(level));
         }
         Cause::UnreadableChat => "TOOL could not read this chat's privacy level, so it counts as Local Only",
+        Cause::SwitchedSince => return format!("A privacy switch was on when this was checked, so {so}. Try again to {to}."),
     };
     format!("{switch}, so {so}. Ask the owner to change that to {to}.")
 }
@@ -370,6 +374,8 @@ pub fn cause(db: &Database, of: Of, own: &str, own_refuses: bool) -> Cause {
     match held_by(db) {
         Some(c @ (Cause::Env { .. } | Cause::Setting { .. })) => with_own(c, own_refuses.then_some((of, level))),
         Some(c) if !own_refuses => c,
+        // Turned off between the check and these words: the level did not refuse.
+        None if !own_refuses && level == API_OK => Cause::SwitchedSince,
         _ => Cause::Own { of, level },
     }
 }
@@ -450,6 +456,18 @@ pub fn effective(db: &Database, candidates: &[&str]) -> String {
 /// the words of a refusal. Never decide a send with this.
 pub fn chosen(candidates: &[&str]) -> String {
     candidates.iter().fold(API_OK, |out, c| stricter(out, c)).to_string()
+}
+
+/// `chosen` for a send from TOOL's own pages. Beside a Local Only switch the
+/// page sends "Local Only" by itself, so only what the chat has recorded counts
+/// as its own level. For the words only.
+pub fn chosen_for_words(db: &Database, recorded: Option<&str>, asked: &str) -> String {
+    let recorded = recorded.unwrap_or(API_OK);
+    if env_lock_on() || setting_lock_on(db) {
+        chosen(&[recorded])
+    } else {
+        chosen(&[recorded, asked])
+    }
 }
 
 /// `effective` and `to_save` of the same candidates, from one reading of the
@@ -666,6 +684,20 @@ mod tests {
         set(&db, LOCK_SETTING_KEY, true);
         for text in [named(&db, lan()).to_string(), explain(&db, lan(), own()).to_string()] {
             assert!(text.starts_with("Local Only is on, so messages only go to models on this computer. Turn it off in Settings → Privacy → Local Only lock (on a phone: Home, the privacy button) to send this. ") && text.contains("Airplane Mode is on as well: turn it off"), "{text}");
+        }
+    }
+
+    /// A switch turned off between a refusal and its words does not leave the
+    /// widest level named as the reason.
+    #[test]
+    fn a_switch_turned_off_before_the_words_does_not_blame_the_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        if env_lock_on() {
+            return;
+        }
+        for text in [sentence(cause(&db, Of::Chat, API_OK, false), "nothing was sent", "send this"), ask_owner(cause(&db, Of::Chat, API_OK, false), "nothing was sent", "send this")] {
+            assert_eq!(text, "A privacy switch was on when this was checked, so nothing was sent. Try again to send this.");
         }
     }
 

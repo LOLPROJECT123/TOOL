@@ -202,10 +202,14 @@ export interface AutomaticControl {
   problem: string | null;
   pinned: boolean;
   choose: (change: AutoChange) => void;
+  /** Set while the chat's setting is not known. */
+  unknown?: boolean;
+  /** Set when it could not be read. Reads it again. */
+  unread?: () => void;
 }
 
 /** The entry "Automatic". Effort is offered only while Automatic is in use. */
-function Automatic({ auto, pinned }: { auto: AutomaticControl; pinned: boolean }) {
+export function Automatic({ auto, pinned }: { auto: AutomaticControl; pinned: boolean }) {
   const note = useId();
   return (
     <section className="card" aria-label="Automatic">
@@ -214,10 +218,18 @@ function Automatic({ auto, pinned }: { auto: AutomaticControl; pinned: boolean }
           type="checkbox"
           aria-describedby={note}
           checked={auto.mode === 'auto'}
+          // An empty box would read as "off".
+          disabled={!!auto.unknown}
           onChange={(e) => auto.choose({ mode: e.target.checked ? 'auto' : 'fixed' })}
         />{' '}
         <strong>Automatic</strong>
+        {auto.unknown ? ' (not known whether it is on)' : ''}
       </label>
+      {auto.unread && (
+        <button type="button" className="btn sm" onClick={auto.unread}>
+          Try again
+        </button>
+      )}
       <p className="muted-sm" id={note}>
         {AUTOMATIC_WORDS}
         {pinned && ` ${PINNED_NOTE}`}

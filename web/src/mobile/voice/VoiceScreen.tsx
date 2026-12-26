@@ -31,7 +31,8 @@ import {
   shouldApplyLoadedSettings,
 } from './logic';
 import type { VoiceProviderInfo, VoiceSettings, VoiceSttResult, VoiceTtsResult } from './logic';
-import { AIRPLANE_BADGE, airplaneHolds } from '../../components/airplane';
+import { AIRPLANE_BADGE, TREATED_AS_ON, airplaneHolds } from '../../components/airplane';
+import { onShownAgain } from '../../components/shownAgain';
 import './voice.css';
 
 const MIC_PATH = 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3ZM6 11a6 6 0 0 0 12 0M12 17v4M8 21h8';
@@ -113,6 +114,18 @@ export default function VoiceScreen(_props: ScreenProps) {
       setLocalOnlyError(messageOf(e, 'Could not read the Local Only setting.'));
     }
   }, []);
+
+  // Shown again: what was read before being away is not current.
+  useEffect(
+    () =>
+      onShownAgain(() => {
+        setLocalOnly(null);
+        setAirplane(false);
+        setLocalOnlyError(null);
+        void refreshLocalOnly();
+      }),
+    [refreshLocalOnly],
+  );
 
   const fetchVoiceStatus = useCallback(async () => {
     const readSeq = ++loadSeqRef.current;
@@ -372,7 +385,7 @@ export default function VoiceScreen(_props: ScreenProps) {
                 ? 'Local Only lock off'
                 : loading
                   ? 'Checking…'
-                  : 'Local Only lock unknown'}
+                  : `Local Only lock: ${TREATED_AS_ON}`}
           </span>
           {settings && !settings.enabled && (
             <span className="m-voice-badge" data-tone="warn">Voice off</span>

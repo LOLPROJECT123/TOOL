@@ -149,24 +149,37 @@ export function AgentWorktreesPanel() {
 
   // Never throws: each list says for itself that it could not be read, and
   // nothing else on the page (a shown token above all) changes.
+  // Numbers the reads, so that only the newest one is shown.
+  const newest = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++newest.current;
+    const overtaken = () => !mountedRef.current || mine !== newest.current;
     const readAgents = async () => {
       try {
         const [p, w] = await Promise.all([fetch('/api/principals?with_counts=true'), fetch('/api/worktrees/agents')]);
+        const refused = [p, w].some((r) => r.status === 401 || r.status === 403);
+        // What may no longer be seen is taken off.
+        if (refused && !overtaken()) {
+          setAgents([]);
+          setWorktrees([]);
+          setClaims([]);
+        }
         if (!p.ok || !w.ok) throw new Error(await errorText(p.ok ? w : p));
         // Every row that still works is in the answer, listed first.
         const listed = (await p.json()) as { principals: AgentRow[]; ended_not_shown: number };
         const d = await w.json();
+        // An answer without its lists says nothing about what there is.
+        if (![listed?.principals, d?.worktrees, d?.device_claims].every(Array.isArray)) throw new SyntaxError('not the lists');
         const active = listed.principals.filter((r) => r.kind === 'agent' && r.active);
-        if (!mountedRef.current) return;
+        if (overtaken()) return;
         setAgents(active);
         setEndedNotShown(Number.isFinite(listed.ended_not_shown) ? listed.ended_not_shown : null);
-        setWorktrees(d.worktrees ?? []);
-        setClaims(d.device_claims ?? []);
+        setWorktrees(d.worktrees);
+        setClaims(d.device_claims);
         setLoadError('');
         setListState('ready');
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (overtaken()) return;
         // A TypeError or SyntaxError is a lost or unreadable answer.
         const why =
           err instanceof Error && !(err instanceof TypeError) && !(err instanceof SyntaxError)
@@ -184,15 +197,17 @@ export function AgentWorktreesPanel() {
       try {
         const res = await fetch('/api/sessions');
         const list: unknown = res.ok ? await res.json() : null;
+        // After a refusal the chats read before are no longer shown.
+        if ((res.status === 401 || res.status === 403) && !overtaken()) setSessions([]);
         if (!Array.isArray(list)) throw new Error('no list of chats');
-        if (!mountedRef.current) return;
+        if (overtaken()) return;
         setSessions(
           (list as SessionOption[]).filter((item) => item && typeof item.id === 'string' && item.id.trim().length > 0),
         );
         setChatsState('ready');
       } catch {
         // The chats read before stay, and so does the choice.
-        if (mountedRef.current) setChatsState('failed');
+        if (!overtaken()) setChatsState('failed');
       }
     };
 
@@ -394,6 +409,9 @@ export function AgentWorktreesPanel() {
       REVOKE_NO_ANSWER,
     );
 
+  // A count only of a list that was read; 0 would read as "there are none".
+  const counted = (n: number) => (listState === 'ready' ? n : listState === 'loading' ? '…' : 'not known');
+
   // #27: who made this agent, how many calls it has used, when it expires.
   const details = (a: AgentRow) => {
     const parts: string[] = [];
@@ -414,7 +432,7 @@ export function AgentWorktreesPanel() {
   return (
     <div className="card">
       <div className="card-header">
-        <h3 className="card-title">Agent copies of the workspace ({live.length})</h3>
+        <h3 className="card-title">Agent copies of the workspace ({counted(live.length)})</h3>
         <button
           className="btn sm"
           onClick={() => {
@@ -741,7 +759,7 @@ export function AgentWorktreesPanel() {
           </div>
         ))}
 
-      <h4>Devices in use ({claims.length})</h4>
+      <h4>Devices in use ({counted(claims.length)})</h4>
       <p style={{ marginTop: 0, fontSize: 12 }}>
         Agents can reserve a device (for example a GPU) so they do not use it at the same time. This is a polite
         agreement between agents, not a lock: a program that does not ask is not stopped.

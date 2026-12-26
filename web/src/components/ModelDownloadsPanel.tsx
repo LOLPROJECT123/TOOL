@@ -9,6 +9,7 @@ import {
   SEARCH_NOTE,
   START_HINT,
   TERMS_TEXT,
+  UNSURE_TEXT,
   active,
   arrivedText,
   ask,
@@ -35,6 +36,7 @@ import {
   type Repository,
   type Row,
 } from './modelDownloads';
+import { onShownAgain } from './shownAgain';
 
 // Search Hugging Face and download one .gguf file (#118). Owner-only screen.
 // Everything from outside is shown as text.
@@ -83,11 +85,9 @@ const failure = (answer: Answer, unconfirmed: string): Notice =>
 export function ModelDownloadsPanel() {
   const [text, setText] = useState('');
   const [localOnly, setLocalOnly] = useState<boolean | null>(null);
-  const [offText, setOffText] = useState(LOCAL_ONLY_TEXT);
+  const [offText, setOffText] = useState(UNSURE_TEXT);
   /** The gateway's own sentence, which names what holds. */
   const [heldText, setHeldText] = useState('');
-  /** A read of the lock has come back, readable or not. */
-  const [lockSeen, setLockSeen] = useState(false);
   const [results, setResults] = useState<Found[] | null>(null);
   const [repository, setRepository] = useState<Repository | null>(null);
   const [ticked, setTicked] = useState('');
@@ -125,10 +125,16 @@ export function ModelDownloadsPanel() {
   // Called when what should get the keyboard appears.
   const focusHere = useCallback((node: HTMLElement | null) => node?.focus(), []);
 
+  // Only the newest read is shown.
+  const lockAsked = useRef(0);
   const checkLocalOnly = async () => {
-    const on = await readLocalOnly(fetch, setOffText);
-    setLocalOnly(on);
-    setLockSeen(true);
+    const mine = ++lockAsked.current;
+    let words = LOCAL_ONLY_TEXT;
+    const on = await readLocalOnly(fetch, (said) => (words = said));
+    if (mine === lockAsked.current) {
+      setOffText(words);
+      setLocalOnly(on);
+    }
     // What could not be read counts as on.
     return on !== false;
   };
@@ -164,12 +170,16 @@ export function ModelDownloadsPanel() {
     poller.current = mine;
     void mine.now();
     void checkLocalOnly();
-    // It may have been switched elsewhere while the window was away.
-    const back = () => void checkLocalOnly();
-    window.addEventListener('focus', back);
+    // It may have been switched elsewhere while the window was away: until it
+    // is read again, it is not known and counts as on.
+    const stopLooking = onShownAgain(() => {
+      setLocalOnly(null);
+      setOffText(UNSURE_TEXT);
+      void checkLocalOnly();
+    });
     return () => {
       mine.stop();
-      window.removeEventListener('focus', back);
+      stopLooking();
     };
   }, []);
 
@@ -351,7 +361,8 @@ export function ModelDownloadsPanel() {
     }
   };
 
-  const off = localOnly === true || (lockSeen && localOnly === null);
+  // Not read yet counts as on.
+  const off = localOnly !== false;
 
   return (
     <div className="card" style={wrap}>
@@ -373,7 +384,8 @@ export function ModelDownloadsPanel() {
             style={{ minWidth: 0, flexBasis: 160 }}
             maxLength={100}
             value={text}
-            disabled={off}
+            // Read-only, not disabled: the box keeps the keyboard while the switches are read.
+            readOnly={off}
             aria-describedby="model-search-note"
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && noRepeat(e)}

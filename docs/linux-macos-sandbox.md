@@ -176,6 +176,8 @@ installed but user namespaces turned off, commands are not run.
   are not run.
 - A git settings file of yours that lies in the project is read-only for the
   command.
+- The rules for which files a command may read also cover second names (hard
+  links) of files.
 
 ## If TOOL says the hooks folder is a link
 

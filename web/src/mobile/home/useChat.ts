@@ -251,6 +251,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     }
   }, [choose, heard, heardAirplane]);
 
+  /** Reads Airplane Mode again, and leaves the lock as the switch just said it is. */
+  const readAirplane = async () => {
+    const asked = lockChanges.current;
+    const read = ++reads.current.begun;
+    const answer = await getJson<unknown>('/api/settings/local-only', 'Could not read the privacy level.', { cache: 'no-store' }).catch(() => null);
+    if (asked !== lockChanges.current || read < reads.current.taken) return;
+    heardAirplane(airplaneOf(answer));
+  };
+
   /** Before words leave. True when the lock has been turned on meanwhile. */
   const lockedMeanwhile = async () => {
     const was = privacyRef.current;
@@ -344,6 +353,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       if (!on && result.lock === 'off') setLockWarn(false);
       setError(result.error);
       if (result.lock === 'off') void readLock();
+      // The answer spoke for the lock only: Airplane Mode may have moved meanwhile.
+      if (result.lock === 'on') void readAirplane();
       return;
     }
     await readLock();

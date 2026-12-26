@@ -20,6 +20,7 @@ import {
 } from '../strategistRun';
 import { newRunId, STOP_FAILED } from '../stops';
 import { airplaneHolds } from './airplane.ts';
+import { onShownAgain } from './shownAgain';
 import { levelNow } from './privacyLevel.ts';
 
 const RUN = '/api/router/strategist/run';
@@ -60,6 +61,8 @@ export function StrategistRunCard() {
   // The level the gateway uses, when a lock makes it stricter than the chosen.
   const [inForce, setInForce] = useState('');
   const listAsked = useRef('local_only');
+  // Only the newest read of the list is shown.
+  const listReads = useRef(0);
   const picked = useRef(picks);
   picked.current = picks;
 
@@ -95,6 +98,7 @@ export function StrategistRunCard() {
 
   // The list is asked for under the same level the run will have.
   const readModels = async (level: string) => {
+    const mine = ++listReads.current;
     listAsked.current = level;
     setModels([]);
     setListFailed(false);
@@ -114,7 +118,7 @@ export function StrategistRunCard() {
         airplane = airplaneHolds(lock);
         unsure = !airplane && lock?.enabled !== true;
       }
-      if (listAsked.current !== level) return;
+      if (listReads.current !== mine) return;
       setModels(list);
       if (used !== level) setInForce(airplane ? 'airplane' : unsure ? 'unsure' : used);
       const next = { ...picked.current };
@@ -129,7 +133,7 @@ export function StrategistRunCard() {
       setPicks(next);
       setCleared(`${gone.join(' and ')} is not available under ${airplane ? 'Airplane Mode' : levelName(used)}, so it was cleared.`);
     } catch {
-      if (listAsked.current === level) setListFailed(true);
+      if (listReads.current === mine) setListFailed(true);
     }
   };
 
@@ -140,6 +144,16 @@ export function StrategistRunCard() {
     void refresh();
     void readModels('local_only');
   }, []);
+
+  // Shown again: a level the gateway held or let through before is asked again,
+  // and nothing is said about a switch until then. Local Only says nothing.
+  useEffect(
+    () =>
+      onShownAgain(() => {
+        if (listAsked.current !== 'local_only') void readModels(listAsked.current);
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (!running) return;

@@ -101,6 +101,10 @@ interface Wish extends AutoChange {
 export interface Shown extends AutoSetting {
   /** Why what is stored could not be read or saved. */
   problem: string | null;
+  /** Set while what is stored is not known, so `mode` says nothing about it. */
+  unknown?: boolean;
+  /** Set when it could not be read. Reads it again. */
+  unread?: () => void;
 }
 
 /**
@@ -111,6 +115,8 @@ export function autoChats(send: typeof fetch, changed: () => void) {
   const known = new Map<string, AutoSetting>();
   const wishes = new Map<string, Wish>();
   const problems = new Map<string, string>();
+  /** Chats whose setting could not be read the last time. */
+  const lost = new Set<string>();
   const saving = new Map<string, Promise<string | null>>();
   /** Counts the saves, so a read that started before one does not undo it. */
   const saves = new Map<string, number>();
@@ -130,6 +136,8 @@ export function autoChats(send: typeof fetch, changed: () => void) {
     if ((saves.get(sid) ?? 0) === before && !signal?.aborted) {
       if (setting) known.set(sid, setting);
       else known.delete(sid);
+      if (setting) lost.delete(sid);
+      else lost.add(sid);
       // A failed read says so. A good one leaves why a waiting choice was not saved.
       if (!setting) failed(sid, [SETTING_UNREAD, saidBy(got?.data)].join(' ').trim());
       else if (!wishes.has(sid)) failed(sid, null);
@@ -146,7 +154,10 @@ export function autoChats(send: typeof fetch, changed: () => void) {
     const setting = got?.ok ? settingOf(got.data) : null;
     saves.set(sid, (saves.get(sid) ?? 0) + 1);
     const why = setting ? null : [NOT_SAVED, saidBy(got?.data)].join(' ').trim();
-    if (setting) known.set(sid, setting);
+    if (setting) {
+      known.set(sid, setting);
+      lost.delete(sid);
+    } else if (!known.has(sid)) lost.add(sid);
     // A newer wish has a save of its own on the way.
     if (wishes.get(sid) === wish && (setting || !wish.keep)) wishes.delete(sid);
     failed(sid, why);
@@ -175,6 +186,9 @@ export function autoChats(send: typeof fetch, changed: () => void) {
         mode: wish?.mode ?? stored?.mode ?? 'fixed',
         effort: wish?.effort ?? stored?.effort ?? 'auto',
         problem: problems.get(sid) ?? null,
+        // A choice on its way says what is wanted all the same.
+        ...(!stored && !wish ? { unknown: true } : {}),
+        ...(lost.has(sid) && !wish ? { unread: () => void read(sid) } : {}),
       };
     },
 

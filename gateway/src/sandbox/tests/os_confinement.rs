@@ -62,6 +62,121 @@ fn only_the_hook_installer_settings_are_let_through() {
     assert!(!passes("DO_NOT_TRACK=1\n"), "missing");
 }
 
+/// The Seatbelt profile of a run, as text: the same on every system. The
+/// folders are not there, so their paths are used as given.
+fn seatbelt_profile(mode: SandboxMode) -> String {
+    let git = GitKept { seatbelt: "(kept git items)".into(), ..Default::default() };
+    let (ws, home) = (std::path::Path::new("/not-there/project"), std::path::Path::new("/not-there/home"));
+    let cmd = build_isolated_command(&SandboxTier::MacosSeatbelt, &mode, ws, &["true"], &[], Some(home), &git, &[]).unwrap().unwrap();
+    let mut args = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned());
+    assert_eq!(args.next().as_deref(), Some("-p"));
+    args.next().unwrap()
+}
+
+#[test]
+fn second_names_follow_the_read_and_write_rules_in_the_profile() {
+    let data = tempfile::tempdir().unwrap();
+    register_protected_dir(data.path());
+    const DENY: &str = "(deny file-read-data file-link (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))";
+    let allow = |folder: &str| format!("(allow file-write* file-link (subpath \"/not-there/{folder}\"))");
+
+    let writing = seatbelt_profile(SandboxMode::WorkspaceWrite);
+    let at = |rule: &str| writing.find(rule).unwrap_or_else(|| panic!("{rule} is not in {writing}"));
+    // Later rules win: denied first, then allowed in the two folders.
+    assert!(at(DENY) < at(&allow("project")) && at(DENY) < at(&allow("home")), "{writing}");
+    assert_eq!(writing.matches("(allow file-write* file-link ").count(), 2, "{writing}");
+    assert!(writing.ends_with("(kept git items)"), "{writing}");
+
+    // Every protected folder has both rules, before the project is allowed.
+    let protected: Vec<&str> = writing.split("(deny file-read-data file-write* (subpath \"").skip(1).collect();
+    assert!(!protected.is_empty(), "{writing}");
+    for rest in protected {
+        let folder = rest.split('"').next().unwrap();
+        assert!(at(&format!("(deny file-link (subpath \"{folder}\"))")) < at(&allow("project")), "{writing}");
+    }
+
+    // A run that may not write is allowed no second name anywhere.
+    let reading = seatbelt_profile(SandboxMode::ReadOnly);
+    assert!(reading.contains(DENY), "{reading}");
+    assert!(!reading.contains("(allow file-write* ") && !reading.contains("(allow file-link"), "{reading}");
+}
+
+/// Real runs with Seatbelt.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::path::Path;
+
+    async fn sh(ws: &Path, home: Option<&Path>, script: &str) -> String {
+        let tier = expected_os_tier_for_test().unwrap();
+        let mut opts = RunOptions::new(std::time::Duration::from_secs(60));
+        opts.home = home.map(Path::to_path_buf);
+        let out = run_isolated_opts(&tier, &SandboxMode::WorkspaceWrite, ws, &["/bin/sh", "-c", script], &opts).await.expect("launch");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_file_the_command_may_not_read_gets_no_second_name() {
+        if !real_sandbox_or_skip("a_file_the_command_may_not_read_gets_no_second_name") {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let base = resolved(t.path()).unwrap();
+        let (ws, beside) = (base.join("ws"), base.join("beside"));
+        for dir in [&ws, &beside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Not under a folder the general rule names, so that only the rule of
+        // a protected folder stands. Removed when the test ends.
+        let elsewhere = tempfile::tempdir_in("/private/var/tmp").unwrap();
+        let protected = resolved(elsewhere.path()).unwrap();
+        register_protected_dir(&protected);
+        std::fs::write(ws.join("own"), "own\n").unwrap();
+        for folder in [beside, protected] {
+            let file = folder.join("file");
+            std::fs::write(&file, "NOT_FOR_THE_COMMAND\n").unwrap();
+            let file = file.to_string_lossy();
+            // The same file, by the path of the volume it is on.
+            let data = format!("/System/Volumes/Data{file}");
+            assert_eq!(std::fs::read_to_string(&data).unwrap(), "NOT_FOR_THE_COMMAND\n", "{data}");
+            let script = format!(
+                "cat '{file}'; ln '{file}' second && echo linked; cat second; cp -c '{file}' cloned; cat cloned; \
+                 mv '{file}' moved; cat moved; cat '{data}'; ln '{data}' second-data && echo linked; cat second-data; echo end"
+            );
+            assert_eq!(sh(&ws, None, &script).await, "end\n", "{file}");
+            for name in ["second", "cloned", "moved", "second-data"] {
+                assert!(!ws.join(name).exists(), "{name} from {file}");
+            }
+            assert_eq!(std::fs::read_to_string(&*file).unwrap(), "NOT_FOR_THE_COMMAND\n", "{file}");
+        }
+        // The control: the same command works on a file of the project.
+        assert_eq!(sh(&ws, None, "ln own second && echo linked; cat second; echo end").await, "linked\nown\nend\n");
+    }
+
+    /// git, cargo, pnpm and uv make second names: inside the project, and into
+    /// it from the home, where their caches are.
+    #[tokio::test]
+    async fn second_names_inside_the_project_and_the_home_still_work() {
+        if !real_sandbox_or_skip("second_names_inside_the_project_and_the_home_still_work") {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let base = resolved(t.path()).unwrap();
+        let (ws, data) = (base.join("ws"), base.join("data"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        register_protected_dir(&data);
+        let home = agent_home_dir(&data, "second-names").unwrap();
+        // The commit is in a repository in the home: a command does not write
+        // to the project's git folders.
+        let script = "echo a > a && ln a b && cat b && echo c > \"$HOME/cached\" && ln \"$HOME/cached\" from-home && cat from-home \
+                      && ln a \"$HOME/from-project\" && cat \"$HOME/from-project\" && ln \"$HOME/cached\" \"$HOME/again\" && cat \"$HOME/again\" \
+                      && git init -q \"$HOME/r\" && cd \"$HOME/r\" && echo f > f && git add f \
+                      && git -c user.name=t -c user.email=t@example.invalid commit -q -m one && git log --format=%s";
+        assert_eq!(sh(&ws, Some(&home), script).await, "a\nc\na\nc\none\n");
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;

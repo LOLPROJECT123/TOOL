@@ -3,6 +3,7 @@ import { Icon } from '../shell/icons';
 import { Sheet } from '../shell/Sheet';
 import { getJson, messageOf } from '../shell/reach';
 import { AIRPLANE_BADGE, TREATED_AS_ON, airplaneHolds, airplaneOf } from '../../components/airplane';
+import { onShownAgain } from '../../components/shownAgain';
 import {
   INTENT_DEFINITIONS,
   MAX_SHARE_TEXT_INPUT_LENGTH,
@@ -196,6 +197,9 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
       loadSeqRef.current += 1;
     };
   }, [loadStatus]);
+
+  // Shown again: what was read before being away is not current.
+  useEffect(() => onShownAgain(() => void loadStatus()), [loadStatus]);
 
   const persistWatchLater = (next: WatchLaterItem[]): boolean => {
     try {
