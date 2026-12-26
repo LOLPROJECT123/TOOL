@@ -3178,16 +3178,21 @@ async fn delete_worktree_handler(
 }
 
 async fn list_external_agents_handler() -> impl IntoResponse {
-    let agents = crate::worktrees::detect_external_agents();
-    let installed_count = agents.iter().filter(|a| a.installed).count();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "installed_count": installed_count,
-            "agents": agents
-        })),
-    )
-        .into_response()
+    // Looking for the programs reads the disk, so not on an async worker.
+    match tokio::task::spawn_blocking(crate::worktrees::detect_external_agents).await {
+        Ok(agents) => {
+            let installed_count = agents.iter().filter(|a| a.installed).count();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "installed_count": installed_count,
+                    "agents": agents
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
 }
 
 // ---------- Nanocode 1.0 / Herdr / Octomind / Pi Kit Handlers ----------

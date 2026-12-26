@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TeamWorkspacePanel } from './TeamWorkspacePanel';
+import { useFocusTrap } from '../i18n/a11y';
 import { BOT_STOP_FAILED, BOT_STOPPED, HANDOFF_STOPPED, isStoppedReply, MAY_STILL_RUN, Run, STILL_RUNNING } from '../stops';
 import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords, type SendResult } from './botSend';
 import {
@@ -48,6 +49,18 @@ interface BotRoutine {
   prompt: string;
   enabled: boolean;
 }
+
+// The page's fields in its own colours, so they can be read in the light and the
+// dark look. `:where` adds no weight: a field with its own class or background
+// keeps it.
+const FIELD_COLOURS = `
+:where(.bot-page) input, :where(.bot-page) select, :where(.bot-page) textarea, :where(.bot-page) option { color: var(--text-primary); background-color: var(--bg-surface); }
+:where(.bot-page) ::placeholder { color: color-mix(in srgb, var(--text-muted) 75%, var(--text-primary)); }
+`;
+
+// With a name when the dialog that asked was closed before the answer came.
+const botNotMade = (name: string) => `Could not make ${name}.`;
+const botNotConfirmed = (name: string) => `Could not confirm that ${name} was made. Look at the list before you try again.`;
 
 const AVATAR_SHAPES = [
   'orb', 'cube', 'owl', 'cloud', 'waddle', 'drop',
@@ -143,10 +156,33 @@ export const AgentHubView: React.FC = () => {
 
   // New Bot modal (Grok Bot / SuperBot style)
   const [showNewBotModal, setShowNewBotModal] = useState(false);
+  // Counts the openings, so that a late answer only closes and clears its own.
+  const newBotOpening = useRef(0);
+  // The bot asked for and not yet answered. The ref stops a second request.
+  const makingBot = useRef<string | null>(null);
+  // For the page: the same name, and whether the dialog was opened again since.
+  const [beingMade, setBeingMade] = useState<{ name: string; reopened: boolean } | null>(null);
+  const [createError, setCreateError] = useState('');
+  // What failed is shown until the dialog that showed it is closed.
+  const leftNewBot = useRef(false);
+  const closeNewBot = () => {
+    leftNewBot.current = true;
+    setShowNewBotModal(false);
+    setCreateError('');
+  };
   const [newName, setNewName] = useState('');
   const [newJob, setNewJob] = useState('');
   const [newShape, setNewShape] = useState('waddle');
   const [newColor, setNewColor] = useState('#1a73e8');
+  // Focus stays in the dialog, and goes back to the button when it closes.
+  // Closing it does not stop a bot that is being made.
+  const newBotDialog = useRef<HTMLDivElement>(null);
+  const newNameInput = useRef<HTMLInputElement>(null);
+  useFocusTrap(newBotDialog, showNewBotModal, () => closeNewBot());
+  // After the trap, which has noted by now where focus came from.
+  useEffect(() => {
+    if (showNewBotModal) newNameInput.current?.focus();
+  }, [showNewBotModal]);
   // Null until a model is picked in the dialog.
   const [newModel, setNewModel] = useState<string | null>(null);
   // The model picker's list. Null while it is read, or if it cannot be.
@@ -374,33 +410,60 @@ export const AgentHubView: React.FC = () => {
     if (result === 'failed') setStopNote({ botId, text: BOT_STOP_FAILED, failed: true });
   };
 
+  const clearNewBot = () => {
+    setNewName('');
+    setNewJob('');
+    setNewShape('waddle');
+    setNewColor('#1a73e8');
+    setNewModel(null);
+  };
+
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
+    // One at a time: a second press would make a second bot.
+    if (!newName.trim() || makingBot.current !== null) return;
     const picked = chosen(models, newModel);
-    const res = await fetch('/api/bots', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: newName,
-        job: newJob || 'General purpose teammate Bot',
-        avatar_shape: newShape,
-        avatar_color: newColor,
-        provider: picked.provider,
-        model: picked.model,
-      }),
-    });
-    if (res.ok) {
-      const created: BotProfile = await res.json();
-      setShowNewBotModal(false);
-      setNewName('');
-      setNewJob('');
-      setNewShape('waddle');
-      setNewColor('#1a73e8');
-      setNewModel(null);
-      await loadBots();
-      setActiveBotId(created.id);
+    const opening = newBotOpening.current;
+    makingBot.current = newName;
+    setBeingMade({ name: newName, reopened: false });
+    setCreateError('');
+    leftNewBot.current = false;
+    const named = () => (leftNewBot.current ? newName : 'the bot');
+    let created: BotProfile;
+    try {
+      const res = await fetch('/api/bots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newName,
+          job: newJob || 'General purpose teammate Bot',
+          avatar_shape: newShape,
+          avatar_color: newColor,
+          provider: picked.provider,
+          model: picked.model,
+        }),
+      });
+      if (!res.ok) {
+        setCreateError(botNotMade(named()));
+        return;
+      }
+      created = await res.json();
+    } catch {
+      setCreateError(botNotConfirmed(named()));
+      // It may have been made: the list is read again, so that it can be seen.
+      void loadBots();
+      return;
+    } finally {
+      makingBot.current = null;
+      setBeingMade(null);
     }
+    // A dialog opened again since then stays as it is.
+    if (opening === newBotOpening.current) {
+      setShowNewBotModal(false);
+      clearNewBot();
+    }
+    await loadBots();
+    setActiveBotId(created.id);
   };
 
   const updateBotConfig = async (patch: Partial<BotProfile>) => {
@@ -458,7 +521,8 @@ export const AgentHubView: React.FC = () => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden', background: 'var(--bg-canvas)' }}>
+    <div className="bot-page" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden', background: 'var(--bg-canvas)' }}>
+      <style>{FIELD_COLOURS}</style>
       <div
         style={{
           padding: '8px 16px',
@@ -490,7 +554,7 @@ export const AgentHubView: React.FC = () => {
           </button>
         </div>
         <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-          {bots.length} Bots · Shared Workspace &amp; Monthly Pool Caps
+          {bots.length} Bots · Shared Workspace &amp; monthly limits per bot
         </span>
       </div>
 
@@ -514,7 +578,13 @@ export const AgentHubView: React.FC = () => {
           <button
             type="button"
             className="btn primary"
-            onClick={() => {
+            onClick={(e) => {
+              // Not every browser focuses a clicked button; the dialog returns here.
+              e?.currentTarget?.focus();
+              newBotOpening.current += 1;
+              // What is already on its way is not offered to be sent again.
+              if (makingBot.current !== null) setBeingMade({ name: makingBot.current, reopened: true });
+              if (makingBot.current === newName) clearNewBot();
               setShowNewBotModal(true);
               // Paid models may have been turned off since the last read.
               setModels(null);
@@ -994,6 +1064,10 @@ export const AgentHubView: React.FC = () => {
       {/* GROK BOT / SUPERBOT NEW BOT MODAL */}
       {showNewBotModal && (
         <div
+          ref={newBotDialog}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-bot-title"
           style={{
             position: 'fixed',
             inset: 0,
@@ -1024,16 +1098,17 @@ export const AgentHubView: React.FC = () => {
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <RobotAvatar shape={newShape} color={newColor} size={40} />
                 <div>
-                  <h3 style={{ margin: 0, fontSize: 16 }}>Create New Bot</h3>
+                  <h3 id="new-bot-title" style={{ margin: 0, fontSize: 16 }}>Create New Bot</h3>
                   <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>12 robot shapes · 11 colors</span>
                 </div>
               </div>
-              <button type="button" onClick={() => setShowNewBotModal(false)} style={{ border: 'none', background: 'none', fontSize: 18, cursor: 'pointer', color: 'var(--text-secondary)' }}>
+              <button type="button" aria-label="Close" onClick={closeNewBot} style={{ border: 'none', background: 'none', fontSize: 18, cursor: 'pointer', color: 'var(--text-secondary)' }}>
                 ×
               </button>
             </div>
 
             <input
+              ref={newNameInput}
               type="text"
               required
               value={newName}
@@ -1111,9 +1186,20 @@ export const AgentHubView: React.FC = () => {
               </p>
             ))}
 
+            {beingMade?.reopened && (
+              <p role="status" style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
+                {`${beingMade.name} is still being made.`}
+              </p>
+            )}
+            {createError && (
+              <p role="alert" style={{ margin: 0, fontSize: 12, color: 'var(--text-primary)' }}>
+                {createError}
+              </p>
+            )}
+
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" className="btn" onClick={() => setShowNewBotModal(false)}>Cancel</button>
-              <button type="submit" className="btn primary">Create Bot</button>
+              <button type="button" className="btn" onClick={closeNewBot}>Cancel</button>
+              <button type="submit" className="btn primary" disabled={beingMade !== null}>{beingMade ? 'Creating…' : 'Create Bot'}</button>
             </div>
           </form>
         </div>
