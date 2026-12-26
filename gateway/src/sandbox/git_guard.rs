@@ -1,9 +1,9 @@
 //! TOOL's file tools work on a repository's files; its git settings and
 //! hooks are changed from a normal terminal.
 //!
-//! Every file-tool write goes through `resolve_for_write` (or `check_write`
-//! when the caller resolved the folder itself) and writes the path that was
-//! checked. A path is refused when:
+//! Every file-tool write is judged by `check_write` on the real path it goes
+//! to (`project_files`, or `resolve_for_write` for a caller that works with a
+//! path) and writes the path that was checked. A path is refused when:
 //! - a name in it, as written or as resolved, is one git reads as `.git`;
 //! - it lies in a folder that is, or would be once written, a git folder
 //!   under another name (`HEAD` with `objects` and `refs`, or `HEAD` with
@@ -25,6 +25,8 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+
+use super::project_files::{NotOpened, Place};
 
 pub const REFUSAL: &str = "TOOL keeps a repository's git settings and hooks read-only for its file tools, so this change was not saved. Run it in a normal terminal.";
 pub const LINKED_REFUSAL: &str = "This file is linked under more than one name, so TOOL's file tools don't change it in place. Edit it in a normal terminal, or make a copy first.";
@@ -82,12 +84,12 @@ pub enum Over {
     Only(String),
 }
 
-/// Write `bytes` to `path` (as returned by `resolve_for_write`), creating the
-/// file if it is missing and `over` allows what is there. An existing file is
-/// changed only when it has one name: the count is read from the handle that is
-/// then written, and so is what `over` and `hidden_values` compare with.
-pub fn write_file(_turn: &Turn, path: &Path, bytes: &[u8], over: &Over) -> Result<(), NotWritten> {
-    write_over(path, bytes, over, None, super::hidden_values::must_read(bytes), &[])
+/// Write `bytes` to the file at `place`, creating it if it is missing and
+/// `over` allows what is there. An existing file is changed only when it has
+/// one name: the count is read from the handle that is then written, and so is
+/// what `over` and `hidden_values` compare with.
+pub(crate) fn write_file(_turn: &Turn, place: &Place, bytes: &[u8], over: &Over) -> Result<(), NotWritten> {
+    write_over(At::Place(place), bytes, over, None, super::hidden_values::must_read(bytes), &[])
 }
 
 /// SHA-256 of everything `from` still holds, read in pieces.
@@ -106,11 +108,9 @@ pub(super) fn hash_of(mut from: impl Read) -> io::Result<String> {
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The hash of the file at `path` now; `None` when there is none.
-pub(super) fn hash_now(path: &Path) -> io::Result<Option<String>> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    match open_plain(&mut options, path) {
+/// The hash of the file at `place` now; `None` when there is none.
+pub(super) fn hash_now(place: &Place) -> io::Result<Option<String>> {
+    match place.open_existing(true, false) {
         Ok(file) => hash_of(file).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -142,6 +142,18 @@ pub fn holds_placeholder(text: &str) -> bool {
 /// the file must still hold. `typed_mark` says whether the text typed for it
 /// holds a placeholder, and `carried` where `bytes` holds hidden text copied
 /// from the old file.
+pub(crate) fn write_edit_at(
+    _turn: &Turn,
+    place: &Place,
+    bytes: &[u8],
+    from: &str,
+    typed_mark: bool,
+    carried: &[(usize, usize)],
+) -> Result<(), NotWritten> {
+    write_over(At::Place(place), bytes, &Over::Any, Some(from), typed_mark, carried)
+}
+
+/// `write_edit_at` for a caller that takes a path that was already resolved.
 pub fn write_edit(
     _turn: &Turn,
     path: &Path,
@@ -150,34 +162,79 @@ pub fn write_edit(
     typed_mark: bool,
     carried: &[(usize, usize)],
 ) -> Result<(), NotWritten> {
-    write_over(path, bytes, &Over::Any, Some(from), typed_mark, carried)
+    write_over(At::Path(path), bytes, &Over::Any, Some(from), typed_mark, carried)
+}
+
+/// The file a write goes to.
+#[derive(Clone, Copy)]
+enum At<'a> {
+    Path(&'a Path),
+    Place(&'a Place),
+}
+
+impl At<'_> {
+    fn real(&self) -> &Path {
+        match self {
+            At::Path(path) => path,
+            At::Place(place) => &place.real,
+        }
+    }
+
+    fn by_path(read: bool) -> std::fs::OpenOptions {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(read).write(true).truncate(false);
+        options
+    }
+
+    /// The file that is there, for writing.
+    fn existing(&self, read: bool) -> io::Result<std::fs::File> {
+        match self {
+            At::Path(path) => open_plain(&mut Self::by_path(read), path),
+            At::Place(place) => place.open_existing(read, true),
+        }
+    }
+
+    /// A new file; fails when the name is taken.
+    fn new_file(&self, read: bool) -> io::Result<std::fs::File> {
+        match self {
+            At::Path(path) => open_plain(Self::by_path(read).create_new(true), path),
+            At::Place(place) => place.create_new(read),
+        }
+    }
+
+    /// The file that is there, or a new one.
+    fn existing_or_new(&self, read: bool) -> io::Result<std::fs::File> {
+        match self {
+            At::Path(path) => open_plain(Self::by_path(read).create(true), path),
+            At::Place(place) => place.open_or_create(read),
+        }
+    }
 }
 
 fn write_over(
-    path: &Path,
+    at: At<'_>,
     bytes: &[u8],
     over: &Over,
     from: Option<&str>,
     typed_mark: bool,
     carried: &[(usize, usize)],
 ) -> Result<(), NotWritten> {
-    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let name = at.real().file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let compares = matches!(over, Over::Only(_));
-    let mut options = std::fs::OpenOptions::new();
-    options.read(from.is_some() || typed_mark || compares).write(true).truncate(false);
-    match over {
-        Over::Any => options.create(from.is_none()),
-        Over::OnlyNew => options.create_new(true),
-        Over::Only(_) => options.create(false),
+    let read = from.is_some() || typed_mark || compares;
+    let opened = match over {
+        Over::Any if from.is_none() => at.existing_or_new(read),
+        Over::Any | Over::Only(_) => at.existing(read),
+        Over::OnlyNew => at.new_file(read),
     };
     // `made`: this call created the file, so there is nothing in it to compare.
-    let (mut file, made) = match open_plain(&mut options, path) {
+    let (mut file, made) = match opened {
         Ok(file) => (file, false),
         // The file that was read is gone, so there is nothing to lose.
         Err(e) if e.kind() == io::ErrorKind::NotFound && compares => {
-            let file = open_plain(options.create_new(true), path).map_err(|e| match e.kind() {
+            let file = at.new_file(read).map_err(|e| match e.kind() {
                 io::ErrorKind::AlreadyExists => NotWritten::Changed(name.clone()),
-                _ => NotWritten::Io(e),
+                _ => NotWritten::from_open(e),
             })?;
             (file, true)
         }
@@ -185,7 +242,7 @@ fn write_over(
             return Err(match e.kind() {
                 io::ErrorKind::NotFound if from.is_some() => NotWritten::Changed(name),
                 io::ErrorKind::AlreadyExists if matches!(over, Over::OnlyNew) => NotWritten::Unread(name),
-                _ => NotWritten::Io(e),
+                _ => NotWritten::from_open(e),
             })
         }
     };
@@ -205,7 +262,9 @@ fn write_over(
         return Err(refused);
     }
     #[cfg(test)]
-    pause::here(path);
+    super::project_files::at(super::project_files::Step::Checked, at.real());
+    #[cfg(test)]
+    pause::here(at.real());
     file.set_len(0).and_then(|_| file.write_all(bytes)).map_err(NotWritten::Io)
 }
 
@@ -249,7 +308,19 @@ pub enum NotWritten {
     Changed(String),
     /// The file's name.
     Unread(String),
+    /// The whole sentence of a path TOOL does not open.
+    Refused(String),
     Io(io::Error),
+}
+
+impl NotWritten {
+    /// From the error of opening the file to be written.
+    fn from_open(e: io::Error) -> Self {
+        match NotOpened::from_open(e) {
+            NotOpened::Refused(why) => NotWritten::Refused(why),
+            NotOpened::Failed(e) => NotWritten::Io(e),
+        }
+    }
 }
 
 impl std::fmt::Display for NotWritten {
@@ -260,6 +331,7 @@ impl std::fmt::Display for NotWritten {
             NotWritten::WouldShow => f.write_str(super::hidden_values::WOULD_SHOW),
             NotWritten::Changed(name) => write!(f, "{name} changed while it was being edited. Read it again."),
             NotWritten::Unread(name) => f.write_str(&super::seen_files::not_read(name)),
+            NotWritten::Refused(why) => f.write_str(why),
             NotWritten::Io(e) => e.fmt(f),
         }
     }
@@ -303,6 +375,11 @@ fn link_count(file: &std::fs::File) -> io::Result<u64> {
 /// The same trimming `resolve_confined_path` applies.
 fn unquoted(raw: &str) -> &str {
     raw.trim().trim_matches('"').trim_matches('\'')
+}
+
+/// Whether a path as a request wrote it names git data, told by its text.
+pub(super) fn names_git_data(raw: &str) -> bool {
+    has_git_name(unquoted(raw))
 }
 
 fn has_git_name(path: &str) -> bool {

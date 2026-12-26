@@ -371,7 +371,11 @@ fn a_named_pipe_is_answered_without_waiting() {
     let (done, answered) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let target = git_guard::resolve_for_write(&e.ws, "pipe").unwrap();
-        let looked = git_guard::hash_now(&target).is_err();
+        use crate::sandbox::project_files::{place, Missing};
+        let looked = match place(&e.ws, "pipe", Missing::Leave, &|_| Ok(())) {
+            Ok(found) => git_guard::hash_now(&found).is_err(),
+            Err(why) => why.to_string().contains("not an ordinary file"),
+        };
         let owner = runtime().block_on(e.effect(&writes("owner", "pipe", "mine\n"))).status;
         let agent = writes("agent:a", "pipe", "mine\n");
         note(&agent, &target, b"seen");

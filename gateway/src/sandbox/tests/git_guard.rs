@@ -228,6 +228,9 @@ async fn every_spelling_is_refused_at_every_write_site() {
     let absolute = e.ws.join(".git").join("config");
     e.all_refuse(&absolute.to_string_lossy()).await;
     assert!(!e.ws.join("new").exists(), "a folder was made on the way");
+    // Under an ordinary file the name is what is answered.
+    put(&e.ws, "a.txt", "text\n");
+    e.all_refuse("a.txt/.git/config").await;
 
     let audits = e.db.list_audit_log().unwrap();
     assert!(audits.iter().any(|a| a["outcome"] == "blocked_confinement"), "{audits:?}");

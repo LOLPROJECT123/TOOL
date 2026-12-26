@@ -97,6 +97,19 @@ So that hook tools do not try to install hooks, sandboxed commands get
 `HUSKY=0`, `HUSKY_SKIP_INSTALL=1`, `SKIP_INSTALL_SIMPLE_GIT_HOOKS=1` and
 `CARGO_HUSKY_DONT_INSTALL_HOOKS=true`, unless the run sets them itself.
 
+## The read, write and edit tools
+
+The tools that read, write and edit a file open each folder on the way from the
+one before it, and check the file they opened before they read or change it.
+Links inside the project work: relative links, links written as a full path
+into the project (as you opened it, or with its links resolved), links to
+files, and up to 40 links one after the other. Refused are a link that leads
+out of the project (also one that leaves and comes back), a full path that
+names the project folder some third way, and a named pipe, device or socket. A
+folder you may pass through but not list cannot be passed. A file more than 64
+folders below the project folder is refused. If a name keeps changing while a
+tool opens it, the tool says "changed while TOOL was opening it": try again.
+
 ## Linux (bubblewrap)
 
 - A sandboxed command does not see TOOL's own data folder; where the project
