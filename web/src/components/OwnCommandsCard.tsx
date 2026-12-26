@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 // The owner's own slash commands (#110): a saved text with a name. Typing
 // `/name words` puts the text in the message box; nothing is sent or run.
@@ -41,7 +42,10 @@ const json = (method: string, body: unknown): RequestInit => ({
 });
 
 export const OwnCommandsCard: React.FC = () => {
-  const [list, setList] = useState<Own[]>([]);
+  const listed = useRead<{ commands: Own[] }>('/api/commands/own', (b) => lists(b, 'commands'));
+  // Null while not known: not read yet, or the read failed.
+  const list = listed.problem ? null : (listed.data?.commands ?? null);
+  const reload = listed.again;
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
@@ -54,14 +58,6 @@ export const OwnCommandsCard: React.FC = () => {
   const editing = draft !== null;
 
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
-  const reload = () =>
-    api('/api/commands/own')
-      .then((d) => setList(d.commands ?? []))
-      .catch(fail);
-
-  useEffect(() => {
-    void reload();
-  }, []);
   useEffect(() => {
     if (editing) nameRef.current?.focus();
   }, [editing]);
@@ -148,9 +144,10 @@ export const OwnCommandsCard: React.FC = () => {
         <code>$9</code> for one word each. Words are split at spaces; quotes do not keep words together. Words that no
         placeholder uses are added at the end. The text is stored on this computer.
       </p>
-      {list.length === 0 && !editing && <p>You have no commands yet.</p>}
+      {list?.length === 0 && !editing && <p>You have no commands yet.</p>}
+      {readNote([['your commands', listed]])}
       <ul style={{ listStyle: 'none', padding: 0 }}>
-        {list.map((c) => (
+        {list?.map((c) => (
           <li key={c.id} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 8 }}>
             <span style={{ flex: '1 1 180px', overflowWrap: 'anywhere' }}>
               <strong>/{c.name}</strong> {c.description}

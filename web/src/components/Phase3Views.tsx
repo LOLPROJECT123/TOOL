@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { readNote, useRead } from './readOrSay';
 import { NeedsYouInboxPanel } from './NeedsYouInboxPanel';
 import { SandboxHealthCard } from './SandboxHealthCard';
 
@@ -44,31 +45,24 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
   const [execResult, setExecResult] = useState<ToolExecResult | null>(null);
   const [running, setRunning] = useState(false);
 
-  const [approvals, setApprovals] = useState<Array<Record<string, unknown>>>([]);
-  const [auditLog, setAuditLog] = useState<Array<Record<string, unknown>>>([]);
-  const [egressLog, setEgressLog] = useState<Array<Record<string, unknown>>>([]);
   const [redTeam, setRedTeam] = useState<RedTeamReport | null>(null);
   const [highStakes, setHighStakes] = useState<HighStakesResult | null>(null);
-  const [toolMetrics, setToolMetrics] = useState<Record<string, ToolCallCounters>>({});
+
+  type Rows = Array<Record<string, unknown>>;
+  const counted = useRead<{ tools: Record<string, ToolCallCounters> }>('/api/tools/metrics', (b) => !!(b as { tools?: unknown } | null)?.tools);
+  const approved = useRead<Rows>('/api/approvals', Array.isArray);
+  const audited = useRead<Rows>('/api/audit', Array.isArray);
+  const sent = useRead<Rows>('/api/egress/log', Array.isArray);
+  // Each is null while it is not known: not read yet, or the read failed.
+  const toolMetrics = counted.problem ? null : (counted.data?.tools ?? null);
+  const approvals = approved.problem ? null : approved.data;
+  const auditLog = audited.problem ? null : audited.data;
+  const egressLog = sent.problem ? null : sent.data;
 
   const refreshLogs = async () => {
-    fetch('/api/tools/metrics')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((m) => m?.tools && setToolMetrics(m.tools))
-      .catch(() => undefined);
-    const [aRes, auRes, eRes] = await Promise.all([
-      fetch('/api/approvals'),
-      fetch('/api/audit'),
-      fetch('/api/egress/log'),
-    ]);
-    if (aRes.ok) setApprovals(await aRes.json());
-    if (auRes.ok) setAuditLog(await auRes.json());
-    if (eRes.ok) setEgressLog(await eRes.json());
+    void counted.again();
+    await Promise.all([approved.again(), audited.again(), sent.again()]);
   };
-
-  useEffect(() => {
-    refreshLogs();
-  }, []);
 
   const runExec = async (overrideCmd?: string, overrideTrust?: 'user' | 'untrusted_web', overrideCode?: string) => {
     setRunning(true);
@@ -343,12 +337,12 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
               </tr>
             </thead>
             <tbody>
-              {Object.keys(toolMetrics).length === 0 && (
+              {Object.keys(toolMetrics ?? {}).length === 0 && (
                 <tr>
-                  <td colSpan={7}>No tool calls yet.</td>
+                  <td colSpan={7}>{toolMetrics ? 'No tool calls yet.' : 'The tool call counts are not known.'}</td>
                 </tr>
               )}
-              {Object.entries(toolMetrics).map(([tool, c]) => (
+              {Object.entries(toolMetrics ?? {}).map(([tool, c]) => (
                 <tr key={tool}>
                   <td className="mono">{tool}</td>
                   <td>{c.calls}</td>
@@ -368,11 +362,12 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
           </table>
         </div>
 
+        {readNote([['the tool call counts', counted], ['the approvals', approved], ['the audit log', audited], ['the egress log', sent]])}
         <div className="grid-2">
           <div className="card">
             <div className="card-header">
               <h3 className="card-title">Tool audit log</h3>
-              <span className="badge">{auditLog.length} entries</span>
+              <span className="badge">{auditLog?.length ?? 'unknown'} entries</span>
             </div>
             <table className="data-table">
               <thead>
@@ -383,7 +378,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
                 </tr>
               </thead>
               <tbody>
-                {auditLog.slice(0, 8).map((a, i) => (
+                {auditLog?.slice(0, 8).map((a, i) => (
                   <tr key={i}>
                     <td className="mono">{String(a.command_or_args ?? '').slice(0, 38)}</td>
                     <td>
@@ -401,7 +396,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
           <div className="card">
             <div className="card-header">
               <h3 className="card-title">Egress Log &amp; Pending Approvals</h3>
-              <span className="badge">{egressLog.length} egress · {approvals.length} approvals</span>
+              <span className="badge">{egressLog?.length ?? 'unknown'} egress · {approvals?.length ?? 'unknown'} approvals</span>
             </div>
             <table className="data-table">
               <thead>
@@ -412,7 +407,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
                 </tr>
               </thead>
               <tbody>
-                {egressLog.slice(0, 8).map((e, i) => (
+                {egressLog?.slice(0, 8).map((e, i) => (
                   <tr key={i}>
                     <td className="mono">{String(e.destination)}</td>
                     <td>
