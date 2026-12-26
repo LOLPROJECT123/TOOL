@@ -9,9 +9,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-/// The model names the gateway itself runs under `local_builtin`.
-const BUILTIN_LOCAL_MODELS: [&str; 3] = ["qwen3-4b-local", "qwen3-8b-local", "qwen3-30b-a3b-local"];
-
 /// The most characters of a model name repeated back in the refusal.
 const MAX_NAME_CHARS: usize = 200;
 
@@ -47,9 +44,7 @@ pub(super) fn resolve(
     if let Some(provider) = explicit {
         return Ok(provider.to_string());
     }
-    let found = if BUILTIN_LOCAL_MODELS.contains(&model) {
-        Some("local_builtin")
-    } else if let Some(entry) = listed.iter().find(|m| m.model_id == model) {
+    let found = if let Some(entry) = listed.iter().find(|m| m.model_id == model) {
         listed_provider(entry)
     } else {
         unlisted_provider(model)

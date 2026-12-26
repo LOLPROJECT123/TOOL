@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { OFFERED, ONLY_HERE, choiceName, levelName, type Level } from './privacyLevel';
+import { detectedModels } from '../mobile/home/models';
 import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
 import { RouteCard } from './RouteCard';
 import { StrategistRunCard } from './StrategistRunCard';
@@ -9,8 +10,55 @@ interface TeamParticipant {
   display_name: string;
   provider: string;
   model_id: string;
+  endpoint?: string;
   role: string;
   muted: boolean;
+}
+
+/** A model of a server on this computer, as the gateway's last scan found it. */
+interface RunningModel {
+  provider: string;
+  model_id: string;
+  endpoint: string;
+}
+
+/** Providers that answer on the owner's own computers: nothing here is paid. */
+const OWN_PROVIDERS = ['local_builtin', 'ollama', 'llamacpp', 'lmstudio', 'vllm', 'basalt', 'magnitude'];
+
+const NONE_FOUND =
+  'TOOL found no local model it can add. Start one in Ollama, LM Studio or on the Hardware & Local Models page, press Rescan, then try again.';
+const ALL_ADDED = 'Every local model TOOL found is already on the team.';
+const NOT_READ = 'Could not read which local models are running.';
+
+/**
+ * The local models TOOL knows a server here to have, the one it started first,
+ * and whether a read failed, so that there may be more. A model file in a folder
+ * is left out: nothing answers for it until it is started.
+ */
+async function runningModels(): Promise<{ found: RunningModel[]; failed: boolean }> {
+  const read = async (url: string) => {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    }
+  };
+  const [scan, server] = await Promise.all([read('/api/discovery'), read('/api/engine-host')]);
+  const scanned = Array.isArray(scan?.local_models);
+  const found: RunningModel[] = [];
+  // An embedding model writes no reply.
+  const replies = (name: string) => !/embed/i.test(name);
+  if (server?.state === 'ready' && server.run?.model_name && server.endpoint && replies(server.run.model_name)) {
+    found.push({ provider: 'llamacpp', model_id: server.run.model_name, endpoint: server.endpoint });
+  }
+  for (const m of scanned ? detectedModels(scan) : []) {
+    // Ollama runs `cloud` names elsewhere.
+    if (m.endpoint && !/[:-]cloud$/.test(m.model_id) && replies(m.model_id)) {
+      found.push({ provider: m.provider, model_id: m.model_id, endpoint: m.endpoint });
+    }
+  }
+  return { found, failed: !scanned || !server };
 }
 
 interface TeamResult {
@@ -63,15 +111,8 @@ export function TeamsAndRouterView() {
   const [teamStrategy, setTeamStrategy] = useState('proposer_critic_revise');
   const [teamPrivacy, setTeamPrivacy] = useState<Level>('local_only');
   const [steering, setSteering] = useState('');
+  // No local model is named here: one joins only after it is found running.
   const [participants, setParticipants] = useState<TeamParticipant[]>([
-    {
-      id: 'p_local_impl',
-      display_name: 'Local Qwen3-4B',
-      provider: 'local_builtin',
-      model_id: 'qwen3-4b-local',
-      role: 'implementer',
-      muted: false,
-    },
     {
       id: 'p_claude_critic',
       display_name: 'Claude Sonnet',
@@ -110,24 +151,56 @@ export function TeamsAndRouterView() {
     setParticipants((prev) => prev.map((p) => (p.id === id ? { ...p, role } : p)));
   };
 
-  const addLocalParticipant = () => {
-    const idx = participants.length + 1;
-    setParticipants((prev) => [
-      ...prev,
-      {
-        id: `p_local_${idx}`,
-        display_name: `Local Helper #${idx}`,
-        provider: 'local_builtin',
-        model_id: 'qwen3-8b-local',
-        role: 'verifier',
-        muted: false,
-      },
-    ]);
+  const [looking, setLooking] = useState(false);
+  // What the last press did; `failed`: the models could not be read.
+  const [helperNote, setHelperNote] = useState<{ text: string; failed?: boolean } | null>(null);
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+
+  const reading = useRef(false);
+  const addRef = useRef<HTMLButtonElement>(null);
+
+  // Read when asked for, not on opening: the first read can start a scan.
+  const addLocalParticipant = async () => {
+    // The button is not disabled, so that it keeps the focus.
+    if (reading.current) return;
+    reading.current = true;
+    setLooking(true);
+    setHelperNote(null);
+    const { found, failed } = await runningModels();
+    reading.current = false;
+    if (!shown.current) return;
+    setLooking(false);
+    const next = found.find((m) => !participants.some((p) => p.provider === m.provider && p.model_id === m.model_id));
+    if (next) {
+      setParticipants((prev) => {
+        const idx = prev.length + 1;
+        // Alone on the team, the helper does the work; otherwise it checks it.
+        const role = prev.every((p) => p.muted) ? 'implementer' : 'verifier';
+        return [...prev, { id: `p_local_${idx}`, display_name: `Local Helper #${idx}`, ...next, role, muted: false }];
+      });
+      setHelperNote({ text: `Added ${next.model_id} (${next.provider}).` });
+    } else if (failed) {
+      setHelperNote({ text: NOT_READ, failed: true });
+    } else {
+      setHelperNote({ text: found.length ? ALL_ADDED : NONE_FOUND });
+    }
+  };
+
+  const tryAgain = () => {
+    // This button goes away, so focus is given a place.
+    addRef.current?.focus();
+    void addLocalParticipant();
   };
 
   // A run needs at least one participant who is not muted.
   const nobody = participants.every((p) => p.muted);
-  const paidOnTeam = participants.some((p) => !p.muted && p.provider !== 'local_builtin');
+  const paidOnTeam = participants.some((p) => !p.muted && !OWN_PROVIDERS.includes(p.provider));
 
   const release = () => {
     running.current = null;
@@ -208,7 +281,14 @@ export function TeamsAndRouterView() {
           <div className="card-header">
             <h2 className="card-title">Cross-Provider Model Team Builder (Local + Claude + Gemini)</h2>
             <div className="control-group">
-              <button className="btn sm" onClick={addLocalParticipant}>
+              <button
+                ref={addRef}
+                type="button"
+                className="btn sm"
+                onClick={() => void addLocalParticipant()}
+                aria-disabled={looking}
+                style={looking ? { opacity: 0.55, cursor: 'default' } : undefined}
+              >
                 + Add Local Helper
               </button>
               <select
@@ -235,6 +315,19 @@ export function TeamsAndRouterView() {
           </div>
 
           {teamPrivacy === 'local_only' && <p className="muted-sm">{ONLY_HERE} The lock is in Settings, Privacy.</p>}
+          <div id="helper-note" role="status" aria-live="polite" style={{ fontSize: 13 }}>
+            {looking && <p style={{ margin: '0 0 10px' }}>Looking for local models…</p>}
+            {helperNote && (
+              <p style={{ margin: '0 0 10px', color: helperNote.failed ? 'var(--danger-text)' : undefined }}>
+                {helperNote.text}{' '}
+                {helperNote.failed && (
+                  <button type="button" className="btn sm" onClick={tryAgain}>
+                    Try again
+                  </button>
+                )}
+              </p>
+            )}
+          </div>
           <div className="input-row" style={{ marginBottom: 10 }}>
             <input
               ref={taskRef}

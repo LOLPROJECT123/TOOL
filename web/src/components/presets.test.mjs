@@ -37,13 +37,12 @@ describe('the router and team forms', () => {
     assert.deepEqual(levels(mount(RouteCard)), ['local_only']);
   });
 
-  it('start with only the built-in diagnostic on the team', () => {
+  it('start with no one active and no local model named', () => {
     const view = mount(TeamsAndRouterView);
-    const on = rows(view).filter((r) => words(toggle(r)) === 'Active (Mute)');
-    assert.equal(on.length, 1);
-    assert.match(words(on[0]), /local_builtin:/);
-    assert.equal(runButton(view).props.disabled, false);
-    assert.doesNotMatch(words(view.tree), /No one is on the team/);
+    assert.equal(rows(view).length, 2);
+    for (const row of rows(view)) assert.equal(words(toggle(row)), 'Muted (Unmute)');
+    assert.doesNotMatch(words(view.tree), /qwen|local_builtin/i);
+    assert.equal(runButton(view).props.disabled, true);
   });
 
   it('say so when a paid participant is on a team that is Local Only', async () => {
@@ -68,17 +67,11 @@ describe('the router and team forms', () => {
     assert.equal(words(toggle(claude())), 'Active (Mute)');
   });
 
-  it('keep Run off with no one on the team, and say what to add', async () => {
+  it('keep Run off with no one on the team, and say what to add', () => {
     const view = mount(TeamsAndRouterView);
-    toggle(rows(view)[0]).props.onClick();
-    await view.settle();
     assert.equal(runButton(view).props.disabled, true);
     assert.ok(words(view.tree).includes(NOBODY));
     assert.equal(runButton(view).props['aria-describedby'], 'team-nobody');
     assert.equal(find(view.tree, (e) => e.props.id === 'team-nobody').type, 'p');
-    button(view.tree, '+ Add Local Helper').props.onClick();
-    await view.settle();
-    assert.equal(runButton(view).props.disabled, false);
-    assert.ok(!words(view.tree).includes(NOBODY));
   });
 });
