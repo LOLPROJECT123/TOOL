@@ -133,8 +133,8 @@ fn conflict(msg: impl Into<String>) -> Refused {
 
 /// Why this provider may not be sent anything under `class` (the effective
 /// class right now), or `None`.
-pub fn privacy_refusal(provider: &str, endpoint: Option<&str>, class: &str) -> Option<String> {
-    crate::providers::privacy_refusal_for(class, provider, endpoint).map(|r| r.to_string())
+pub fn privacy_refusal(db: &Database, provider: &str, endpoint: Option<&str>, class: &str) -> Option<String> {
+    crate::providers::privacy_refusal_for(class, provider, endpoint).map(|r| crate::privacy::named(db, r).to_string())
 }
 
 /// The approved, active version of a skill and its text.
@@ -276,7 +276,7 @@ pub fn build(db: &Database, vault: &SecretVault, req: &RunRequest) -> Result<Pla
         }
         validate_endpoint(&provider, ep, false).map_err(|e| bad(e.to_string()))?;
     }
-    if let Some(why) = privacy_refusal(&provider, endpoint.as_deref(), &effective) {
+    if let Some(why) = privacy_refusal(db, &provider, endpoint.as_deref(), &effective) {
         return Err(Refused(StatusCode::FORBIDDEN, why));
     }
     if is_third_party_api(&provider) && vault.get_key(&provider).is_none() {

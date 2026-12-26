@@ -58,7 +58,6 @@ export function BlackboardAndOfflineView() {
         idempotency_key: 'flight_demo_001',
         operation: 'send_message',
         payload: 'Queued while in airplane mode — execute exactly once on reconnect',
-        set_airplane_mode: true,
       }),
     });
     load();

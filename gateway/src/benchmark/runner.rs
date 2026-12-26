@@ -242,7 +242,7 @@ impl Job {
         crate::model_integrity::gate_chat_request(&self.db, "benchmark", &ids)
             .map_err(|why| Stop::new("stopped_integrity", why))?;
         let class = crate::privacy::effective(&self.db, &[&self.plan.privacy_class]);
-        if let Some(why) = privacy_refusal(&self.plan.provider, self.plan.endpoint.as_deref(), &class) {
+        if let Some(why) = privacy_refusal(&self.db, &self.plan.provider, self.plan.endpoint.as_deref(), &class) {
             return Err(Stop::new("stopped_privacy", why));
         }
         if let Some(pin) = &arm.skill {
