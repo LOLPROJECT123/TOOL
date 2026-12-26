@@ -29,7 +29,8 @@ shows its own limit, if it has one.
 Only when something asks: opening a screen that shows balances asks a provider
 at most every 15 minutes, and a refresh you press at most every 60 seconds.
 There is no background timer. If a provider asks TOOL to wait, it waits (one day
-at most).
+at most). The model picker shows the balances already stored, beside paid
+models, and asks nobody.
 
 After a refused key (401 or 403) TOOL stops asking that provider, also after a
 restart, until you store the key again or turn the provider off and on.

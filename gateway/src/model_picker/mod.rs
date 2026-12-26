@@ -5,6 +5,7 @@
 //! preference; chat requests still pass the privacy, spend and file-check
 //! gates when the model is used.
 
+mod balance_note;
 pub mod choose;
 pub mod gather;
 pub mod load;
@@ -165,7 +166,7 @@ struct ListReq {
 }
 
 async fn list(
-    _o: OwnerOnly,
+    owner: OwnerOnly,
     State(state): State<AppState>,
     Extension(engines): Extension<Engines>,
     Json(req): Json<ListReq>,
@@ -215,7 +216,7 @@ async fn list(
             runners_up: vec![],
         };
     }
-    let entries: Vec<serde_json::Value> = got
+    let mut entries: Vec<serde_json::Value> = got
         .entries
         .iter()
         .map(|e| {
@@ -225,6 +226,7 @@ async fn list(
             v
         })
         .collect();
+    balance_note::add(&owner, &state.db, &mut entries);
     Json(json!({
         "privacy_class": privacy,
         "task": task,
