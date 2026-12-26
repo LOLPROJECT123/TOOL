@@ -34,7 +34,11 @@ test('the page starts from the saved look, before it writes one', () => {
 /** The page's own script, run as it stands against stand-ins. */
 function start(storage) {
   const head = source('../index.html').split('</head>')[0];
-  const code = head.match(/<script>([\s\S]*?)<\/script>/)[1];
+  // Cut out by position: our own file, in which the tag is written one way.
+  const opens = head.indexOf('<script>');
+  const closes = head.indexOf('</script>', opens);
+  assert.ok(opens >= 0 && closes > opens, 'the head has its script');
+  const code = head.slice(opens + '<script>'.length, closes);
   const set = [];
   const document = { documentElement: { setAttribute: (...attribute) => set.push(attribute) } };
   new Function('localStorage', 'document', code)(storage, document);

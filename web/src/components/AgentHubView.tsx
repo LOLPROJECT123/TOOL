@@ -58,8 +58,9 @@ const FIELD_COLOURS = `
 :where(.bot-page) ::placeholder { color: color-mix(in srgb, var(--text-muted) 75%, var(--text-primary)); }
 `;
 
-const BOT_NOT_MADE = 'Could not make the bot.';
-const BOT_NOT_CONFIRMED = 'Could not confirm that the bot was made. Look at the list before you try again.';
+// With a name when the dialog that asked was closed before the answer came.
+const botNotMade = (name: string) => `Could not make ${name}.`;
+const botNotConfirmed = (name: string) => `Could not confirm that ${name} was made. Look at the list before you try again.`;
 
 const AVATAR_SHAPES = [
   'orb', 'cube', 'owl', 'cloud', 'waddle', 'drop',
@@ -158,11 +159,14 @@ export const AgentHubView: React.FC = () => {
   // Counts the openings, so that a late answer only closes and clears its own.
   const newBotOpening = useRef(0);
   // The bot asked for and not yet answered. The ref stops a second request.
-  const makingBot = useRef<{ name: string; opening: number } | null>(null);
-  const [beingMade, setBeingMade] = useState<{ name: string; opening: number } | null>(null);
+  const makingBot = useRef<string | null>(null);
+  // For the page: the same name, and whether the dialog was opened again since.
+  const [beingMade, setBeingMade] = useState<{ name: string; reopened: boolean } | null>(null);
   const [createError, setCreateError] = useState('');
   // What failed is shown until the dialog that showed it is closed.
+  const leftNewBot = useRef(false);
   const closeNewBot = () => {
+    leftNewBot.current = true;
     setShowNewBotModal(false);
     setCreateError('');
   };
@@ -417,12 +421,14 @@ export const AgentHubView: React.FC = () => {
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
     // One at a time: a second press would make a second bot.
-    if (!newName.trim() || makingBot.current) return;
+    if (!newName.trim() || makingBot.current !== null) return;
     const picked = chosen(models, newModel);
     const opening = newBotOpening.current;
-    makingBot.current = { name: newName, opening };
-    setBeingMade(makingBot.current);
+    makingBot.current = newName;
+    setBeingMade({ name: newName, reopened: false });
     setCreateError('');
+    leftNewBot.current = false;
+    const named = () => (leftNewBot.current ? newName : 'the bot');
     let created: BotProfile;
     try {
       const res = await fetch('/api/bots', {
@@ -438,12 +444,14 @@ export const AgentHubView: React.FC = () => {
         }),
       });
       if (!res.ok) {
-        setCreateError(BOT_NOT_MADE);
+        setCreateError(botNotMade(named()));
         return;
       }
       created = await res.json();
     } catch {
-      setCreateError(BOT_NOT_CONFIRMED);
+      setCreateError(botNotConfirmed(named()));
+      // It may have been made: the list is read again, so that it can be seen.
+      void loadBots();
       return;
     } finally {
       makingBot.current = null;
@@ -575,7 +583,8 @@ export const AgentHubView: React.FC = () => {
               e?.currentTarget?.focus();
               newBotOpening.current += 1;
               // What is already on its way is not offered to be sent again.
-              if (makingBot.current && makingBot.current.name === newName) clearNewBot();
+              if (makingBot.current !== null) setBeingMade({ name: makingBot.current, reopened: true });
+              if (makingBot.current === newName) clearNewBot();
               setShowNewBotModal(true);
               // Paid models may have been turned off since the last read.
               setModels(null);
@@ -1177,7 +1186,7 @@ export const AgentHubView: React.FC = () => {
               </p>
             ))}
 
-            {beingMade && beingMade.opening !== newBotOpening.current && (
+            {beingMade?.reopened && (
               <p role="status" style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
                 {`${beingMade.name} is still being made.`}
               </p>

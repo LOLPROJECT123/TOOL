@@ -2497,6 +2497,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_agent_cli_route_answers_with_the_nine_and_their_count() {
+        use crate::library::tests::{test_state, TEST_OWNER_TOKEN};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let request = axum::http::Request::builder()
+            .uri("/api/agents/external")
+            .header("authorization", format!("Bearer {TEST_OWNER_TOKEN}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let answer = crate::api::build_router(test_state(dir.path())).oneshot(request).await.unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        let said: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let agents = said["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 9, "{said}");
+        let installed = agents.iter().filter(|a| a["installed"] == true).count();
+        assert_eq!(said["installed_count"], installed, "{said}");
+    }
+
+    #[tokio::test]
     async fn the_search_route_searches_the_project_folder_only() {
         use crate::library::tests::{test_state, TEST_OWNER_TOKEN};
         use tower::ServiceExt;

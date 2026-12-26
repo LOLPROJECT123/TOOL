@@ -649,6 +649,20 @@ impl Permit {
         format!("{source}; {ANSWERED_WITHOUT_ROW}{name}")
     }
 
+    /// Where the gateway-wide lock comes from now, if it is on: the send path
+    /// asks again here, after its caller chose the privacy level.
+    pub(crate) fn lock_source(&self) -> Option<&'static str> {
+        self.db.as_ref().and_then(crate::privacy::lock_source)
+    }
+
+    /// `refusal`, naming Airplane Mode where that is why.
+    pub(crate) fn named(&self, refusal: crate::privacy::Refused) -> crate::privacy::Refused {
+        match &self.db {
+            Some(db) => crate::privacy::named(db, refusal),
+            None => refusal,
+        }
+    }
+
     pub(crate) fn mark_sent(&self) {
         self.state.store(SENT, std::sync::atomic::Ordering::SeqCst);
     }

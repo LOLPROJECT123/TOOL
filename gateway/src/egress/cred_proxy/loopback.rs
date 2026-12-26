@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub const LOCAL_ONLY_REFUSAL: &str = "Local Only is on for this chat, and this request could leave your computer.";
+pub const AIRPLANE_REFUSAL: &str = "Airplane Mode is on, and this request could leave your computer.";
 pub const PRIVACY_REFUSAL: &str = "This chat's privacy does not allow the internet, and this request could leave your computer.";
 pub const UNKNOWN_ROUTE_REFUSAL: &str = "TOOL doesn't know this Ollama route, so nothing was sent.";
 /// More different names than this in one request are not asked about.

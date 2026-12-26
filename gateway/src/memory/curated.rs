@@ -84,13 +84,13 @@ fn chat_privacy(state: &AppState, session_id: &str) -> String {
     let Ok(floor) = state.durable.memory_store().chat_privacy_floor(session_id) else {
         return crate::privacy::LOCAL_ONLY.to_string();
     };
-    crate::privacy::effective(&state.db, &[&s.privacy_class, floor.as_deref().unwrap_or(crate::privacy::API_OK)])
+    crate::privacy::to_save(&state.db, &[&s.privacy_class, floor.as_deref().unwrap_or(crate::privacy::API_OK)])
 }
 
 /// For owner notes written outside any chat: Local Only while the gateway
 /// lock is on, otherwise API Allowed.
 fn chatless_privacy(state: &AppState) -> String {
-    crate::privacy::effective(&state.db, &[])
+    crate::privacy::to_save(&state.db, &[])
 }
 
 /// Called by both send routes with the request's effective privacy class.

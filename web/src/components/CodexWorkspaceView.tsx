@@ -42,6 +42,7 @@ const STOP_TEXT: Record<string, string> = {
   escalated_still_failing: 'The stronger model tried, but the tests still fail.',
   escalated_not_verified: 'The stronger model answered, but the code could not be run here.',
   privacy_blocks_paid_escalation: 'The tests failed. The privacy level in use does not allow paid models, so none was used.',
+  airplane_blocks_paid_escalation: 'The tests failed. Airplane Mode is on, so the paid model was not used.',
 };
 
 export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSessionId, privacyClass }) => {

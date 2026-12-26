@@ -188,9 +188,13 @@ test('a bot that was not made, or may not have been, is said', async () => {
   for (const [what, make, said] of cases) {
     const { view, seen } = await page(make);
     await fill(view, 'Scout');
+    const lists = () => seen.asked.filter((url) => url === '/api/bots').length - seen.made;
+    const before = lists();
     submit(view);
     await view.settle();
     assert.ok(words(view.tree).includes(said), what);
+    // A bot that may have been made is looked for in the list again.
+    assert.equal(lists() - before, said === UNSURE ? 1 : 0, what);
     assert.equal(name(view).props.value, 'Scout', `${what}: what was typed is kept`);
     // It can be tried again, and closing clears what was said.
     assert.equal(createButton(view).props.disabled, false, what);
@@ -204,19 +208,25 @@ test('a bot that was not made, or may not have been, is said', async () => {
   }
 });
 
-test('a failure that comes after closing is said the next time', async () => {
-  const answer = held();
-  const { view } = await page(() => answer.promise);
-  await fill(view, 'Scout');
-  submit(view);
-  await view.settle();
-  globalThis.trapped.escape();
-  await view.settle();
-  answer.give(json(500, {}));
-  await view.settle();
-  await open(view);
-  assert.ok(words(view.tree).includes('Could not make the bot.'));
-  assert.equal(name(view).props.value, 'Scout');
+test('a failure that comes after closing is said the next time, with the name', async () => {
+  const cases = [
+    [json(500, {}), 'Could not make Scout.'],
+    [new Response('{', { status: 201 }), 'Could not confirm that Scout was made. Look at the list before you try again.'],
+  ];
+  for (const [reply, said] of cases) {
+    const answer = held();
+    const { view } = await page(() => answer.promise);
+    await fill(view, 'Scout');
+    submit(view);
+    await view.settle();
+    globalThis.trapped.escape();
+    await view.settle();
+    answer.give(reply);
+    await view.settle();
+    await open(view);
+    assert.ok(words(view.tree).includes(said), said);
+    assert.equal(name(view).props.value, 'Scout');
+  }
 });
 
 test('focus goes to the name field, after the trap has noted the button', () => {
