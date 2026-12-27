@@ -159,7 +159,6 @@ fn first_new(conn: &Connection, id: &str, mut due: DateTime<Utc>, now: DateTime<
 /// recurring task's time that has one gets no second one, however the clock was
 /// set. All of it happens in one step, so two TOOLs on one database remind
 /// once. Returns how many were written.
-#[allow(dead_code)] // The loop that calls this is the next part of #140.
 pub(crate) fn fire_due(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<usize> {
     super::migrate(conn)?;
     // Looked at first without the write lock: mostly there is nothing to do.

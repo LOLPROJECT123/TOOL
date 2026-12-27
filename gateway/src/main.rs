@@ -218,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
     // second gateway on another port with the same data folder does mark the
     // first one's reviews; each is still saved when it ends.
     ensemble::council_gate::mark_interrupted_at_start(&council_db);
+    scheduled::tick::start(db);
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             asked_to_stop().await;
