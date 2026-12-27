@@ -7,6 +7,144 @@ import {
   parseSearchChannelsEnvelope,
   parseSearchResponse,
 } from './citedSearch.ts';
+import { answer, button, elements, find, gateway, held, mount, words } from '../mobile/shell/testing/screenStand.mjs';
+
+const { CitedSearchPanel } = await import('./CitedSearchPanel.tsx');
+
+let shown = [];
+globalThis.document.addEventListener = (type, run) => type === 'visibilitychange' && shown.push(run);
+
+const LOCK = 'GET /api/settings/local-only';
+const CHANNELS = 'GET /api/search/channels';
+const SEARCH = 'POST /api/search/cited';
+const OFF = { enabled: false, airplane: false };
+const UNKNOWN = 'Unknown — treating as on';
+const found = (hits) => ({ query: 'thing', channel_used: 'local_workspace', hits, elapsed_ms: 3, metric_source: 'measured' });
+const HIT = { citation_id: '[1]', source: 'notes.md', line_number: 2, snippet: 'a thing', score: 1 };
+
+async function panel(routes = {}) {
+  shown = [];
+  gateway({
+    [LOCK]: () => OFF,
+    [CHANNELS]: () => SAMPLE_CHANNELS_ENVELOPE,
+    [SEARCH]: () => found([HIT]),
+    ...routes,
+  });
+  const view = mount(CitedSearchPanel);
+  await view.settle();
+  const text = () => words(view.tree);
+  const type = async (label, value) => {
+    find(view.tree, (e) => e.props['aria-label'] === label).props.onChange({ target: { value } });
+    await view.settle();
+  };
+  const search = async () => {
+    await type('Cited search query', 'thing');
+    find(view.tree, (e) => e.type === 'form').props.onSubmit({ preventDefault() {} });
+    await view.settle();
+  };
+  const switches = () => words(find(view.tree, (e) => e.props.className === 'muted-sm switch-line'));
+  return { view, text, type, search, switches };
+}
+
+describe('the cited search panel', () => {
+  it('tells Airplane Mode and Local Only apart', async () => {
+    for (const [given, lock, airplane] of [
+      [OFF, 'Off', 'Off'],
+      [{ enabled: true, airplane: true, source: 'airplane' }, 'Off', 'On'],
+      [{ enabled: true, airplane: false, source: 'setting' }, 'On', 'Off'],
+      [{}, UNKNOWN, UNKNOWN],
+    ]) {
+      const p = await panel({ [LOCK]: () => given });
+      assert.equal(p.switches(), `Local Only lock: ${lock} · Airplane Mode: ${airplane}`);
+      p.view.unmount();
+    }
+  });
+
+  it('says unknown during a refresh, after a failed read, and reads again when shown', async () => {
+    const slow = held();
+    const open = { local_only: false, search_channels: SAMPLE_CHANNELS_ENVELOPE.search_channels.map((c) => ({ ...c, allowed_now: c.implemented })) };
+    const p = await panel({
+      [CHANNELS]: () => open,
+      [LOCK]: (n) => (n === 0 ? OFF : n === 1 ? slow.promise : answer(500, OFF)),
+    });
+    const allowed = () => p.text().split('Allowed now').length - 1;
+    assert.equal(allowed(), 3);
+    button(p.view.tree, 'Refresh').props.onClick();
+    await p.view.settle();
+    assert.equal(p.switches(), `Local Only lock: ${UNKNOWN} · Airplane Mode: ${UNKNOWN}`);
+    // Only the search of this computer's own files.
+    assert.equal(allowed(), 1);
+    slow.give(OFF);
+    await p.view.settle();
+    assert.equal(p.switches(), 'Local Only lock: Off · Airplane Mode: Off');
+    assert.equal(allowed(), 3);
+    shown.forEach((run) => run());
+    await p.view.settle();
+    assert.equal(p.switches(), `Local Only lock: ${UNKNOWN} · Airplane Mode: ${UNKNOWN}`);
+    assert.equal(allowed(), 1);
+    p.view.unmount();
+  });
+
+  it('keeps the newer read of the switches when an older one answers late', async () => {
+    const slow = held();
+    const p = await panel({ [LOCK]: (n) => (n === 0 ? slow.promise : { enabled: true, airplane: false }) });
+    button(p.view.tree, 'Refresh').props.onClick();
+    await p.view.settle();
+    assert.equal(p.switches(), 'Local Only lock: On · Airplane Mode: Off');
+    slow.give(OFF);
+    await p.view.settle();
+    assert.equal(p.switches(), 'Local Only lock: On · Airplane Mode: Off');
+    p.view.unmount();
+  });
+
+  it('says only what was searched when nothing matched', async () => {
+    const p = await panel({ [SEARCH]: () => found([]) });
+    await p.search();
+    assert.ok(
+      p
+        .text()
+        .includes(
+          'No matches for “thing” in the files searched. Not searched: files over 512 KB, any beyond the first 500, .env, key and password files, the .git, target, node_modules, dist and .harness-worktrees folders, links, and files that aren’t text.',
+        ),
+      p.text(),
+    );
+    p.view.unmount();
+  });
+
+  it('tells a timeout from TOOL not being reachable', async () => {
+    for (const [name, said] of [
+      ['TimeoutError', /TOOL did not answer within 30 seconds/],
+      ['TypeError', /Could not reach TOOL/],
+    ]) {
+      const fail = () => Promise.reject(Object.assign(new Error('x'), { name }));
+      for (const route of [SEARCH, CHANNELS]) {
+        const p = await panel({ [route]: fail });
+        if (route === SEARCH) await p.search();
+        assert.match(p.text(), said);
+        p.view.unmount();
+      }
+    }
+  });
+
+  it('keeps the results when the maximum is mistyped', async () => {
+    const p = await panel();
+    await p.search();
+    await p.type('Max results', 'lots');
+    await p.search();
+    assert.match(p.text(), /Max results must be a whole number/);
+    assert.match(p.text(), /notes\.md:2/);
+    p.view.unmount();
+  });
+
+  it('uses words, not ids', async () => {
+    const p = await panel();
+    await p.search();
+    const seen = words(elements(p.view.tree).filter((e) => e.type !== 'option'));
+    assert.doesNotMatch(seen, /local_workspace|local_searxng|rust_xng|web_research|local_cited_search|searxng_local_search|web_cited_search/);
+    assert.match(seen, /1 match in Local Workspace \(files\)/);
+    p.view.unmount();
+  });
+});
 
 const ALLOWED_REQUEST_KEYS = new Set(['query', 'channel', 'max_results']);
 

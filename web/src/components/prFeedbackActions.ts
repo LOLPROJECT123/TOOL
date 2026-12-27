@@ -290,7 +290,7 @@ export function buildIngestPayload(draft: IngestDraft): BuildResult<SnapshotPayl
   if (!isCommitSha(head_sha)) {
     return {
       ok: false,
-      error: 'Head commit must be a full commit id (40 or 64 lowercase hex characters).',
+      error: 'The latest commit must be its full id (40 or 64 characters, 0-9 and a-f).',
     };
   }
 
@@ -318,10 +318,11 @@ export function buildIngestPayload(draft: IngestDraft): BuildResult<SnapshotPayl
   const checkName = (draft.check_name ?? '').trim();
   const checkConclusion = (draft.check_conclusion ?? '').trim();
   if (checkName.length > 0 || checkConclusion.length > 0) {
-    const check = validateCheckRun(
-      { name: checkName, conclusion: checkConclusion || 'failure' },
-      0,
-    );
+    // A result is never filled in for the person: "failed" opens a card.
+    if (checkConclusion.length === 0) {
+      return { ok: false, error: 'Choose the result of the check, or clear the check name.' };
+    }
+    const check = validateCheckRun({ name: checkName, conclusion: checkConclusion }, 0);
     if (!check.ok) return check;
     payload.check_runs = [check.payload];
   }
@@ -506,7 +507,7 @@ export function buildFetchPayload(draft: FetchDraft): BuildResult<FetchPayload> 
   if (manifest_id.length === 0) {
     return {
       ok: false,
-      error: 'Egress manifest ID is required (the approved entry for api.github.com).',
+      error: 'Enter the ID of your approved network entry for api.github.com.',
     };
   }
 

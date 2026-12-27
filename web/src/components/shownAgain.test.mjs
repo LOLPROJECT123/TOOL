@@ -29,6 +29,7 @@ test('a page that reads the switches reads them again when shown', () => {
     .map((f) => f.replaceAll('\\', '/'))
     .filter((f) => /\.tsx?$/.test(f) && asks.test(read(f)));
   assert.ok(files.length > 10, files.join());
+  assert.ok(files.includes('components/CitedSearchPanel.tsx'), 'the cited search page asks how the switches stand');
   // The bots page learns it from the list of models, not from the switches.
   assert.match(read('components/AgentHubView.tsx'), /onShownAgain\(/);
   for (const file of files) {

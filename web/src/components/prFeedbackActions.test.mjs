@@ -8,6 +8,9 @@ import {
   isValidRepo,
   parseSnapshotJson,
 } from './prFeedbackActions.ts';
+import { answer, button, elements, find, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
+
+const { PrFeedbackPanel } = await import('./PrFeedbackPanel.tsx');
 
 const VALID_SHA_40 = 'a'.repeat(40);
 const VALID_SHA_64 = '0123456789abcdef'.repeat(4);
@@ -192,6 +195,161 @@ describe('buildIngestPayload', () => {
     const withFlag = buildIngestPayload({ ...base, include_comment: true, comment_body: '' });
     assert.equal(withFlag.ok, false);
     assert.match(withFlag.error, /empty/i);
+  });
+});
+
+describe('a check name with no result chosen', () => {
+  it('asks for the result and builds nothing', () => {
+    const res = buildIngestPayload({ repo: 'acme/tool', pr_number: '1', head_sha: VALID_SHA_40, check_name: 'build', check_conclusion: '' });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /Choose the result of the check/);
+  });
+});
+
+/** The panel with its add form open, and every body it posted. */
+async function panel(post) {
+  const posted = [];
+  gateway({
+    'GET /api/pr-feedback/items': () => ({ items: [] }),
+    'POST /api/pr-feedback/ingest': () => post(),
+    'POST /api/pr-feedback/fetch': () => post(),
+  });
+  const inner = globalThis.fetch;
+  globalThis.fetch = (url, init) => {
+    if (init?.body) posted.push({ url, body: JSON.parse(init.body) });
+    return inner(url, init);
+  };
+  const view = mount(PrFeedbackPanel, { activeSessionId: 'chat-1' });
+  await view.settle();
+  const press = async (label) => {
+    button(view.tree, label).props.onClick();
+    await view.settle();
+  };
+  const field = (label) => find(view.tree, (e) => e.props['aria-label'] === label);
+  const type = async (label, value) => {
+    field(label).props.onChange({ target: { value } });
+    await view.settle();
+  };
+  const submit = async () => {
+    find(view.tree, (e) => e.type === 'form').props.onSubmit({ preventDefault() {} });
+    await view.settle();
+  };
+  const text = () => words(view.tree);
+  const role = (name) => words(elements(view.tree).filter((e) => e.props.role === name));
+  await press('Add or fetch PR');
+  return { view, posted, press, field, type, submit, text, role };
+}
+
+const REPO = 'Repository';
+const NUMBER = 'Pull request number';
+const COMMIT = 'Latest commit of the pull request (full id)';
+const CHECK = 'Check name';
+const RESULT = 'Check result';
+const LOGIN = 'Author login';
+const BODY = 'Comment text';
+const JSON_BOX = 'Snapshot JSON';
+const GOOD = JSON.stringify({ repo: 'acme/tool', pr_number: 1, head_sha: VALID_SHA_40 });
+const lost = () => Promise.reject(new TypeError('Failed to fetch'));
+
+const fill = async (p) => {
+  await p.type(REPO, 'acme/tool');
+  await p.type(NUMBER, '1');
+  await p.type(COMMIT, VALID_SHA_40);
+  await p.type(CHECK, 'build');
+  await p.type(RESULT, 'failure');
+  await p.type(LOGIN, 'someone');
+  await p.type(BODY, 'Please look');
+};
+const kept = (p) => [p.field(CHECK).props.value, p.field(LOGIN).props.value, p.field(BODY).props.value];
+const TYPED = ['build', 'someone', 'Please look'];
+
+describe('the PR feedback forms', () => {
+  it('send nothing for a check with no result', async () => {
+    const p = await panel(() => ({ created: 1, duplicates: 0 }));
+    await fill(p);
+    await p.type(RESULT, '');
+    await p.submit();
+    assert.equal(p.posted.length, 0);
+    assert.match(p.role('alert'), /Choose the result of the check/);
+    p.view.unmount();
+  });
+
+  it('keep the other form’s words after pasted JSON was added', async () => {
+    const p = await panel(() => ({ created: 1, duplicates: 0 }));
+    await fill(p);
+    await p.press('Paste JSON');
+    await p.type(JSON_BOX, GOOD);
+    await p.submit();
+    assert.equal(p.field(JSON_BOX).props.value, '');
+    await p.press('Add snapshot');
+    assert.deepEqual(kept(p), TYPED);
+    p.view.unmount();
+  });
+
+  it('say a lost answer is unconfirmed, and keep the words', async () => {
+    for (const given of [lost, () => null]) {
+      const p = await panel(given);
+      await fill(p);
+      await p.submit();
+      assert.match(p.role('alert'), /Could not confirm that it was added: it may have been\./);
+      assert.doesNotMatch(p.role('alert'), /Failed to fetch/);
+      assert.deepEqual(kept(p), TYPED);
+      p.view.unmount();
+    }
+  });
+
+  it('keep the words when the answer has no counts', async () => {
+    for (const mode of ['form', 'json']) {
+      const p = await panel(() => ({}));
+      await fill(p);
+      if (mode === 'json') {
+        await p.press('Paste JSON');
+        await p.type(JSON_BOX, GOOD);
+      }
+      await p.submit();
+      assert.match(p.role('alert'), /it may have been\. The answer was lost or did not say what was added\./);
+      if (mode === 'json') assert.equal(p.field(JSON_BOX).props.value, GOOD);
+      else assert.deepEqual(kept(p), TYPED);
+      p.view.unmount();
+    }
+  });
+
+  it('keep a refusal as the gateway said it', async () => {
+    const p = await panel(() => answer(403, { error: 'Refused for a made-up reason.' }));
+    await fill(p);
+    await p.submit();
+    assert.equal(p.role('alert'), 'Refused for a made-up reason.');
+    p.view.unmount();
+  });
+
+  it('say after a fetch what is not read', async () => {
+    const p = await panel(() => ({ created: 2, duplicates: 0 }));
+    await p.press('Fetch from GitHub');
+    const summary = 'The summary a reviewer sends with a review (for example with “Request changes”) is not fetched.';
+    assert.ok(words(p.view.tree).includes(summary), 'before the fetch');
+    await p.type(REPO, 'acme/tool');
+    await p.type(NUMBER, '1');
+    await p.type('Approved network entry for api.github.com (its ID)', 'entry-1');
+    await p.submit();
+    assert.match(p.role('status'), /Fetched from GitHub: 2 new, 0 duplicates\. Only finished checks are read, and at most the first 100 checks and 100 comments\./);
+    assert.ok(p.role('status').includes(summary), 'after the fetch');
+    p.view.unmount();
+  });
+
+  it('announce a success, and name every field', async () => {
+    const p = await panel(() => ({ created: 1, duplicates: 0 }));
+    await fill(p);
+    await p.submit();
+    assert.match(p.role('status'), /Snapshot added: 1 new/);
+    for (const mode of ['Add snapshot', 'Paste JSON', 'Fetch from GitHub']) {
+      await p.press(mode);
+      for (const e of elements(p.view.tree).filter((e) => ['input', 'select', 'textarea'].includes(e.type))) {
+        assert.ok(e.props['aria-label'], `${mode}: ${e.props.placeholder ?? e.type} has no label`);
+      }
+      // Pasted JSON names the fields of its format.
+      if (mode !== 'Paste JSON') assert.doesNotMatch(p.text(), /SHA|manifest/i);
+    }
+    p.view.unmount();
   });
 });
 

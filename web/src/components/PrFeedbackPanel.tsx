@@ -68,6 +68,12 @@ const STATUS_LABEL: Record<string, string> = {
   dismissed: 'Dismissed',
 };
 
+const notConfirmed =
+  'Could not confirm that it was added: it may have been. The answer was lost or did not say what was added. Check the list before you send it again.';
+// What the gateway's fetch leaves out.
+const NOT_READ =
+  'Only finished checks are read, and at most the first 100 checks and 100 comments. The summary a reviewer sends with a review (for example with “Request changes”) is not fetched.';
+
 async function errorText(res: Response): Promise<string> {
   try {
     const d = await res.json();
@@ -106,11 +112,14 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
   const counts = read.data?.counts ?? null;
   const load = read.again;
 
+  // `done` gives null for an answer that does not say what happened. `unsure` is
+  // said then, and when the answer is lost: the words stay.
   const post = async (
     path: string,
     body: unknown,
-    done: (d: Record<string, unknown>) => string,
+    done: (d: Record<string, unknown>) => string | null,
     onSuccess?: () => void,
+    unsure = 'Could not confirm that this was done. Check the list before you try again.',
   ) => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -122,22 +131,17 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
       if (!res.ok) {
         setError(await errorText(res));
       } else {
-        let parsed: unknown;
-        try {
-          parsed = await res.json();
-        } catch {
-          setError('The server sent an unreadable response. Refresh to check what changed.');
+        const parsed: unknown = await res.json().catch(() => null);
+        const said = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? done(parsed as Record<string, unknown>) : null;
+        if (said === null) {
+          setError(unsure);
           return;
         }
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-          setError('The server sent an unreadable response. Refresh to check what changed.');
-          return;
-        }
-        setNotice(done(parsed as Record<string, unknown>));
+        setNotice(said);
         onSuccess?.();
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+    } catch {
+      setError(unsure);
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -146,9 +150,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
   };
 
   const ingestSummary = (d: Record<string, unknown>, label: string) => {
-    if (typeof d.created !== 'number' || typeof d.duplicates !== 'number') {
-      return 'Response received, but the server did not return snapshot counts. Refresh to check.';
-    }
+    if (typeof d.created !== 'number' || typeof d.duplicates !== 'number') return null;
     const created = d.created;
     const dupes = d.duplicates;
     const cards = typeof d.cards === 'number' ? d.cards : 0;
@@ -182,13 +184,23 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
       setNotice('');
       return;
     }
-    await post('/api/pr-feedback/ingest', built.payload, (d) => ingestSummary(d, 'Snapshot added'), () => {
-      setCheckName('');
-      setCheckConclusion('');
-      setAuthorLogin('');
-      setCommentBody('');
-      if (formMode === 'json') setRawJson('');
-    });
+    await post(
+      '/api/pr-feedback/ingest',
+      built.payload,
+      (d) => ingestSummary(d, 'Snapshot added'),
+      // Only the words of the form that was sent are cleared.
+      () => {
+        if (formMode === 'json') {
+          setRawJson('');
+          return;
+        }
+        setCheckName('');
+        setCheckConclusion('');
+        setAuthorLogin('');
+        setCommentBody('');
+      },
+      notConfirmed,
+    );
   };
 
   const submitFetch = async (e: React.FormEvent) => {
@@ -205,7 +217,16 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
       setNotice('');
       return;
     }
-    await post('/api/pr-feedback/fetch', built.payload, (d) => ingestSummary(d, 'Fetched from GitHub'));
+    await post(
+      '/api/pr-feedback/fetch',
+      built.payload,
+      (d) => {
+        const summary = ingestSummary(d, 'Fetched from GitHub');
+        return summary && `${summary} ${NOT_READ}`;
+      },
+      undefined,
+      notConfirmed,
+    );
   };
 
   const decide = (it: Item, body: Record<string, unknown>, done: (d: Record<string, unknown>) => string) =>
@@ -292,6 +313,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={repo}
                   onChange={(e) => setRepo(e.target.value)}
+                  aria-label="Repository"
                   placeholder="Repository (owner/name)"
                   disabled={busy}
                   style={{ minWidth: 200 }}
@@ -300,6 +322,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={prNumber}
                   onChange={(e) => setPrNumber(e.target.value)}
+                  aria-label="Pull request number"
                   placeholder="PR number"
                   inputMode="numeric"
                   disabled={busy}
@@ -309,7 +332,8 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input mono"
                   value={headSha}
                   onChange={(e) => setHeadSha(e.target.value)}
-                  placeholder="Head commit SHA (40 or 64 lowercase hex)"
+                  aria-label="Latest commit of the pull request (full id)"
+                  placeholder="Latest commit of the pull request (full id)"
                   disabled={busy}
                   style={{ minWidth: 260, flex: 1 }}
                 />
@@ -319,6 +343,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={branch}
                   onChange={(e) => setBranch(e.target.value)}
+                  aria-label="Branch"
                   placeholder="Branch (optional, links to agent worktree)"
                   disabled={busy}
                   style={{ minWidth: 220 }}
@@ -327,6 +352,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="select-pill"
                   value={mergeable}
                   onChange={(e) => setMergeable(e.target.value)}
+                  aria-label="Merge state"
                   disabled={busy}
                 >
                   <option value="">Merge state (optional)</option>
@@ -342,6 +368,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={checkName}
                   onChange={(e) => setCheckName(e.target.value)}
+                  aria-label="Check name"
                   placeholder="Check name (optional)"
                   disabled={busy}
                   style={{ minWidth: 200 }}
@@ -350,6 +377,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="select-pill"
                   value={checkConclusion}
                   onChange={(e) => setCheckConclusion(e.target.value)}
+                  aria-label="Check result"
                   disabled={busy}
                 >
                   <option value="">(none)</option>
@@ -365,6 +393,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="select-pill"
                   value={commentKind}
                   onChange={(e) => setCommentKind(e.target.value)}
+                  aria-label="Comment kind"
                   disabled={busy}
                 >
                   {COMMENT_KINDS.map((k) => (
@@ -377,6 +406,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={authorLogin}
                   onChange={(e) => setAuthorLogin(e.target.value)}
+                  aria-label="Author login"
                   placeholder="Author login (optional)"
                   disabled={busy}
                   style={{ maxWidth: 180 }}
@@ -387,6 +417,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                 rows={3}
                 value={commentBody}
                 onChange={(e) => setCommentBody(e.target.value)}
+                aria-label="Comment text"
                 placeholder="Review or PR comment text (optional, stored cleaned and untrusted)"
                 disabled={busy}
               />
@@ -409,6 +440,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                 rows={6}
                 value={rawJson}
                 onChange={(e) => setRawJson(e.target.value)}
+                aria-label="Snapshot JSON"
                 placeholder='{"repo":"owner/name","pr_number":1,"head_sha":"...","comments":[{"kind":"review","author_login":"reviewer","body":"..."}]}'
                 disabled={busy}
               />
@@ -422,14 +454,15 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
           {formMode === 'fetch' && (
             <form onSubmit={(e) => void submitFetch(e)} style={{ display: 'grid', gap: 8 }}>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Reads the PR, checks, and comments from GitHub through your approved egress entry for{' '}
-                <code>api.github.com</code>. Refused while Local Only or Airplane Mode is active.
+                Reads the PR, checks, and comments from GitHub through your approved network entry for{' '}
+                <code>api.github.com</code>. Refused while Local Only or Airplane Mode is active. {NOT_READ}
               </div>
               <div className="control-group" style={{ flexWrap: 'wrap' }}>
                 <input
                   className="text-input"
                   value={repo}
                   onChange={(e) => setRepo(e.target.value)}
+                  aria-label="Repository"
                   placeholder="Repository (owner/name)"
                   disabled={busy}
                   style={{ minWidth: 200 }}
@@ -438,6 +471,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={prNumber}
                   onChange={(e) => setPrNumber(e.target.value)}
+                  aria-label="Pull request number"
                   placeholder="PR number"
                   inputMode="numeric"
                   disabled={busy}
@@ -449,6 +483,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={fetchSessionId}
                   onChange={(e) => setFetchSessionId(e.target.value)}
+                  aria-label="Chat session ID"
                   placeholder={activeSessionId ? `Chat session ID (default: ${activeSessionId})` : 'Chat session ID'}
                   disabled={busy}
                   style={{ minWidth: 220 }}
@@ -457,7 +492,8 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   className="text-input"
                   value={manifestId}
                   onChange={(e) => setManifestId(e.target.value)}
-                  placeholder="Egress manifest ID (api.github.com)"
+                  aria-label="Approved network entry for api.github.com (its ID)"
+                  placeholder="Network entry for api.github.com (its ID)"
                   disabled={busy}
                   style={{ minWidth: 220 }}
                 />
@@ -490,7 +526,8 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
         </div>
       )}
       <div role="alert">{error && <div style={{ color: 'var(--danger, #b42318)' }}>{error}</div>}</div>
-      {notice && <div>{notice}</div>}
+      {/* Always there, so a success is announced when it comes. */}
+      <div role="status">{notice && <div>{notice}</div>}</div>
       {readNote([['PR feedback', read]], Boolean(read.data))}
       {!read.data && !read.problem && <p>Reading PR feedback…</p>}
       {read.data && total === 0 && (
@@ -535,6 +572,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
               ) : (
                 <>
                   <select
+                    aria-label="What to do"
                     value={action[it.id] ?? ACTIONS[0].value}
                     onChange={(e) => setAction({ ...action, [it.id]: e.target.value })}
                     disabled={busy}
