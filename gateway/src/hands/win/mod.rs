@@ -11,7 +11,8 @@ mod thread;
 #[cfg(test)]
 mod ci_tests;
 
-use super::{events, shown, Halt, StopKey, Watch};
+use super::shown::{self, News};
+use super::{events, Halt, StopKey, Watch};
 use crate::hands::desk::Sign;
 use crate::hands::session::SharedClock;
 use crate::hands::types::{Refusal, SignView};
@@ -58,6 +59,14 @@ struct Shared {
     sign_up: AtomicBool,
     /// The sign's window, while there is one.
     window: AtomicIsize,
+    /// For the screen tests: key-downs the hook saw, how many it had seen when
+    /// the last answer key arrived, and where the last button went down.
+    #[cfg(test)]
+    keys_seen: AtomicU32,
+    #[cfg(test)]
+    keys_at_answer: AtomicU32,
+    #[cfg(test)]
+    down_at: AtomicU64,
 }
 
 /// The text for the sign, and a number that changes with it.
@@ -85,6 +94,12 @@ impl Shared {
             painted: AtomicU64::new(0),
             sign_up: AtomicBool::new(false),
             window: AtomicIsize::new(0),
+            #[cfg(test)]
+            keys_seen: AtomicU32::new(0),
+            #[cfg(test)]
+            keys_at_answer: AtomicU32::new(0),
+            #[cfg(test)]
+            down_at: AtomicU64::new(0),
         }
     }
 
@@ -170,6 +185,7 @@ fn code(halt: Halt) -> u8 {
         Halt::Locked => 2,
         Halt::Slept => 3,
         Halt::Switched => 4,
+        Halt::KeysTaken => 5,
     }
 }
 
@@ -180,6 +196,7 @@ fn marked(code: u8) -> Option<Halt> {
         2 => Some(Halt::Locked),
         3 => Some(Halt::Slept),
         4 => Some(Halt::Switched),
+        5 => Some(Halt::KeysTaken),
         _ => None,
     }
 }
@@ -188,6 +205,7 @@ fn marked(code: u8) -> Option<Halt> {
 struct WinWatch {
     shared: Arc<Shared>,
     done: Receiver<()>,
+    news: Receiver<News>,
 }
 
 /// The sign on the screen, painted by the watch's thread.
@@ -227,17 +245,19 @@ impl WinWatch {
         let tag = events::session_tag(Uuid::new_v4().as_u128() as u64);
         let (ready, is_ready) = sync_channel(1);
         let (finished, done) = sync_channel(1);
+        // Answers beyond these are dropped: the owner answers again.
+        let (tell, news) = sync_channel(8);
         let theirs = shared.clone();
         std::thread::Builder::new()
             .name("hands-watch".into())
             .spawn(move || {
-                thread::run(clock, tag, theirs, ready);
+                thread::run(clock, tag, theirs, tell, ready);
                 // Nobody may be waiting any more.
                 let _ = finished.send(());
             })
             .map_err(|_| Refusal::NotSeen)?;
         match is_ready.recv_timeout(START_WAITS) {
-            Ok(Ok(())) => Ok(WinWatch { shared, done }),
+            Ok(Ok(())) => Ok(WinWatch { shared, done, news }),
             Ok(Err(refusal)) => Err(refusal),
             Err(_) => {
                 shared.give_up();
@@ -248,6 +268,11 @@ impl WinWatch {
 
     fn sign(&self) -> WinSign {
         WinSign(self.shared.clone())
+    }
+
+    /// The next thing the sign's window has to tell, if any.
+    fn news(&self) -> Option<News> {
+        self.news.try_recv().ok()
     }
 
     /// The maker of the screen tests, which run on CI's runner only.

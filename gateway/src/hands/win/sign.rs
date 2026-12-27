@@ -1,12 +1,15 @@
 //! The sign's window, on the watch's thread. It has no name and no window text:
-//! the words are only painted. Messages about the session reach it too.
+//! the words and the buttons are only painted. Messages about the session reach
+//! it too, and the two answer keys while there is a question.
 
-use super::super::shown;
+use super::super::shown::{self, News};
 use super::super::Halt;
 use super::{hooks, Shared};
+use crate::hands::state::SignAnswer;
 use crate::hands::types::{Refusal, SignView};
 use std::cell::RefCell;
 use std::sync::atomic::Ordering::SeqCst;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -16,6 +19,10 @@ use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSU
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[path = "sign_answers.rs"]
+mod answers;
+use answers::{answer_key, answer_keys_are_up, click, digitizer, give_keys_back, keys_for, report_digitizers};
 
 const CLASS: PCWSTR = w!("harnessd-sign");
 const DESKTOP_SWITCH: u32 = 0x20;
@@ -31,6 +38,13 @@ struct State {
     placed: RECT,
     /// Whether it has been painted since it was last hidden.
     on_screen: bool,
+    tell: SyncSender<News>,
+    /// As painted last.
+    buttons: Vec<shown::Button>,
+    /// Whether the two answer keys are taken.
+    keys: bool,
+    /// Whether the gateway has been told that the card was read.
+    told_read: bool,
 }
 
 thread_local! {
@@ -49,12 +63,18 @@ pub(super) struct Sign {
     window: HWND,
     switches: HWINEVENTHOOK,
     told_of_sessions: bool,
+    /// Whether touch and pen are reported.
+    digitizers: bool,
 }
 
 impl Drop for Sign {
     fn drop(&mut self) {
         // SAFETY: each was set up on this thread.
         unsafe {
+            if self.digitizers && !report_digitizers(self.window, false) {
+                tracing::warn!("computer control: touch reports were not stopped");
+            }
+            give_keys_back(self.window);
             if self.switches.0 != 0 && !UnhookWinEvent(self.switches).as_bool() {
                 tracing::warn!("computer control: the desktop hook was not removed");
             }
@@ -88,11 +108,12 @@ fn class_is_there(instance: HINSTANCE) -> bool {
 }
 
 impl Sign {
-    pub(super) fn make(instance: HINSTANCE, shared: Arc<Shared>) -> Result<Self, Refusal> {
+    pub(super) fn make(instance: HINSTANCE, shared: Arc<Shared>, tell: SyncSender<News>) -> Result<Self, Refusal> {
         if !class_is_there(instance) {
             return Err(Refusal::NoSign);
         }
-        let mut sign = Sign { window: HWND(0), switches: HWINEVENTHOOK(0), told_of_sessions: false };
+        let mut sign =
+            Sign { window: HWND(0), switches: HWINEVENTHOOK(0), told_of_sessions: false, digitizers: false };
         // SAFETY: a window of the class above, on this thread; all that is set
         // up here is taken down in `drop`.
         unsafe {
@@ -120,12 +141,23 @@ impl Sign {
         if sign.switches.0 == 0 {
             return Err(Refusal::NotSeen);
         }
+        sign.digitizers = report_digitizers(sign.window, true);
+        shown::touch_watched(sign.digitizers)?;
         let window = sign.window;
         shared.window.store(window.0, SeqCst);
-        STATE.with(|state| {
-            let (number, view, placed, on_screen) = (0, None, RECT::default(), false);
-            *state.borrow_mut() = Some(State { window, shared, number, view, placed, on_screen })
-        });
+        let state = State {
+            window,
+            shared,
+            number: 0,
+            view: None,
+            placed: RECT::default(),
+            on_screen: false,
+            tell,
+            buttons: Vec::new(),
+            keys: false,
+            told_read: false,
+        };
+        STATE.with(|cell| *cell.borrow_mut() = Some(state));
         Ok(sign)
     }
 }
@@ -148,10 +180,13 @@ pub(super) fn refresh() {
         if new {
             (s.number, s.view) = (number, view.clone());
             s.on_screen &= view.is_some();
+            // What was painted answers nothing of the new text.
+            s.buttons.clear();
         }
         new
     });
     if new == Some(true) {
+        keys_for(window, view.as_ref());
         // SAFETY: our own window.
         unsafe {
             if let Some(view) = &view {
@@ -162,6 +197,9 @@ pub(super) fn refresh() {
                 shared.painted.store(number, SeqCst);
             }
         }
+    }
+    if shared.painted.load(SeqCst) == number {
+        hooks::keys_beat(answer_keys_are_up());
     }
     shared.sign_up.store(up(window), SeqCst);
 }
@@ -276,10 +314,25 @@ fn paint(window: HWND) {
                 GetDpiForWindow(window)
             };
             let margin = shown::scaled(shown::MARGIN, dpi);
-            let (right, bottom) = (client.right - margin, client.bottom - margin);
-            let mut body = RECT { left: margin, top: margin, right, bottom };
-            if with_font(on, dpi, || text(on, &words(&view), &mut body, DRAW_TEXT_FORMAT(0))) > 0 {
-                painted = Some((number, shared));
+            let room = shown::room(client.bottom, dpi);
+            let mut body = RECT { left: margin, top: margin, right: client.right - margin, bottom: margin + room };
+            let (drawn, whole, buttons) = with_font(on, dpi, || {
+                let words = words(&view);
+                let needs = text(on, &words, &mut body.clone(), DT_CALCRECT);
+                let drawn = text(on, &words, &mut body, DRAW_TEXT_FORMAT(0));
+                let whole = needs > 0 && needs <= room;
+                let buttons = shown::buttons(&view, client.bottom, whole, dpi);
+                for button in &buttons {
+                    let a = &button.area;
+                    let mut on_it = RECT { left: a.x, top: a.y, right: a.x + a.width, bottom: a.y + a.height };
+                    fill(on, &on_it, 0x0060_4020);
+                    on_it.top += shown::scaled(9, dpi);
+                    text(on, button.label, &mut on_it, DT_CENTER);
+                }
+                (drawn, whole, buttons)
+            });
+            if drawn > 0 {
+                painted = Some((number, view.yes, shared, buttons, whole));
             }
         }
     }
@@ -287,11 +340,26 @@ fn paint(window: HWND) {
     unsafe {
         let _ = EndPaint(window, &record);
     }
-    let Some((number, shared)) = painted else { return };
-    state(|s| s.on_screen = true);
+    let Some((number, yes, shared, buttons, whole)) = painted else { return };
+    // The first paint of a new text: what came before answers nothing of it,
+    // and this is done before its buttons can be used.
+    if shared.painted.load(SeqCst) != number {
+        hooks::new_text();
+        state(|s| s.told_read = false);
+    }
+    state(|s| (s.buttons, s.on_screen) = (buttons, true));
     // Up before painted, so that who asks finds both.
     shared.sign_up.store(up(window), SeqCst);
     shared.painted.store(number, SeqCst);
+    if let Some(SignAnswer::Yes(id)) = yes {
+        let seen = shared.sign_up.load(SeqCst);
+        state(|s| {
+            // A full channel drops it; the card then stays unread.
+            if whole && seen && !s.told_read {
+                s.told_read = s.tell.try_send(News::Read(id)).is_ok();
+            }
+        });
+    }
 }
 
 fn ends(halt: Halt) {
@@ -308,10 +376,19 @@ fn destroyed() {
 }
 
 /// What this window does about a message, or `None` for the system's usual.
-fn handle(window: HWND, message: u32, wparam: WPARAM) -> Option<LRESULT> {
+fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match message {
         WM_PAINT => paint(window),
         WM_DESTROY => destroyed(),
+        WM_LBUTTONUP => click(window, i32::from(lparam.0 as i16), i32::from((lparam.0 >> 16) as i16)),
+        WM_HOTKEY => answer_key(wparam.0 as i32),
+        WM_INPUT => {
+            digitizer(lparam);
+            // The system's own handling frees the report.
+            return None;
+        }
+        #[cfg(test)]
+        WM_APP => hooks::a_key_from_a_keyboard(),
         // Another screen size or scaling: the next beat places and paints again.
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             state(|s| s.number = u64::MAX);
@@ -329,7 +406,7 @@ fn handle(window: HWND, message: u32, wparam: WPARAM) -> Option<LRESULT> {
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let mut handled = None;
-    hooks::guarded(|| handled = handle(window, message, wparam));
+    hooks::guarded(|| handled = handle(window, message, wparam, lparam));
     // SAFETY: hands the message on as it came.
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(window, message, wparam, lparam) })
 }

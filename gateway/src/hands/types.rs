@@ -2,6 +2,7 @@
 //! that can be asked for, and the fixed sentences the owner is told.
 
 use super::rules::shown_name;
+use super::state::SignAnswer;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -239,6 +240,10 @@ pub enum DeskError {
 pub struct SignView {
     pub status: String,
     pub lines: Vec<String>,
+    /// What "go on with what the sign shows" answers, if there is anything.
+    pub yes: Option<SignAnswer>,
+    /// What refuses it.
+    pub no: Option<SignAnswer>,
 }
 
 /// Why something is never controlled.
@@ -311,6 +316,8 @@ pub enum Refusal {
     StoppedByNo,
     NoStopKey,
     NoSign,
+    NoTouchReports,
+    AnswerKeys,
     EndedByStopKey,
     EndedLocked,
     EndedSlept,
@@ -361,6 +368,11 @@ impl fmt::Display for Refusal {
                  Ctrl+Alt+Esc and Ctrl+Alt+F12."
             }
             Refusal::NoSign => "TOOL could not show its sign, so computer control is off.",
+            Refusal::NoTouchReports => "TOOL could not watch for touch and pen, so computer control is off.",
+            Refusal::AnswerKeys => {
+                "Another program uses Ctrl+Alt+Enter or Ctrl+Alt+Backspace, so TOOL could not be answered. \
+                 Computer control stopped."
+            }
             Refusal::EndedByStopKey => "Ended by your stop key.",
             Refusal::EndedLocked => "Ended: the screen was locked.",
             Refusal::EndedSlept => "Ended: the computer went to sleep.",

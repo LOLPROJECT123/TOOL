@@ -1,22 +1,28 @@
 //! Screen tests of the sign and of what ends a session. As in `ci_tests.rs`,
 //! each fails at once anywhere but on GitHub's own Windows runner.
 
-use super::super::{Halt, Sign, StopKey, Watch, WinWatch};
-use super::{alone, ci_runner, send_moves, started, within, CiRunner};
+use super::super::super::{shown, Answered};
+use super::super::{Halt, News, Sign, StopKey, Watch, WinWatch};
+use super::{alone, ci_runner, send, send_keys, send_moves, started, within, CiRunner};
 use crate::hands::fake::FakeClock;
+use crate::hands::state::SignAnswer;
 use crate::hands::types::SignView;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
+use uuid::Uuid;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const SECOND: Duration = Duration::from_secs(1);
 
-fn view() -> SignView {
-    SignView { status: "A test".into(), lines: vec!["of the sign".into()] }
+fn view(yes: Option<SignAnswer>) -> SignView {
+    SignView { status: "A test".into(), lines: vec!["of the sign".into()], yes, no: None }
 }
 
 fn window(watch: &WinWatch) -> HWND {
@@ -24,10 +30,126 @@ fn window(watch: &WinWatch) -> HWND {
 }
 
 /// Shows the view and waits for it to be painted.
-fn shown_sign(watch: &WinWatch) {
+fn shown_sign(watch: &WinWatch, view: &SignView) {
     let sign = watch.sign();
-    assert!(within(SECOND, || sign.show(&view())), "painted");
+    assert!(within(SECOND, || sign.show(view)), "painted");
     assert!(sign.up(), "up once painted");
+}
+
+fn answered(watch: &WinWatch) -> Answered {
+    let mut told = None;
+    within(SECOND, || {
+        told = watch.news();
+        matches!(told, Some(News::Answer(_)))
+    });
+    match told {
+        Some(News::Answer(answered)) => answered,
+        _ => panic!("no answer"),
+    }
+}
+
+fn unproven(answered: &Answered, answer: SignAnswer) -> bool {
+    matches!(answered, Answered::Unproven(a) if *a == answer)
+}
+
+/// As if the owner had just pressed a key: returns once the hook's memory has
+/// it.
+fn a_real_key(runner: &CiRunner, watch: &WinWatch) {
+    let before = watch.shared.keys_seen.load(SeqCst);
+    post(runner, window(watch), WM_APP, 0);
+    assert!(within(SECOND, || watch.shared.keys_seen.load(SeqCst) > before), "noted");
+}
+
+/// A program's keys prove nothing, and the hook has seen them before their hot
+/// key is handled.
+#[test]
+#[ignore = "needs a real screen: CI's own step runs it"]
+fn hands_ci_sent_keys_answer_nothing() {
+    let runner = ci_runner();
+    let _one = alone();
+    let watch = started(&runner);
+    shown_sign(&watch, &view(Some(SignAnswer::Start)));
+    a_real_key(&runner, &watch);
+    let before = watch.shared.keys_seen.load(SeqCst);
+    assert!(send_keys(&runner, &[VK_CONTROL, VK_MENU, VK_RETURN]));
+    assert!(unproven(&answered(&watch), SignAnswer::Start));
+    let at_answer = watch.shared.keys_at_answer.load(SeqCst);
+    assert!(at_answer >= before + 3, "the hook came after the hot key: {before} {at_answer}");
+    assert!(watch.alive());
+    println!("HANDS_ANSWER_KEYS ok");
+}
+
+/// A hot key message with no key down proves nothing, although the memory holds
+/// a key that would.
+#[test]
+#[ignore = "needs a real screen: CI's own step runs it"]
+fn hands_ci_a_posted_hot_key_answers_nothing() {
+    let runner = ci_runner();
+    let _one = alone();
+    let watch = started(&runner);
+    shown_sign(&watch, &view(Some(SignAnswer::Start)));
+    // A few beats, so that only the keys not being down can refuse here.
+    std::thread::sleep(Duration::from_millis(250));
+    a_real_key(&runner, &watch);
+    post(&runner, window(&watch), WM_HOTKEY, 2);
+    assert!(unproven(&answered(&watch), SignAnswer::Start));
+    assert!(watch.alive());
+    println!("HANDS_POSTED_KEY ok");
+}
+
+/// A program's click on Yes proves nothing, and the hook is told the same place
+/// as the test clicked.
+#[test]
+#[ignore = "needs a real screen: CI's own step runs it"]
+fn hands_ci_a_sent_click_answers_nothing() {
+    let runner = ci_runner();
+    let _one = alone();
+    // SAFETY: how this thread is told of places, nothing else.
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let watch = started(&runner);
+    let yes = SignAnswer::Yes(Uuid::new_v4());
+    let card = view(Some(yes));
+    shown_sign(&watch, &card);
+    let mut area = RECT::default();
+    // SAFETY: the test's own sign, into our record.
+    let dpi = unsafe {
+        GetWindowRect(window(&watch), &mut area).expect("the sign's place");
+        GetDpiForWindow(window(&watch))
+    };
+    let button = shown::buttons(&card, area.bottom - area.top, true, dpi).remove(0).area;
+    let (x, y) = (area.left + button.x + button.width / 2, area.top + button.y + button.height / 2);
+    // SAFETY: moves the runner's own pointer.
+    unsafe { SetCursorPos(x, y) }.expect("the pointer");
+    for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+        let mi = MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 };
+        assert!(send(&runner, INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }));
+    }
+    assert!(unproven(&answered(&watch), yes));
+    let at = watch.shared.down_at.load(SeqCst);
+    assert_eq!(((at >> 32) as i32, at as i32), (x, y));
+    assert!(watch.alive());
+    println!("HANDS_SIGN_CLICK ok");
+}
+
+/// The answer keys are the owner's own again as soon as there is no question,
+/// and a session cannot go on when another program has one.
+#[test]
+#[ignore = "needs a real screen: CI's own step runs it"]
+fn hands_ci_answer_keys_are_taken_only_for_a_question() {
+    let runner = ci_runner();
+    let _one = alone();
+    let watch = started(&runner);
+    shown_sign(&watch, &view(Some(SignAnswer::Start)));
+    shown_sign(&watch, &view(None));
+    let enter = Taken::new(12, VK_RETURN);
+    let back = Taken::new(13, VK_BACK);
+    drop(back);
+    assert_eq!(watch.halted(), None);
+    let question = view(Some(SignAnswer::Continue));
+    watch.sign().show(&question);
+    assert!(within(SECOND, || watch.halted() == Some(Halt::KeysTaken)));
+    drop(enter);
+    println!("HANDS_KEYS_GIVEN_BACK ok");
 }
 
 fn post(_: &CiRunner, window: HWND, message: u32, wparam: usize) {
@@ -43,7 +165,7 @@ fn hands_ci_a_sign_not_where_it_was_put_is_not_up() {
     let _one = alone();
     for case in ["hidden", "closed", "moved", "shrunk"] {
         let watch = started(&runner);
-        shown_sign(&watch);
+        shown_sign(&watch, &view(None));
         let flags = SWP_NOACTIVATE;
         // SAFETY: changes the test's own sign.
         unsafe {
@@ -59,7 +181,7 @@ fn hands_ci_a_sign_not_where_it_was_put_is_not_up() {
         assert!(within(SECOND, || !watch.sign().up()), "{case}");
     }
     let watch = started(&runner);
-    shown_sign(&watch);
+    shown_sign(&watch, &view(None));
     watch.sign().hide();
     assert!(within(SECOND, || !watch.sign().up()));
     println!("HANDS_SIGN_DOWN ok");

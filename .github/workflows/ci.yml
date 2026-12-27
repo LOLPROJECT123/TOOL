@@ -310,6 +310,10 @@ jobs:
             "$t::sign_tests::hands_ci_a_sign_not_where_it_was_put_is_not_up" \
             "$t::sign_tests::hands_ci_the_systems_messages_end_a_session" \
             "$t::sign_tests::hands_ci_a_taken_stop_key" \
+            "$t::sign_tests::hands_ci_sent_keys_answer_nothing" \
+            "$t::sign_tests::hands_ci_a_posted_hot_key_answers_nothing" \
+            "$t::sign_tests::hands_ci_a_sent_click_answers_nothing" \
+            "$t::sign_tests::hands_ci_answer_keys_are_taken_only_for_a_question" \
             --nocapture --test-threads=1 2>&1 | tee "$log"
           # A test name that matches nothing would pass, so each test's own
           # line is looked for.
@@ -320,6 +324,10 @@ jobs:
           grep -qF 'HANDS_SIGN_DOWN ok' "$log"
           grep -qF 'HANDS_SYSTEM_EVENTS ok' "$log"
           grep -qF 'HANDS_TAKEN_KEY ok' "$log"
+          grep -qF 'HANDS_ANSWER_KEYS ok' "$log"
+          grep -qF 'HANDS_POSTED_KEY ok' "$log"
+          grep -qF 'HANDS_SIGN_CLICK ok' "$log"
+          grep -qF 'HANDS_KEYS_GIVEN_BACK ok' "$log"
 
       - name: npm ci + build
         if: ${{ !cancelled() && (steps.evidence.outcome == 'success' || steps.evidence.outcome == 'failure') }}

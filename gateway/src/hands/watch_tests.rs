@@ -512,6 +512,7 @@ fn an_end_says_why() {
         (Halt::Locked, Refusal::EndedLocked),
         (Halt::Slept, Refusal::EndedSlept),
         (Halt::Switched, Refusal::EndedSwitched),
+        (Halt::KeysTaken, Refusal::AnswerKeys),
     ];
     for (halt, reason) in reasons {
         for state in ["armed", "on", "card", "hand-back", "paused"] {
@@ -556,12 +557,16 @@ fn a_look_that_ended_the_session_keeps_its_reason() {
 #[test]
 fn a_proof_is_made_only_inside_the_watch() {
     // Put together here so this file does not name them itself.
-    let places: [(&str, &[(&str, usize)]); 7] = [
+    let places: [(&str, &[(&str, usize)]); 8] = [
         // The definition in the session and the one call, where the sign is
         // drawn.
         (concat!("sign_", "shows("), &[("session.rs", 1), ("sign.rs", 1)]),
-        (concat!("by_", "key("), &[("watch.rs", 1)]),
-        (concat!("by_", "click("), &[("watch.rs", 1)]),
+        // In the hooks: the way in from the sign's window, and its call of the
+        // watch's own.
+        (concat!("by_", "key("), &[("watch.rs", 1), ("win/hooks.rs", 2), ("win/sign_answers.rs", 1)]),
+        (concat!("by_", "click("), &[("watch.rs", 1), ("win/hooks.rs", 2), ("win/sign_answers.rs", 1)]),
+        // What the sign's window calls at the first paint of a new text.
+        (concat!("new_", "text("), &[("watch.rs", 1), ("win/hooks.rs", 2), ("win/sign.rs", 1)]),
         (concat!("take_", "in("), &[("watch.rs", 2), ("watch_state.rs", 1), ("win/hooks.rs", 1)]),
         (concat!("Tracker::", "new("), &[("win/hooks.rs", 1)]),
         (concat!("Memory::", "default("), &[("watch.rs", 1)]),
@@ -608,7 +613,7 @@ fn the_windows_watch_reads_no_key_and_no_text() {
             assert!(!text.contains(word), "{file} names {word}");
         }
     }
-    assert_eq!(read, 4, "the files of the Windows watch");
+    assert_eq!(read, 5, "the files of the Windows watch");
 
     // The hooks keep to the memory's list too: no log and no text.
     let hooks = &files.iter().find(|(file, _)| file == "win/hooks.rs").unwrap().1;
@@ -629,7 +634,9 @@ fn the_windows_watch_is_started_and_set_up_in_one_place() {
         (concat!("Self::", "start("), &[("win/mod.rs", 1)][..]),
         (concat!("thread::", "run("), &[("win/mod.rs", 1)]),
         (concat!("SetWindowsHook", "ExW("), &[("win/thread.rs", 2)]),
-        (concat!("RegisterHot", "Key("), &[("win/thread.rs", 1)]),
+        (concat!("RegisterHot", "Key("), &[("win/sign_answers.rs", 1), ("win/thread.rs", 1)]),
+        (concat!("RegisterRawInput", "Devices("), &[("win/sign_answers.rs", 1)]),
+        (concat!("shown::touch_", "watched(sign.digitizers)?;"), &[("win/sign.rs", 1)]),
         (concat!("CreateWindow", "ExW("), &[("win/sign.rs", 1)]),
         (concat!("Sign::", "make("), &[("win/thread.rs", 1)]),
         (concat!("SetWinEvent", "Hook("), &[("win/sign.rs", 1)]),
@@ -640,6 +647,14 @@ fn the_windows_watch_is_started_and_set_up_in_one_place() {
             .collect::<Vec<_>>();
         found.sort_unstable();
         assert_eq!(found, expected, "{word}");
+    }
+
+    // What stands in for a real key is in a test build alone.
+    for (file, start) in [("win/sign.rs", concat!("WM_", "APP =>")), ("win/hooks.rs", concat!("fn a_key_from_", "a_keyboard("))]
+    {
+        let lines = text_of(file).lines().collect::<Vec<_>>();
+        let at = lines.iter().position(|l| l.contains(start)).unwrap();
+        assert_eq!(lines[at - 1].trim(), "#[cfg(test)]", "{start}");
     }
 
     // The one start is the screen tests' maker, which a test build alone has.
@@ -674,7 +689,7 @@ fn every_screen_test_is_ignored_and_asks_for_the_runner_first() {
             assert!(ci.contains(&format!("\"$t::{module}{name}\"")), "CI does not run {name}");
         }
     }
-    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (7, 7));
+    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (11, 11));
 }
 
 /// The screen tests run in one place only: CI's own step on Windows.
