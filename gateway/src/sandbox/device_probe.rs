@@ -140,6 +140,58 @@ pub fn needs_devices(program: &str) -> bool {
     matches!(name.as_str(), "git" | "git.exe")
 }
 
+/// Plain-language notice appended to stderr when the Windows AppContainer
+/// sandbox prevents git from starting its MSYS helper shell (issue #260).
+pub const GIT_SHELL_BLOCKED_NOTICE: &str = "Note: the Windows sandbox prevented git from starting its helper shell (MSYS), so git hooks, ! aliases, and helper scripts did not run. The sandbox was not bypassed.";
+
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// True when a git command failed because the Windows sandbox blocked its
+/// MSYS helper shell (`sh.exe`) from creating its named directory object or
+/// exited silently with code 66.
+pub(crate) fn is_git_shell_blocked(program: &str, exit_code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> bool {
+    let Some(code) = exit_code else {
+        return false;
+    };
+    if !needs_devices(program) || code == 0 {
+        return false;
+    }
+    if contains_ascii_icase(stderr, b"ntcreatedirectoryobject")
+        && contains_ascii_icase(stderr, b"msys-2.0")
+        && contains_ascii_icase(stderr, b"0xc0000022")
+    {
+        return true;
+    }
+    code == 66 && stdout.is_empty() && stderr.is_empty()
+}
+
+/// Prepend `GIT_SHELL_BLOCKED_NOTICE` (followed by `\n`) to `stderr` at
+/// `insert_at` (typically `0`, or right after `NOT_ENDED_NOTE`) if
+/// `is_git_shell_blocked` matches and the notice is not already present.
+/// Prepending ensures downstream prefix truncation keeps the notice.
+pub(crate) fn prepend_git_shell_notice_bytes(
+    program: &str,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &mut Vec<u8>,
+    insert_at: usize,
+) {
+    if !is_git_shell_blocked(program, exit_code, stdout, stderr) {
+        return;
+    }
+    let notice = GIT_SHELL_BLOCKED_NOTICE.as_bytes();
+    if stderr.windows(notice.len()).any(|w| w == notice) {
+        return;
+    }
+    let at = insert_at.min(stderr.len());
+    let mut prefix = Vec::with_capacity(notice.len() + 1);
+    prefix.extend_from_slice(notice);
+    prefix.push(b'\n');
+    stderr.splice(at..at, prefix);
+}
+
 /// Read the child's answer. Strict: exactly one line per check, nothing
 /// repeated or unknown. Anything else is "could not check".
 pub(crate) fn parse_child(out: &LaunchOutput) -> DeviceCheck {
