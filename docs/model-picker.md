@@ -51,6 +51,22 @@ already loaded, or when the graphics reading may be wrong. Where the free
 graphics memory is not known and the model fits in system memory, what is left
 of the system memory is shown.
 
+## Dense or mixture of experts
+
+For each model this computer runs, the picker says which it is. A mixture of
+experts has to fit into memory as a whole, but only some of its experts work on
+each word.
+
+This comes only from the model file’s own header, or from what the local
+Ollama says about the model. Names are not used. Total parameters are counted
+from the header’s list of weights, or are Ollama’s count. The active number is
+an estimate worked out from that list (all weights, with each expert layer
+counted for the experts in use). TOOL does not read a list from Ollama, so for
+its models the active size is not known. A file is called dense only if its whole
+list of weights was read and shows no experts. An Ollama model is called dense only if Ollama
+says it has none. Anything missing or contradictory is shown as not known. A
+split file has no size of its own. It does not change the automatic choice.
+
 ## Context size
 
 TOOL suggests the largest of 8K, 16K, 32K and 64K that is not above the

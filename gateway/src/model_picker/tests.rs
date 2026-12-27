@@ -1037,6 +1037,22 @@ async fn context_is_excluded_on_the_real_need_only() {
     assert!(v["choice"]["runners_up"].to_string().contains("context window"), "{v}");
 }
 
+/// Said for a model this computer runs, and for no other entry (#117).
+#[tokio::test]
+async fn the_list_says_how_a_model_here_is_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state(dir.path(), discovery(&[], &[]));
+    let tags = json!({"models":[{"name":"tiny:1b","size":1073741824u64},{"name":"big:120b-cloud","size":100u64}]});
+    let show = json!({"model_info":{"general.parameter_count":900,"x.expert_count":8,"x.expert_used_count":2},
+                      "capabilities":["completion"]});
+    let engines = fake_ollama_with(tags, Some(show)).await;
+    let (_, v) = call(&s, engines, owner(&s), "POST", "/model-picker", json!({"privacy_class": "local_only"})).await;
+    let of = |name: &str| v["entries"].as_array().unwrap().iter().find(|e| e["model_id"] == name).unwrap()["make"].clone();
+    assert_eq!(of("tiny:1b"), json!({"kind": "mixture", "total_params": 900, "active_params": null, "experts": 8, "experts_used": 2}), "{v}");
+    assert_eq!(of("big:120b-cloud"), serde_json::Value::Null, "{v}");
+    assert_eq!(of("qwen3-4b-local"), serde_json::Value::Null, "{v}");
+}
+
 #[test]
 fn reasons_match_the_cause() {
     let mut unknown = local("u");
