@@ -9,8 +9,8 @@
 //! sanity bounds are enforced. Every route is owner only.
 
 mod due;
-#[allow(unused_imports)] // The notices read these.
 pub(crate) use due::{REMINDER, REMINDER_LATE};
+pub(crate) mod tick;
 #[cfg(test)]
 mod tests;
 
