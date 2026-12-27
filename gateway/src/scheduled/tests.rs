@@ -743,3 +743,66 @@ async fn run_now_endpoint_does_not_fabricate_a_succeeded_run() {
     assert_eq!(after_one.next_run_at, original_next_one_time);
     assert!(after_rec.last_run_at.is_none());
 }
+
+#[test]
+fn what_the_old_run_now_button_saved_is_taken_back() {
+    let (dir, db) = temp_db();
+    let said = "Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).";
+    let (early, late) = ("2026-06-01T10:00:00+00:00", "2026-06-02T10:00:00+00:00");
+    let add = |schedule_kind, run_at: Option<String>| {
+        let input = TaskInput {
+            title: "t".into(),
+            prompt: "p".into(),
+            schedule_kind,
+            run_at,
+            interval: (schedule_kind == ScheduleKind::Recurring).then(|| "hourly".into()),
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        };
+        create_task(&db, input).unwrap().id
+    };
+    let once = add(ScheduleKind::OneTime, Some(sent(noon_in(9))));
+    let hourly = add(ScheduleKind::Recurring, None);
+    let real = add(ScheduleKind::Recurring, None);
+    let due = get_task(&db, &once).unwrap().next_run_at;
+    // `real` had the button pressed, and something else set its last run later.
+    let rows =
+        [(&once, late, said), (&hourly, early, said), (&hourly, late, said), (&real, early, said), (&real, late, "Done")];
+    db.with_conn(|c| {
+        for (n, (task, at, summary)) in rows.iter().enumerate() {
+            c.execute(
+                "INSERT INTO scheduled_task_runs (id, task_id, status, started_at, finished_at, summary)
+                 VALUES (?1, ?2, 'succeeded', ?3, ?3, ?4)",
+                params![n.to_string(), task, at, summary],
+            )?;
+            c.execute("UPDATE scheduled_tasks SET last_run_at = ?2 WHERE id = ?1", params![task, at])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Looked for on each use, so it has an index of its own.
+    let plan: String = db
+        .with_conn(|c| {
+            let sql = "EXPLAIN QUERY PLAN SELECT 1 FROM scheduled_task_runs WHERE status = 'succeeded' AND summary = ?1";
+            Ok(c.query_row(sql, params![said], |r| r.get(3))?)
+        })
+        .unwrap();
+    assert!(plan.contains("idx_scheduled_runs_succeeded"), "{plan}");
+
+    // Repeated by each use, also by another TOOL.
+    for db in [db.clone(), Database::open(&dir.path().join("test.db")).unwrap()] {
+        let last = |id: &str| get_task(&db, id).unwrap().last_run_at;
+        assert_eq!((last(&once), last(&hourly)), (None, None));
+        assert_eq!(last(&real).as_deref(), Some(late));
+        assert_eq!(get_task(&db, &once).unwrap().next_run_at, due);
+        for (task, skipped, succeeded) in [(&once, 1, 0), (&hourly, 2, 0), (&real, 1, 1)] {
+            let rows = list_history(&db, task).unwrap();
+            let count = |status| rows.iter().filter(|r| r.status == status).count();
+            assert_eq!((count(RunStatus::Skipped), count(RunStatus::Succeeded)), (skipped, succeeded), "{task}");
+            // Nothing ran, so nothing finished.
+            assert!(rows.iter().filter(|r| r.status == RunStatus::Skipped).all(|r| r.finished_at.is_none()));
+        }
+    }
+}

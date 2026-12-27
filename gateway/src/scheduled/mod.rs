@@ -630,6 +630,34 @@ fn normalize_input(
 // SQLite store
 // ---------------------------------------------------------------------------
 
+/// What the "Run now" button of an earlier version saved as a run that
+/// succeeded, although nothing had run.
+const OLD_MANUAL_RUN: &str = "Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).";
+
+/// Take back what that button claimed. Safe to repeat.
+fn repair_manual_runs(conn: &Connection) -> rusqlite::Result<()> {
+    let claimed = "SELECT EXISTS (SELECT 1 FROM scheduled_task_runs WHERE status = 'succeeded' AND summary = ?1)";
+    // Asked first: most databases need no write.
+    if !conn.query_row(claimed, params![OLD_MANUAL_RUN], |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let step = crate::db::begin_step(conn)?;
+    // A last run that something else set since stays.
+    step.execute(
+        "UPDATE scheduled_tasks SET last_run_at = NULL WHERE EXISTS (
+             SELECT 1 FROM scheduled_task_runs r
+             WHERE r.task_id = scheduled_tasks.id AND r.started_at = scheduled_tasks.last_run_at
+               AND r.status = 'succeeded' AND r.summary = ?1)",
+        params![OLD_MANUAL_RUN],
+    )?;
+    step.execute(
+        "UPDATE scheduled_task_runs SET status = 'skipped', finished_at = NULL
+         WHERE status = 'succeeded' AND summary = ?1",
+        params![OLD_MANUAL_RUN],
+    )?;
+    step.commit()
+}
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS scheduled_tasks (
@@ -656,8 +684,12 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             summary TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_scheduled_runs_task_id
-            ON scheduled_task_runs(task_id, started_at DESC);",
-    )
+            ON scheduled_task_runs(task_id, started_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_scheduled_runs_succeeded
+            ON scheduled_task_runs(summary) WHERE status = 'succeeded';",
+    )?;
+    repair_manual_runs(conn)
 }
 
 fn map_task_row(row: &rusqlite::Row<'_>, now: DateTime<Utc>) -> rusqlite::Result<ScheduledTask> {
