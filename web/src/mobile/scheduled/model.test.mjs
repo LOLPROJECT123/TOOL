@@ -7,6 +7,8 @@ import {
   emptyDraft,
   formatTimestamp,
   formatUtcAndLocalTime,
+  manualRunPath,
+  parseManualRunResponse,
   scheduleSummary,
   STATUS_LABELS,
   taskContent,
@@ -192,5 +194,24 @@ describe('scheduled model', () => {
       scheduleSummary({ ...baseTask, interval: null, cron_expr: '0 8 * * 1-5' }),
       'Cron: 0 8 * * 1-5 (UTC)',
     );
+  });
+
+  it('builds manual run URL and validates manual run responses', () => {
+    assert.equal(manualRunPath('task/1 2'), '/api/scheduled/task%2F1%202/run');
+
+    const run = {
+      id: 'run-1',
+      task_id: baseTask.id,
+      status: 'succeeded',
+      started_at: '2026-06-15T12:00:00Z',
+      finished_at: '2026-06-15T12:00:00Z',
+      summary: 'Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).',
+    };
+    assert.deepEqual(parseManualRunResponse({ task: baseTask, run }), { task: baseTask, run });
+    assert.equal(parseManualRunResponse(null), null);
+    assert.equal(parseManualRunResponse({ task: baseTask }), null);
+    assert.equal(parseManualRunResponse({ run }), null);
+    assert.equal(parseManualRunResponse({ task: {}, run }), null);
+    assert.equal(parseManualRunResponse({ task: baseTask, run: { id: 'run-1' } }), null);
   });
 });
