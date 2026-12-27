@@ -65,6 +65,8 @@ mod git_map;
 mod share_paths_tests;
 #[cfg_attr(windows, allow(dead_code))]
 mod git_rules;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod seatbelt_services;
 #[cfg(target_os = "windows")]
 mod win_appcontainer;
 
@@ -1809,6 +1811,7 @@ async fn run_isolated_inner(
     if *tier == SandboxTier::MacosSeatbelt {
         let protected = PROTECTED_DIRS.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
         check_workspace_holds_no_data_folder(workspace_dir, &protected)?;
+        seatbelt_services::known()?;
     }
     #[cfg(target_os = "windows")]
     if *tier == SandboxTier::WindowsAppContainer {
@@ -2481,12 +2484,12 @@ pub(crate) const SEATBELT_DEV_NULL: &str = "(allow file-write-data (literal \"/d
 /// Seatbelt rules denying the protected directories (contents, writes and
 /// second names for a file).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn seatbelt_protected_rules() -> String {
+pub(crate) fn seatbelt_protected_rules() -> std::result::Result<String, String> {
     let dirs = PROTECTED_DIRS.read().map(|v| v.clone()).unwrap_or_default();
     dirs.iter()
         .map(|d| {
-            let p = d.to_string_lossy().replace(['"', '\\'], "");
-            format!("(deny file-read-data file-write* (subpath \"{p}\"))(deny file-link (subpath \"{p}\"))")
+            let p = git_rules::quoted(d)?;
+            Ok(format!("(deny file-read-data file-write* (subpath {p}))(deny file-link (subpath {p}))"))
         })
         .collect()
 }
@@ -2494,9 +2497,10 @@ pub(crate) fn seatbelt_protected_rules() -> String {
 /// Seatbelt rule (placed after the folder's write allow; later rules win)
 /// that keeps a writable folder itself in place: it cannot be removed,
 /// renamed away or created again (as a link) by the sandboxed command.
+/// `dir` is a string of the profile language, with its quote marks.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn seatbelt_keep_root(dir: &str) -> String {
-    format!("(deny file-write-unlink file-write-create (literal \"{}\"))", dir)
+    format!("(deny file-write-unlink file-write-create (literal {}))", dir)
 }
 
 /// Called once at gateway start, before any tool runs. On Windows:
@@ -3276,10 +3280,8 @@ fn build_isolated_command(
         }
         SandboxTier::MacosSeatbelt => {
             // Seatbelt matches resolved paths (/var -> /private/var).
-            let ws = std::fs::canonicalize(workspace_dir)
-                .unwrap_or_else(|_| workspace_dir.to_path_buf())
-                .to_string_lossy()
-                .replace(['"', '\\'], "");
+            let ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+            let ws = git_rules::quoted(&ws)?;
             // Read confinement: deny file contents under user homes, mounted
             // volumes and per-user temp folders, then re-allow the workspace
             // (later rules win in SBPL). System locations stay readable so
@@ -3289,20 +3291,22 @@ fn build_isolated_command(
                  (deny file-read-data file-link (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/private/var/root\"))\
                  (deny file-write*)",
             );
+            // What the command may ask the system's services for.
+            profile.push_str(&seatbelt_services::rules());
             // The gateway data dir (auth token, database) is denied even if
             // it is outside /Users; the workspace is re-allowed below.
-            profile.push_str(&seatbelt_protected_rules());
+            profile.push_str(&seatbelt_protected_rules()?);
             // Shells and git open /dev/null for writing.
             profile.push_str(SEATBELT_DEV_NULL);
             // `file-read-data` is named explicitly: the deny above names it,
             // and on macOS 15 (CI) the `file-read*` wildcard alone did not
             // re-allow reading files in a workspace under /private/var/folders.
-            profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", ws));
+            profile.push_str(&format!("(allow file-read* file-read-data (subpath {}))", ws));
             if *sandbox_mode != SandboxMode::ReadOnly {
                 // `file-link`, a second name for a file, is named beside it
                 // because the deny above names it: git, cargo, pnpm and uv
                 // make second names here.
-                profile.push_str(&format!("(allow file-write* file-link (subpath \"{}\"))", ws));
+                profile.push_str(&format!("(allow file-write* file-link (subpath {}))", ws));
                 // `subpath` includes the folder itself: without this a command
                 // could remove the workspace folder and create a link with its
                 // name (to a folder under /Users), which the next run would
@@ -3315,10 +3319,10 @@ fn build_isolated_command(
             // `validate_home` returned it canonical (/private/var/...), the
             // form Seatbelt matches.
             if let Some(h) = home {
-                let h = h.to_string_lossy().replace(['"', '\\'], "");
-                profile.push_str(&format!("(allow file-read* file-read-data (subpath \"{}\"))", h));
+                let h = git_rules::quoted(h)?;
+                profile.push_str(&format!("(allow file-read* file-read-data (subpath {}))", h));
                 if *sandbox_mode != SandboxMode::ReadOnly {
-                    profile.push_str(&format!("(allow file-write* file-link (subpath \"{}\"))", h));
+                    profile.push_str(&format!("(allow file-write* file-link (subpath {}))", h));
                     profile.push_str(&seatbelt_keep_root(&h));
                 }
             }

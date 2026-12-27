@@ -682,8 +682,8 @@ async fn real_sandbox_cannot_read_data_dir_token() {
 fn seatbelt_profile_denies_protected_dirs() {
     let d = tempfile::tempdir().unwrap();
     crate::sandbox::register_protected_dir(d.path());
-    let canon = std::fs::canonicalize(d.path()).unwrap().to_string_lossy().replace(['"', '\\'], "");
-    assert!(crate::sandbox::seatbelt_protected_rules().contains(&format!("(deny file-read-data file-write* (subpath \"{}\"))", canon)));
+    let canon = std::fs::canonicalize(d.path()).unwrap().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    assert!(crate::sandbox::seatbelt_protected_rules().unwrap().contains(&format!("(deny file-read-data file-write* (subpath \"{}\"))", canon)));
 }
 
 // ---------------------------------------------------------------------------

@@ -178,6 +178,15 @@ installed but user namespaces turned off, commands are not run.
   command.
 - The rules for which files a command may read also cover second names (hard
   links) of files.
+- A command cannot open apps, files or web addresses (`open`), send events to
+  other apps (`osascript` with `tell application`), add jobs (`launchctl`),
+  read or change your settings (`defaults`) or use the clipboard. The program
+  that tried prints its own error. Do such a step in a normal terminal.
+- A command can use the graphics card for calculations. For that it reaches
+  one macOS service more, the one that prepares programs for the card
+  (`com.apple.MTLCompilerService`).
+- A run gets no `TMPDIR` of its own. A compiler needs one: start the command
+  with `export TMPDIR="$HOME"`.
 
 ## If TOOL says the hooks folder is a link
 

@@ -956,7 +956,7 @@ pub(crate) fn outcome_line(out: &Outcome) -> Option<String> {
 }
 
 /// A string literal of the Seatbelt profile language.
-fn quoted(path: &Path) -> Result<String, String> {
+pub(crate) fn quoted(path: &Path) -> Result<String, String> {
     let text = path.to_str().ok_or_else(|| git_map::refused(&format!("{} is not valid text", path.display())))?;
     if text.chars().any(char::is_control) {
         return Err(git_map::refused(&format!("{text:?} contains a control character")));
