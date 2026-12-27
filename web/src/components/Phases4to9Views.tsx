@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 
 export function FleetAndServicesView() {
@@ -15,7 +15,7 @@ export function FleetAndServicesView() {
 }
 
 export function BlackboardAndOfflineView() {
-  const [editContent, setEditContent] = useState('```mermaid\nflowchart LR\n  User --> Harnessd --> LocalModel\n```');
+  const [editContent, setEditContent] = useState('');
   const [preflight, setPreflight] = useState<Record<string, unknown> | null>(null);
 
   const board = useRead<Array<Record<string, unknown>>>('/api/blackboard', Array.isArray);
@@ -25,20 +25,40 @@ export function BlackboardAndOfflineView() {
     void offline.again();
   };
 
-  const addAgentEdit = async () => {
-    await fetch('/api/blackboard/board_main/edit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        actor_kind: 'agent',
-        actor_name: 'Architect Agent',
-        model_id: 'claude-sonnet-4-20250514',
-        est_cost_usd: 0.0012,
-        mode: 'diagram',
-        append_or_replace: 'append',
-        content: editContent,
-      }),
-    });
+  const [adding, setAdding] = useState(false);
+  const [notAdded, setNotAdded] = useState('');
+  // Held from the press to the answer, so a second press does not add it twice.
+  const inFlight = useRef(false);
+
+  // The person at this page wrote it: no model, and no cost to report.
+  const addEdit = async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setAdding(true);
+    setNotAdded('');
+    const text = editContent;
+    try {
+      const res = await fetch('/api/blackboard/board_main/edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actor_kind: 'human',
+          actor_name: 'Owner',
+          append_or_replace: 'append',
+          content: text,
+        }),
+      });
+      // Only what was added leaves the box: more may have been typed since.
+      if (res.ok) setEditContent((now) => (now === text ? '' : now));
+      else {
+        const said = (await res.json().catch(() => null))?.error;
+        setNotAdded(`Not added. ${typeof said === 'string' ? said : `The gateway answered ${res.status}.`}`);
+      }
+    } catch {
+      setNotAdded('Could not confirm that it was added: look at the board before adding it again.');
+    }
+    inFlight.current = false;
+    setAdding(false);
     load();
   };
 
@@ -77,16 +97,18 @@ export function BlackboardAndOfflineView() {
           <div className="card">
             <div className="card-header">
               <h3 className="card-title">Blackboard (Doc / Diagram / IDE — Phase 7)</h3>
-              <button className="btn sm primary" onClick={addAgentEdit}>
-                + Co-Edit as Agent (Attributed)
+              <button className="btn sm primary" onClick={addEdit} disabled={adding || !editContent.trim()}>
+                Add to the board
               </button>
             </div>
             <div className="input-row" style={{ marginBottom: 10 }}>
-              <input className="text-input mono" value={editContent} onChange={(e) => setEditContent(e.target.value)} />
+              <input className="text-input mono" aria-label="Text to add to the board" placeholder="Text to add to the board" value={editContent} onChange={(e) => setEditContent(e.target.value)} />
             </div>
+            {notAdded && <p role="alert">{notAdded}</p>}
             {readNote([['the board', board]], Boolean(board.data))}
             {!board.data && <p>{board.problem ? 'What is on the board is not known.' : 'Reading the board…'}</p>}
-            {doc && (
+            {doc && !doc.content && history.length === 0 && <p>The board is empty.</p>}
+            {doc && (Boolean(doc.content) || history.length > 0) && (
               <>
                 <pre className="mono" style={{ padding: 10, borderRadius: 8, background: 'var(--bg-surface-subtle)', whiteSpace: 'pre-wrap' }}>
                   {String(doc.content)}

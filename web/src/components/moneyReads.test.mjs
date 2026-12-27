@@ -207,7 +207,7 @@ describe('what may be missing from a figure', () => {
 describe('a recorded edit', () => {
   it('has no made-up cost or model', async () => {
     const history = [
-      { version: 1, actor_name: 'A', actor_kind: 'agent', model_id: null },
+      { version: 1, actor_name: 'A', actor_kind: 'agent', model_id: null, est_cost_usd: null },
       { version: 2, actor_name: 'B', actor_kind: 'agent', model_id: 'm', est_cost_usd: 0.5 },
       { version: 3, actor_name: 'C', actor_kind: 'human', est_cost_usd: 0 },
     ];
@@ -218,5 +218,92 @@ describe('a recorded edit', () => {
     assert.match(text, /m · \$0\.5000/);
     assert.match(text, /human · \$0\.0000/);
     screen.unmount();
+  });
+
+  it('is not there on a new board, which says that it is empty', async () => {
+    gateway({ 'GET /api/blackboard': () => [{ content: '', version: 0, presence: [], history: [] }], 'GET /api/offline/outbox': () => ({ outbox: [] }) });
+    const screen = mount(BlackboardAndOfflineView);
+    const text = words(await screen.settle());
+    assert.match(text, /The board is empty\./);
+    assert.doesNotMatch(text, /Version History/);
+    screen.unmount();
+  });
+
+  it('made with the page’s button is the person’s, with no model or cost', async () => {
+    gateway({ 'GET /api/blackboard': () => [{ content: 'x', history: [] }], 'GET /api/offline/outbox': () => ({ outbox: [] }) });
+    const standIn = globalThis.fetch;
+    let body;
+    globalThis.fetch = (url, init) => {
+      if (url !== '/api/blackboard/board_main/edit') return standIn(url, init);
+      body = JSON.parse(init.body);
+      return Promise.resolve(new Response('{}'));
+    };
+    const screen = mount(BlackboardAndOfflineView);
+    let tree = await screen.settle();
+    const box = () => find(tree, (e) => e.props['aria-label'] === 'Text to add to the board');
+    assert.equal(box().props.value, '');
+    assert.equal(button(tree, 'Add to the board').props.disabled, true);
+    box().props.onChange({ target: { value: 'My line' } });
+    tree = await screen.settle();
+    button(tree, 'Add to the board').props.onClick();
+    await screen.settle();
+    assert.equal(body.content, 'My line');
+    assert.equal(body.actor_kind, 'human');
+    assert.equal(body.actor_name, 'Owner');
+    assert.equal('model_id' in body, false);
+    assert.equal('est_cost_usd' in body, false);
+    assert.equal('mode' in body, false);
+    screen.unmount();
+    globalThis.fetch = standIn;
+  });
+
+  /** The page with `line` typed, whose edit is answered by `answered`. */
+  const adding = async (answered) => {
+    const seen = { posts: 0, reads: 0 };
+    gateway({
+      'GET /api/blackboard': () => (seen.reads++, [{ content: '', history: [] }]),
+      'GET /api/offline/outbox': () => ({ outbox: [] }),
+      'POST /api/blackboard/board_main/edit': () => (seen.posts++, answered()),
+    });
+    const screen = mount(BlackboardAndOfflineView);
+    const box = async () => find(await screen.settle(), (e) => e.props['aria-label'] === 'Text to add to the board');
+    (await box()).props.onChange({ target: { value: 'My line' } });
+    const press = button(await screen.settle(), 'Add to the board').props.onClick;
+    const reads = seen.reads;
+    press();
+    return { screen, seen, box, press, readsSince: () => seen.reads - reads };
+  };
+
+  it('leaves the box only once it is added', async () => {
+    const at = await adding(() => ({}));
+    assert.equal((await at.box()).props.value, '');
+    assert.equal(at.readsSince(), 1);
+    at.screen.unmount();
+  });
+
+  it('keeps the text and says why when it is refused', async () => {
+    const at = await adding(() => answer(403, { error: 'You may not write here.' }));
+    assert.equal((await at.box()).props.value, 'My line');
+    assert.match(words(await at.screen.settle()), /Not added\. You may not write here\./);
+    at.screen.unmount();
+  });
+
+  it('keeps the text, says it is unconfirmed and reads the board when the answer is lost', async () => {
+    const at = await adding(() => Promise.reject(new TypeError('lost')));
+    assert.equal((await at.box()).props.value, 'My line');
+    assert.match(words(await at.screen.settle()), /Could not confirm that it was added/);
+    assert.equal(at.readsSince(), 1);
+    at.screen.unmount();
+  });
+
+  it('is sent once for two presses', async () => {
+    const slow = held();
+    const at = await adding(() => slow.promise);
+    at.press();
+    assert.equal(button(await at.screen.settle(), 'Add to the board').props.disabled, true);
+    slow.give({});
+    await at.screen.settle();
+    assert.equal(at.seen.posts, 1);
+    at.screen.unmount();
   });
 });
