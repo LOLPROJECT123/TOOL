@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ProviderBalances } from './provider-balances/ProviderBalances';
 import { lists, readNote, useRead } from './readOrSay';
+import { TryDecisionCard } from './TryDecisionCard';
 
 // Owner-only settings for #71: utility model slots, price rows and the
 // Pareto model suggestion. Agent tokens get 403 from all of these routes.
@@ -42,7 +43,7 @@ const SLOT_HELP: Record<string, string> = {
   draft: 'First try in the verified cascade. Any model; a paid one counts against your caps.',
   improve: 'Rewrites a prompt when you press Improve. Must be a local model on this computer.',
   decide:
-    'Answers small questions, like which kind of task a prompt is. Must be a local model on this computer. If it is not sure, the app uses its built-in rules instead.',
+    'Answers small questions. Besides “Try a decision” below, only pull request feedback uses it, to sort review comments. Must be a local model on this computer. If it is not sure, the comment is set aside as unclear or suspicious.',
 };
 
 const SLOT_TITLE: Record<string, string> = {
@@ -308,7 +309,7 @@ export const SpendSettingsPanel: React.FC = () => {
         ))}
       </div>
 
-      {!notOwner && <DecisionCalibration />}
+      {!notOwner && <TryDecisionCard current={slots ? (slots.find((s) => s.slot === 'decide') ?? null) : undefined}><DecisionCalibration /></TryDecisionCard>}
       {!notOwner && <AccountNotes />}
       {!notOwner && <ProviderBalances />}
 
