@@ -156,7 +156,7 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 - [ ] **Scheduled** tile opens from the **More** tile grid (`web/src/mobile/scheduled/entry.tsx`, `place = 'tile'`).
 - [ ] Top notice reads: `"TOOL reminds you of these tasks. It never runs them. Reminders show here and in Needs you; no alert is sent. They show while TOOL is running, and late ones after it starts again."` Nothing on the screen says a task will run.
 - [ ] Due reminders show with **Put away**; one put away is also gone from **Needs you**. With the reminders unreadable the screen says so, never “Nothing due.”
-- [ ] History rows of reminders read “Reminded”; event tasks say “doesn't remind yet”; stored phone and desktop alerts read “not available”; the text of a task is “Note to yourself”.
+- [ ] History rows of reminders read “Reminded”; event tasks say when they remind, or that TOOL can't notice their event yet; stored phone and desktop alerts read “not available”; the text of a task is “Note to yourself”.
 - [ ] Create, pause, edit, and view the history of saved task entries; empty, loading, error, and 403 refusal states render in plain language.
 - [ ] Form validation handles one-time, recurring (hourly / daily / weekly / 5-part cron), and event triggers cleanly without horizontal scroll at `320 px` or `200%` text zoom.
 

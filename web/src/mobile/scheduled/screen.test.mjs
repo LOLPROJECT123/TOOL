@@ -5,7 +5,7 @@ import test from 'node:test';
 import { answer, button, elements, find, gateway, held, mount, words } from '../shell/testing/screenStand.mjs';
 
 const { default: ScheduledScreen } = await import('./ScheduledScreen.tsx');
-const { buildTaskPayload, emptyDraft } = await import('./model.ts');
+const { buildTaskPayload, emptyDraft, formatTimestamp, splitEvents } = await import('./model.ts');
 
 const task = {
   id: 't1',
@@ -137,15 +137,134 @@ test('an empty history speaks of reminders', async () => {
   assert.ok(words(view.tree).includes('No reminders yet.'));
 });
 
-test('an event task says that it does not remind yet', async () => {
-  const event = { ...task, schedule_kind: 'event', interval: null, cron_expr: null, event_trigger: 'on_approval_resolved', next_run_at: null };
-  const view = await screen({}, [event]);
-  assert.ok(words(view.tree).includes("Approval resolved · doesn't remind yet"));
-  assert.ok(!words(view.tree).includes('Next reminder'));
+const eventTask = (trigger) => ({ ...task, schedule_kind: 'event', interval: null, cron_expr: null, event_trigger: trigger, next_run_at: null });
+const CANNOT = "TOOL can't notice this event yet, so it won't remind you.";
+const APPROVAL = 'Reminds you when an approval is approved or rejected, not when one expires.';
+const REPLY = 'Reminds you when a reply in one of your chats has finished. Not for stopped or failed replies, bots or temporary chats.';
+const offered = (view) => elements(view.tree).filter((e) => e.type === 'option').map((e) => e.props.value);
+const choose = async (view, value) => {
+  find(view.tree, (e) => e.props.id === 'sched-event').props.onChange({ target: { value } });
+  await view.settle();
+};
+
+test('each event says when it reminds', async () => {
+  for (const [trigger, said] of [['on_approval_resolved', `Approval decided · ${APPROVAL}`], ['on_session_complete', `Chat reply finished · ${REPLY}`]]) {
+    const view = await screen({}, [eventTask(trigger)]);
+    assert.ok(words(view.tree).includes(said), words(view.tree));
+    assert.ok(!words(view.tree).includes('Next reminder'));
+  }
+});
+
+test('a new task is not offered an event TOOL cannot notice', async () => {
+  const view = await screen();
   await press(view, 'New task');
-  assert.ok(!words(view.tree).includes("Events don't remind yet."));
   await press(view, 'Event');
-  assert.ok(words(view.tree).includes("Events don't remind yet."));
+  assert.deepEqual(offered(view), ['on_session_complete', 'on_approval_resolved']);
+  assert.ok(words(view.tree).includes(REPLY));
+  await choose(view, 'on_approval_resolved');
+  assert.ok(words(view.tree).includes(APPROVAL));
+  assert.ok(!words(view.tree).includes("Events don't remind yet."));
+});
+
+test('a task saved with such an event stays, says so, and can be edited and deleted', async () => {
+  const view = await screen({}, [eventTask('on_workspace_change')]);
+  assert.ok(words(view.tree).includes(`Workspace changed · ${CANNOT}`));
+  assert.ok(has(view.tree, 'Delete'));
+  await press(view, 'Edit');
+  assert.deepEqual(offered(view), ['on_session_complete', 'on_approval_resolved', 'on_workspace_change']);
+  assert.equal(words(view.tree).split(CANNOT).length, 3);
+  // Its own event stays on offer while another is tried.
+  await choose(view, 'on_approval_resolved');
+  assert.deepEqual(offered(view), ['on_session_complete', 'on_approval_resolved', 'on_workspace_change']);
+  // Only the card of the list still says it.
+  assert.equal(words(view.tree).split(CANNOT).length, 2);
+});
+
+test('an event name TOOL does not know is shown as it is on its task', async () => {
+  const view = await screen({}, [eventTask('on_moon_phase')]);
+  assert.ok(words(view.tree).includes(`on_moon_phase · ${CANNOT}`), words(view.tree));
+});
+
+/** An event reminder as the gateway lists it. */
+const happened = (fields) => ({
+  key: 'reminder.t1', event: 'r1', kind: 'reminder', title: 'Water the plants', due: '2026-12-20T14:05:00+00:00',
+  late: false, earlier: 0, at_least: false, happened: 'on_approval_resolved', times: 3, ...fields,
+});
+
+test('saving such a task with a new title keeps its event', async () => {
+  const saved = eventTask('on_workspace_change');
+  let sent;
+  const view = await screen({ 'PUT /api/scheduled/t1': () => ({ task: saved }) }, [saved]);
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (url, init) => {
+    if (init?.method === 'PUT') sent = JSON.parse(init.body);
+    return fetched(url, init);
+  };
+  await press(view, 'Edit');
+  find(view.tree, (e) => e.props.id === 'sched-title').props.onChange({ target: { value: 'Water them' } });
+  await view.settle();
+  find(view.tree, (e) => e.type === 'form').props.onSubmit({ preventDefault: () => {} });
+  await view.settle();
+  assert.equal(sent?.title, 'Water them');
+  assert.equal(sent.event_trigger, 'on_workspace_change');
+});
+
+test('an event reminder is listed with its event and how often since when', async () => {
+  const at = formatTimestamp('2026-12-20T14:05:00+00:00');
+  const unknown = `, first at ${at}. How often is not known.`;
+  for (const [fields, said] of [
+    [{}, `an approval was decided, 3 times since ${at}.`],
+    [{ happened: 'on_session_complete', times: 1 }, `a chat reply finished at ${at}.`],
+    [{ times: undefined }, `an approval was decided${unknown}`],
+    [{ times: 0 }, `an approval was decided${unknown}`],
+    [{ times: '3' }, `an approval was decided${unknown}`],
+    [{ times: 2.5 }, `an approval was decided${unknown}`],
+    [{ happened: 'on_moon_phase' }, `on_moon_phase, 3 times since ${at}.`],
+    [{ happened: 7, times: 1 }, `an event at ${at}.`],
+    [{ earlier: 1 }, `an approval was decided, 3 times since ${at}. 1 earlier reminder of it came before.`],
+    [{ earlier: 4, at_least: true }, `an approval was decided, 3 times since ${at}. At least 4 earlier reminders of it came before.`],
+  ]) {
+    // No task is needed to say it.
+    const view = await screen({ 'GET /api/notices': () => report([happened(fields)]) }, []);
+    assert.ok(words(view.tree).includes(`Reminder: “Water the plants”: ${said}`), `${JSON.stringify(fields)} ${words(view.tree)}`);
+    assert.ok(!words(view.tree).includes('was due'));
+    assert.ok(!words(view.tree).includes(UNREAD));
+    assert.ok(has(view.tree, 'Put away'));
+  }
+});
+
+test('the event fields are taken off before the answer is read, so an odd one spoils nothing', () => {
+  const { rest } = splitEvents(report([happened({ times: 'many' }), reminder]));
+  assert.equal(rest.notices.length, 2);
+  assert.ok(rest.notices.every((n) => !('happened' in n) && !('times' in n)));
+});
+
+test('a timed reminder beside an event reminder keeps its own words', async () => {
+  const view = await screen({ 'GET /api/notices': () => report([happened({ key: 'reminder.t2', title: 'Other' }), reminder]) });
+  assert.ok(words(view.tree).includes('“Water the plants” was due'));
+  assert.ok(words(view.tree).includes('“Other”: an approval was decided'));
+});
+
+test('the history row of an event reminder reads as reminded, in the words of the gateway', async () => {
+  const summary = 'Reminder: “Water the plants”: an approval was decided, 3 times since 2026-12-20 14:05 UTC. Nothing was run.';
+  const view = await screen({
+    [HISTORY]: () => ({ history: [{ id: 'a', task_id: 't1', status: 'skipped', started_at: reminder.due, finished_at: null, summary }] }),
+  });
+  await press(view, 'History');
+  assert.ok(words(view.tree).includes(summary));
+  assert.ok(words(view.tree).includes('Reminded'));
+  assert.ok(!words(view.tree).includes('Skipped'));
+});
+
+test('a row that was really skipped still reads skipped', async () => {
+  const view = await screen({
+    [HISTORY]: () => ({
+      history: [{ id: 'a', task_id: 't1', status: 'skipped', started_at: reminder.due, finished_at: null, summary: 'The computer was asleep.' }],
+    }),
+  });
+  await press(view, 'History');
+  assert.ok(words(view.tree).includes('Skipped'));
+  assert.ok(!words(view.tree).includes('Reminded'));
 });
 
 test('a stored phone or desktop alert is not available, and none can be chosen', async () => {
