@@ -8,6 +8,8 @@ use super::store::{self, Row};
 use super::transfer::{self, CHANGED_AFTER, NOT_PREPARED, NOT_RECORDED, NO_SPACE, PREPARING};
 use super::{MAX_FILE, SEARCH_NOTE};
 use crate::api::AppState;
+use crate::model_picker::choose::Badge;
+use crate::model_picker::gather::{self, Engines, Hardware};
 use crate::principal::OwnerOnly;
 use axum::{
     extract::{Path, State},
@@ -17,11 +19,13 @@ use axum::{
     Extension, Json, Router,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MAX_SEARCH: usize = 100;
 const BAD_REPO: &str = "Give the model as owner/name.";
 const BUSY: &str = "Another download is running. TOOL does one at a time.";
@@ -128,6 +132,102 @@ fn listed_refusal(f: &Listed, closed: bool) -> Option<&'static str> {
     }
 }
 
+// ---- will it fit -------------------------------------------------------------
+
+const NOT_SCANNED: &str = "There is no hardware scan now, so TOOL cannot say. Press Rescan, then Show files again.";
+const NO_MEMORY_READING: &str = "How much memory is free could not be read.";
+const PARTS_UNKNOWN: &str = "TOOL could not tell the size of all the parts of this model from the list.";
+const VISION_FILE: &str = "This is a vision file, an addition to a model. It has no estimate of its own.";
+
+/// `name-00002-of-00003.gguf`: the name, then the part and the number of parts,
+/// or no numbers where one is too long to read.
+fn split_part(file: &str) -> Option<(String, Option<(usize, usize)>)> {
+    let lower = file.to_ascii_lowercase();
+    let (left, total) = lower.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (name, part) = left.rsplit_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(part) && digits(total)).then(|| (name.to_string(), part.parse().ok().zip(total.parse().ok())))
+}
+
+fn known_size(f: &Listed) -> Option<u64> {
+    f.size.filter(|n| *n > 0)
+}
+
+/// The bytes of each split model in the list, by name and number of parts.
+/// None: a part is missing, listed twice or without a size.
+type SplitSizes = BTreeMap<(String, usize), Option<u64>>;
+
+fn split_sizes(listed: &[&Listed]) -> SplitSizes {
+    let mut models: BTreeMap<(String, usize), BTreeMap<usize, Option<u64>>> = BTreeMap::new();
+    let mut twice = BTreeSet::new();
+    for f in listed {
+        let Some((name, Some((part, total)))) = split_part(&f.file) else { continue };
+        let key = (name, total);
+        if models.entry(key.clone()).or_default().insert(part, known_size(f)).is_some() {
+            twice.insert(key);
+        }
+    }
+    models
+        .into_iter()
+        .map(|(key, parts)| {
+            let total = key.1;
+            let all = !twice.contains(&key) && parts.len() == total && parts.keys().all(|p| (1..=total).contains(p));
+            let bytes = parts.values().try_fold(0u64, |sum, size| sum.checked_add((*size)?));
+            (key, bytes.filter(|_| all))
+        })
+        .collect()
+}
+
+/// The bytes of the whole model `file` belongs to, and in how many files it is
+/// (0: not readable from its name).
+fn whole(split: &SplitSizes, file: &Listed) -> (Option<u64>, usize) {
+    match split_part(&file.file) {
+        None => (known_size(file), 1),
+        Some((name, Some((_, total)))) => (split.get(&(name, total)).copied().flatten(), total),
+        Some((_, None)) => (None, 0),
+    }
+}
+
+/// The free memory now, beside the cards of the last scan, as the model picker
+/// reads them.
+fn scanned_hardware(state: &AppState) -> Result<Hardware, &'static str> {
+    let report = state.discovery.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or(NOT_SCANNED)?;
+    Ok(gather::hardware(&report, (Engines::default().free_ram_gb)()))
+}
+
+/// The model picker's estimate for a model that is not downloaded. The listing
+/// says nothing about its context memory, so none is counted. It refuses
+/// nothing.
+fn fit_of(file: &str, hw: Result<&Hardware, &str>, (bytes, parts): (Option<u64>, usize)) -> Value {
+    let unknown = |why: &str| json!({ "badge": Badge::Unknown, "reason": why, "memory": null, "short_gb": null, "parts": parts });
+    // The picker knows a vision file by this in its name.
+    if file.to_ascii_lowercase().contains("mmproj") {
+        return json!({ "badge": "addition", "reason": VISION_FILE, "memory": null, "short_gb": null, "parts": parts });
+    }
+    let hw = match hw {
+        Ok(hw) if hw.free_ram_gb > 0.0 => hw,
+        Ok(_) => return unknown(NO_MEMORY_READING),
+        Err(why) => return unknown(why),
+    };
+    if bytes.is_none() && parts != 1 {
+        return unknown(PARTS_UNKNOWN);
+    }
+    let weights = bytes.map(|n| (n as f64 / GIB * 100.0).round() / 100.0);
+    let fit = gather::fit(hw, weights, Some(0.0), 0.0, 0, false);
+    let memory = if hw.unified {
+        "shared"
+    } else if !hw.gpu_reading_reliable {
+        "unsure"
+    } else if hw.cards == 0 {
+        "main"
+    } else {
+        "card"
+    };
+    // It fits the memory free now, but not beside what the system keeps free.
+    let short = fit.sum.and_then(|s| s.left_gb).filter(|left| *left < 0.0 && matches!(fit.badge, Badge::Fits | Badge::PartlyOnGpu));
+    json!({ "badge": fit.badge, "reason": fit.reason, "memory": memory, "short_gb": short.map(|left| -left), "parts": parts })
+}
+
 async fn files(
     _: OwnerOnly,
     State(state): State<AppState>,
@@ -145,15 +245,18 @@ async fn files(
         Ok(t) => t,
         Err(stop) => return stopped(stop),
     };
-    let files: Vec<_> = listed
+    let gguf: Vec<&Listed> = listed.iter().filter(|f| f.file.to_ascii_lowercase().ends_with(".gguf")).collect();
+    let hw = scanned_hardware(&state);
+    let split = split_sizes(&gguf);
+    let files: Vec<_> = gguf
         .iter()
-        .filter(|f| f.file.to_ascii_lowercase().ends_with(".gguf"))
         .map(|f| {
             json!({
                 "file": names::plain(&f.file, 200),
                 "size": f.size,
                 "sha256": f.sha256,
                 "refused": listed_refusal(f, info.closed),
+                "fit": fit_of(&f.file, hw.as_ref().map_err(|why| *why), whole(&split, f)),
             })
         })
         .collect();
@@ -519,6 +622,10 @@ async fn remove(
         Err(e) => unreadable(e),
     }
 }
+
+#[cfg(test)]
+#[path = "fit_tests.rs"]
+mod fit_tests;
 
 #[cfg(test)]
 mod claim_tests {

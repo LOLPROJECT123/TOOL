@@ -546,7 +546,7 @@ pub struct Hardware {
     pub kept_free_gb: Option<f64>,
 }
 
-pub(super) fn hardware(report: &SystemDiscoveryReport, free_ram_gb: f64) -> Hardware {
+pub(crate) fn hardware(report: &SystemDiscoveryReport, free_ram_gb: f64) -> Hardware {
     let memory = &report.memory.value;
     let gpus = &report.gpus.value;
     // What the scan says about the memory, never the vendor or the model name.

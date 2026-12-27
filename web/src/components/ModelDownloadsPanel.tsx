@@ -3,6 +3,8 @@ import {
   ASKING_TEXT,
   CLOSED_TEXT,
   CLOSING_TEXT,
+  FIT_NOTE,
+  fitText,
   RESUME_CHECK_TEXT,
   LOCAL_ONLY_TEXT,
   SAME_FILE_TEXT,
@@ -470,12 +472,14 @@ export function ModelDownloadsPanel() {
           )}
           {repository.files.length === 0 && <p>No .gguf files at the top of this repository.</p>}
           {repository.list_cut_off && <p style={small}>The list is long and was cut off. Not every file is shown.</p>}
+          {repository.files.length > 0 && <p style={small}>{FIT_NOTE}</p>}
           {repository.files.map((file) => (
             <div key={file.file} style={box}>
               <div>{file.file}</div>
               <div style={small}>
                 Size: {sizeText(file.size)} · Quantization (from the file name): {quantization(file.file)}
               </div>
+              <div style={small}>{fitText(file.fit)}</div>
               {file.refused && !repository.gated_or_private && <div style={small}>{file.refused}</div>}
               <button
                 className="btn sm"
