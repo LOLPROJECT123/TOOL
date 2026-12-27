@@ -1,5 +1,6 @@
 import type { SessionRecord } from '../../types';
 import { levelName } from '../../components/privacyLevel.ts';
+import { GatewayProblem, UNREACHABLE, answerLost, changeBoard, getJson, onSignOut, postJson, shortName } from '../shell/reach.ts';
 
 export type ProjectFilter = 'all' | 'waiting' | 'pinned';
 
@@ -13,6 +14,8 @@ export interface InboxCard {
   provider?: string | null;
   status: string;
   created_at: string;
+  /** Binds an answer to the card as it was shown. */
+  payload_hash?: string;
 }
 
 export interface InboxSnapshot {
@@ -272,5 +275,189 @@ export function modelLabel(modelId: string | null | undefined): string {
 
 export function openRequestCount(cards: InboxCard[]): number {
   return cards.filter((card) => card.status === 'open').length;
+}
+
+export const MAY_NOT_ANSWER =
+  'This device may not answer questions. Answer them on the computer running TOOL.';
+
+/** Only an open question takes words. A key request never does. */
+export function canAnswer(card: InboxCard): boolean {
+  return (
+    card.kind === 'question' &&
+    card.status === 'open' &&
+    typeof card.payload_hash === 'string' &&
+    card.payload_hash !== ''
+  );
+}
+
+export interface AnswerState {
+  /** Words typed and not yet saved, by card. In memory only. */
+  words: Readonly<Record<string, string>>;
+  sending: Readonly<Record<string, true>>;
+  saved: string;
+  /** The gateway said this device may not answer. */
+  refused: boolean;
+  /** Cards with a try whose outcome is not known. */
+  unsure: Readonly<Record<string, true>>;
+  /** Refused after such a try: the words that were sent, until the message is put away. */
+  held: Readonly<Record<string, string>>;
+}
+
+const NOTHING_ANSWERED: AnswerState = { words: {}, sending: {}, saved: '', refused: false, unsure: {}, held: {} };
+
+/** An answer with no reply for this long is given up: its outcome is not known. */
+export const ANSWER_MS = 60000;
+
+const without = <V>(all: Readonly<Record<string, V>>, key: string): Record<string, V> => {
+  const rest = { ...all };
+  delete rest[key];
+  return rest;
+};
+
+// Kept apart from the screen, so leaving it does not stop or repeat an answer.
+export const answerBoard = changeBoard();
+let answering = NOTHING_ANSWERED;
+// Raised on sign-out, so that an older answer is not reported to the next owner.
+let answerEra = 0;
+const answerListeners = new Set<() => void>();
+const answerReaders = new Set<() => unknown>();
+
+function setAnswering(next: Partial<AnswerState>) {
+  answering = { ...answering, ...next };
+  for (const listener of answerListeners) listener();
+}
+
+onSignOut(() => {
+  answerEra += 1;
+  setAnswering({ ...NOTHING_ANSWERED, sending: answering.sending });
+});
+
+export const answerState = {
+  get: () => answering,
+  subscribe: (listener: () => void) => {
+    answerListeners.add(listener);
+    return () => {
+      answerListeners.delete(listener);
+    };
+  },
+};
+
+/** `read` is called after each answer, however it ended. */
+export function onAnswerSettled(read: () => unknown): () => void {
+  answerReaders.add(read);
+  return () => {
+    answerReaders.delete(read);
+  };
+}
+
+export function typeAnswer(cardId: string, words: string) {
+  setAnswering({ words: { ...answering.words, [cardId]: words } });
+}
+
+/** Throws the typed words away. Those of an answer on its way stay. */
+export function discardAnswer(cardId: string) {
+  if (answering.sending[cardId]) return;
+  setAnswering({ words: without(answering.words, cardId) });
+}
+
+/**
+ * OK on a message about an answer. `open` is the cards last read, `null` when
+ * they could not be: a card is then not known to be gone.
+ */
+export function acknowledgeAnswer(failureKey: string, open: InboxCard[] | null) {
+  const cardId = failureKey.split('#')[0];
+  const sent = answering.held[cardId];
+  if (sent !== undefined) {
+    const gone = open !== null && !open.some((card) => card.id === cardId && card.status === 'open');
+    setAnswering({ held: without(answering.held, cardId), unsure: without(answering.unsure, cardId) });
+    // Words typed since stay while there is a box to show them in.
+    if (gone || (answering.words[cardId] ?? '').trim() === sent) discardAnswer(cardId);
+  }
+  answerBoard.dismiss(failureKey);
+}
+
+/** One request, given up after `ANSWER_MS`. */
+async function postAnswer(card: InboxCard, words: string, failed: string): Promise<void> {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tooLong = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new GatewayProblem(0, UNREACHABLE));
+      stop.abort();
+    }, ANSWER_MS);
+  });
+  try {
+    const got = await Promise.race([
+      getJson<{ ok?: unknown; card?: { id?: unknown } }>(
+        `/api/inbox/cards/${encodeURIComponent(card.id)}/answer`,
+        failed,
+        { ...postJson({ payload_hash: card.payload_hash, answer: words }), signal: stop.signal },
+      ),
+      tooLong,
+    ]);
+    if (got?.ok !== true || got.card?.id !== card.id) throw new GatewayProblem(200, failed);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function clearSavedAnswer() {
+  setAnswering({ saved: '' });
+}
+
+export function hasUnsentAnswer(cards: InboxCard[]): boolean {
+  return cards.some(
+    (card) => canAnswer(card) && !answering.sending[card.id] && (answering.words[card.id] ?? '').trim() !== '',
+  );
+}
+
+/** Sends the words typed for this card, to this card, once. */
+export async function sendAnswer(card: InboxCard): Promise<void> {
+  const words = (answering.words[card.id] ?? '').trim();
+  if (!canAnswer(card) || !words || answering.sending[card.id]) return;
+  const era = answerEra;
+  setAnswering({ sending: { ...answering.sending, [card.id]: true }, saved: '' });
+  const name = shortName(card.title);
+  // After a try that may have gone through, a refusal does not say "not saved".
+  const tried = answering.unsure[card.id] === true;
+  const failed = tried ? `No new answer was taken for “${name}”` : `Could not save your answer to “${name}”`;
+  try {
+    const done = await answerBoard.run(
+      card.id,
+      {
+        running: `Still sending your answer to “${name}”.`,
+        failed,
+        action: 'answer',
+        unsure: `Could not confirm that your answer to “${name}” was saved. Check whether the question is still waiting before you send it again`,
+      },
+      async () => {
+        try {
+          await postAnswer(card, words, failed);
+        } catch (e) {
+          const status = e instanceof GatewayProblem ? e.status : null;
+          if (era !== answerEra) throw e;
+          if (status === 403) setAnswering({ refused: true });
+          if (answerLost(status)) {
+            setAnswering({ unsure: { ...answering.unsure, [card.id]: true } });
+          } else if (tried && e instanceof GatewayProblem) {
+            setAnswering({ held: { ...answering.held, [card.id]: words } });
+            const said = /[.!?]$/.test(e.message) ? e.message : `${e.message}.`;
+            throw new GatewayProblem(e.status, `${said} Your earlier answer may have been saved. You wrote: “${words}”`);
+          }
+          throw e;
+        }
+      },
+    );
+    if (done && era === answerEra) {
+      setAnswering({
+        words: without(answering.words, card.id),
+        unsure: without(answering.unsure, card.id),
+        saved: `Answer saved for “${name}”.`,
+      });
+    }
+    await Promise.all([...answerReaders].map((read) => read()));
+  } finally {
+    setAnswering({ sending: without(answering.sending, card.id) });
+  }
 }
 

@@ -5,10 +5,19 @@ import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { afterDismiss, changeBoard, chatCheck, getJson, messageOf, openKept, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
+import QuestionAnswer from './QuestionAnswer';
 import {
+  MAY_NOT_ANSWER,
+  acknowledgeAnswer,
   aggregateProjects,
+  answerBoard,
+  answerState,
   cardKindLabel,
+  clearSavedAnswer,
+  discardAnswer,
   filterProjects,
+  hasUnsentAnswer,
+  onAnswerSettled,
   formatCheckedTime,
   formatRelativeTime,
   loadPinnedIds,
@@ -58,6 +67,12 @@ export default function ProjectsScreen() {
   // This form's own request is running (not one left behind).
   const creatingHere = creating && !newChange.left;
 
+  const answerFailures = useSyncExternalStore(answerBoard.subscribe, answerBoard.get);
+  const answers = useSyncExternalStore(answerState.subscribe, answerState.get);
+  const [inboxForbidden, setInboxForbidden] = useState(false);
+  // Closing the sheet with words not sent was asked for.
+  const [askClose, setAskClose] = useState(false);
+
   const mountedRef = useRef(true);
   const snapshotSeqRef = useRef(0);
   const createGenRef = useRef(0);
@@ -93,6 +108,7 @@ export default function ProjectsScreen() {
       setSessionsProblem(messageOf(sessionsRes.reason, COULD_NOT_CHATS));
     }
 
+    setInboxForbidden(inboxRes.status === 'rejected' && (inboxRes.reason as { status?: unknown })?.status === 403);
     if (inboxRes.status === 'fulfilled') {
       const parsedInbox = parseInboxNeedsYou(inboxRes.value?.needs_you);
       if (parsedInbox === null) {
@@ -151,7 +167,19 @@ export default function ProjectsScreen() {
     setPinStorageOk(savePinnedIds(next));
   };
 
+  const projectCards = selectedProject?.waitingCards ?? [];
+
+  const closeSheet = () => {
+    setAskClose(false);
+    setSelectedId(null);
+  };
+  const askToCloseSheet = () => {
+    if (hasUnsentAnswer(projectCards)) setAskClose(true);
+    else closeSheet();
+  };
+
   const handleOpenProject = (projectId: string) => {
+    setAskClose(false);
     setSelectedId(projectId);
     setVisibleThreads(THREAD_PAGE_SIZE);
   };
@@ -161,6 +189,15 @@ export default function ProjectsScreen() {
     return () => {
       unwatch();
       newChats.leaveScreen();
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    const stop = onAnswerSettled(() => refresh());
+    return () => {
+      stop();
+      answerBoard.leaveScreen();
+      clearSavedAnswer();
     };
   }, [refresh]);
 
@@ -254,6 +291,23 @@ export default function ProjectsScreen() {
     </p>
   );
 
+  // Said here, not on the card: an answered or expired card leaves the list.
+  const answerNotes = (
+    <>
+      <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+        {answers.saved}
+      </p>
+      {Object.entries(answerFailures.failed).map(([key, message]) => (
+        <p key={key} className="m-problem">
+          <span role={answerBoard.role(key)}>{message}</span>{' '}
+          <button type="button" className="m-text-button" aria-label={`OK: ${message}`} onClick={() => acknowledgeAnswer(key, needsYou)}>
+            OK
+          </button>
+        </p>
+      ))}
+    </>
+  );
+
   return (
     <section aria-label="Projects">
       <div className="m-proj-toolbar">
@@ -312,6 +366,8 @@ export default function ProjectsScreen() {
 
       {status}
       {failures}
+      {answerNotes}
+      {(inboxForbidden || answers.refused) && <p className="m-note">{MAY_NOT_ANSWER}</p>}
 
       {sessionsProblem && (
         <p className="m-problem" role="alert">
@@ -413,8 +469,9 @@ export default function ProjectsScreen() {
                   <strong>{cardKindLabel(card.kind)}:</strong> {card.title}
                   {card.summary ? <div>{card.summary}</div> : null}
                   {card.kind === 'secret_request' ? (
-                    <div className="m-note">Enter API keys in the full layout.</div>
+                    <div className="m-note">Enter API keys in the full layout, under Needs you.</div>
                   ) : null}
+                  <QuestionAnswer key={card.id} card={card} />
                 </div>
               ))}
             </li>
@@ -423,8 +480,29 @@ export default function ProjectsScreen() {
       )}
 
       {selectedProject && (
-        <Sheet title={selectedProject.name} onClose={() => setSelectedId(null)}>
+        <Sheet title={selectedProject.name} onClose={askToCloseSheet}>
           <div className="m-scroll">
+            {askClose && (
+              <div className="m-proj-wait-card" role="alert">
+                Your answer has not been sent.
+                <div className="m-proj-actions">
+                  <button type="button" className="m-pill m-strong" onClick={() => setAskClose(false)}>
+                    Keep writing
+                  </button>
+                  <button
+                    type="button"
+                    className="m-pill"
+                    onClick={() => {
+                      for (const card of projectCards) discardAnswer(card.id);
+                      closeSheet();
+                    }}
+                  >
+                    Throw away
+                  </button>
+                </div>
+              </div>
+            )}
+            {answerNotes}
             <p className="m-note">
               {selectedProject.threadCount} {selectedProject.threadCount === 1 ? 'chat' : 'chats'} ·{' '}
               {selectedProject.waitingCount === null
@@ -448,8 +526,9 @@ export default function ProjectsScreen() {
                       <strong>{cardKindLabel(card.kind)}:</strong> {card.title}
                       {card.summary ? <div>{card.summary}</div> : null}
                       {card.kind === 'secret_request' ? (
-                        <div className="m-note">Enter API keys in the full layout.</div>
+                        <div className="m-note">Enter API keys in the full layout, under Needs you.</div>
                       ) : null}
+                      <QuestionAnswer key={card.id} card={card} />
                     </div>
                   ))}
                 </article>
