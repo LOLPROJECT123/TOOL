@@ -45,6 +45,7 @@ mod pr_feedback;
 mod pricing;
 mod principal;
 mod privacy;
+mod projects;
 mod providers;
 mod router;
 mod runtime;
