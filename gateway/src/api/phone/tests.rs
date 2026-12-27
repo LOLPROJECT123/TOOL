@@ -429,6 +429,51 @@ async fn phone_responses_hold_no_codes_or_hashes() {
     assert!(!resp.contains(&code), "{resp}");
 }
 
+/// Guard: a failed read is an error, never an empty list or a missing request.
+#[tokio::test]
+async fn a_failed_read_of_the_approvals_is_an_error() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let (id, code) = approval(&e, "s1", "shell_exec: echo hi", "low", 10);
+    let h = hash_in(&list(&e, &tok).await, &id);
+    e.state
+        .db
+        .with_conn(|c| Ok(c.execute_batch("ALTER TABLE approvals RENAME TO approvals_away")?))
+        .unwrap();
+
+    let (st, body) = call(&e.app, "GET", "/api/phone/approvals", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(j(&body)["approvals"].is_null(), "{body}");
+
+    let (st, body) = decide(&e, &tok, &id, json!({ "payload_hash": h, "code": code, "decision": "denied" })).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(j(&body)["decided"], false, "{body}");
+}
+
+/// Guard: a database error while deciding is not reported as a wrong code.
+#[tokio::test]
+async fn a_decision_the_database_cannot_save_is_not_called_a_wrong_code() {
+    let e = env();
+    let (tok, _) = phone(&e, BOTH).await;
+    let (id, code) = approval(&e, "s1", "shell_exec: echo hi", "low", 10);
+    let h = hash_in(&list(&e, &tok).await, &id);
+    e.state
+        .db
+        .with_conn(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER no_decisions BEFORE UPDATE ON approvals BEGIN SELECT RAISE(ABORT, 'no room'); END",
+            )?)
+        })
+        .unwrap();
+
+    let (st, body) = decide(&e, &tok, &id, json!({ "payload_hash": h, "code": code, "decision": "denied" })).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(j(&body)["decided"], false, "{body}");
+    assert_eq!(j(&body)["error"], "The approval could not be read or saved. Nothing was decided.", "{body}");
+    assert!(!body.contains("no room"), "{body}");
+    assert_eq!(status_of(&e, &id).0, "pending");
+}
+
 /// Guard: payload_hash is checked before the code, so a wrong hash leaves
 /// the approval pending and does not count as a failed code.
 #[tokio::test]

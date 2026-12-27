@@ -15,6 +15,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// Logs why, and hands on an error whose words are only `said`. A database
+/// error names no card text: the values are never part of the statements.
+fn logged(cause: anyhow::Error, said: &'static str) -> anyhow::Error {
+    tracing::warn!(cause = %format!("{cause:#}"), "{said}");
+    cause.context(said)
+}
+
 /// Strict allowlist of BYOK providers that may request a secret through the inbox.
 pub const ALLOWED_SECRET_PROVIDERS: &[&str] = &[
     "claude",
@@ -334,7 +341,7 @@ impl InboxState {
             if Utc::now() > exp.with_timezone(&Utc) {
                 let conn = self.conn.lock().unwrap();
                 let _ = conn.execute(
-                    "UPDATE inbox_cards SET status = 'expired' WHERE id = ?1",
+                    "UPDATE inbox_cards SET status = 'expired' WHERE id = ?1 AND status = 'open'",
                     params![card.id],
                 );
                 return Err(anyhow!("Inbox card has expired."));
@@ -410,6 +417,7 @@ impl InboxState {
 
     /// Resolve a `Question` card: persists the answer in SQLite AND routes it into the
     /// session's event stream so the agent/session receives the owner's reply.
+    /// One answer per card; see `save_answer`.
     pub fn resolve_question(
         &self,
         card_id: &str,
@@ -422,39 +430,65 @@ impl InboxState {
             return Err(anyhow!("Answer cannot be empty."));
         }
         let mut card = self
-            .load_card(card_id)?
+            .load_card(card_id)
+            .map_err(|e| logged(e, "The card could not be read."))?
             .filter(|c| c.kind == InboxCardKind::Question)
             .ok_or_else(|| anyhow!("Question card not found."))?;
         if card.status != "open" {
             return Err(anyhow!("Question card is no longer open."));
         }
         self.verify_card_integrity_and_expiry(&card, expected_hash)?;
-
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE inbox_cards SET status = 'resolved', answer = ?1 WHERE id = ?2",
-                params![trimmed, card.id],
-            )?;
-        }
-        // Route the persisted answer into the session event stream (if session exists)
-        let _ = db.append_event(
-            &card.session_id,
-            "user",
-            "owner",
-            "inbox_answer",
-            serde_json::json!({
-                "card_id": card.id,
-                "question": card.title,
-                "answer": trimmed,
-            }),
-            false,
-        );
+        self.save_answer(&card, trimmed, db)?;
 
         card.answer = Some(trimmed.to_string());
         card.status = "resolved".to_string();
         card.bucket = InboxBucket::Unread;
         Ok(card)
+    }
+
+    /// Saves the answer on a card that is still open, and adds it to the chat's
+    /// events, in one step on the database's connection (the cards are in the
+    /// same file): both are saved or neither is. A card whose session is no chat
+    /// has no events to add to.
+    fn save_answer(&self, card: &InboxCard, answer: &str, db: &Database) -> Result<()> {
+        let saved = db
+            .with_conn(|conn| {
+                let step = crate::db::begin_step(conn)?;
+                let taken = step.execute(
+                    "UPDATE inbox_cards SET status = 'resolved', answer = ?1 WHERE id = ?2 AND status = 'open'",
+                    params![answer, card.id],
+                )?;
+                if taken != 1 {
+                    return Ok(false);
+                }
+                let is_chat: bool = step.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                    params![card.session_id],
+                    |r| r.get(0),
+                )?;
+                if is_chat {
+                    crate::db::append_event_on(
+                        &step,
+                        &card.session_id,
+                        "user",
+                        "owner",
+                        "inbox_answer",
+                        serde_json::json!({
+                            "card_id": card.id,
+                            "question": card.title,
+                            "answer": answer,
+                        }),
+                        false,
+                    )?;
+                }
+                step.commit()?;
+                Ok(true)
+            })
+            .map_err(|e| logged(e, "The answer could not be saved."))?;
+        if !saved {
+            return Err(anyhow!("Question card is no longer open."));
+        }
+        Ok(())
     }
 
     /// Decide an `Approval` card via the inbox: verifies the card's keyed `payload_hash` and
@@ -784,5 +818,134 @@ mod tests {
 
         assert!(inbox2.decide_approval_card(ap_id, "wrong-hash", "ABCD1234", "approved", "owner", &db).is_err());
         assert!(inbox2.decide_approval_card(ap_id, &ap_card.payload_hash, "ABCD1234", "approved", "owner", &db).is_ok());
+    }
+
+    /// An open question card of a chat that exists, in one database file.
+    fn open_question() -> (tempfile::TempDir, Database, InboxState, InboxCard) {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("inbox_one.db");
+        let db = Database::open(&db_path).unwrap();
+        let sess = db
+            .create_session("One answer", "local_only", "local-echo", "local_builtin", "Auto", "Simple", "native")
+            .unwrap();
+        let inbox = InboxState::open(&db_path, "server-binding-key-one").unwrap();
+        let vault = SecretVault::with_backend(Arc::new(MemoryFallbackKeychain::default()));
+        let card = inbox
+            .create_card(&sess.id, InboxCardKind::Question, "Deploy?", "Ready?", None, 15, &vault)
+            .unwrap();
+        (dir, db, inbox, card)
+    }
+
+    fn answers_in_chat(db: &Database, session_id: &str) -> Vec<String> {
+        db.list_events_since(session_id, 0)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == "inbox_answer")
+            .map(|e| e.payload["answer"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Guard: the update itself asks for an open card. Both callers here read
+    /// the card while it was still open.
+    #[test]
+    fn a_second_answer_from_an_older_look_is_refused_and_changes_nothing() {
+        let (_dir, db, inbox, card) = open_question();
+        inbox.save_answer(&card, "First", &db).unwrap();
+        let refused = inbox.save_answer(&card, "Second", &db).unwrap_err();
+        assert_eq!(refused.to_string(), "Question card is no longer open.");
+        assert_eq!(inbox.load_card(&card.id).unwrap().unwrap().answer.as_deref(), Some("First"));
+        assert_eq!(answers_in_chat(&db, &card.session_id), ["First"]);
+    }
+
+    #[test]
+    fn of_answers_sent_at_once_exactly_one_is_accepted() {
+        for _ in 0..20 {
+            let (_dir, db, inbox, card) = open_question();
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let sent: Vec<_> = (0..4)
+                .map(|n| {
+                    let (inbox, db, card, start) = (inbox.clone(), db.clone(), card.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        let words = format!("answer {n}");
+                        start.wait();
+                        inbox
+                            .resolve_question(&card.id, &card.payload_hash, &words, &db)
+                            .map(|_| words)
+                            .map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            let (accepted, refused): (Vec<_>, Vec<_>) =
+                sent.into_iter().map(|t| t.join().unwrap()).partition(|r| r.is_ok());
+            assert_eq!(accepted.len(), 1);
+            assert!(refused.iter().all(|r| r.as_ref().unwrap_err() == "Question card is no longer open."));
+            let kept = accepted[0].clone().unwrap();
+            assert_eq!(inbox.load_card(&card.id).unwrap().unwrap().answer.as_deref(), Some(kept.as_str()));
+            assert_eq!(answers_in_chat(&db, &card.session_id), [kept]);
+        }
+    }
+
+    /// Guard: the card and the chat's event are saved together or not at all.
+    #[test]
+    fn an_answer_the_chat_cannot_take_is_not_saved() {
+        let (_dir, db, inbox, card) = open_question();
+        db.with_conn(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER no_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'no room'); END",
+            )?)
+        })
+        .unwrap();
+        let failed = inbox.resolve_question(&card.id, &card.payload_hash, "Yes", &db).unwrap_err();
+        assert_eq!(failed.to_string(), "The answer could not be saved.");
+        let still = inbox.load_card(&card.id).unwrap().unwrap();
+        assert_eq!((still.status.as_str(), still.answer), ("open", None));
+
+        db.with_conn(|c| Ok(c.execute_batch("DROP TRIGGER no_events")?)).unwrap();
+        inbox.resolve_question(&card.id, &card.payload_hash, "Yes", &db).unwrap();
+        assert_eq!(answers_in_chat(&db, &card.session_id), ["Yes"]);
+    }
+
+    /// Guard: the caller gets a plain sentence, not the database's own words.
+    #[test]
+    fn a_card_that_cannot_be_read_is_said_plainly() {
+        let (_dir, db, inbox, card) = open_question();
+        db.with_conn(|c| Ok(c.execute_batch("ALTER TABLE inbox_cards RENAME TO inbox_cards_away")?)).unwrap();
+        let failed = inbox.resolve_question(&card.id, &card.payload_hash, "Yes", &db).unwrap_err();
+        assert_eq!(failed.to_string(), "The card could not be read.");
+    }
+
+    /// A card may name a session that is no chat: there is nowhere to add the
+    /// answer to, and the card keeps it.
+    #[test]
+    fn a_card_without_a_chat_still_takes_its_answer() {
+        let (_dir, db, inbox, _) = open_question();
+        let vault = SecretVault::with_backend(Arc::new(MemoryFallbackKeychain::default()));
+        let card = inbox
+            .create_card("no-such-chat", InboxCardKind::Question, "Which?", "Pick", None, 15, &vault)
+            .unwrap();
+        inbox.resolve_question(&card.id, &card.payload_hash, "This one", &db).unwrap();
+        let saved = inbox.load_card(&card.id).unwrap().unwrap();
+        assert_eq!((saved.status.as_str(), saved.answer.as_deref()), ("resolved", Some("This one")));
+    }
+
+    #[test]
+    fn a_late_expiry_check_leaves_an_answered_card_answered() {
+        let (_dir, db, inbox, card) = open_question();
+        inbox.resolve_question(&card.id, &card.payload_hash, "Yes", &db).unwrap();
+        // A caller that read the card before it was answered, and looks at the
+        // clock only after it ran out.
+        let mut older = card.clone();
+        older.expires_at = (Utc::now() - ChronoDuration::minutes(1)).to_rfc3339();
+        older.payload_hash = compute_keyed_card_hash(
+            &inbox.binding_key,
+            &older.id,
+            &older.session_id,
+            older.kind,
+            &older.title,
+            &older.summary,
+            &older.expires_at,
+        );
+        assert!(inbox.verify_card_integrity_and_expiry(&older, &older.payload_hash).is_err());
+        assert_eq!(inbox.load_card(&card.id).unwrap().unwrap().status, "resolved");
     }
 }
