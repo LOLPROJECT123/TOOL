@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { readNote, useRead } from './readOrSay';
 import { NeedsYouInboxPanel } from './NeedsYouInboxPanel';
+import { ModelIntegrityPanel } from './ModelIntegrityPanel';
 import { PrFeedbackPanel } from './PrFeedbackPanel';
 import { SandboxHealthCard } from './SandboxHealthCard';
 
@@ -147,6 +148,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
       <div className="container-wide">
         <NeedsYouInboxPanel />
         <SandboxHealthCard />
+        <ModelIntegrityPanel />
         <PrFeedbackPanel activeSessionId={activeSessionId} />
         <div className="card" style={{ marginBottom: 20 }}>
           <div className="card-header">
