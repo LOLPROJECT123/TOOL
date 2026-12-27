@@ -2,10 +2,13 @@
 
 One answer per chat about context, speed and money. `UsageMeterStrip` and
 `UsageMeterDetails` (`web/src/components/usage-meter/`) read these routes and
-are mounted in the phone composer (`web/src/mobile/home/Composer.tsx`); the
-full desktop layout (`web/src/App.tsx`) is not wired to them yet. Only the
-owner can ask; agents, helpers and phones get 403. Nothing here calls a
-provider, and no chat text is returned.
+are mounted in both the phone composer (`web/src/mobile/home/Composer.tsx`) and
+the desktop layout (`web/src/App.tsx` via `DesktopMeter`, which wraps
+`UsageMeterStrip`). Auto-compact settings and background failure notices
+(`AutoCompactPanel` and `AutoCompactNotices`) are likewise mounted on both
+mobile (`web/src/mobile/home/HomeScreen.tsx`) and desktop (`web/src/App.tsx`).
+Only the owner can ask; agents, helpers and phones get 403. Nothing here calls
+a provider, and no chat text is returned.
 
 ## Routes
 
