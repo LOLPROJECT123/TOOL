@@ -884,7 +884,22 @@ impl AppContainer {
         cancel: &AtomicBool,
         tail: &OutputTail,
     ) -> Result<ConfinedOutput, String> {
-        unsafe { self.run_inner(program, command_line, cwd, env, timeout, cancel, tail) }
+        let mut out = unsafe { self.run_inner(program, command_line, cwd, env, timeout, cancel, tail) }?;
+        if !out.timed_out && !out.cancelled {
+            let insert_at = if out.not_ended && out.stderr.starts_with(NOT_ENDED_NOTE.as_bytes()) {
+                NOT_ENDED_NOTE.len()
+            } else {
+                0
+            };
+            super::device_probe::prepend_git_shell_notice_bytes(
+                &program.to_string_lossy(),
+                out.exit_code,
+                &out.stdout,
+                &mut out.stderr,
+                insert_at,
+            );
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]

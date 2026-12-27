@@ -658,20 +658,167 @@ mod windows {
 
         let ran = sandboxed(&ws, &["git", "-c", "alias.x=!echo ok", "x"]).await;
         let out = ran.as_ref().unwrap_or_else(|_| panic!("git was not started: {}", shown(&ran)));
-        match shell_answer(out.exit_code, &out.stdout, &out.stderr) {
+        let (has_notice, raw_stderr) = strip_git_shell_notice(&out.stderr);
+        match shell_answer(out.exit_code, &out.stdout, raw_stderr) {
+            Some(answer @ ("named_object_denied" | "shell_ended_without_a_message")) => {
+                assert!(
+                    has_notice,
+                    "expected GIT_SHELL_BLOCKED_NOTICE in stderr for {answer}: {}",
+                    shown(&ran)
+                );
+                println!("SH_IN_SANDBOX {answer} exit {:?}", out.exit_code);
+            }
             Some(answer) => println!("SH_IN_SANDBOX {answer} exit {:?}", out.exit_code),
             None => panic!("an answer that is none of the known ones: {}", shown(&ran)),
         }
     }
+
+    #[tokio::test]
+    async fn git_starting_a_shell_in_the_sandbox_runs_or_explains_block() {
+        if !crate::sandbox::real_sandbox_or_skip("git_starting_a_shell_in_the_sandbox_runs_or_explains_block") {
+            return;
+        }
+        let (_dir, ws) = workspace();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let dirs = crate::sandbox::sandbox_search_dirs(&root, &ws);
+        let Ok(git) = crate::sandbox::win_appcontainer::resolve_program("git", &dirs) else {
+            assert!(
+                !crate::sandbox::sandbox_required_for_test(),
+                "HARNESS_REQUIRE_SANDBOX=1 but git was not found on PATH"
+            );
+            eprintln!("SH_IN_SANDBOX not tried: git was not found on PATH");
+            return;
+        };
+        if crate::sandbox::user_profile_dir().is_some_and(|home| git.starts_with(home)) {
+            assert!(
+                !crate::sandbox::sandbox_required_for_test(),
+                "HARNESS_REQUIRE_SANDBOX=1 but git is installed for one user ({})",
+                git.display()
+            );
+            eprintln!("SH_IN_SANDBOX not tried: git is installed for one user, which the sandbox cannot run");
+            return;
+        }
+        let init = crate::sandbox::scrubbed_host_command(&git)
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0", "init", "-q"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
+
+        let ran = sandboxed(&ws, &["git", "-c", "alias.x=!echo ok", "x"]).await;
+        match &ran {
+            Err(e) if e.contains("does not let sandboxed programs open") => {
+                assert!(
+                    !crate::sandbox::sandbox_required_for_test(),
+                    "HARNESS_REQUIRE_SANDBOX=1 but device probe refused git: {}",
+                    shown(&ran)
+                );
+                eprintln!("SH_IN_SANDBOX not tried: {}", shown(&ran));
+            }
+            Err(_) => panic!("git was not started: {}", shown(&ran)),
+            Ok(out) => {
+                let (has_notice, raw_stderr) = strip_git_shell_notice(&out.stderr);
+                match shell_answer(out.exit_code, &out.stdout, raw_stderr) {
+                    Some("works") => eprintln!("SH_IN_SANDBOX works exit {:?}", out.exit_code),
+                    Some(answer @ ("named_object_denied" | "shell_ended_without_a_message")) => {
+                        assert!(
+                            has_notice,
+                            "expected GIT_SHELL_BLOCKED_NOTICE in stderr for {answer}: {}",
+                            shown(&ran)
+                        );
+                        eprintln!("SH_IN_SANDBOX {answer} exit {:?}", out.exit_code);
+                    }
+                    Some(other) => panic!("unexpected shell answer {other}: {}", shown(&ran)),
+                    None => panic!("an answer that is none of the known ones: {}", shown(&ran)),
+                }
+            }
+        }
+    }
+}
+
+fn strip_git_shell_notice(stderr: &[u8]) -> (bool, &[u8]) {
+    let prefix = format!("{GIT_SHELL_BLOCKED_NOTICE}\n");
+    if let Some(rest) = stderr.strip_prefix(prefix.as_bytes()) {
+        (true, rest)
+    } else {
+        (false, stderr)
+    }
+}
+
+#[test]
+fn git_shell_blocked_detects_msys_access_denied() {
+    let upper = b"sh.exe: *** fatal error - NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0S5): 0xC0000022";
+    let lower = b"sh.exe: *** fatal error - NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0S5): 0xc0000022";
+    let mixed = b"sh.exe: *** fatal error - NtCreateDirectoryObject(\\BaseNamedObjects\\MSYS-2.0S5): 0XC0000022";
+    let expected_prefix = format!("{GIT_SHELL_BLOCKED_NOTICE}\n");
+    for program in ["git", r"C:\Program Files\Git\cmd\git.exe"] {
+        for err in [&upper[..], &lower[..], &mixed[..]] {
+            assert!(is_git_shell_blocked(program, Some(66), b"", err), "{program}");
+            assert!(is_git_shell_blocked(program, Some(1), b"", err), "{program}");
+            let mut stderr = err.to_vec();
+            prepend_git_shell_notice_bytes(program, Some(66), b"", &mut stderr, 0);
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(text.starts_with(&expected_prefix), "notice must be prepended: {text}");
+            assert_eq!(text, format!("{expected_prefix}{}", String::from_utf8_lossy(err)));
+        }
+    }
+}
+
+#[test]
+fn git_shell_blocked_detects_silent_exit_66() {
+    assert!(is_git_shell_blocked("git", Some(66), b"", b""));
+    assert!(is_git_shell_blocked(r"C:\Program Files\Git\cmd\git.exe", Some(66), b"", b""));
+    let mut stderr = Vec::new();
+    prepend_git_shell_notice_bytes("git", Some(66), b"", &mut stderr, 0);
+    assert_eq!(String::from_utf8_lossy(&stderr), format!("{GIT_SHELL_BLOCKED_NOTICE}\n"));
+}
+
+#[test]
+fn git_shell_blocked_ignores_non_git_and_normal_git_errors() {
+    assert!(!is_git_shell_blocked("python", Some(66), b"", b""));
+    assert!(!is_git_shell_blocked("python", Some(66), b"", SHELL_ERROR));
+    assert!(!is_git_shell_blocked("git", Some(0), b"", SHELL_ERROR));
+    assert!(!is_git_shell_blocked("git", Some(0), b"", b""));
+    assert!(!is_git_shell_blocked("git", None, b"", b""));
+    assert!(!is_git_shell_blocked("git", None, b"", SHELL_ERROR));
+    assert!(!is_git_shell_blocked("git", Some(66), b"x", b""));
+    assert!(!is_git_shell_blocked("git", Some(66), b"", b"some error"));
+    assert!(!is_git_shell_blocked("git", Some(1), b"", b"NtCreateDirectoryObject: 0xC0000022"));
+    assert!(!is_git_shell_blocked("git", Some(128), b"", b"fatal: not a git repository"));
+
+    // Calling prepend_git_shell_notice_bytes twice is idempotent.
+    let mut stderr = SHELL_ERROR.to_vec();
+    prepend_git_shell_notice_bytes("git", Some(66), b"", &mut stderr, 0);
+    let once = stderr.clone();
+    prepend_git_shell_notice_bytes("git", Some(66), b"", &mut stderr, 0);
+    assert_eq!(stderr, once);
+    assert_eq!(
+        String::from_utf8_lossy(&stderr).matches(GIT_SHELL_BLOCKED_NOTICE).count(),
+        1
+    );
+
+    // Splicing after a leading note (e.g. NOT_ENDED_NOTE) keeps that note first.
+    let leading = b"LEADING NOTE\n";
+    let mut stderr = [leading, SHELL_ERROR].concat();
+    prepend_git_shell_notice_bytes("git", Some(66), b"", &mut stderr, leading.len());
+    let expected = format!(
+        "{}{}\n{}",
+        String::from_utf8_lossy(leading),
+        GIT_SHELL_BLOCKED_NOTICE,
+        String::from_utf8_lossy(SHELL_ERROR),
+    );
+    assert_eq!(String::from_utf8_lossy(&stderr), expected);
 }
 
 /// What a run of `git -c "alias.x=!echo ok" x` says about starting a shell,
 /// or `None` for an answer that is not known. Every answer but "works" means
 /// git could not start a shell.
 fn shell_answer(exit_code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Option<&'static str> {
-    let said = format!("{}{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr));
+    let said = [stdout, stderr].concat();
     // The error of the MSYS shell that comes with Git for Windows.
-    let denied = ["NtCreateDirectoryObject", "msys-2.0", "0xC0000022"].iter().all(|part| said.contains(part));
+    let denied = [b"ntcreatedirectoryobject".as_slice(), b"msys-2.0", b"0xc0000022"]
+        .iter()
+        .all(|part| contains_ascii_icase(&said, part));
     if exit_code == Some(0) && String::from_utf8_lossy(stdout).trim() == "ok" {
         Some("works")
     } else if exit_code != Some(0) && denied {
