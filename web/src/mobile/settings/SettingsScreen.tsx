@@ -5,6 +5,7 @@ import { getJson, messageOf, postJson } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import { LOCK_RULES, LOCK_WORDS } from '../../components/privacyLevel';
 import { AirplaneSwitch } from '../../components/AirplaneSwitch';
+import { OwnCommandsCard } from '../../components/OwnCommandsCard';
 import { onShownAgain } from '../../components/shownAgain';
 import {
   formatCount,
@@ -49,6 +50,7 @@ export default function SettingsScreen(_props: ScreenProps) {
 
   const [principals, setPrincipals] = useState<SectionState<PrincipalItem[]>>(initial);
   const [principalsOpen, setPrincipalsOpen] = useState(false);
+  const [ownCommandsOpen, setOwnCommandsOpen] = useState(false);
 
   const [spend, setSpend] = useState<SectionState<SpendSummary>>(initial);
   const [version, setVersion] = useState<SectionState<VersionInfo>>(initial);
@@ -415,6 +417,26 @@ export default function SettingsScreen(_props: ScreenProps) {
         {spend.data?.spentIncludes && <p className="ms-foot-note">Includes {spend.data.spentIncludes}.</p>}
       </section>
 
+      {/* Custom slash commands */}
+      <section className="ms-section" aria-labelledby="ms-sec-commands">
+        <div className="ms-section-head">
+          <h2 id="ms-sec-commands" className="ms-section-title">
+            Slash commands
+          </h2>
+        </div>
+        <div className="ms-group">
+          <button type="button" className="ms-item" onClick={() => setOwnCommandsOpen(true)}>
+            <div className="ms-item-main">
+              <span className="ms-item-label">Custom slash commands</span>
+              <span className="ms-item-sub">Saved prompt text triggered by /name</span>
+            </div>
+            <span className="ms-item-right">
+              <Icon path={CHEVRON_RIGHT} size={18} />
+            </span>
+          </button>
+        </div>
+      </section>
+
       {/* About */}
       <section className="ms-section" aria-labelledby="ms-sec-about">
         <div className="ms-section-head">
@@ -491,6 +513,15 @@ export default function SettingsScreen(_props: ScreenProps) {
                 ))}
               </ul>
             )}
+          </div>
+        </Sheet>
+      )}
+
+      {/* Custom slash commands Sheet */}
+      {ownCommandsOpen && (
+        <Sheet title="Custom slash commands" onClose={() => setOwnCommandsOpen(false)}>
+          <div className="m-scroll">
+            <OwnCommandsCard />
           </div>
         </Sheet>
       )}
