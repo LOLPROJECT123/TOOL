@@ -1,6 +1,7 @@
 mod agents;
 mod auth;
 mod api;
+mod artifacts;
 mod autocompact;
 mod balances;
 mod benchmark;
