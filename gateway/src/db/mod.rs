@@ -676,6 +676,7 @@ impl Database {
         crate::usage_meter::store::migrate(&conn)?;
         crate::model_downloads::migrate(&conn)?;
         crate::notices::migrate(&conn)?;
+        crate::artifacts::migrate(&conn)?;
         crate::engine_host::settings::migrate(&conn)?;
         crate::engine_conformance::migrate(&conn)?;
         crate::engine_measure::migrate(&conn)?;
