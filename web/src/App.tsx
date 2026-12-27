@@ -49,6 +49,7 @@ import { EngineMeasurePanel } from './components/EngineMeasurePanel';
 import { ModelDownloadsPanel } from './components/ModelDownloadsPanel';
 import { AgentWorktreesPanel } from './components/AgentWorktreesPanel';
 import { ContextTuckChip } from './components/ContextTuckChip';
+import { AutoCompactNotices, AutoCompactPanel } from './components/autocompact/AutoCompactPanel';
 import { useSlashCommands, type BranchResult } from './components/CommandMenu';
 import { OwnCommandsCard } from './components/OwnCommandsCard';
 import { BtwPanel } from './components/BtwPanel';
@@ -197,6 +198,22 @@ export default function App() {
   const [pinVersion, setPinVersion] = useState(0);
   const [refused, setRefused] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
+  const [autoCompactOpen, setAutoCompactOpen] = useState(false);
+  useEffect(() => {
+    setAutoCompactOpen(false);
+  }, [activeSessionId, tab]);
+  useEffect(() => {
+    if (!autoCompactOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setAutoCompactOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [autoCompactOpen]);
   // The owner's choice on this page. The lock never changes it.
   const [privacyClass, setPrivacyClass] = useState<Level>('local_only');
   // The gateway's lock, only as the gateway answered it.
@@ -1907,6 +1924,7 @@ export default function App() {
                   </div>
                 )}
               </div>
+              {!autoCompactOpen && <AutoCompactNotices active={tab === 'chat'} />}
               <DesktopMeter
                 chatId={activeSessionId}
                 selectedModel={autoOn ? pickHere?.model_id : selectedModel.model_id}
@@ -1931,8 +1949,40 @@ export default function App() {
                       Put back last tucked-away messages
                     </button>
                   )}
+                  {activeSessionId && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      aria-expanded={autoCompactOpen}
+                      onClick={() => setAutoCompactOpen((v) => !v)}
+                    >
+                      Auto-compact
+                    </button>
+                  )}
                 </div>
               </div>
+              {autoCompactOpen && activeSessionId && (
+                <div
+                  className="card"
+                  role="region"
+                  aria-label="Auto-compact"
+                  style={{ maxHeight: '50vh', overflow: 'auto', marginBottom: 8 }}
+                >
+                  <div className="card-header">
+                    <h3 className="card-title">Auto-compact</h3>
+                    <button type="button" className="btn sm" onClick={() => setAutoCompactOpen(false)}>
+                      Close
+                    </button>
+                  </div>
+                  <AutoCompactPanel
+                    key={activeSessionId}
+                    sid={activeSessionId}
+                    chatName={sessions.find((s) => s.id === activeSessionId)?.title ?? 'This chat'}
+                    provider={(auto.unknown && !pinModel) || pinUnread ? undefined : autoOn ? pickHere?.provider : selectedModel.provider}
+                    modelId={(auto.unknown && !pinModel) || pinUnread ? undefined : autoOn ? pickHere?.model_id : selectedModel.model_id}
+                  />
+                </div>
+              )}
 
               {showPicker && (
                 <div style={{ maxHeight: '50vh', overflow: 'auto' }}>
