@@ -20,15 +20,14 @@ import {
   onAnswerSettled,
   formatCheckedTime,
   formatRelativeTime,
-  loadPinnedIds,
   modelLabel,
   openRequestCount,
   parseInboxNeedsYou,
   parseSessionsResponse,
   privacyLabel,
-  savePinnedIds,
-  togglePinnedId,
+  projectNameFromId,
 } from './projects';
+import { PINS_KEPT, dismissPinProblem, forgetPin, pinState, readPins, setPin } from './pins';
 import type { InboxCard, InboxSnapshot, ProjectFilter, ProjectItem } from './projects';
 import './projects.css';
 
@@ -38,6 +37,7 @@ const REFRESH_ICON = 'M4 12a8 8 0 0 1 13.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 
 const COULD_NOT_CHATS = 'Could not load your chats.';
 const COULD_NOT_INBOX = 'Could not check what needs you.';
 const THREAD_PAGE_SIZE = 50;
+const NO_IDS: string[] = [];
 
 // Lives as long as the page, so a request is not forgotten with the screen.
 const newChats = changeBoard<string>();
@@ -51,8 +51,9 @@ export default function ProjectsScreen() {
   const [checkedAt, setCheckedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedIds().ids);
-  const [pinStorageOk, setPinStorageOk] = useState<boolean>(() => loadPinnedIds().storageOk);
+  const pins = useSyncExternalStore(pinState.subscribe, pinState.get);
+  const pinsKnown = pins.ids !== null;
+  const pinnedIds = (pins.ids ?? NO_IDS) as string[];
 
   const [filter, setFilter] = useState<ProjectFilter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -88,6 +89,7 @@ export default function ProjectsScreen() {
 
   const applySnapshot = useCallback(async () => {
     const seq = ++snapshotSeqRef.current;
+    void readPins();
     const [sessionsRes, inboxRes] = await Promise.allSettled([
       getJson<unknown>('/api/sessions', COULD_NOT_CHATS),
       getJson<InboxSnapshot>('/api/inbox', COULD_NOT_INBOX),
@@ -160,12 +162,6 @@ export default function ProjectsScreen() {
     sessions !== null &&
     orphanWaitingCards.length > 0 &&
     (filter === 'all' || filter === 'waiting');
-
-  const handleTogglePin = (projectId: string) => {
-    const next = togglePinnedId(pinnedIds, projectId);
-    setPinnedIds(next);
-    setPinStorageOk(savePinnedIds(next));
-  };
 
   const projectCards = selectedProject?.waitingCards ?? [];
 
@@ -330,6 +326,7 @@ export default function ProjectsScreen() {
       </div>
 
       <p className="m-note">Separate projects aren&apos;t available yet. All chats currently share one workspace.</p>
+      {pinsKnown && <p className="m-note">{PINS_KEPT}</p>}
 
       <div className="m-proj-filters" role="group" aria-label="Filter projects">
         <button
@@ -354,15 +351,42 @@ export default function ProjectsScreen() {
           aria-pressed={filter === 'pinned'}
           onClick={() => setFilter('pinned')}
         >
-          Pinned{sessions !== null ? ` (${pinnedTotal})` : ''}
+          Pinned{sessions !== null && pinsKnown ? ` (${pinnedTotal})` : ''}
         </button>
       </div>
 
-      {!pinStorageOk && (
+      {pins.problem && (
         <p className="m-note" role="status">
-          Pins are kept for this session only because this device refused storage.
+          Which projects are pinned is not known. {pins.problem}
         </p>
       )}
+      {pins.left && (
+        <p className="m-note" role="status">
+          Some pins saved in this browser are not in TOOL yet.
+        </p>
+      )}
+      {pins.asked.map((id) => {
+        const name = projectNameFromId(id);
+        return (
+          <p key={id} className="m-note" role="status" style={{ overflowWrap: 'anywhere' }}>
+            “{name}” is pinned in this browser, but TOOL does not have that pin. It is not sent again by itself.{' '}
+            <button type="button" className="m-text-button" aria-label={`Pin it: ${name}`} disabled={pins.busy[id] === true} onClick={() => void setPin(id, true, name)}>
+              Pin it
+            </button>{' '}
+            <button type="button" className="m-text-button" aria-label={`Forget it: ${name}`} disabled={pins.busy[id] === true} onClick={() => forgetPin(id)}>
+              Forget it
+            </button>
+          </p>
+        );
+      })}
+      {Object.entries(pins.failed).map(([id, message]) => (
+        <p key={id} className="m-problem">
+          <span role="alert">{message}</span>{' '}
+          <button type="button" className="m-text-button" aria-label={`Dismiss: ${message}`} onClick={() => dismissPinProblem(id)}>
+            Dismiss
+          </button>
+        </p>
+      ))}
 
       {status}
       {failures}
@@ -397,6 +421,11 @@ export default function ProjectsScreen() {
               <button type="button" className="m-pill m-strong" onClick={openNewSheet}>
                 New chat
               </button>
+            </>
+          ) : filter === 'pinned' && !pinsKnown ? (
+            <>
+              <strong>Pins are not known</strong>
+              <p>Refresh to read them again.</p>
             </>
           ) : filter === 'waiting' && needsYou === null ? (
             <>
@@ -439,9 +468,11 @@ export default function ProjectsScreen() {
                 <button
                   type="button"
                   className="m-icon m-proj-pin"
-                  aria-pressed={project.pinned}
-                  aria-label={project.pinned ? `Unpin ${project.name}` : `Pin ${project.name}`}
-                  onClick={() => handleTogglePin(project.id)}
+                  aria-pressed={pinsKnown ? project.pinned : undefined}
+                  aria-label={!pinsKnown ? `Pin ${project.name} (pins not known)` : project.pinned ? `Unpin ${project.name}` : `Pin ${project.name}`}
+                  aria-busy={pins.busy[project.id] === true}
+                  disabled={!pinsKnown}
+                  onClick={() => void setPin(project.id, !project.pinned, project.name)}
                 >
                   <Icon path={PIN_ICON} size={20} />
                 </button>

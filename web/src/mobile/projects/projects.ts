@@ -56,8 +56,8 @@ export interface PinnedStorage {
 }
 
 /**
- * Only project IDs are stored in localStorage.
- * Never store chat text, session titles, or inbox card summaries here.
+ * The list this browser kept before TOOL kept pins; `pins.ts` carries it over.
+ * It holds project IDs only.
  */
 export const PINNED_KEY = 'harness.mobile.projects.pinned.v1';
 
