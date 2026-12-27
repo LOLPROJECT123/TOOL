@@ -3417,9 +3417,13 @@ async fn create_checkpoint_handler(
         .list_events_since(&req.session_id, 0)
         .unwrap_or_default();
     let ws = resolve_repo_path(req.workspace_path);
+    let main_ws = state.config.data_dir.join("workspace");
+    // A new data folder has none yet. If it cannot be made, the checkpoint
+    // records no git state.
+    let _ = std::fs::create_dir_all(&main_ws);
     match state
         .durable
-        .create_checkpoint(&req.session_id, &req.label, events.len(), &ws)
+        .create_checkpoint(&req.session_id, &req.label, events.len(), &ws, &main_ws)
     {
         Ok(cp) => (StatusCode::CREATED, Json(cp)).into_response(),
         Err(e) => (
@@ -4876,6 +4880,60 @@ mod security_tests {
         assert_eq!(v["admission"]["action"], "queue_sequential", "{v}");
         assert_eq!(v["admission"]["note"], "The memory for models is not known, so turns run one after another.");
     }
+    fn checkpoint_git(dir: &std::path::Path, args: &[&str]) {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@local", "-c", "maintenance.auto=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    fn repository_with_a_commit(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        checkpoint_git(dir, &["init", "-q"]);
+        checkpoint_git(dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
+    }
+
+    /// The commit a checkpoint of `folder` records.
+    async fn checkpoint_head(app: &Router, folder: &std::path::Path) -> serde_json::Value {
+        let body = serde_json::json!({ "session_id": "s", "label": "l", "workspace_path": folder.to_str().unwrap() });
+        let (st, v) = send(app, authed_json("POST", "/api/checkpoints", body)).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        v["git_head"].clone()
+    }
+
+    /// A folder in the workspace is judged by the workspace's `.git`, not only
+    /// by its own.
+    #[tokio::test]
+    async fn a_checkpoint_is_judged_against_the_data_folders_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir(&ws).unwrap();
+        let apart = format!("--separate-git-dir={}", dir.path().join("store").display());
+        checkpoint_git(&ws, &["init", "-q", &apart]);
+        let inner = ws.join("inner");
+        repository_with_a_commit(&inner);
+        let app = build_router(test_state(dir.path()));
+        assert!(checkpoint_head(&app, &inner).await.is_null());
+
+        std::fs::remove_file(ws.join(".git")).unwrap();
+        checkpoint_git(&ws, &["init", "-q"]);
+        assert!(checkpoint_head(&app, &inner).await.is_string());
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_in_a_new_data_folder_keeps_its_git_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        repository_with_a_commit(other.path());
+        let app = build_router(test_state(dir.path()));
+        assert!(!dir.path().join("workspace").exists());
+        assert!(checkpoint_head(&app, other.path()).await.is_string());
+    }
+
     /// A store that cannot keep a key, so that saving one logs a line.
     struct Refusing;
 

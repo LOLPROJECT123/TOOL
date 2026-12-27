@@ -657,6 +657,17 @@ async fn local_only_blocks_fetch_and_fetch_uses_the_egress_proxy() {
     assert!(!all_text(&e).contains(EGRESS_KEY));
 }
 
+#[test]
+fn git_is_not_run_where_the_workspaces_git_is_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir(&ws).unwrap();
+    let apart = format!("--separate-git-dir={}", dir.path().join("store").display());
+    git(&ws, &["init", "-q", &apart]);
+    let e = super::git(&ws, &ws, &["rev-parse", "--git-dir"]).unwrap_err().to_string();
+    assert!(e.starts_with("Not run: the workspace's .git is a file"), "{e}");
+}
+
 /// Read-only git on the exact commits: conflict found, clean merge not,
 /// unknown commit and a repository merge driver refused.
 #[tokio::test]
@@ -693,6 +704,21 @@ async fn local_merge_tree_on_exact_commits() {
     let (st, v) = call(&e.app, "POST", "/api/pr-feedback/ingest", ROOT, Some(with_git(43, &side, &main))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
     assert!(!repo.join("pwned").exists());
+}
+
+/// `merge_tree_conflict` takes `CommitId`s, which only `parse` makes.
+#[test]
+fn only_a_full_commit_id_is_read_as_one() {
+    let short = "a".repeat(39);
+    let long = "a".repeat(41);
+    let not_hex = "g".repeat(40);
+    let capitals = "A".repeat(40);
+    for text in ["", "HEAD", "--output=x", &short, &long, &not_hex, &capitals] {
+        assert!(CommitId::parse(text).is_none(), "{text:?}");
+    }
+    for text in ["0123456789abcdef".repeat(4), "fedcba9876".repeat(4)] {
+        assert_eq!(CommitId::parse(&text).map(|id| id.text()), Some(text));
+    }
 }
 
 #[test]

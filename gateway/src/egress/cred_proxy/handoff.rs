@@ -77,7 +77,9 @@ pub fn confine_repo(workspace: &Path, repo_path: &str) -> Result<PathBuf> {
     }
     // The folder alone is not enough: its `.git` can be a file pointing at
     // a repository anywhere. The git dir git actually uses must also be
-    // inside the workspace.
+    // inside the workspace. A workspace whose own `.git` is not used is
+    // refused first; this is the check for the git calls made in `repo`.
+    crate::worktrees::host_git_at(&ws, &repo).map_err(|why| anyhow!("Not run: {why}."))?;
     let out = git_ok(&repo, &["rev-parse", "--absolute-git-dir"])?;
     if !out.status.success() {
         return Err(anyhow!("repo_path is not a git repository."));

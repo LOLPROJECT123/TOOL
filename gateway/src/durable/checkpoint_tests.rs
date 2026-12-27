@@ -68,6 +68,8 @@ fn commit_all(dir: &Path) {
 fn env() -> Env {
     let root = std::env::temp_dir().join(format!("harness_ckpt_{}", Uuid::new_v4()));
     std::fs::create_dir_all(root.join("scratch")).unwrap();
+    // The gateway's workspace, beside the database.
+    std::fs::create_dir_all(root.join("workspace")).unwrap();
     let repo = root.join("repo");
     init(&repo);
     write(&repo, "a.txt", "one\n");
@@ -79,7 +81,7 @@ fn env() -> Env {
 impl Env {
     fn checkpoint_in(&self, ws: &Path, label: &str) -> RewindCheckpoint {
         let store = DurableStore::open(&self.root.join("db.sqlite")).unwrap();
-        store.create_checkpoint("s", label, 0, ws).unwrap()
+        store.create_checkpoint("s", label, 0, ws, &self.root.join("workspace")).unwrap()
     }
 
     fn checkpoint(&self) -> RewindCheckpoint {
@@ -453,11 +455,11 @@ fn temporary_folder_is_removed_after_success_and_failure() {
     let e = env();
     let scratch = e.root.join("scratch");
     write(&e.repo, "a.txt", "two\n");
-    let (head, tree_ref) = checkpoint_git_refs(&e.repo, "l", &scratch);
+    let (head, tree_ref) = checkpoint_git_refs(&e.repo, &e.repo, "l", &scratch);
     assert_ne!(head, tree_ref);
     assert!(e.scratch_is_empty());
     // A NUL byte makes the very last git command fail.
-    let (head, tree_ref) = checkpoint_git_refs(&e.repo, "a\0b", &scratch);
+    let (head, tree_ref) = checkpoint_git_refs(&e.repo, &e.repo, "a\0b", &scratch);
     assert_eq!(head, Some(e.head_short()));
     assert_eq!(tree_ref, head);
     assert!(e.scratch_is_empty());
@@ -469,7 +471,7 @@ fn temporary_folder_inside_the_workspace_is_refused() {
     write(&e.repo, "a.txt", "two\n");
     let inside = e.repo.join("tmp");
     std::fs::create_dir(&inside).unwrap();
-    let (head, tree_ref) = checkpoint_git_refs(&e.repo, "l", &inside);
+    let (head, tree_ref) = checkpoint_git_refs(&e.repo, &e.repo, "l", &inside);
     assert_eq!(tree_ref, head);
     assert!(std::fs::read_dir(&inside).unwrap().next().is_none());
 }
@@ -495,7 +497,7 @@ fn unmerged_index_uses_head() {
     let before = state(&e.repo);
     e.assert_head_only(&e.checkpoint());
     assert_eq!(state(&e.repo), before);
-    let (head, tree_ref) = checkpoint_git_refs(&e.repo, "l", &e.root.join("scratch"));
+    let (head, tree_ref) = checkpoint_git_refs(&e.repo, &e.repo, "l", &e.root.join("scratch"));
     assert_eq!(head, tree_ref);
     assert!(e.scratch_is_empty());
 }
@@ -523,7 +525,7 @@ fn work_tree_must_be_the_repository_folder() {
     git(&e.root, &["clone", "-q", "--no-local", "repo", "outside"]);
     write(&outside, "a.txt", "other\n");
     git(&e.repo, &["config", "core.worktree", outside.to_str().unwrap()]);
-    let (head, tree_ref) = checkpoint_git_refs(&e.repo, "l", &e.root.join("scratch"));
+    let (head, tree_ref) = checkpoint_git_refs(&e.repo, &e.repo, "l", &e.root.join("scratch"));
     assert!(head.is_some());
     assert_eq!(head, tree_ref);
 }

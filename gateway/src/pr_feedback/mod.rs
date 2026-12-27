@@ -168,8 +168,35 @@ pub fn valid_repo(s: &str) -> bool {
     matches!(s.split_once('/'), Some((a, b)) if part(a) && part(b))
 }
 
+mod commit_id {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    /// A full commit id: 40 or 64 lowercase hex digits, held as the bytes
+    /// they spell. `parse` is the only way to make one.
+    pub struct CommitId(Vec<u8>);
+
+    impl CommitId {
+        pub fn parse(s: &str) -> Option<CommitId> {
+            if s.len() != 40 && s.len() != 64 {
+                return None;
+            }
+            let value = |c: u8| DIGITS.iter().position(|d| *d == c).map(|n| n as u8);
+            s.as_bytes().chunks(2).map(|p| Some(value(p[0])? << 4 | value(p[1])?)).collect::<Option<Vec<u8>>>().map(CommitId)
+        }
+
+        /// The id as git takes it, written from the bytes.
+        pub fn text(&self) -> String {
+            self.0.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]]).map(char::from).collect()
+        }
+    }
+}
+pub use commit_id::CommitId;
+
+const BAD_HEAD_SHA: &str = "head_sha must be a full commit id (40 or 64 lowercase hex characters).";
+const BAD_BASE_SHA: &str = "local_git.base_sha must be a full commit id.";
+
 pub fn is_sha(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    CommitId::parse(s).is_some()
 }
 
 pub fn valid_branch(s: &str) -> bool {
@@ -191,7 +218,7 @@ fn validate(s: &Snapshot) -> Result<(), E> {
         return Err(bad("pr_number must be a PR number."));
     }
     if !is_sha(&s.head_sha) {
-        return Err(bad("head_sha must be a full commit id (40 or 64 lowercase hex characters)."));
+        return Err(bad(BAD_HEAD_SHA));
     }
     if let Some(b) = &s.branch {
         if !valid_branch(b) {
@@ -208,7 +235,7 @@ fn validate(s: &Snapshot) -> Result<(), E> {
     }
     if let Some(l) = &s.local_git {
         if !is_sha(&l.base_sha) {
-            return Err(bad("local_git.base_sha must be a full commit id."));
+            return Err(bad(BAD_BASE_SHA));
         }
     }
     Ok(())
@@ -218,28 +245,32 @@ fn validate(s: &Snapshot) -> Result<(), E> {
 // Local git (read-only on exact commits)
 // ---------------------------------------------------------------------------
 
-fn git(repo: &FsPath, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let out = crate::worktrees::hardened_git(&crate::worktrees::GitAt::repo(repo))?.args(args).output()?;
+/// git in `repo`, a folder of the workspace `ws`.
+fn git(ws: &FsPath, repo: &FsPath, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    let at = crate::worktrees::host_git_at(ws, repo).map_err(|why| anyhow::anyhow!("Not run: {why}."))?;
+    let out = crate::worktrees::hardened_git(&at)?.args(args).output()?;
     Ok(out)
 }
 
 /// Does merging `head` into `base` conflict? `git merge-tree --write-tree`
 /// on the exact commits; it writes tree objects but no ref, index or
 /// working file.
-pub fn merge_tree_conflict(ws: &FsPath, repo_path: &str, base: &str, head: &str) -> anyhow::Result<bool> {
+pub fn merge_tree_conflict(ws: &FsPath, repo_path: &str, base: &CommitId, head: &CommitId) -> anyhow::Result<bool> {
+    let (base, head) = (base.text(), head.text());
+    let (base, head) = (base.as_str(), head.as_str());
     let repo = crate::egress::cred_proxy::handoff::confine_repo(ws, repo_path)?;
     // Hardened git empties filters and hooks, not merge drivers: refuse.
-    let drivers = git(&repo, &["config", "--get-regexp", r"^merge\..*\.driver$"])?;
+    let drivers = git(ws, &repo, &["config", "--get-regexp", r"^merge\..*\.driver$"])?;
     if drivers.status.code() != Some(1) {
         anyhow::bail!("Not run: the repository's git config defines a merge driver (or could not be read).");
     }
     for sha in [base, head] {
-        let out = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", sha)])?;
+        let out = git(ws, &repo, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", sha)])?;
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != sha {
             anyhow::bail!("{} is not a commit in this repository.", sha);
         }
     }
-    let out = git(&repo, &["merge-tree", "--write-tree", "--no-messages", "--name-only", base, head])?;
+    let out = git(ws, &repo, &["merge-tree", "--write-tree", "--no-messages", "--name-only", base, head])?;
     match out.status.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
@@ -329,8 +360,9 @@ pub async fn ingest(state: &AppState, snap: Snapshot, source: &str) -> Result<In
 
     if let Some(l) = snap.local_git.clone() {
         let ws = state.config.data_dir.join("workspace");
-        let head = snap.head_sha.clone();
-        let res = tokio::task::spawn_blocking(move || merge_tree_conflict(&ws, &l.repo_path, &l.base_sha, &head)).await.map_err(internal)?;
+        let base = CommitId::parse(&l.base_sha).ok_or_else(|| bad(BAD_BASE_SHA))?;
+        let head = CommitId::parse(&snap.head_sha).ok_or_else(|| bad(BAD_HEAD_SHA))?;
+        let res = tokio::task::spawn_blocking(move || merge_tree_conflict(&ws, &l.repo_path, &base, &head)).await.map_err(internal)?;
         report.local_conflict = Some(res.map_err(|e| bad(e.to_string()))?);
     }
 

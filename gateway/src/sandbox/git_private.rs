@@ -7,7 +7,7 @@
 //! the repository looked like when it was taken is in `<root>/<run>/record.json`,
 //! beside it, where the command cannot write.
 
-use crate::worktrees::{hardened_git, GitAt};
+use crate::worktrees::{hardened_git, host_git_at};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -801,7 +801,7 @@ impl Done {
 fn git_run(tree: &Path, env: &[(&str, &Path)], args: &[&str], input: Option<Vec<u8>>) -> Result<Done, String> {
     #[cfg(test)]
     CALLS.with(|c| c.borrow_mut().push(args.join(" ")));
-    let mut command = hardened_git(&GitAt::repo(tree)).map_err(|e| {
+    let mut command = hardened_git(&host_git_at(tree, tree)?).map_err(|e| {
         tracing::warn!(error = %e, "git was not started for a private git folder");
         "git was not started; the gateway's log says why".to_string()
     })?;
