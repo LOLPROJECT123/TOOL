@@ -1,4 +1,5 @@
-/** Pure parser and payload builder for phone approval cards (`gateway/src/api/phone.rs`). */
+/** Parser, payload builder and decision state for phone approval cards (`gateway/src/api/phone.rs`). */
+import { onSignOut } from '../shell/reach.ts';
 
 export interface PhoneSession {
   id: string;
@@ -36,6 +37,126 @@ export type DecidePayloadResult =
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export const UNKNOWN_OUTCOME = 'It is not known whether the decision went through. Look at the list before you try again.';
+
+/** Each request has its own code, and no screen shows it. */
+export const CODE_WHERE =
+  "Each request has its own code, used once. Only the owner can read it, in the approvals list of the computer that runs TOOL (GET /api/approvals). That address needs the owner's token (see README) and lists only the newest 50 requests; no screen of TOOL shows it yet.";
+
+export const NO_LONGER_WAITS =
+  'This request no longer waits: it was decided, used or has expired. This says nothing about an earlier press.';
+
+export type DecideResult = { kind: 'done' } | { kind: 'refused' | 'unknown' | 'gone'; message: string };
+
+/** A decision with no answer for this long is given up: the cards are free again. */
+export const DECIDE_MS = 60000;
+
+/**
+ * Sends a decision. "Refused" only where the gateway said it did not take it.
+ * A code is taken once, so trying again after giving up cannot decide twice.
+ */
+export async function sendDecision(id: string, payload: DecidePayload, fetchImpl: typeof fetch = fetch): Promise<DecideResult> {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tooLong = new Promise<DecideResult>((resolve) => {
+    timer = setTimeout(() => {
+      resolve({ kind: 'unknown', message: UNKNOWN_OUTCOME });
+      stop.abort();
+    }, DECIDE_MS);
+  });
+  try {
+    return await Promise.race([answerTo(id, payload, fetchImpl, stop.signal), tooLong]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function answerTo(id: string, payload: DecidePayload, fetchImpl: typeof fetch, signal: AbortSignal): Promise<DecideResult> {
+  let res: Response;
+  try {
+    res = await fetchImpl(`/api/phone/approvals/${encodeURIComponent(id)}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch {
+    return { kind: 'unknown', message: UNKNOWN_OUTCOME };
+  }
+  const data: unknown = await res.json().catch(() => null);
+  const answer = isRecord(data) ? data : {};
+  if (res.ok && answer.ok === true) return { kind: 'done' };
+  // Also what a second press gets after the first one went through.
+  if (res.status === 404) return { kind: 'gone', message: NO_LONGER_WAITS };
+  const said = !res.ok && isNonEmptyString(answer.error) ? answer.error : '';
+  if (said && (answer.decided === false || res.status < 500)) return { kind: 'refused', message: said };
+  return { kind: 'unknown', message: said ? `${said} ${UNKNOWN_OUTCOME}` : UNKNOWN_OUTCOME };
+}
+
+/** The expiry time as this device writes dates, or as it came if it is not one. */
+export function expiryText(iso: string): string {
+  const at = new Date(iso);
+  return Number.isNaN(at.getTime()) ? iso : at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+// What outlives the sheet: the request whose decision is on its way, and how
+// decisions ended when their sheet was no longer open. No code is kept here.
+export interface Outcome {
+  id: number;
+  text: string;
+}
+let sendingId: string | null = null;
+// Which send holds the slot, so that an older one's end does not free a newer.
+let sends = 0;
+let left: readonly Outcome[] = [];
+let said = 0;
+let signOuts = 0;
+const watchers = new Set<() => void>();
+const tell = () => watchers.forEach((watcher) => watcher());
+const subscribe = (watcher: () => void) => {
+  watchers.add(watcher);
+  return () => void watchers.delete(watcher);
+};
+
+export const sending = {
+  get: () => sendingId,
+  /** Takes the slot; `end` with the number given back frees it. */
+  start(id: string): number {
+    sendingId = id;
+    tell();
+    return ++sends;
+  },
+  end(send: number) {
+    if (send !== sends) return;
+    sendingId = null;
+    tell();
+  },
+  subscribe,
+};
+
+export const outcome = {
+  get: () => left,
+  say(text: string) {
+    left = [...left, { id: ++said, text }];
+    tell();
+  },
+  dismiss(id: number) {
+    left = left.filter((one) => one.id !== id);
+    tell();
+  },
+  subscribe,
+};
+
+/** Goes up at every sign-out and new pairing: an older answer is then dropped. */
+export const signOutCount = () => signOuts;
+
+onSignOut(() => {
+  signOuts += 1;
+  sendingId = null;
+  left = [];
+  tell();
+});
 
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().length > 0;

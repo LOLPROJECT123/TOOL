@@ -1260,7 +1260,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const branch = async (name: string): Promise<BranchResult> => {
     const from = chatId;
     const result = await requestBranchChat(from, name);
-    if (!result.ok) return { problem: result.problem };
+    if (!result.ok) {
+      if (result.mayExist) onListChanged();
+      return { problem: result.problem };
+    }
     onListChanged();
     // Another chat opened meanwhile stays open.
     const open = activeRef.current === from;
@@ -1290,7 +1293,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       model: showModels,
       settings: () => notHere('Settings'),
       usage: () => notHere('Usage'),
-      approvals: () => notHere('Approvals'),
+      approvals: () => setError('Waiting approvals are on Home: start a new chat and press "Review approvals". The button is there only while a request waits.'),
       skills: () => notHere('Skills'),
       memory: () => notHere('Memory'),
       agents: () => notHere('Agents'),
