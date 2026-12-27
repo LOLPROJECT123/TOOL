@@ -571,6 +571,7 @@ async fn http_routes_require_owner_auth() {
         ("PUT", "/api/scheduled/x", sample_body),
         ("POST", "/api/scheduled/x/pause", String::new()),
         ("POST", "/api/scheduled/x/resume", String::new()),
+        ("POST", "/api/scheduled/x/run", String::new()),
         ("DELETE", "/api/scheduled/x", String::new()),
         ("GET", "/api/scheduled/x/history", String::new()),
     ];
@@ -655,4 +656,153 @@ async fn http_routes_require_owner_auth() {
 
     // Nothing was saved by any refused caller.
     assert!(list_tasks(&db).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn manual_run_endpoint_records_history_and_validates_state() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    const OWNER_TOKEN: &str = "owner-test-token-manual-run-0123456789ab";
+    let dir = TempDir::new().unwrap();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.db_path = dir.path().join("test.db");
+    cfg.auth_token = OWNER_TOKEN.into();
+
+    let db = Database::open(&cfg.db_path).unwrap();
+    let state = crate::api::AppState {
+        db: db.clone(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, OWNER_TOKEN).unwrap(),
+        config: cfg,
+        vault: crate::providers::SecretVault::default(),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+    };
+    let app = crate::api::build_router(state);
+
+    // Unknown task -> 404
+    let missing_req = Request::builder()
+        .method("POST")
+        .uri("/api/scheduled/missing-id/run")
+        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(missing_req).await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // Create a recurring daily task and run it manually -> 200
+    let recurring = create_task(
+        &db,
+        TaskInput {
+            title: "Daily summary".into(),
+            prompt: "Summarize PRs".into(),
+            schedule_kind: ScheduleKind::Recurring,
+            run_at: None,
+            interval: Some("daily".into()),
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+
+    let run_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/scheduled/{}/run", recurring.id))
+        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let run_resp = app.clone().oneshot(run_req).await.unwrap();
+    assert_eq!(run_resp.status(), StatusCode::OK);
+    let body = to_bytes(run_resp.into_body(), 1024 * 64).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let task_val = &json["task"];
+    let run_val = &json["run"];
+    assert_eq!(run_val["task_id"].as_str(), Some(recurring.id.as_str()));
+    assert_eq!(run_val["status"].as_str(), Some("succeeded"));
+    assert_eq!(run_val["summary"].as_str(), Some(MANUAL_RUN_SUMMARY));
+    assert_eq!(task_val["last_run_at"].as_str(), run_val["started_at"].as_str());
+    let next_run = DateTime::parse_from_rfc3339(task_val["next_run_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(next_run > Utc::now());
+
+    // History endpoint includes the manual run
+    let hist_req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/scheduled/{}/history", recurring.id))
+        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
+    assert_eq!(hist_resp.status(), StatusCode::OK);
+    let hist_body = to_bytes(hist_resp.into_body(), 1024 * 64).await.unwrap();
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist_body).unwrap();
+    let history = hist_json["history"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["id"], run_val["id"]);
+    assert_eq!(history[0]["summary"].as_str(), Some(MANUAL_RUN_SUMMARY));
+
+    // Paused task -> 409 Conflict
+    set_status(&db, &recurring.id, TaskStatus::Paused).unwrap();
+    let paused_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/scheduled/{}/run", recurring.id))
+        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(paused_req).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(list_history(&db, &recurring.id).unwrap().len(), 1);
+
+    // One-time task clears next_run_at on manual run
+    let one_time = create_task(
+        &db,
+        TaskInput {
+            title: "One shot".into(),
+            prompt: "Run once".into(),
+            schedule_kind: ScheduleKind::OneTime,
+            run_at: Some(sent(noon_in(20))),
+            interval: None,
+            cron_expr: None,
+            event_trigger: None,
+            notify_channel: NotifyChannel::None,
+        },
+    )
+    .unwrap();
+    let (after_one, _) = trigger_manual_run(&db, &one_time.id).unwrap();
+    assert!(after_one.last_run_at.is_some());
+    assert!(after_one.next_run_at.is_none());
+
+    // Event task keeps next_run_at as None on manual run
+    let event_task = create_task(
+        &db,
+        TaskInput {
+            title: "On session complete".into(),
+            prompt: "Record event".into(),
+            schedule_kind: ScheduleKind::Event,
+            run_at: None,
+            interval: None,
+            cron_expr: None,
+            event_trigger: Some("on_session_complete".into()),
+            notify_channel: NotifyChannel::Inbox,
+        },
+    )
+    .unwrap();
+    let (after_event, _) = trigger_manual_run(&db, &event_task.id).unwrap();
+    assert!(after_event.last_run_at.is_some());
+    assert!(after_event.next_run_at.is_none());
 }

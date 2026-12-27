@@ -215,6 +215,30 @@ export const taskContent = (t: TaskPayload | ScheduledTask) =>
     t.run_at ? Date.parse(t.run_at) : null,
   ]);
 
+export interface ManualRunResponse {
+  task: ScheduledTask;
+  run: ScheduledRunRecord;
+}
+
+export function manualRunPath(id: string): string {
+  return `/api/scheduled/${encodeURIComponent(id)}/run`;
+}
+
+export function parseManualRunResponse(data: unknown): ManualRunResponse | null {
+  if (!data || typeof data !== 'object') return null;
+  const obj = data as Record<string, unknown>;
+  const task = obj.task as Record<string, unknown> | undefined;
+  const run = obj.run as Record<string, unknown> | undefined;
+  if (!task || typeof task !== 'object' || typeof task.id !== 'string') return null;
+  if (!run || typeof run !== 'object' || typeof run.id !== 'string' || typeof run.task_id !== 'string') {
+    return null;
+  }
+  return {
+    task: obj.task as ScheduledTask,
+    run: obj.run as ScheduledRunRecord,
+  };
+}
+
 /** Validate a draft and build the API request payload, or return an error string. */
 export function buildTaskPayload(
   draft: TaskDraft,

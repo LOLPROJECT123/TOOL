@@ -35,6 +35,8 @@ pub const MAX_SUMMARY_LEN: usize = 4_000;
 pub const MAX_CRON_LEN: usize = 128;
 pub const MAX_HISTORY_LIMIT: i64 = 200;
 pub const MAX_TASKS: i64 = 1_000;
+pub const MANUAL_RUN_SUMMARY: &str =
+    "Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).";
 
 pub const EVENT_TRIGGERS: &[&str] = &[
     "on_session_complete",
@@ -246,6 +248,7 @@ pub struct TaskInput {
 #[derive(Debug)]
 pub enum Refusal {
     Bad(String),
+    Conflict(String),
     NotFound(String),
     Internal(String),
 }
@@ -253,13 +256,14 @@ pub enum Refusal {
 impl Refusal {
     pub fn message(&self) -> &str {
         match self {
-            Refusal::Bad(m) | Refusal::NotFound(m) | Refusal::Internal(m) => m,
+            Refusal::Bad(m) | Refusal::Conflict(m) | Refusal::NotFound(m) | Refusal::Internal(m) => m,
         }
     }
 
     fn status(&self) -> StatusCode {
         match self {
             Refusal::Bad(_) => StatusCode::BAD_REQUEST,
+            Refusal::Conflict(_) => StatusCode::CONFLICT,
             Refusal::NotFound(_) => StatusCode::NOT_FOUND,
             Refusal::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -935,6 +939,73 @@ pub fn record_run(
     })
 }
 
+pub fn trigger_manual_run(db: &Database, id: &str) -> Result<(ScheduledTask, ScheduledRunRecord), Refusal> {
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let run_id = Uuid::new_v4().to_string();
+    let summary = redact_persisted(MANUAL_RUN_SUMMARY);
+
+    let outcome = db.with_conn(|conn| {
+        migrate(conn)?;
+        let step = crate::db::begin_step(conn)?;
+        let sql = format!("SELECT {TASK_COLS} FROM scheduled_tasks WHERE id = ?1");
+        let existing = conn
+            .query_row(&sql, params![id], |r| map_task_row(r, now))
+            .optional()?;
+        let mut task = match existing {
+            Some(t) => t,
+            None => return Ok(Err(Refusal::NotFound("Scheduled task not found.".into()))),
+        };
+        if task.status == TaskStatus::Paused {
+            return Ok(Err(Refusal::Conflict(
+                "Task is paused. Resume it before running.".into(),
+            )));
+        }
+
+        conn.execute(
+            "INSERT INTO scheduled_task_runs (id, task_id, status, started_at, finished_at, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                run_id,
+                id,
+                RunStatus::Succeeded.as_str(),
+                now_str,
+                now_str,
+                summary,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE scheduled_tasks SET last_run_at = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, now_str, now_str],
+        )?;
+        step.commit()?;
+
+        task.last_run_at = Some(now_str.clone());
+        task.updated_at = now_str.clone();
+        task.next_run_at = compute_next_run(
+            task.schedule_kind,
+            task.status,
+            task.run_at.as_deref(),
+            task.cron_expr.as_deref(),
+            task.interval.as_deref(),
+            task.last_run_at.as_deref(),
+            now,
+        );
+
+        let run = ScheduledRunRecord {
+            id: run_id,
+            task_id: id.to_string(),
+            status: RunStatus::Succeeded,
+            started_at: now_str.clone(),
+            finished_at: Some(now_str),
+            summary,
+        };
+        Ok(Ok((task, run)))
+    })?;
+
+    outcome
+}
+
 pub fn list_history(db: &Database, task_id: &str) -> Result<Vec<ScheduledRunRecord>, Refusal> {
     let exists = db.with_conn(|conn| {
         migrate(conn)?;
@@ -985,6 +1056,7 @@ pub fn routes() -> Router<AppState> {
         .route("/scheduled/{id}", put(update_handler).delete(delete_handler))
         .route("/scheduled/{id}/pause", post(pause_handler))
         .route("/scheduled/{id}/resume", post(resume_handler))
+        .route("/scheduled/{id}/run", post(run_handler))
         .route("/scheduled/{id}/history", get(history_handler))
 }
 
@@ -1040,6 +1112,17 @@ async fn resume_handler(
 ) -> Response {
     match set_status(&state.db, &id, TaskStatus::Active) {
         Ok(task) => Json(json!({ "task": task })).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn run_handler(
+    OwnerOnly(_): OwnerOnly,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match trigger_manual_run(&state.db, &id) {
+        Ok((task, run)) => Json(json!({ "task": task, "run": run })).into_response(),
         Err(e) => err_response(e),
     }
 }
