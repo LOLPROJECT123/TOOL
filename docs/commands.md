@@ -77,7 +77,7 @@ as it is. Nothing is sent to a model. Without a name the copy is called
   agents, reasoning, notes kept only for the first chat, and records of cost or
   actions. The copy starts with no costs and nothing is counted twice.
 - If anything cannot be copied, you get an error and no new chat.
-- In the full layout only, not in the phone layout.
+- Works in both the full layout and the phone layout (Home).
 
 ## Your own commands
 

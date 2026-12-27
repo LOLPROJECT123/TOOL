@@ -4,13 +4,14 @@ import type { ChatOption, Key, PickedModel, Selected } from '../../components/Mo
 import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { UNCONFIRMED_ADD } from '../../components/coreHelpers';
-import { useSlashCommands } from '../../components/CommandMenu';
+import { useSlashCommands, type BranchResult } from '../../components/CommandMenu';
 import { PIN_FOUND, NOW_AUTOMATIC, NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
 import { levelName, refusalHint } from '../../components/privacyLevel';
 import { envOnly } from '../../components/airplane';
 import { airplaneOf, type AirplaneState } from '../../components/airplane';
 import type { EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 import { GatewayProblem, getJson, messageOf, postJson, problemText, READ_MS, UNREACHABLE } from '../shell/reach';
+import { requestBranchChat } from './branchChat';
 import { DEFAULT_MODELS, askStartingModel, builtInReason, detectedModels, effectivePrivacy, startingChoice, type Privacy } from './models';
 import {
   isCreatedChat,
@@ -1255,6 +1256,23 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     if (chatId) await loadEvents(chatId);
   };
 
+  // `/branch`: copy the open chat and go on in the copy (#110).
+  const branch = async (name: string): Promise<BranchResult> => {
+    const from = chatId;
+    const result = await requestBranchChat(from, name);
+    if (!result.ok) return { problem: result.problem };
+    onListChanged();
+    // Another chat opened meanwhile stays open.
+    const open = activeRef.current === from;
+    if (open) {
+      activeRef.current = result.branchId;
+      setChatId(result.branchId);
+      setError(null);
+    }
+    const where = open ? 'Copied. You are in the copy.' : 'Copied. The copy is in your chat list.';
+    return { note: [where, ...result.notes].join(' ') };
+  };
+
   const commands = useSlashCommands({
     text: prompt,
     setText: changePrompt,
@@ -1267,6 +1285,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       sessions: showList,
       ...{ queue: () => chatQueue.show() },
       compact: () => void compact(),
+      branch,
       stop: () => void stop(),
       model: showModels,
       settings: () => notHere('Settings'),
