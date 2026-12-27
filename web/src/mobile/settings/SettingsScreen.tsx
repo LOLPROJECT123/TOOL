@@ -51,6 +51,30 @@ export default function SettingsScreen(_props: ScreenProps) {
   const [principals, setPrincipals] = useState<SectionState<PrincipalItem[]>>(initial);
   const [principalsOpen, setPrincipalsOpen] = useState(false);
   const [ownCommandsOpen, setOwnCommandsOpen] = useState(false);
+  const commandsRef = useRef<HTMLDivElement>(null);
+  /** Said in the sheet while a save is on its way, and on the screen after leaving one. */
+  const [commandsNote, setCommandsNote] = useState<'saving' | 'left' | null>(null);
+
+  // The card does not say when its save ends, so its button is looked at.
+  useEffect(() => {
+    if (commandsNote !== 'saving') return;
+    const timer = window.setInterval(() => {
+      const form = commandsRef.current?.querySelector('form');
+      if (!form?.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled) setCommandsNote(null);
+    }, 300);
+    return () => window.clearInterval(timer);
+  }, [commandsNote]);
+
+  // The card's form says what is in it: a Save button that is off is saving.
+  const closeCommands = () => {
+    const form = commandsRef.current?.querySelector('form');
+    const saving = form?.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled;
+    if (saving && commandsNote !== 'saving') return setCommandsNote('saving');
+    const written = [...(form?.querySelectorAll<HTMLInputElement>('input, textarea') ?? [])].some((f) => f.value.trim());
+    if (!saving && written && !window.confirm('Close without saving? What you wrote is lost.')) return;
+    setCommandsNote(saving ? 'left' : null);
+    setOwnCommandsOpen(false);
+  };
 
   const [spend, setSpend] = useState<SectionState<SpendSummary>>(initial);
   const [version, setVersion] = useState<SectionState<VersionInfo>>(initial);
@@ -425,7 +449,17 @@ export default function SettingsScreen(_props: ScreenProps) {
           </h2>
         </div>
         <div className="ms-group">
-          <button type="button" className="ms-item" onClick={() => setOwnCommandsOpen(true)}>
+          {commandsNote === 'left' && (
+            <p role="status">It is not known whether your command was saved. Open Custom slash commands and look at the list.</p>
+          )}
+          <button
+            type="button"
+            className="ms-item"
+            onClick={() => {
+              setCommandsNote(null);
+              setOwnCommandsOpen(true);
+            }}
+          >
             <div className="ms-item-main">
               <span className="ms-item-label">Custom slash commands</span>
               <span className="ms-item-sub">Saved prompt text triggered by /name</span>
@@ -519,8 +553,11 @@ export default function SettingsScreen(_props: ScreenProps) {
 
       {/* Custom slash commands Sheet */}
       {ownCommandsOpen && (
-        <Sheet title="Custom slash commands" onClose={() => setOwnCommandsOpen(false)}>
-          <div className="m-scroll">
+        <Sheet title="Custom slash commands" onClose={closeCommands}>
+          <div className="m-scroll" ref={commandsRef}>
+            {commandsNote === 'saving' && (
+              <p role="status">Still saving. This stays open so you can see how it ends. Close again to leave anyway.</p>
+            )}
             <OwnCommandsCard />
           </div>
         </Sheet>

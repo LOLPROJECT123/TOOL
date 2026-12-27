@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { switchLayout } from '../shell/layout';
-import { getJson, messageOf, postJson } from '../shell/reach';
+import { getJson, messageOf, shortName } from '../shell/reach';
 import {
+  CODE_WHERE,
   buildDecidePayload,
+  expiryText,
+  outcome,
   parsePhoneApprovals,
+  sendDecision,
+  sending,
+  signOutCount,
   type ApprovalDecision,
   type PhoneApprovalCard,
 } from './approvalCards';
@@ -32,7 +38,11 @@ export function ApprovalCardsSheet({ onClose, onDecided }: ApprovalCardsSheetPro
 
   const [loadState, setLoadState] = useState<LoadState>({ kind: 'loading' });
   const [codes, setCodes] = useState<Record<string, string>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // Kept outside the sheet, so that a reopened one takes no second press.
+  const busyId = useSyncExternalStore(sending.subscribe, sending.get);
+  const said = useSyncExternalStore(outcome.subscribe, outcome.get);
+  const wasBusyRef = useRef(busyId);
+  const ownRef = useRef(false);
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -69,6 +79,15 @@ export function ApprovalCardsSheet({ onClose, onDecided }: ApprovalCardsSheetPro
     };
   }, [loadApprovals]);
 
+  // A decision sent from an earlier sheet ended: the list is read again.
+  useEffect(() => {
+    const was = wasBusyRef.current;
+    wasBusyRef.current = busyId;
+    if (!was || busyId) return;
+    if (ownRef.current) ownRef.current = false;
+    else void loadApprovals();
+  }, [busyId, loadApprovals]);
+
   const handleClose = useCallback(() => {
     setCodes({});
     onClose();
@@ -85,7 +104,8 @@ export function ApprovalCardsSheet({ onClose, onDecided }: ApprovalCardsSheetPro
   };
 
   const submitDecision = async (card: PhoneApprovalCard, decision: ApprovalDecision) => {
-    if (busyId) return;
+    // Read now, not at the last render: two presses send once.
+    if (sending.get()) return;
     const rawCode = codes[card.id] ?? '';
     const built = buildDecidePayload(card, rawCode, decision);
     // Clear single-use code immediately on submit.
@@ -99,32 +119,41 @@ export function ApprovalCardsSheet({ onClose, onDecided }: ApprovalCardsSheetPro
       return;
     }
 
-    setBusyId(card.id);
-    setStatusMessage(null);
-    setCardErrors((prev) => {
-      const next = { ...prev };
-      delete next[card.id];
-      return next;
-    });
-
+    const signedInAt = signOutCount();
+    ownRef.current = true;
+    const slot = sending.start(card.id);
     try {
-      await getJson<unknown>(
-        `/api/phone/approvals/${encodeURIComponent(card.id)}/decide`,
-        'Could not record decision. Nothing was decided.',
-        postJson(built.payload),
-      );
-      if (!mountedRef.current) return;
-      setStatusMessage(decision === 'approved' ? 'Approval recorded.' : 'Denial recorded.');
-      onDecided();
-      await loadApprovals();
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setCardErrors((prev) => ({
-        ...prev,
-        [card.id]: messageOf(e, 'Could not record decision. Nothing was decided.'),
-      }));
+      setStatusMessage(null);
+      setCardErrors((prev) => {
+        const next = { ...prev };
+        delete next[card.id];
+        return next;
+      });
+
+      const result = await sendDecision(card.id, built.payload);
+      // Signed out or paired anew meanwhile: the answer is not for who is here now.
+      if (signedInAt !== signOutCount()) {
+        if (mountedRef.current) {
+          setStatusMessage(null);
+          setCardErrors({});
+          await loadApprovals();
+        }
+        return;
+      }
+      const ended = result.kind !== 'done' ? result.message : decision === 'approved' ? 'Approval recorded.' : 'Denial recorded.';
+      // The sheet was closed meanwhile: it is said on Home, or on the reopened sheet.
+      if (!mountedRef.current) {
+        outcome.say(`${decision === 'approved' ? 'Approving' : 'Denying'} “${shortName(card.summary)}”: ${ended}`);
+        onDecided();
+      } else if (result.kind === 'refused') {
+        setCardErrors((prev) => ({ ...prev, [card.id]: ended }));
+      } else {
+        setStatusMessage(ended);
+        onDecided();
+        await loadApprovals();
+      }
     } finally {
-      if (mountedRef.current) setBusyId(null);
+      sending.end(slot);
     }
   };
 
@@ -177,6 +206,18 @@ export function ApprovalCardsSheet({ onClose, onDecided }: ApprovalCardsSheetPro
           <p className="m-meta" style={{ marginBottom: '0.75rem' }}>
             Questions and secret requests are not shown here. Use the full layout for those.
           </p>
+          <p className="m-meta" style={{ marginBottom: '0.75rem' }}>{CODE_WHERE}</p>
+
+          <div role="status">
+            {said.map((one) => (
+              <p key={one.id} className="m-note">
+                {one.text}{' '}
+                <button type="button" className="m-text-button" onClick={() => outcome.dismiss(one.id)}>
+                  OK
+                </button>
+              </p>
+            ))}
+          </div>
 
           {statusMessage && (
             <p role="status" className="m-note">
@@ -221,7 +262,7 @@ export function ApprovalCardsSheet({ onClose, onDecided }: ApprovalCardsSheetPro
                       <span>Chat: {sessionLabel}</span>
                       {card.workspace && <span>Workspace: {card.workspace}</span>}
                       {card.requested_by && <span>Requested by: {card.requested_by}</span>}
-                      <span>Expires: {card.expires_at}</span>
+                      <span>Expires: {expiryText(card.expires_at)}</span>
                     </div>
 
                     {card.binding_note && (

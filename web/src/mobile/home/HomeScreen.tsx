@@ -62,7 +62,14 @@ export function HomeScreen(props: Props) {
   const fresh = !chatId && chat.streamingText === null;
   const known = chat.ready && !chat.lockUnknown;
   const lockState: LockState = chat.gatewayLock !== 'unknown' ? chat.gatewayLock : chat.lockUnknown ? 'unreadable' : 'loading';
-  const privacyName = phoneBadge(known, chat.effective.level, lockState, chat.airplane, sessions?.find((s) => s.id === chatId)?.privacy_class);
+  // An open chat has a level of its own, which only the list can tell.
+  const listed = sessions?.find((s) => s.id === chatId);
+  // Words that are stricter than any chat's level stay true without it.
+  const levelUnread = chatId !== null && !listed && known && chat.effective.level !== 'local_only'
+    && chat.gatewayLock !== 'on' && chat.airplane === 'off';
+  const privacyName = levelUnread
+    ? 'Level not known'
+    : phoneBadge(known, chat.effective.level, lockState, chat.airplane, listed?.privacy_class);
   const stricter = known && chat.effective.level !== chat.privacy;
   // Said as long as it holds, also before the models have been found.
   // With Airplane Mode on nothing leaves, so this is not said then.
@@ -248,8 +255,8 @@ export function HomeScreen(props: Props) {
               key={compactFor}
               sid={compactFor}
               chatName={chatName}
-              provider={autoOn ? picked?.provider : chat.selected.provider}
-              modelId={autoOn ? picked?.model_id : chat.selected.model_id}
+              provider={(auto.unknown && !chat.pinModel) || chat.pinUnread ? undefined : autoOn ? picked?.provider : chat.selected.provider}
+              modelId={(auto.unknown && !chat.pinModel) || chat.pinUnread ? undefined : autoOn ? picked?.model_id : chat.selected.model_id}
             />
           </div>
         </Sheet>

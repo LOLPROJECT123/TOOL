@@ -64,7 +64,7 @@ are put back newest first.
 
 ## Where the switch is
 
-On the phone layout, open a chat, tap the Model button above the message box and then "Long chats: shorten automatically". The panel has the choice for that chat (as in all chats, on, off), below it the setting for all chats, the chat's own limit, and what would happen at the next send. The full desktop layout has no switch yet.
+On the phone layout, open a chat, tap the Model button above the message box and then "Long chats: shorten automatically". The panel has the choice for that chat (as in all chats, on, off), below it the setting for all chats, the chat's own limit, and what would happen at the next send. On the full desktop layout, open a chat and press "Auto-compact" by the message box; the same panel opens.
 
 ## Routes (owner only)
 
