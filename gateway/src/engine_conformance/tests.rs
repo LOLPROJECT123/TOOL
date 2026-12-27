@@ -13,6 +13,9 @@ use tower::ServiceExt;
 
 const ROOT: &str = "root-token-for-engine-check-tests";
 
+#[path = "picture_tests.rs"]
+mod pictures;
+
 fn program_name() -> &'static str {
     if cfg!(windows) {
         "llama-server.exe"
@@ -263,7 +266,7 @@ const CITY: &str = r#"{"city":"Paris"}"#;
 
 #[test]
 fn a_200_with_nonsense_never_works() {
-    for check in ALL.into_iter().filter(|c| c.request().is_some()) {
+    for check in ALL {
         for body in ["", "hello", "{}", "[]", r#"{"choices":[]}"#, r#"{"choices":[{"message":"hi"}]}"#, "data: hi\n\n"] {
             assert_eq!(outcome(check, reply(200, body)), Outcome::DoesNotWork, "{} {body}", check.id());
         }
@@ -433,18 +436,23 @@ async fn a_right_answer_to_every_request_works_and_only_fixed_text_is_sent() {
     assert_eq!(run["state"], "done", "{run}");
     assert_eq!(run["standing"], "current");
     for (check, outcome) in outcomes(&run) {
-        let expected = if check == "pictures" { "not_tested" } else { "works" };
-        assert_eq!(outcome, expected, "{check}: {run}");
+        assert_eq!(outcome, "works", "{check}: {run}");
     }
     assert_eq!(one(&run, "embeddings")["note"], "A list of 3 numbers.");
-    assert_eq!(one(&run, "pictures")["tries"], 0);
+    assert_eq!(one(&run, "pictures")["tries"], 1);
     let seen = rig.seen();
-    assert_eq!(seen.len(), 7, "{seen:?}");
-    for (line, check) in seen.iter().zip(ALL) {
+    assert_eq!(seen.len(), 9, "{seen:?}");
+    let sent = ALL.into_iter().flat_map(|check| check.requests().into_iter().map(move |(_, body)| (check, body)));
+    for (line, (check, body)) in seen.iter().zip(sent) {
         let parts: Vec<&str> = line.split('\t').collect();
-        let (_, body) = check.request().unwrap();
-        assert_eq!((parts[0], parts[3]), (check.id(), body));
-        assert!(!body.contains("http") && !body.contains("image"), "{body}");
+        assert_eq!(parts[3], body);
+        if check == Check::Pictures {
+            assert!(parts[0].starts_with("picture_"), "{}", parts[0]);
+        } else {
+            assert_eq!(parts[0], check.id());
+            assert!(!body.contains("image"), "{body}");
+        }
+        assert!(!body.contains("http"), "{body}");
     }
     rig.stop().await;
 }
@@ -464,7 +472,7 @@ async fn a_refused_and_a_wrong_answer_are_each_tried_twice() {
     assert_eq!(brief("json"), ("does_not_work".into(), 2, false));
     assert_eq!(brief("plain"), ("works".into(), 2, true));
     assert_eq!(brief("one_tool"), ("works".into(), 1, false));
-    assert_eq!(rig.seen().len(), 10);
+    assert_eq!(rig.seen().len(), 12);
     rig.stop().await;
 }
 
@@ -572,7 +580,7 @@ async fn a_file_changed_during_a_run_ends_it() {
     assert_eq!(run["state"], "ended_early", "{run}");
     assert_eq!(one(&run, "stream")["outcome"], "not_tested");
     assert_eq!(one(&run, "stream")["tries"], 0);
-    for check in ["stream", "embeddings"] {
+    for check in ["stream", "embeddings", "pictures"] {
         assert_eq!(one(&run, check)["note"], "TOOL's check before sending refused this model, so nothing was sent.");
     }
     assert_eq!(rig.seen().len(), 1);

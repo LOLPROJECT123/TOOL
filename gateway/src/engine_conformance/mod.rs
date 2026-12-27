@@ -9,6 +9,7 @@
 //! Every route is owner only.
 
 mod checks;
+mod pictures;
 mod run;
 mod store;
 #[cfg(test)]

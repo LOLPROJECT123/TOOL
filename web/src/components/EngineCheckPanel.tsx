@@ -94,7 +94,7 @@ export function EngineCheckPanel() {
       </div>
       <p>
         TOOL sends a few short requests of its own to the model running in the llama.cpp server above and looks at the
-        answers. Nothing of yours is sent.
+        answers. To check pictures it also sends two small ones that it makes itself. Nothing of yours is sent.
       </p>
       <p className="engine-check-small">
         A model can answer differently each time. A check shows what happened in these tries, not what always happens.
