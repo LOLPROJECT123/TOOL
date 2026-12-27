@@ -11,6 +11,7 @@ import { Composer } from './Composer';
 import { Messages } from './Messages';
 import { NeedsYou } from './NeedsYou';
 import { ChatRows } from './Sidebar';
+import { Agenda } from './agenda/Agenda';
 import { AIRPLANE_NOTE, AIRPLANE_WORDS } from '../../components/airplane';
 import { LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, choiceName, mayChoose, phoneBadge, type LockState } from '../../components/privacyLevel';
 import { lockLine } from './normalize';
@@ -29,6 +30,8 @@ interface Props {
   setModelsOpen: (open: boolean) => void;
   /** Goes to the Agent screen, when this build has one. */
   openTask: (() => void) | null;
+  /** Opens a screen under More. */
+  openScreen: (id: string) => void;
   active: boolean;
   /** Incremented whenever Home is visited or left, so transient UI resets cleanly. */
   homeVisit: number;
@@ -174,6 +177,7 @@ export function HomeScreen(props: Props) {
               <h1 className="m-greeting">{hello}</h1>
               {chat.startNote && <p className="m-note">{chat.startNote}</p>}
               {!props.signedOut && <NeedsYou active={props.active} reachable={props.reachable} />}
+              {!props.signedOut && <Agenda active={props.active} reachable={props.reachable} open={props.openScreen} />}
               <h2 className="m-subhead">Recent chats</h2>
               {sessionsProblem && !props.signedOut && (
                 <p className="m-problem" role="alert">

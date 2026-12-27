@@ -135,6 +135,10 @@ and unmounted when the owner leaves it.
 - **Home** (`web/src/mobile/home/`): Chat, queue / send-now, `/btw` side
   questions, model picker, the `Local Only` privacy chip, and the composer
   usage meter (`web/src/components/usage-meter/`).
+  Under the greeting, **Today** (`web/src/mobile/home/agenda/`) lists due
+  reminders and the tasks with a time later today, each with a way to
+  Scheduled. It reads when Home is shown and shown again, changes nothing, and
+  a read that failed is "Could not check".
 - **Agent** (`web/src/mobile/agent/`, tab `agent`): View active and recent
   agents, owner-only steps, and stop background commands. Starting agents from
   the phone is not available yet.
