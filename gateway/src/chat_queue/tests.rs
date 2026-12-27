@@ -5,6 +5,7 @@ use super::store::{self, New, MODE_QUEUE, QUEUED, UNSURE};
 use super::*;
 use crate::btw::tests::{call, env, Env, ROOT};
 use crate::principal::{DeviceScope, IssueAgent, IssueDevice};
+use crate::providers::DEAD_ADDRESS;
 use std::future::Future;
 use tokio::sync::Semaphore;
 
@@ -328,18 +329,12 @@ async fn a_failed_reply_pauses_the_queue() {
     assert_eq!(view_of(&e, &sid).await["paused"], REPLY_FAILED);
 }
 
-/// A port nothing listens on.
-fn dead_endpoint() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}/v1", l.local_addr().unwrap())
-}
-
 #[tokio::test]
 async fn a_message_that_gets_no_reply_stays_and_is_not_written_twice() {
     let (e, m) = (env(), model().await);
     let sid = chat(&e, "local_only");
     let mut bad = item(&m, "a", MODE_QUEUE);
-    bad["endpoint"] = json!(dead_endpoint());
+    bad["endpoint"] = json!(format!("{DEAD_ADDRESS}/v1"));
     let (st, v) = owner(&e, "POST", &sid, "/items", Some(bad)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     until("the refusal", || store::paused(&e.db, &sid).unwrap().is_some()).await;
@@ -671,7 +666,7 @@ fn sql(e: &Env, statement: &str, value: &str) {
 
 fn dead_item(m: &Model, text: &str, mode: &str) -> Value {
     let mut v = item(m, text, mode);
-    v["endpoint"] = json!(dead_endpoint());
+    v["endpoint"] = json!(format!("{DEAD_ADDRESS}/v1"));
     v
 }
 

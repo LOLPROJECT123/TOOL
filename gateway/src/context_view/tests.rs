@@ -807,10 +807,8 @@ async fn a_dead_engine_is_not_recorded() {
     for stream in [false, true] {
         let e = env();
         let sid = chat(&e);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let (_, v) = send(&e, &sid, addr, stream, "hello").await;
+        let closed = crate::providers::DEAD_ADDRESS.trim_start_matches("http://").parse().unwrap();
+        let (_, v) = send(&e, &sid, closed, stream, "hello").await;
         assert!(v.to_string().contains("could not be reached"), "stream={stream}: {v}");
         // The non-streamed reply can come back before the row would be written.
         for _ in 0..20 {

@@ -328,10 +328,7 @@ async fn an_unreachable_declining_or_refused_reviewer_is_said_plainly() {
     allow_paid_models(&e);
     let ok = engine(Script::default()).await;
     let declines = engine(Script { finish: "content_filter", ..Script::default() }).await;
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/v1", l.local_addr().unwrap())
-    };
+    let closed = format!("{}/v1", crate::providers::DEAD_ADDRESS);
     let with_second = |second: Value| {
         json!({ "submission": "fn a() {}", "privacy_class": "api_ok", "allow_paid": true,
                 "reviewers": [local("m1", &ok), second, local("m3", &ok)] })

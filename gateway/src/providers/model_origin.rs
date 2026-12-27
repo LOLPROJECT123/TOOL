@@ -598,9 +598,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_engine_that_is_not_running_is_a_failed_call() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
-        drop(listener);
+        let base = format!("{}/v1", crate::providers::DEAD_ADDRESS);
         for provider in ["ollama", "llamacpp"] {
             let req = request(provider, &base, "m", "local_only");
             let failed = (Some(Unreachable.to_string()), false);

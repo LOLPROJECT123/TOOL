@@ -1195,6 +1195,12 @@ thread_local! {
     static TEST_BASE_URLS: std::cell::RefCell<HashMap<String, String>> = Default::default();
 }
 
+/// For "could not connect": nothing here listens on it, and a server bound to
+/// port 0 is never given a port that low, so no other test can answer on it.
+/// Not `NO_STAND_IN`, so that a test can tell the two apart.
+#[cfg(test)]
+pub(crate) const DEAD_ADDRESS: &str = "http://127.0.0.1:1";
+
 /// Where a test's request goes without a stand-in: a port on this computer
 /// where nothing listens.
 #[cfg(test)]
