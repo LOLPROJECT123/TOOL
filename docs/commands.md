@@ -81,7 +81,8 @@ as it is. Nothing is sent to a model. Without a name the copy is called
 
 ## Your own commands
 
-In Settings, under "Your slash commands", save a text with a name. Then type
+In desktop Settings (under "Your slash commands") or phone Settings (under
+"Custom slash commands"), save a text with a name. Then type
 `/name` and some words in the message box: the text appears there with your
 words filled in. You read it and send it. Nothing is sent or run by itself,
 and Undo (or Ctrl+Z / Cmd+Z) brings back what you typed.
