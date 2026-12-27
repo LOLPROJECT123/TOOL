@@ -13,8 +13,6 @@ import {
   formatUtcAndLocalTime,
   HONEST_NOTE,
   INTERVAL_LABELS,
-  manualRunPath,
-  parseManualRunResponse,
   RUN_STATUS_LABELS,
   SCHEDULE_KIND_LABELS,
   scheduleSummary,
@@ -126,7 +124,6 @@ export default function ScheduledScreen() {
   const historySeqRef = useRef(0);
   const formGenRef = useRef(0);
   const deleteGenRef = useRef(0);
-  const runBusyRef = useRef<Set<string>>(new Set());
 
   // History Sheet state (with ref guard so stale responses never show under another task)
   const [historyTask, setHistoryTask] = useState<ScheduledTask | null>(null);
@@ -354,49 +351,6 @@ export default function ScheduledScreen() {
     );
   };
 
-  const refreshHistoryQuietly = async (taskId: string) => {
-    if (historyTaskIdRef.current !== taskId) return;
-    const seq = historySeqRef.current + 1;
-    historySeqRef.current = seq;
-    try {
-      const data = await getJson<{ history: ScheduledRunRecord[] }>(
-        `/api/scheduled/${encodeURIComponent(taskId)}/history`,
-        'Could not load run history',
-      );
-      if (seq !== historySeqRef.current || historyTaskIdRef.current !== taskId || !mountedRef.current) return;
-      if (Array.isArray(data?.history)) setHistoryRuns(data.history);
-    } catch {
-      // Keep the newly recorded run visible if the background refresh fails.
-    }
-  };
-
-  const runNow = async (task: ScheduledTask) => {
-    if (task.status !== 'active' || runBusyRef.current.has(task.id)) return;
-    runBusyRef.current.add(task.id);
-    const name = shortName(task.title);
-    const failed = `Could not run "${name}"`;
-    try {
-      await board.run(
-        task.id,
-        { running: stillRunning('running', name), failed, action: 'run' },
-        async () => {
-          const raw = await getJson<unknown>(manualRunPath(task.id), failed, { method: 'POST' });
-          const parsed = parseManualRunResponse(raw);
-          if (!parsed) throw new Error('unreadable run result');
-          setTasks((prev) => prev.map((t) => (t.id === parsed.task.id ? parsed.task : t)));
-          void loadTasks();
-          if (historyTaskIdRef.current === parsed.task.id) {
-            setHistoryTask(parsed.task);
-            setHistoryRuns((prev) => [parsed.run, ...prev.filter((r) => r.id !== parsed.run.id)]);
-            void refreshHistoryQuietly(parsed.task.id);
-          }
-        },
-      );
-    } finally {
-      runBusyRef.current.delete(task.id);
-    }
-  };
-
   const openDelete = (task: ScheduledTask) => {
     deleteGenRef.current += 1;
     board.seen(task.id);
@@ -520,18 +474,6 @@ export default function ScheduledScreen() {
                 </div>
 
                 <div style={actionsRowStyle}>
-                  {task.status === 'active' && (
-                    <button
-                      type="button"
-                      className="m-pill m-strong"
-                      disabled={isBusy}
-                      aria-label={`Run now: ${task.title}`}
-                      onClick={() => void runNow(task)}
-                    >
-                      <Icon path={PLAY_ICON} size={16} />
-                      <span>Run now</span>
-                    </button>
-                  )}
                   <button
                     type="button"
                     className="m-pill"
