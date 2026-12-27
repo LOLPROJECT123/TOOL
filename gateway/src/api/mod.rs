@@ -1245,6 +1245,7 @@ async fn answer_message(
                 let assistant_ev =
                     append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())
                         .inspect_err(|_| trace.not_saved())?;
+                crate::scheduled::events::happened(&db_bg, crate::scheduled::events::Event::ChatReply);
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
@@ -2232,6 +2233,7 @@ pub(crate) async fn stream_message(
                 };
                 let _ = db_bg.record_usage(&usage);
                 let _ = db_bg.update_session_status(&sid_bg, "idle");
+                if assistant_ev.is_ok() { crate::scheduled::events::happened(&db_bg, crate::scheduled::events::Event::ChatReply); }
                 hub_bg.finish(
                     &sid_bg,
                     &epoch_bg,

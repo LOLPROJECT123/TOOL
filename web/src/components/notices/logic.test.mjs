@@ -136,6 +136,45 @@ test('nothing is read on a timer, and no provider is asked', () => {
 
 // Reminders of scheduled tasks (#140).
 
+test('a reminder for an event says what happened, how often and since when', () => {
+  const event = { kind: 'reminder', key: 'reminder.t', event: 'r', title: 'X', due: '2026-12-20T14:05:00+00:00', late: false, earlier: 0, at_least: false };
+  const since = new Date(event.due).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+  const read = (more) => parseReport({ notices: [{ ...event, ...more }], chat_gaps: [], unread: [], limits: [] });
+  const words = (more) => noticeWords(read(more).notices[0]);
+  assert.equal(words({ happened: 'on_approval_resolved', times: 3 }), `Reminder: “X”: an approval was decided, 3 times since ${since}.`);
+  assert.equal(words({ happened: 'on_session_complete', times: 1 }), `Reminder: “X”: a chat reply finished at ${since}.`);
+  assert.equal(
+    words({ happened: 'on_session_complete', times: 1, earlier: 1 }),
+    `Reminder: “X”: a chat reply finished at ${since}. 1 earlier reminder of it came before.`,
+  );
+  assert.equal(read({ happened: 7, times: 1 }), null);
+});
+
+// As the gateway sends it.
+const sent = {
+  key: 'reminder.3f0e', event: '9a1c', kind: 'reminder', title: 'X', due: '2026-12-20T14:05:00+00:00',
+  late: false, earlier: 0, at_least: false, happened: 'on_approval_resolved', times: 3,
+};
+const sentSince = new Date(sent.due).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+const readSent = (notice) => parseReport({ notices: [notice], chat_gaps: [], unread: [], limits: [] });
+
+test('an event reminder with no usable count is shown without one', () => {
+  const { times: _, ...missing } = sent;
+  for (const notice of [missing, ...[0, -1, 1.5, '3', null].map((times) => ({ ...sent, times }))]) {
+    assert.equal(
+      noticeWords(readSent(notice).notices[0]),
+      `Reminder: “X”: an approval was decided since ${sentSince}; how often is not known.`,
+      JSON.stringify(notice),
+    );
+  }
+});
+
+test('an event with no words here is shown with its name', () => {
+  for (const happened of ['on_something_new', 'constructor']) {
+    assert.equal(noticeWords(readSent({ ...sent, happened }).notices[0]), `Reminder: “X”: ${happened}, 3 times since ${sentSince}.`);
+  }
+});
+
 const reminder = { ...base, kind: 'reminder', title: 'Water the plants', due: '2026-12-20T09:00:00+00:00', late: false, earlier: 0, at_least: false };
 const when = new Date(reminder.due).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
 

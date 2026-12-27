@@ -16,6 +16,8 @@ const LATE_AFTER_SECS: i64 = 300;
 /// How every reminder in the history begins, and what a late one also says.
 pub(crate) const REMINDER: &str = "Reminder: this was due ";
 pub(crate) const REMINDER_LATE: &str = "It is shown late.";
+/// How the history summary of a reminder for an event starts, before the title.
+pub(crate) const REMINDER_EVENT: &str = "Reminder: “";
 /// Most times looked at to get past those already reminded of.
 const MAX_STEPS: usize = 1000;
 fn has_column(conn: &Connection) -> rusqlite::Result<bool> {

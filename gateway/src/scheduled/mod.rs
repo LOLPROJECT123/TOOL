@@ -9,7 +9,8 @@
 //! sanity bounds are enforced. Every route is owner only.
 
 mod due;
-pub(crate) use due::{REMINDER, REMINDER_LATE};
+pub(crate) mod events;
+pub(crate) use due::{REMINDER, REMINDER_EVENT, REMINDER_LATE};
 pub(crate) mod tick;
 #[cfg(test)]
 mod tests;
