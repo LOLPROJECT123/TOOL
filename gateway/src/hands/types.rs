@@ -322,6 +322,7 @@ pub enum Refusal {
     EndedLocked,
     EndedSlept,
     EndedSwitched,
+    FellBehind,
     Administrator,
     FocusElsewhere(String),
     NotInFront(String),
@@ -379,6 +380,7 @@ impl fmt::Display for Refusal {
             Refusal::EndedSwitched => {
                 "Ended: Windows showed its own permission or sign-in screen, or another user took over."
             }
+            Refusal::FellBehind => "TOOL fell behind and could not keep watch, so computer control ended.",
             Refusal::Administrator => {
                 "TOOL was started as administrator. Computer control stays off then, because Windows would \
                  let it reach administrator windows. Start TOOL normally."

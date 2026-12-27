@@ -178,7 +178,7 @@ fn a_proof_is_for_its_own_answer_and_counts_for_one_second() {
         r.draw();
         r.clock.advance(millis(1));
         let proof = FakeWatch::real(SignAnswer::Start, r.s.now());
-        r.clock.advance(millis(late));
+        r.kept_up(millis(late));
         let answered = r.answered(Answered::Real(proof));
         let expected = if ok { Ok(()) } else { Err(Refusal::NeedsRealHand) };
         assert_eq!(answered, expected, "{late} ms");
@@ -513,6 +513,7 @@ fn an_end_says_why() {
         (Halt::Slept, Refusal::EndedSlept),
         (Halt::Switched, Refusal::EndedSwitched),
         (Halt::KeysTaken, Refusal::AnswerKeys),
+        (Halt::NotTicked, Refusal::FellBehind),
     ];
     for (halt, reason) in reasons {
         for state in ["armed", "on", "card", "hand-back", "paused"] {
@@ -689,7 +690,7 @@ fn every_screen_test_is_ignored_and_asks_for_the_runner_first() {
             assert!(ci.contains(&format!("\"$t::{module}{name}\"")), "CI does not run {name}");
         }
     }
-    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (11, 11));
+    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (12, 12));
 }
 
 /// The screen tests run in one place only: CI's own step on Windows.

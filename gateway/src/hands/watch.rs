@@ -53,6 +53,8 @@ pub enum Halt {
     Switched,
     /// Another program has a key that answers the sign.
     KeysTaken,
+    /// No tick reached the watch for too long, and it gave up.
+    NotTicked,
 }
 
 impl Halt {
@@ -66,6 +68,7 @@ impl Halt {
             Halt::Slept => Some(Refusal::EndedSlept),
             Halt::Switched => Some(Refusal::EndedSwitched),
             Halt::KeysTaken => Some(Refusal::AnswerKeys),
+            Halt::NotTicked => Some(Refusal::FellBehind),
         }
     }
 }
@@ -84,6 +87,9 @@ pub trait Watch {
     fn hands_off(&self) -> bool;
     /// The stop key that works now, or `None` if none could be set up.
     fn stop_key(&self) -> Option<StopKey>;
+    /// The session ticked. A watch not told of one for a while gives up by
+    /// itself.
+    fn ticked(&self);
 }
 
 /// The proof that one answer on the sign came from a real key or click. It
@@ -203,6 +209,8 @@ pub mod stand_in {
         /// The owner touches something just as the mark is cleared.
         pub input_at_clear: bool,
         pub stop_key: Option<StopKey>,
+        /// How often the watch was told of a tick.
+        pub ticks: u32,
     }
 
     pub struct FakeWatch(pub Mutex<WatchState>);
@@ -224,6 +232,7 @@ pub mod stand_in {
                 hands_off: true,
                 input_at_clear: false,
                 stop_key: Some(StopKey::CtrlAltEsc),
+                ticks: 0,
             })))
         }
         pub fn owner_touches(&self) {
@@ -263,6 +272,9 @@ pub mod stand_in {
         }
         fn stop_key(&self) -> Option<StopKey> {
             self.0.lock().unwrap().stop_key
+        }
+        fn ticked(&self) {
+            self.0.lock().unwrap().ticks += 1;
         }
     }
 }

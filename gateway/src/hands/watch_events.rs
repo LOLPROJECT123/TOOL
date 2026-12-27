@@ -79,6 +79,13 @@ pub fn went_unseen(runs: &mut u32, system_last: u32, seen_last: u32) -> bool {
     *runs >= 2
 }
 
+/// A running watch that has not been told of a tick for this long gives up.
+const UNTICKED_MS: u64 = 2000;
+
+pub fn gives_up(since_tick_ms: u64) -> bool {
+    since_tick_ms >= UNTICKED_MS
+}
+
 /// What an answer by key needs besides the keys being down, kept from the first
 /// paint of the text on the sign. A click needs none of it.
 #[derive(Default)]

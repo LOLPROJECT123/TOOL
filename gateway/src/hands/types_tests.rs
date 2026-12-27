@@ -62,6 +62,7 @@ fn the_sentences_are_exact() {
         (Refusal::EndedLocked, "Ended: the screen was locked."),
         (Refusal::EndedSlept, "Ended: the computer went to sleep."),
         (Refusal::EndedSwitched, "Ended: Windows showed its own permission or sign-in screen, or another user took over."),
+        (Refusal::FellBehind, "TOOL fell behind and could not keep watch, so computer control ended."),
         (
             Refusal::Administrator,
             "TOOL was started as administrator. Computer control stays off then, because Windows would let it reach administrator windows. Start TOOL normally.",

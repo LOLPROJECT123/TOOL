@@ -8,7 +8,7 @@ use crate::hands::fake::FakeClock;
 use crate::hands::state::SignAnswer;
 use crate::hands::types::SignView;
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -235,6 +235,33 @@ impl Drop for Taken {
         // SAFETY: registered on this thread.
         let _ = unsafe { UnregisterHotKey(HWND(0), self.0) };
     }
+}
+
+/// Told of no tick for two seconds, the watch gives up by itself: its sign
+/// goes, the keys are the owner's again and it says why.
+#[test]
+#[ignore = "needs a real screen: CI's own step runs it"]
+fn hands_ci_an_unticked_watch_gives_up() {
+    let runner = ci_runner();
+    let _one = alone();
+    let watch = WinWatch::for_ci(&runner, FakeClock::new()).unwrap_or_else(|why| panic!("{why}"));
+    shown_sign(&watch, &view(Some(SignAnswer::Continue)));
+    // Longer than the limit, with ticks: it stays.
+    for _ in 0..25 {
+        watch.ticked();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(watch.alive() && watch.sign().up(), "ticked, so it stays");
+    watch.ticked();
+    let last = Instant::now();
+    assert!(within(SECOND * 3, || watch.done.try_recv().is_ok()), "its thread left");
+    assert!(last.elapsed() >= Duration::from_millis(1900), "not early: {:?}", last.elapsed());
+    assert_eq!(watch.halted(), Some(Halt::NotTicked));
+    assert!(!watch.alive() && !watch.sign().up());
+    assert_eq!(window(&watch).0, 0, "no sign is left");
+    // The stop key and the answer keys can be taken again.
+    drop((Taken::new(10, VK_ESCAPE), Taken::new(12, VK_RETURN), Taken::new(13, VK_BACK)));
+    println!("HANDS_UNTICKED ok");
 }
 
 /// With the first stop key taken the second is used; with both, nothing starts

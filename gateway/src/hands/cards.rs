@@ -175,6 +175,7 @@ impl Gate {
             _ => return Err(Refusal::Waiting),
         }
         session.check_time()?;
+        session.check_ticked()?;
         if steps.is_empty() || steps.len() > MAX_STEPS {
             return Err(Refusal::CardSize);
         }

@@ -123,7 +123,7 @@ fn a_card_waits_two_minutes_and_a_yes_needs_a_real_hand() {
     assert_eq!(r.sign(SignAnswer::Yes(Uuid::new_v4())), Err(Refusal::Waiting));
     assert_eq!(r.sign(SignAnswer::Continue), Err(Refusal::Waiting));
     assert_eq!(r.held(), Why::Card);
-    r.clock.advance(secs(120));
+    r.kept_up(secs(120));
     assert_eq!(r.sign(SignAnswer::Yes(id)), Err(Refusal::CardExpired));
     assert!(matches!(r.s.state(), State::Held { pending: None, .. }));
 

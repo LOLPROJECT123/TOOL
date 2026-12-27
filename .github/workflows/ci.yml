@@ -314,6 +314,7 @@ jobs:
             "$t::sign_tests::hands_ci_a_posted_hot_key_answers_nothing" \
             "$t::sign_tests::hands_ci_a_sent_click_answers_nothing" \
             "$t::sign_tests::hands_ci_answer_keys_are_taken_only_for_a_question" \
+            "$t::sign_tests::hands_ci_an_unticked_watch_gives_up" \
             --nocapture --test-threads=1 2>&1 | tee "$log"
           # A test name that matches nothing would pass, so each test's own
           # line is looked for.
@@ -324,6 +325,7 @@ jobs:
           grep -qF 'HANDS_SIGN_DOWN ok' "$log"
           grep -qF 'HANDS_SYSTEM_EVENTS ok' "$log"
           grep -qF 'HANDS_TAKEN_KEY ok' "$log"
+          grep -qF 'HANDS_UNTICKED ok' "$log"
           grep -qF 'HANDS_ANSWER_KEYS ok' "$log"
           grep -qF 'HANDS_POSTED_KEY ok' "$log"
           grep -qF 'HANDS_SIGN_CLICK ok' "$log"

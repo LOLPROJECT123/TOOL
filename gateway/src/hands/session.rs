@@ -43,6 +43,8 @@ pub struct Session {
     /// Since when the sign has shown what there is to answer now: the start, a
     /// card or a pause. An answer proven before then counts for nothing.
     shown_since: Option<Instant>,
+    /// When the last tick came, or the session was armed.
+    ticked: Instant,
 }
 
 impl Session {
@@ -65,6 +67,7 @@ impl Session {
             run: None,
             notice: None,
             shown_since: None,
+            ticked: started,
         }
     }
 
@@ -123,6 +126,27 @@ impl Session {
             return Err(Refusal::TimeUp);
         }
         Ok(())
+    }
+
+    fn fell_behind(&self) -> bool {
+        self.now().duration_since(self.ticked) > TICK_STALE
+    }
+
+    /// Ends the session if its last tick is too old: what has happened since is
+    /// not known.
+    pub(in crate::hands) fn check_ticked(&mut self) -> Result<(), Refusal> {
+        if self.fell_behind() {
+            self.end(Some(Refusal::FellBehind));
+            return Err(Refusal::FellBehind);
+        }
+        Ok(())
+    }
+
+    /// Time passes in a test while the ticks go on, without what a tick would
+    /// decide.
+    #[cfg(test)]
+    pub(in crate::hands) fn stamp(&mut self) {
+        self.ticked = self.now();
     }
 
     pub(in crate::hands) fn acts_used_up(&self) -> bool {
@@ -262,6 +286,7 @@ impl Session {
             _ => return Err(Refusal::Waiting),
         }
         self.check_time()?;
+        self.check_ticked()?;
         self.look = None;
         let mut look = desk.look(&self.apps).map_err(|_| Refusal::Changed)?;
         look.windows.retain(|w| self.apps.contains(&w.app) && why_never(w).is_none());
@@ -325,9 +350,9 @@ impl Session {
         }
     }
 
-    /// An answer to the sign. Start, yes and continue need the sign still up and
-    /// the proof of a real key or click, given just now and after the sign
-    /// showed what is being answered.
+    /// An answer to the sign. Start, yes and continue need a tick just before,
+    /// the sign still up and the proof of a real key or click, given just now
+    /// and after the sign showed what is being answered.
     pub fn on_sign(
         &mut self,
         input: Answered,
@@ -375,6 +400,8 @@ impl Session {
         }
         let problem = if self.time_up() {
             Some(Refusal::TimeUp)
+        } else if needs_hand && self.fell_behind() {
+            Some(Refusal::FellBehind)
         } else if !watch.alive() {
             Some(Refusal::NotSeen)
         } else if watch.stop_key().is_none() {
@@ -467,8 +494,13 @@ impl Session {
         self.notice = Some(problem);
     }
 
-    /// Time passing: limits, the card's wait and the hand-back.
+    /// Time passing: limits, the card's wait and the hand-back. Each tick is
+    /// noted, and the watch of a session that is on is told of it.
     pub fn tick(&mut self, desk: &dyn Desk, watch: &dyn Watch, sign: &dyn Sign) {
+        self.ticked = self.now();
+        if !matches!(self.state, State::Off) {
+            watch.ticked();
+        }
         self.time_passes(desk, watch, sign);
         self.draw(sign, watch);
     }

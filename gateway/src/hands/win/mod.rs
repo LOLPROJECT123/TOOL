@@ -40,6 +40,8 @@ const HELD: [VIRTUAL_KEY; 10] = [
 struct Shared {
     since: Instant,
     beat_ms: AtomicU64,
+    /// When the session last ticked, or the watch was ready.
+    ticked_ms: AtomicU64,
     owner_ms: AtomicU64,
     owner_input: AtomicBool,
     /// 0, or the first mark that ends a session.
@@ -81,6 +83,7 @@ impl Shared {
         Shared {
             since: Instant::now(),
             beat_ms: AtomicU64::new(0),
+            ticked_ms: AtomicU64::new(0),
             owner_ms: AtomicU64::new(NEVER),
             owner_input: AtomicBool::new(false),
             halt: AtomicU8::new(0),
@@ -113,6 +116,15 @@ impl Shared {
 
     fn beat(&self) {
         self.beat_ms.store(self.now_ms(), SeqCst);
+    }
+
+    fn ticked(&self) {
+        self.ticked_ms.store(self.now_ms(), SeqCst);
+    }
+
+    /// Since the last tick.
+    fn since_tick_ms(&self) -> u64 {
+        self.now_ms().saturating_sub(self.ticked_ms.load(SeqCst))
     }
 
     fn owner_seen(&self) {
@@ -186,6 +198,7 @@ fn code(halt: Halt) -> u8 {
         Halt::Slept => 3,
         Halt::Switched => 4,
         Halt::KeysTaken => 5,
+        Halt::NotTicked => 6,
     }
 }
 
@@ -197,6 +210,7 @@ fn marked(code: u8) -> Option<Halt> {
         3 => Some(Halt::Slept),
         4 => Some(Halt::Switched),
         5 => Some(Halt::KeysTaken),
+        6 => Some(Halt::NotTicked),
         _ => None,
     }
 }
@@ -333,5 +347,9 @@ impl Watch for WinWatch {
             2 => Some(StopKey::CtrlAltF12),
             _ => None,
         }
+    }
+
+    fn ticked(&self) {
+        self.shared.ticked();
     }
 }

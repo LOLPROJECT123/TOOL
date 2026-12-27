@@ -92,6 +92,8 @@ impl Setup {
             return Err(Refusal::NotSeen);
         }
         self.shared.beat();
+        // The wait for the first tick starts when the watch is ready.
+        self.shared.ticked();
         Ok(())
     }
 
@@ -131,6 +133,11 @@ impl Setup {
             self.shared.ends(Halt::Slept);
         }
         self.shared.beat();
+        if events::gives_up(self.shared.since_tick_ms()) {
+            // Nobody keeps up with the session: everything is given back.
+            self.shared.ends(Halt::NotTicked);
+            self.shared.died();
+        }
         let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         // SAFETY: the record is ours and its size is set.
         let told = unsafe { GetLastInputInfo(&mut last) }.as_bool();

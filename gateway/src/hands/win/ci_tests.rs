@@ -7,7 +7,9 @@ mod sign_tests;
 
 use super::{Halt, StopKey, Watch, WinWatch};
 use crate::hands::fake::FakeClock;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND};
@@ -43,9 +45,38 @@ fn alone() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A watch that is told of a tick now and then, as a session's watch is, so it
+/// does not give up while a test works with it.
+struct Kept {
+    watch: WinWatch,
+    over: Arc<AtomicBool>,
+}
+
+impl Deref for Kept {
+    type Target = WinWatch;
+    fn deref(&self) -> &WinWatch {
+        &self.watch
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.over.store(true, SeqCst);
+    }
+}
+
 /// A running watch whose first beats have passed.
-fn started(runner: &CiRunner) -> WinWatch {
+fn started(runner: &CiRunner) -> Kept {
     let watch = WinWatch::for_ci(runner, FakeClock::new()).unwrap_or_else(|why| panic!("{why}"));
+    let (shared, over) = (watch.shared.clone(), Arc::new(AtomicBool::new(false)));
+    let theirs = over.clone();
+    std::thread::spawn(move || {
+        while !theirs.load(SeqCst) {
+            shared.ticked();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let watch = Kept { watch, over };
     std::thread::sleep(Duration::from_millis(500));
     assert!(watch.alive(), "the watch beats");
     watch
