@@ -21,6 +21,7 @@ fn the_service_rules_are_these_and_stand_in_every_profile() {
         [
             "(deny mach-lookup",
             "(allow mach-lookup",
+            "(allow mach-lookup",
             "(deny mach-register",
             "(deny lsopen",
             "(deny appleevent-send",
@@ -29,11 +30,15 @@ fn the_service_rules_are_these_and_stand_in_every_profile() {
             "(deny distributed-notification-post",
         ]
     );
-    assert_eq!(RULES[1].matches("(global-name \"com.apple.").count(), 5);
-    assert_eq!(RULES[1].matches("-name").count(), 5, "names only, no patterns");
+    assert_eq!(RULES[2].matches("(global-name \"com.apple.").count(), 5);
+    let graphics = "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))";
+    assert_eq!(RULES[1], graphics);
+    assert_eq!(rules().matches("-name").count(), 6, "five names and one xpc name, no patterns");
     for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Container] {
         let text = profile(mode.clone(), "/not-there/project").unwrap();
         assert!(text.contains(&format!("(deny file-write*){}", rules())), "{mode:?}: {text}");
+        assert_eq!(text.matches(graphics).count(), 1, "{mode:?}: {text}");
+        assert_eq!(text.matches("xpc-service").count(), 1, "one xpc name and no pattern: {mode:?}: {text}");
     }
 }
 
@@ -259,5 +264,103 @@ mod macos {
                       && echo f > f && git add f && git commit -q -m one && git log --format=%an";
         let out = asked(&ws, &["/bin/sh", "-c", script], Some(&home)).await;
         assert_eq!(String::from_utf8_lossy(&out.stdout), "x\n", "{out:?}");
+    }
+
+    fn drained(pipe: Option<impl std::io::Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut all);
+            }
+            let _ = send.send(all);
+        });
+        receive
+    }
+
+    /// Runs `command` for at most `seconds`. `None` when it did not start or
+    /// did not end in time; it is then ended.
+    fn bounded(mut command: Command, seconds: u64) -> Option<Output> {
+        use std::process::Stdio;
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().ok()?;
+        let (stdout, stderr) = (drained(child.stdout.take()), drained(child.stderr.take()));
+        let end = std::time::Instant::now() + Duration::from_secs(seconds);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let text = |from: std::sync::mpsc::Receiver<Vec<u8>>| from.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+                    return Some(Output { status, stdout: text(stdout), stderr: text(stderr) });
+                }
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// `parts` under `profile` in `ws`, started directly, with the folder as
+    /// the home and the temporary folder.
+    fn under(profile: &str, ws: &Path, parts: &[&str]) -> Command {
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.arg("-p").arg(profile).args(parts).current_dir(ws).env_clear();
+        command.env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", ws).env("TMPDIR", ws);
+        command
+    }
+
+    /// The profile of a run in `ws`.
+    fn of_a_run(ws: &Path) -> String {
+        profile(SandboxMode::WorkspaceWrite, ws.to_str().unwrap()).unwrap()
+    }
+
+    /// Makes the default device and compiles a compute function from source.
+    const METAL: &str = "#import <Foundation/Foundation.h>\n\
+        #import <Metal/Metal.h>\n\
+        int main(void) {\n\
+          @autoreleasepool {\n\
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();\n\
+            NSError *error = nil;\n\
+            id<MTLLibrary> library = [device newLibraryWithSource:@\"kernel void nothing(device float *x [[buffer(0)]]) { x[0] = 1; }\" options:nil error:&error];\n\
+            id<MTLFunction> function = [library newFunctionWithName:@\"nothing\"];\n\
+            BOOL pipeline = function != nil && [device newComputePipelineStateWithFunction:function error:&error] != nil;\n\
+            printf(\"device %s, library %s, pipeline %s\", device ? \"yes\" : \"no\", library ? \"yes\" : \"no\", pipeline ? \"yes\" : \"no\");\n\
+            if (!pipeline && error != nil) printf(\", error %s %ld\", [[error domain] UTF8String], (long)[error code]);\n\
+            printf(\"\\n\");\n\
+          }\n\
+          return 0;\n\
+        }\n";
+
+    /// A program that compiles for the graphics processor does so under the
+    /// rules too, where it does without a sandbox.
+    #[test]
+    fn a_command_can_use_the_graphics_processor() {
+        if !real_sandbox_or_skip("a_command_can_use_the_graphics_processor") {
+            return;
+        }
+        let (_t, ws, _outside) = fixture();
+        std::fs::write(ws.join("metal.m"), METAL).unwrap();
+        let mut build = Command::new("/usr/bin/cc");
+        build.args(["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreGraphics", "metal.m", "-o", "metal"]);
+        build.current_dir(&ws);
+        let said = |o: Option<Output>| match o {
+            Some(o) if !o.stdout.is_empty() => String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
+            Some(o) => format!("no answer, {}", o.status),
+            None => "no answer in time".to_string(),
+        };
+        let all = "device yes, library yes, pipeline yes";
+        let program = ws.join("metal");
+        let program = program.to_str().unwrap();
+        let built = bounded(build, 120).is_some_and(|o| o.status.success());
+        let control = if built { said(bounded(Command::new(program), 60)) } else { "the program was not built".to_string() };
+        if control != all {
+            // Where a sandbox is required the machine can do this.
+            assert!(!sandbox_required_for_test(), "control: {control}");
+            println!("EVIDENCE a_command_can_use_the_graphics_processor: not decided on this machine");
+            return;
+        }
+        assert_eq!(said(bounded(under(&of_a_run(&ws), &ws, &[program]), 60)), all);
     }
 }
