@@ -3340,6 +3340,11 @@ fn build_isolated_command(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            // The command's own temporary files go to its own home; the
+            // system's temporary folders are not writable for it.
+            if let Some(h) = home {
+                cmd.env("TMPDIR", h);
+            }
             cmd
         }
         SandboxTier::WindowsAppContainer => return Ok(None),

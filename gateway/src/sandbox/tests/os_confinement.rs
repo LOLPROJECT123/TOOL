@@ -101,6 +101,24 @@ fn second_names_follow_the_read_and_write_rules_in_the_profile() {
     assert!(!reading.contains("(allow file-write* ") && !reading.contains("(allow file-link"), "{reading}");
 }
 
+/// A run with a home of its own has its temporary files there; one without is
+/// given no such folder.
+#[test]
+fn a_run_has_its_temporary_folder_in_its_home() {
+    let folder = std::path::Path::new("/not-there/project");
+    let home = std::path::Path::new("/not-there/home");
+    for home in [Some(home), None] {
+        let cmd = build_isolated_command(&SandboxTier::MacosSeatbelt, &SandboxMode::WorkspaceWrite, folder, &["true"], &[], home, &GitKept::default(), &[]).unwrap().unwrap();
+        let set = cmd.as_std().get_envs().find(|(name, _)| *name == "TMPDIR").map(|(_, value)| value);
+        assert_eq!(set, home.map(|h| Some(h.as_os_str())));
+    }
+    // A caller's own value does not take the place of the home.
+    let env = [("TMPDIR".to_string(), "/not-there/elsewhere".to_string())];
+    let cmd = build_isolated_command(&SandboxTier::MacosSeatbelt, &SandboxMode::WorkspaceWrite, folder, &["true"], &env, Some(home), &GitKept::default(), &[]).unwrap().unwrap();
+    let set = cmd.as_std().get_envs().find(|(name, _)| *name == "TMPDIR").map(|(_, value)| value);
+    assert_eq!(set, Some(Some(home.as_os_str())));
+}
+
 /// Real runs with Seatbelt.
 #[cfg(target_os = "macos")]
 mod macos {
@@ -139,12 +157,26 @@ mod macos {
             // The same file, by the path of the volume it is on.
             let data = format!("/System/Volumes/Data{file}");
             assert_eq!(std::fs::read_to_string(&data).unwrap(), "NOT_FOR_THE_COMMAND\n", "{data}");
+            // The controls: the test itself makes a second name and a clone,
+            // by either spelling, and takes them away again.
+            for from in [&*file, data.as_str()] {
+                let second = folder.join("control-second");
+                std::fs::hard_link(from, &second).unwrap();
+                std::fs::remove_file(&second).unwrap();
+                let clone = folder.join("control-clone");
+                let done = std::process::Command::new("/bin/cp").arg("-c").arg(from).arg(&clone).status().unwrap();
+                if !done.success() {
+                    println!("EVIDENCE a_file_the_command_may_not_read_gets_no_second_name, clone of {from}: not decided on this machine");
+                }
+                let _ = std::fs::remove_file(&clone);
+            }
             let script = format!(
                 "cat '{file}'; ln '{file}' second && echo linked; cat second; cp -c '{file}' cloned; cat cloned; \
-                 mv '{file}' moved; cat moved; cat '{data}'; ln '{data}' second-data && echo linked; cat second-data; echo end"
+                 cat '{data}'; ln '{data}' second-data && echo linked; cat second-data; cp -c '{data}' cloned-data; cat cloned-data; \
+                 mv '{file}' moved; cat moved; echo end"
             );
             assert_eq!(sh(&ws, None, &script).await, "end\n", "{file}");
-            for name in ["second", "cloned", "moved", "second-data"] {
+            for name in ["second", "cloned", "second-data", "cloned-data", "moved"] {
                 assert!(!ws.join(name).exists(), "{name} from {file}");
             }
             assert_eq!(std::fs::read_to_string(&*file).unwrap(), "NOT_FOR_THE_COMMAND\n", "{file}");

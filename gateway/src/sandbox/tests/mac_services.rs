@@ -261,8 +261,8 @@ mod macos {
             assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&control.stdout), "{shell:?}: {out:?}");
         }
         // A small C program is compiled and run, and python3 runs.
-        // A run gets no TMPDIR, and the compiler writes a file of its own.
-        let script = "export TMPDIR=\"$HOME\"; printf 'int main(){return 0;}' > t.c && cc t.c -o t && ./t && echo ran";
+        // The compiler writes a temporary file, which the run's TMPDIR takes.
+        let script = "printf 'int main(){return 0;}' > t.c && cc t.c -o t && ./t && echo ran";
         let out = asked(&ws, &["/bin/sh", "-c", script], Some(&home)).await;
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n", "{out:?}");
         let out = asked(&ws, &["/bin/sh", "-c", "python3 -c 'print(1)'"], Some(&home)).await;
