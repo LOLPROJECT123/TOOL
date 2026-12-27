@@ -3,14 +3,22 @@ import {
   MAX_MAX_RESULTS,
   MIN_MAX_RESULTS,
   buildCitedSearchPayload,
+  noMatches,
   parseSearchChannelsEnvelope,
   parseSearchResponse,
   type CitedSearchResponse,
   type SearchChannel,
   type SearchChannelInfo,
 } from './citedSearch';
+import { AIRPLANE_WORDS, airplaneOf, type AirplaneState } from './airplane';
+import { LOCK_WORDS, lockStateOf, type LockState } from './privacyLevel';
+import { onShownAgain } from './shownAgain';
 
 const REQUEST_TIMEOUT_MS = 30000;
+const NO_ANSWER = `TOOL did not answer within ${REQUEST_TIMEOUT_MS / 1000} seconds.`;
+const timedOut = (e: unknown) => (e as { name?: unknown } | null)?.name === 'TimeoutError';
+// How the two switches stand. Unknown until read, and counted as on.
+const UNREAD: { lock: LockState; airplane: AirplaneState } = { lock: 'loading', airplane: 'loading' };
 
 const CHANNEL_LABELS: Record<SearchChannel, string> = {
   local_workspace: 'Local Workspace (files)',
@@ -39,7 +47,7 @@ export function CitedSearchPanel() {
   const busyRef = useRef(false);
 
   const [channels, setChannels] = useState<SearchChannelInfo[] | null>(null);
-  const [localOnly, setLocalOnly] = useState<boolean | null>(null);
+  const [switches, setSwitches] = useState(UNREAD);
   const [channelsLoading, setChannelsLoading] = useState(true);
   const [channelsError, setChannelsError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
@@ -60,16 +68,24 @@ export function CitedSearchPanel() {
 
   useEffect(() => {
     let gone = false;
+    const readSwitches = async () => {
+      const answer = await fetch('/api/settings/local-only', { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      if (!gone) setSwitches({ lock: lockStateOf(answer), airplane: airplaneOf(answer) });
+    };
     const read = async () => {
       try {
         const res = await fetch('/api/search/channels', {
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         });
-        const data: unknown = await res.json().catch(() => null);
+        const data: unknown = await res.json().catch((e) => {
+          if (timedOut(e)) throw e;
+          return null;
+        });
         if (gone || !mountedRef.current) return;
         if (!res.ok) {
           setChannels(null);
-          setLocalOnly(null);
           setChannelsError(
             readErrorMessage(data, `Could not load search channels (HTTP ${res.status}).`),
           );
@@ -78,18 +94,15 @@ export function CitedSearchPanel() {
         const parsed = parseSearchChannelsEnvelope(data);
         if (!parsed) {
           setChannels(null);
-          setLocalOnly(null);
           setChannelsError('Search channels response could not be read.');
           return;
         }
-        setLocalOnly(parsed.local_only);
         setChannels(parsed.search_channels);
         setChannelsError(null);
-      } catch {
+      } catch (e) {
         if (gone || !mountedRef.current) return;
         setChannels(null);
-        setLocalOnly(null);
-        setChannelsError('Could not reach TOOL to load search channels.');
+        setChannelsError(timedOut(e) ? `${NO_ANSWER} The search channels were not read.` : 'Could not reach TOOL to load search channels.');
       } finally {
         if (!gone && mountedRef.current) {
           setChannelsLoading(false);
@@ -97,25 +110,37 @@ export function CitedSearchPanel() {
       }
     };
     void read();
+    void readSwitches();
     return () => {
       gone = true;
     };
   }, [reload]);
 
+  // What was read before is not current once it is being read again.
+  // A channel that searches the web is said to be allowed only while both
+  // switches are known to be off.
+  const webOpen = switches.lock === 'off' && switches.airplane === 'off';
+  const allowedNow = (ch: SearchChannelInfo) => ch.allowed_now && (ch.allowed_in_local_only || webOpen);
+
   const refreshChannels = () => {
+    setSwitches(UNREAD);
+    setChannels(null);
     setChannelsLoading(true);
     setChannelsError(null);
     setReload((n) => n + 1);
   };
+
+  // Shown again: a switch may have been turned meanwhile.
+  useEffect(() => onShownAgain(refreshChannels), []);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (busyRef.current) return;
 
     const built = buildCitedSearchPayload(query, channel, maxResults);
+    // Nothing was sent: the results already shown stay.
     if (!built.ok) {
       setSearchError(built.error);
-      setResult(null);
       return;
     }
 
@@ -131,7 +156,10 @@ export function CitedSearchPanel() {
         body: JSON.stringify(built.payload),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
-      const data: unknown = await res.json().catch(() => null);
+      const data: unknown = await res.json().catch((e) => {
+        if (timedOut(e)) throw e;
+        return null;
+      });
       if (!mountedRef.current) return;
       if (!res.ok) {
         setSearchError(
@@ -145,9 +173,9 @@ export function CitedSearchPanel() {
         return;
       }
       setResult(parsed);
-    } catch {
+    } catch (e) {
       if (!mountedRef.current) return;
-      setSearchError('Could not reach TOOL to run cited search.');
+      setSearchError(timedOut(e) ? `${NO_ANSWER} The search has no result.` : 'Could not reach TOOL to run cited search.');
     } finally {
       busyRef.current = false;
       if (mountedRef.current) {
@@ -161,11 +189,6 @@ export function CitedSearchPanel() {
       <div className="card-header">
         <h2 className="card-title">Cited Search Channels</h2>
         <div className="control-group">
-          {localOnly !== null && (
-            <span className={`badge ${localOnly ? 'local' : 'warn'}`}>
-              {localOnly ? 'Local Only: ON' : 'Local Only: OFF'}
-            </span>
-          )}
           <button
             type="button"
             className="btn sm"
@@ -179,8 +202,11 @@ export function CitedSearchPanel() {
 
       <p className="muted-sm" style={{ marginTop: 0 }}>
         Search workspace files with [N] line citations or query a server-configured loopback
-        meta-search engine. Non-local channels are blocked in Local Only mode, and
-        WebResearchMcp is not yet implemented.
+        meta-search engine. Channels that search the web are blocked while Local Only or
+        Airplane Mode is on, and web research is not built yet.
+      </p>
+      <p className="muted-sm switch-line" role="status">
+        Local Only lock: {LOCK_WORDS[switches.lock]} · Airplane Mode: {AIRPLANE_WORDS[switches.airplane]}
       </p>
 
       {channelsLoading && channels === null && (
@@ -220,15 +246,12 @@ export function CitedSearchPanel() {
                   marginBottom: 4,
                 }}
               >
-                <strong style={{ fontSize: 13 }}>{ch.name}</strong>
-                <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  {ch.channel}
-                </span>
+                <strong style={{ fontSize: 13 }}>{CHANNEL_LABELS[ch.channel]}</strong>
                 <span className={`badge ${ch.allowed_in_local_only ? 'local' : 'warn'}`}>
-                  {ch.allowed_in_local_only ? 'Local Only: allowed' : 'Local Only: blocked'}
+                  {ch.allowed_in_local_only ? 'Stays on this computer' : 'Searches the web'}
                 </span>
-                <span className={`badge ${ch.allowed_now ? 'local' : 'warn'}`}>
-                  {ch.allowed_now ? 'Allowed now' : 'Blocked now'}
+                <span className={`badge ${allowedNow(ch) ? 'local' : 'warn'}`}>
+                  {allowedNow(ch) ? 'Allowed now' : 'Blocked now'}
                 </span>
                 <span className={`badge ${ch.implemented ? 'local' : 'warn'}`}>
                   {ch.implemented ? 'Implemented' : 'Not implemented'}
@@ -261,7 +284,7 @@ export function CitedSearchPanel() {
               ? channels.map((ch) => (
                   <option key={ch.channel} value={ch.channel}>
                     {CHANNEL_LABELS[ch.channel] ?? ch.name}
-                    {!ch.implemented ? ' (unavailable)' : !ch.allowed_now ? ' (blocked)' : ''}
+                    {!ch.implemented ? ' (unavailable)' : !allowedNow(ch) ? ' (blocked)' : ''}
                   </option>
                 ))
               : (Object.keys(CHANNEL_LABELS) as SearchChannel[]).map((ch) => (
@@ -303,17 +326,16 @@ export function CitedSearchPanel() {
             style={{ marginBottom: 10, justifyContent: 'space-between', flexWrap: 'wrap' }}
           >
             <span className="mono" style={{ fontSize: 12.5 }}>
-              {result.hits.length} hit{result.hits.length === 1 ? '' : 's'} on{' '}
-              {result.channel_used}
+              {`${result.hits.length} match${result.hits.length === 1 ? '' : 'es'} in ${CHANNEL_LABELS[result.channel_used]}`}
             </span>
             <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              {result.elapsed_ms} ms ({result.metric_source})
+              {result.elapsed_ms} ms{result.metric_source === 'measured' ? ', measured' : ''}
             </span>
           </div>
 
           {result.hits.length === 0 ? (
             <p className="muted-sm" style={{ margin: 0 }}>
-              No matches found for &ldquo;{result.query}&rdquo;.
+              {noMatches(result.query, result.channel_used)}
             </p>
           ) : (
             <div style={{ display: 'grid', gap: 8 }}>
