@@ -459,8 +459,7 @@ async fn refusals_send_nothing_anywhere() {
 async fn a_failed_model_is_not_replaced_by_another() {
     let e = env();
     let o = others(&e, "decidetest-fallback").await;
-    let closed = crate::providers::closed_address::ClosedAddress::new().await;
-    let dead = format!("{}/v1", closed.url());
+    let dead = format!("{}/v1", crate::providers::DEAD_ADDRESS);
     crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&dead), "owner").unwrap();
     let (st, v) = call(&e.app, "POST", "/api/decide", ROOT, Some(choice("hello", &["a", "b"]))).await;
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{v}");

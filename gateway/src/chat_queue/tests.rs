@@ -5,7 +5,7 @@ use super::store::{self, New, MODE_QUEUE, QUEUED, UNSURE};
 use super::*;
 use crate::btw::tests::{call, env, Env, ROOT};
 use crate::principal::{DeviceScope, IssueAgent, IssueDevice};
-use crate::providers::closed_address::ClosedAddress;
+use crate::providers::DEAD_ADDRESS;
 use std::future::Future;
 use tokio::sync::Semaphore;
 
@@ -334,8 +334,7 @@ async fn a_message_that_gets_no_reply_stays_and_is_not_written_twice() {
     let (e, m) = (env(), model().await);
     let sid = chat(&e, "local_only");
     let mut bad = item(&m, "a", MODE_QUEUE);
-    let dead = ClosedAddress::new().await;
-    bad["endpoint"] = json!(format!("{}/v1", dead.url()));
+    bad["endpoint"] = json!(format!("{DEAD_ADDRESS}/v1"));
     let (st, v) = owner(&e, "POST", &sid, "/items", Some(bad)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     until("the refusal", || store::paused(&e.db, &sid).unwrap().is_some()).await;
@@ -665,9 +664,9 @@ fn sql(e: &Env, statement: &str, value: &str) {
     .unwrap();
 }
 
-fn dead_item(dead: &ClosedAddress, m: &Model, text: &str, mode: &str) -> Value {
+fn dead_item(m: &Model, text: &str, mode: &str) -> Value {
     let mut v = item(m, text, mode);
-    v["endpoint"] = json!(format!("{}/v1", dead.url()));
+    v["endpoint"] = json!(format!("{DEAD_ADDRESS}/v1"));
     v
 }
 
@@ -696,13 +695,12 @@ async fn a_revoked_sign_in_sends_nothing_more() {
 
 #[tokio::test]
 async fn a_pause_holds_a_second_message_that_asked_to_go_at_once() {
-    let dead = ClosedAddress::new().await;
     let (e, m) = (env(), model().await);
     let sid = chat(&e, "local_only");
     let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (_, code) = e.db.create_pending_approval(&sid, "run", "high", &expires).unwrap();
     add(&e, &m, &sid, "b", MODE_INTERRUPT).await;
-    let (st, v) = owner(&e, "POST", &sid, "/items", Some(dead_item(&dead, &m, "c", MODE_INTERRUPT))).await;
+    let (st, v) = owner(&e, "POST", &sid, "/items", Some(dead_item(&m, "c", MODE_INTERRUPT))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     e.db.decide_approval(&code, "denied", "owner", None).unwrap();
     // "c" moved to the front, gets no reply, and "b" must then wait.
@@ -715,11 +713,10 @@ async fn a_pause_holds_a_second_message_that_asked_to_go_at_once() {
 /// gateway stops, before or after it was written again.
 #[tokio::test]
 async fn a_crash_after_an_earlier_refusal_loses_no_message() {
-    let dead = ClosedAddress::new().await;
     for wrote_again in [false, true] {
         let (e, m) = (env(), model().await);
         let sid = chat(&e, "local_only");
-        let (st, _) = owner(&e, "POST", &sid, "/items", Some(dead_item(&dead, &m, "a", MODE_QUEUE))).await;
+        let (st, _) = owner(&e, "POST", &sid, "/items", Some(dead_item(&m, "a", MODE_QUEUE))).await;
         assert_eq!(st, StatusCode::OK);
         paused_and_gone(&e, &sid, NOT_SENT).await;
         m.release(100);
@@ -739,10 +736,9 @@ async fn a_crash_after_an_earlier_refusal_loses_no_message() {
 
 #[tokio::test]
 async fn a_line_answered_again_belongs_to_that_attempt() {
-    let dead = ClosedAddress::new().await;
     let (e, m) = (env(), model().await);
     let sid = chat(&e, "local_only");
-    let (st, _) = owner(&e, "POST", &sid, "/items", Some(dead_item(&dead, &m, "a", MODE_QUEUE))).await;
+    let (st, _) = owner(&e, "POST", &sid, "/items", Some(dead_item(&m, "a", MODE_QUEUE))).await;
     assert_eq!(st, StatusCode::OK);
     paused_and_gone(&e, &sid, NOT_SENT).await;
     sql(&e, "UPDATE chat_queue SET endpoint = ?1", &m.endpoint);

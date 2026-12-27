@@ -4,7 +4,7 @@
 use super::store::{self, Recorder, Row};
 use super::tests::{call, chat, engine, env, request, table_text, Engine, Env, ROOT};
 use super::{export, Attrs, Kind, Origin, Span, Status};
-use crate::providers::closed_address::ClosedAddress;
+use crate::providers::DEAD_ADDRESS;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -373,8 +373,7 @@ async fn a_team_whose_later_member_declines_is_declined() {
 #[tokio::test]
 async fn an_engine_that_is_not_running_is_recorded_as_one() {
     // An address nothing listens on.
-    let closed = ClosedAddress::new().await;
-    let url = closed.url();
+    let url = DEAD_ADDRESS.to_string();
     for way in [Origin::ImprovePrompt, Origin::Decision, Origin::Team] {
         let e = env();
         let mut asked = prepare(&e, way, &url, "word", 1.0);

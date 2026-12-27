@@ -372,17 +372,31 @@ fn a_private_folder_with_a_second_name_a_pipe_or_a_socket_is_not_read() {
     }
 }
 
+/// Writes a script that can be run at once. A child process writes it, so this
+/// process never has it open for writing: a program that another test starts
+/// meanwhile would keep that handle for a moment, and the script could not run
+/// ("Text file busy").
+fn write_script(path: &Path, text: &str) {
+    let mut child = Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("sh");
+    // The pipe closes with this line, which ends `cat`.
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(child.wait().expect("sh").success(), "could not write {}", path.display());
+}
+
 /// A hook file on every ref change does not run for TOOL's calls.
 #[test]
 fn a_hook_file_does_not_run_for_the_take_over() {
-    use std::os::unix::fs::PermissionsExt;
     let run = Run::new();
     let new = run.commit("b.txt");
     let marker = run.root.join("by-file");
     let hook = run.git_dir.join("hooks/reference-transaction");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, format!("#!/bin/sh\necho ran >> '{}'\n", marker.display())).unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&hook, &format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()));
     // The control: the owner's own change of a ref starts the file.
     run.owner(&["update-ref", "refs/control", "HEAD"]);
     assert!(marker.exists(), "the hook is in effect");

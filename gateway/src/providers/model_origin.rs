@@ -598,8 +598,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_engine_that_is_not_running_is_a_failed_call() {
-        let closed = crate::providers::closed_address::ClosedAddress::new().await;
-        let base = format!("{}/v1", closed.url());
+        let base = format!("{}/v1", crate::providers::DEAD_ADDRESS);
         for provider in ["ollama", "llamacpp"] {
             let req = request(provider, &base, "m", "local_only");
             let failed = (Some(Unreachable.to_string()), false);

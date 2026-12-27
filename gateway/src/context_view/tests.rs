@@ -807,8 +807,8 @@ async fn a_dead_engine_is_not_recorded() {
     for stream in [false, true] {
         let e = env();
         let sid = chat(&e);
-        let closed = crate::providers::closed_address::ClosedAddress::new().await;
-        let (_, v) = send(&e, &sid, closed.addr, stream, "hello").await;
+        let closed = crate::providers::DEAD_ADDRESS.trim_start_matches("http://").parse().unwrap();
+        let (_, v) = send(&e, &sid, closed, stream, "hello").await;
         assert!(v.to_string().contains("could not be reached"), "stream={stream}: {v}");
         // The non-streamed reply can come back before the row would be written.
         for _ in 0..20 {

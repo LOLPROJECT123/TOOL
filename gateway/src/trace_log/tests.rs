@@ -736,10 +736,9 @@ fn the_module_has_no_way_to_send_anything() {
 #[tokio::test]
 async fn an_engine_that_is_not_running_is_a_failure_not_a_refusal() {
     let e = env();
-    let closed = crate::providers::closed_address::ClosedAddress::new().await;
     for stream in [false, true] {
         let sid = chat(&e, "c");
-        send(&e, &sid, &closed.url(), stream, "hi").await;
+        send(&e, &sid, crate::providers::DEAD_ADDRESS, stream, "hi").await;
         let rows = recorded(&e, &sid).await;
         for kind in ["turn", "model_call"] {
             let r = of(&rows, kind);
