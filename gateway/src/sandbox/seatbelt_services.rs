@@ -1,9 +1,10 @@
-//! macOS: which requests to the system's services a sandboxed command may
-//! make. Whole kinds of request are refused, and what build tools need is
-//! allowed by name, so a service nobody listed is refused as well.
+//! macOS: which requests to the system a sandboxed command may make: of its
+//! services and of other programs. Whole kinds of request are refused, and
+//! what build tools need is allowed by name, so what nobody listed is refused
+//! as well.
 
 /// The rules, in the order they stand in the profile (later rules win).
-pub(crate) const RULES: [&str; 9] = [
+pub(crate) const RULES: [&str; 15] = [
     "(deny mach-lookup)",
     // The system service that prepares programs for the graphics processor, so
     // a command can use it for calculations.
@@ -25,6 +26,18 @@ pub(crate) const RULES: [&str; 9] = [
     "(deny job-creation)",
     "(deny user-preference-read user-preference-write)",
     "(deny distributed-notification-post)",
+    // Signals: to what the command itself started, so that shells and test
+    // runners still end their own children. TOOL's Stop is not a request of
+    // the command.
+    "(deny signal)",
+    "(allow signal (target same-sandbox))",
+    // Arguments and environment of other programs; what the command itself
+    // started it may still look at.
+    "(deny process-info*)",
+    "(allow process-info* (target same-sandbox))",
+    // By prefix: the name asked for can carry the number of a program.
+    "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))",
+    "(deny mach-priv*)",
 ];
 
 /// The part of the profile these rules make.

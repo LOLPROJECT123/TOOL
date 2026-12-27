@@ -185,8 +185,10 @@ installed but user namespaces turned off, commands are not run.
 - A command can use the graphics card for calculations. For that it reaches
   one macOS service more, the one that prepares programs for the card
   (`com.apple.MTLCompilerService`).
-- A run gets no `TMPDIR` of its own. A compiler needs one: start the command
+- A run gets no `TMPDIR` of its own. A compiler may need one: start the command
   with `export TMPDIR="$HOME"`.
+- A command can signal only the programs it started, and does not see the
+  details of other programs. Stop in TOOL ends a run as before.
 
 ## If TOOL says the hooks folder is a link
 
