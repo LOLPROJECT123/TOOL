@@ -1,5 +1,6 @@
-//! Notices for "Needs you" (#48): failed chat replies, a low balance and a
-//! reached spending cap. They are worked out when read, from what is already
+//! Notices for "Needs you" (#48): failed chat replies, a low balance, a
+//! reached spending cap and reminders of scheduled tasks (#140). They are
+//! worked out when read, from what is already
 //! stored: there is no background job, and no provider is ever asked. A notice
 //! is shown and can be put away; it cannot be answered or approved.
 //!
@@ -18,6 +19,7 @@ use crate::balances::{self, Amount, Latest, Provider};
 use crate::context_view::store::clean_name;
 use crate::db::Database;
 use crate::failure_mining::chat_turns::{NOT_SAVED, OLDER_GONE, RECORDS_OFF};
+use crate::scheduled::{MAX_HISTORY_LIMIT, REMINDER, REMINDER_LATE};
 use crate::spend::month_cap;
 use crate::trace_log::store::{self as trace_store, Recorder, CHAT_ROWS, MAX_SPANS};
 use chrono::{DateTime, Datelike, Duration, Utc};
@@ -38,6 +40,10 @@ const KEY_LIMIT: &str = "left on this key's limit";
 /// What could not be read, as fixed words.
 const UNREAD_CHATS: &str = "chats";
 const UNREAD_CAPS: &str = "caps";
+const UNREAD_REMINDERS: &str = "reminders";
+
+/// Before the task's id in the key of its notice.
+const REMINDER_KEY: &str = "reminder.";
 
 /// Called from `Database::migrate`.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -65,6 +71,16 @@ pub struct Part {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum What {
+    /// The newest reminder of one scheduled task.
+    Reminder {
+        title: String,
+        due: String,
+        late: bool,
+        /// Older ones of this task that were not put away.
+        earlier: i64,
+        /// Only so many are kept, so there may have been more.
+        at_least: bool,
+    },
     ChatFailures {
         count: usize,
         at_least: bool,
@@ -139,6 +155,13 @@ pub fn current(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Current> 
     let mut notices = Vec::new();
     let mut unread = Vec::new();
     let mut chat_gaps = Vec::new();
+    match reminders(&state.db) {
+        Ok(found) => notices.extend(found),
+        Err(e) => {
+            tracing::warn!(error = %e, "notices: the reminders could not be read");
+            unread.push(UNREAD_REMINDERS);
+        }
+    }
     match chat_failures(&state.db, now, &mut chat_gaps) {
         Ok(found) => notices.extend(found),
         Err(e) => {
@@ -182,6 +205,8 @@ pub fn report(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Report> {
 /// and what is left of a cap, bring it back when they have fallen a lot.
 fn still_put_away(notice: &Notice, seen: &str) -> bool {
     match notice.what {
+        // Only that very one: the next time is a new notice.
+        What::Reminder { .. } => notice.event == seen,
         What::ChatFailures { .. } => match (notice.event.parse::<i64>(), seen.parse::<i64>()) {
             (Ok(newest), Ok(seen)) => newest <= seen,
             _ => false,
@@ -233,6 +258,52 @@ fn fallen(now: &str, before: &str) -> bool {
     before > 0 && now < before && (now <= 0 || now.saturating_mul(2) <= before)
 }
 
+/// The newest reminder of each scheduled task, unless the task is deleted.
+/// Only the history that `scheduled` wrote is read: nothing is changed.
+fn reminders(db: &Database) -> anyhow::Result<Vec<Notice>> {
+    db.with_conn(|c| {
+        // Scheduled tasks make their tables when they are first used.
+        let used: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_task_runs')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !used {
+            return Ok(Vec::new());
+        }
+        // Rows are numbered in the order they were written. `earlier` starts
+        // after the one that was put away.
+        let mut stmt = c.prepare(
+            "SELECT t.id, t.title, r.id, r.started_at, instr(r.summary, ?2) > 0,
+                (SELECT COUNT(*) FROM scheduled_task_runs o
+                 WHERE o.task_id = r.task_id AND o.status = 'skipped' AND instr(o.summary, ?1) = 1
+                     AND o.rowid < r.rowid
+                     AND o.rowid > COALESCE((SELECT s.rowid FROM notice_put_away p
+                         JOIN scheduled_task_runs s ON s.id = p.event
+                         WHERE p.notice_key = ?3 || r.task_id), 0))
+             FROM scheduled_task_runs r JOIN scheduled_tasks t ON t.id = r.task_id
+             WHERE r.rowid IN (SELECT MAX(rowid) FROM scheduled_task_runs
+                 WHERE status = 'skipped' AND instr(summary, ?1) = 1 GROUP BY task_id)
+             ORDER BY r.started_at DESC",
+        )?;
+        let found = stmt
+            .query_map(params![REMINDER, REMINDER_LATE, REMINDER_KEY], |r| {
+                Ok(Notice {
+                    key: format!("{REMINDER_KEY}{}", r.get::<_, String>(0)?),
+                    event: r.get(2)?,
+                    what: What::Reminder {
+                        title: clean_name(&r.get::<_, String>(1)?),
+                        due: r.get(3)?,
+                        late: r.get(4)?,
+                        earlier: r.get(5)?,
+                        at_least: r.get::<_, i64>(5)? >= MAX_HISTORY_LIMIT - 1,
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(found)
+    })
+}
 fn put_away_events(db: &Database) -> anyhow::Result<HashMap<String, String>> {
     db.with_conn(|c| {
         let mut stmt = c.prepare("SELECT notice_key, event FROM notice_put_away")?;

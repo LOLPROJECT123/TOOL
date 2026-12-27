@@ -72,7 +72,9 @@ async fn put_away_handler(
         // Only what is there is stored, with the key and event TOOL made.
         let Some(notice) = found.notices.into_iter().find(|n| n.key == key) else {
             // Not there, or only not readable now: the two are not the same.
-            let source = if key.starts_with("chat-") {
+            let source = if key.starts_with(super::REMINDER_KEY) {
+                super::UNREAD_REMINDERS
+            } else if key.starts_with("chat-") {
                 super::UNREAD_CHATS
             } else {
                 super::UNREAD_CAPS

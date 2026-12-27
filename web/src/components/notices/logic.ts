@@ -23,6 +23,18 @@ export type Notice = { key: string; event: string } & (
       limit_usd: number;
       held_usd: number | null;
     }
+  | {
+      kind: 'reminder';
+      /** The task's title: the owner's text. */
+      title: string;
+      /** When it was due, as the gateway stores it. */
+      due: string;
+      late: boolean;
+      /** Reminders of the same task that came before and were not put away. */
+      earlier: number;
+      /** Older rows may be gone, so there were at least `earlier`. */
+      at_least: boolean;
+    }
 );
 
 export interface Limit {
@@ -37,7 +49,7 @@ export interface Limit {
 export interface Report {
   notices: Notice[];
   chat_gaps: string[];
-  unread: ('chats' | 'caps')[];
+  unread: ('chats' | 'caps' | 'reminders')[];
   limits: Limit[];
 }
 
@@ -64,6 +76,12 @@ function parseNotice(v: unknown): Notice | null {
   if (n.kind === 'chat_failures') {
     if (!amount(n.count) || n.count < 1 || typeof n.at_least !== 'boolean') return null;
     return { ...base, kind: n.kind, count: n.count, at_least: n.at_least };
+  }
+  if (n.kind === 'reminder') {
+    const { title, due, late, earlier, at_least } = n;
+    if (typeof title !== 'string' || !words(due) || Number.isNaN(Date.parse(due))) return null;
+    if (typeof late !== 'boolean' || !amount(earlier) || typeof at_least !== 'boolean') return null;
+    return { ...base, kind: n.kind, title: bounded(title), due, late, earlier, at_least };
   }
   if (typeof n.name !== 'string') return null;
   const name = bounded(n.name);
@@ -126,7 +144,7 @@ export function parseReport(v: unknown): Report | null {
   const notices = r.notices.map(parseNotice);
   const limits = parseLimits(r.limits);
   if (notices.some((n) => n === null) || !limits) return null;
-  if (!r.chat_gaps.every(words) || !r.unread.every((u) => u === 'chats' || u === 'caps')) return null;
+  if (!r.chat_gaps.every(words) || !r.unread.every((u) => u === 'chats' || u === 'caps' || u === 'reminders')) return null;
   return {
     notices: notices as Notice[],
     chat_gaps: r.chat_gaps.map(bounded),
@@ -166,8 +184,20 @@ const nearWords = (used: number, cap: number, held: number) =>
 const repliesWords = (n: { count: number; at_least: boolean }) =>
   `${n.at_least ? 'At least ' : ''}${n.count.toLocaleString('en-US')} chat ${n.count === 1 ? 'reply' : 'replies'} failed`;
 
+/** A time in this device's own zone. */
+const timeWords = (at: string) => new Date(at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+
+function reminderWords(n: { title: string; due: string; late: boolean; earlier: number; at_least: boolean }): string {
+  const late = n.late ? ' and is shown late' : '';
+  const some = n.at_least ? 'At least ' : '';
+  const before = n.earlier > 0 ? ` ${some}${counted(n.earlier, 'earlier reminder')} of it came before.` : '';
+  return `Reminder: “${n.title}” was due ${timeWords(n.due)}${late}.${before}`;
+}
+
 export function noticeWords(n: Notice): string {
   switch (n.kind) {
+    case 'reminder':
+      return reminderWords(n);
     case 'chat_failures':
       return `${repliesWords(n)} since yesterday.`;
     case 'low_balance': {
@@ -194,6 +224,8 @@ export function noticeWords(n: Notice): string {
 /** What a notice is about, to tell its buttons from those of the others. */
 export function subjectWords(n: Notice): string {
   switch (n.kind) {
+    case 'reminder':
+      return `reminder “${n.title}”`;
     case 'chat_failures':
       return 'failed chat replies';
     case 'low_balance':
@@ -208,6 +240,8 @@ export function subjectWords(n: Notice): string {
 /** What "Show" adds. */
 export function detailWords(n: Notice): string[] {
   switch (n.kind) {
+    case 'reminder':
+      return ['It only reminds you: nothing was run.', 'Putting it away does not change the task.'];
     case 'chat_failures':
       return [`${repliesWords(n)} in the last 24 hours.`, 'The full list is under Benchmark · Eval, in Failure types.'];
     case 'low_balance':
@@ -234,6 +268,7 @@ export function detailWords(n: Notice): string[] {
 export const UNREAD_WORDS: Record<Report['unread'][number], string> = {
   chats: 'Could not read the timing records, so failed chat replies are not shown.',
   caps: 'Could not read a spending limit, so a reached cap may be missing.',
+  reminders: 'Could not read the reminders, so some may be missing.',
 };
 
 /**

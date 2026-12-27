@@ -1,12 +1,25 @@
 # Notices in "Needs you"
 
-"Needs you" (in the Terminal tab) shows three kinds of notice. A notice only
+"Needs you" (in the Terminal tab) shows four kinds of notice. A notice only
 tells you something: it cannot be answered or approved, and it changes nothing
 else. Only the owner sees them. Agents and phones are refused.
 
-Notices are worked out when you open the page, when you press "Check again" and
+Notices are read or worked out when you open the page, when you press "Check again" and
 after you change something there. Nothing runs in the background, and no request
 goes to any provider.
+
+## Reminders
+
+"Reminder: “Water the plants” was due Dec 20, 2026, 9:00 AM and is shown late. 2
+earlier reminders of it came before."
+
+For a scheduled task that was due. There is one notice for each task, for the
+newest time, with the number of earlier ones you have not put away. The time is
+shown in the time zone of the device you look at. "Late" means TOOL wrote the
+reminder some time after it was due, for example because it was not running.
+A reminder only reminds: nothing is run or sent. Deleting the task removes its
+notice. TOOL keeps the last 200 reminders of a task; at that point the page says
+"at least" for the earlier ones. If the reminders cannot be read, the page says so.
 
 ## Failed chat replies
 
@@ -72,6 +85,7 @@ something new:
 
 | Notice | Comes back when |
 | --- | --- |
+| Reminder | the task is due again |
 | Failed replies | a later reply fails |
 | Low balance | an amount above 0 has fallen to half of what you put away or less, or to 0 or below; you saved or removed the limit; it went back up to the limit and fell again; or the provider's key changed |
 | Provider cap | what is left has fallen to half or less, or to nothing; or the cap is different |
@@ -84,8 +98,9 @@ between.
 
 Two tables in the gateway's database: your low-balance limits, and for each
 notice you put away its id and what it stated (a time; a cap with what was left
-of it; or your limit with each amount and its fixed label). No message, error, provider text, model name or
-chat title is stored.
+of it; your limit with each amount and its fixed label; or which reminder it was). No message, error, provider text, model name or
+chat title is stored. The task's title is read when the page asks and is not
+stored again.
 
 ## Routes
 

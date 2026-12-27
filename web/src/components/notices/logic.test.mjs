@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-const { ageWords, detailWords, nothingWords, noticeWords, parseReport, subjectWords } = await import('./logic.ts');
+const { ageWords, detailWords, nothingWords, noticeWords, parseReport, subjectWords, UNREAD_WORDS } = await import('./logic.ts');
 
 const base = { key: 'k', event: 'e' };
 const low = {
@@ -132,4 +132,41 @@ test('nothing is read on a timer, and no provider is asked', () => {
     const source = readFileSync(new URL(name, folder), 'utf8');
     assert.doesNotMatch(source, /setInterval|setTimeout|provider-balances|refresh`|EventSource/, name);
   }
+});
+
+// Reminders of scheduled tasks (#140).
+
+const reminder = { ...base, kind: 'reminder', title: 'Water the plants', due: '2026-12-20T09:00:00+00:00', late: false, earlier: 0, at_least: false };
+const when = new Date(reminder.due).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+
+test('a reminder says its task, when it was due, late and the earlier ones', () => {
+  assert.equal(noticeWords(reminder), `Reminder: “Water the plants” was due ${when}.`);
+  assert.equal(noticeWords({ ...reminder, late: true }), `Reminder: “Water the plants” was due ${when} and is shown late.`);
+  assert.equal(noticeWords({ ...reminder, earlier: 1 }), `Reminder: “Water the plants” was due ${when}. 1 earlier reminder of it came before.`);
+  assert.equal(noticeWords({ ...reminder, earlier: 12 }), `Reminder: “Water the plants” was due ${when}. 12 earlier reminders of it came before.`);
+  assert.equal(noticeWords({ ...reminder, earlier: 199, at_least: true }), `Reminder: “Water the plants” was due ${when}. At least 199 earlier reminders of it came before.`);
+  assert.equal(subjectWords(reminder), 'reminder “Water the plants”');
+  assert.deepEqual(detailWords(reminder), ['It only reminds you: nothing was run.', 'Putting it away does not change the task.']);
+});
+
+test('a reminder is read whole or not at all', () => {
+  const read = parseReport(report({ notices: [reminder] }));
+  assert.deepEqual(read.notices[0], reminder);
+  // A title is the owner's text: bounded, and otherwise as written.
+  assert.equal(parseReport(report({ notices: [{ ...reminder, title: '<img src=x>' }] })).notices[0].title, '<img src=x>');
+  assert.equal(parseReport(report({ notices: [{ ...reminder, title: 'a'.repeat(500) }] })).notices[0].title.length, 201);
+  for (const bad of [{ title: 1 }, { due: 'soon' }, { due: undefined }, { late: 'no' }, { earlier: -1 }, { earlier: undefined }, { at_least: 'yes' }, { at_least: undefined }]) {
+    assert.equal(parseReport(report({ notices: [{ ...reminder, ...bad }] })), null, JSON.stringify(bad));
+  }
+});
+
+test('reminders that could not be read are said, never as nothing', () => {
+  const read = parseReport(report({ unread: ['reminders'] }));
+  assert.equal(nothingWords(read), '');
+  assert.equal(UNREAD_WORDS.reminders, 'Could not read the reminders, so some may be missing.');
+});
+
+test('the words of a notice are shown as text, never as markup', () => {
+  const view = readFileSync(new URL('NoticesSection.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(view, /dangerouslySetInnerHTML|innerHTML/);
 });
