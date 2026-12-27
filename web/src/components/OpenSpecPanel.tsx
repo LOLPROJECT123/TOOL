@@ -1,6 +1,19 @@
 import { useCallback, useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 import { reviewOf, reviewSentence, stopSentence, type Review } from './openSpecReview';
+import {
+  ALL_PROVIDERS,
+  BUDGET_BOUNDS,
+  COUNCIL_LENSES,
+  PRIVACY_CLASSES,
+  PRIVACY_CLASS_LABEL,
+  allowsEndpoint,
+  buildCouncilStartPayload,
+  councilStartStatusMessage,
+  createDefaultCouncilDraft,
+  type CouncilPrivacyClass,
+  type CouncilStartDraft,
+} from './openSpecCouncilStart';
 
 // OpenSpec change folders (#40). Owner-only screen.
 // The approval code is looked up from the owner's approvals list and sent
@@ -63,6 +76,8 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
   const [reviews, setReviews] = useState<{ id: string; list: Review[] | null } | null>(null);
   // The review the owner is about to go past.
   const [pastReview, setPastReview] = useState('');
+  // Draft state for starting a council review from the change view (#39).
+  const [councilDraft, setCouncilDraft] = useState<CouncilStartDraft>(createDefaultCouncilDraft);
 
   const loadReviews = useCallback(async (id: string) => {
     let list: Review[] | null = null;
@@ -131,6 +146,63 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     }
     setBusy(false);
     await loadReviews(id);
+  };
+
+  const updateReviewer = (index: number, patch: Partial<CouncilStartDraft['reviewers'][number]>) => {
+    setCouncilDraft((prev) => ({
+      ...prev,
+      reviewers: prev.reviewers.map((r, i) => {
+        if (i !== index) return r;
+        const next = { ...r, ...patch };
+        if (patch.provider !== undefined && !allowsEndpoint(patch.provider)) {
+          next.endpoint = '';
+        }
+        return next;
+      }),
+    }));
+  };
+
+  const updateBudget = (key: keyof NonNullable<CouncilStartDraft['budget']>, value: string) => {
+    setCouncilDraft((prev) => ({
+      ...prev,
+      budget: { ...(prev.budget ?? {}), [key]: value },
+    }));
+  };
+
+  const startCouncilReview = async (id: string) => {
+    if (busy) return;
+    const built = buildCouncilStartPayload(id, councilDraft);
+    if (!built.ok) {
+      setError(built.error);
+      setNotice('');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await fetch('/api/council/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(built.payload),
+      });
+      if (!res.ok) {
+        setError(await errorText(res));
+      } else {
+        let data: { status?: string } | null = null;
+        try {
+          data = await res.json();
+        } catch {
+          data = null;
+        }
+        setNotice(councilStartStatusMessage(data));
+      }
+    } catch {
+      setError('Could not confirm whether the council review started. Refresh to check.');
+    } finally {
+      setBusy(false);
+      await loadReviews(id);
+    }
   };
 
   const applyAnyway = (id: string, reviewId: string) =>
@@ -339,6 +411,161 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                 </div>
               )}
             </div>
+          )}
+          {s.change.state === 'proposed' && (
+            <details style={{ marginBottom: 12 }}>
+              <summary>Start council review</summary>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                <p style={{ margin: 0, opacity: 0.85 }}>
+                  Choose three reviewers (one per blind lens). The result is advice.
+                </p>
+                {COUNCIL_LENSES.map((lens, idx) => {
+                  const r = councilDraft.reviewers[idx];
+                  const showEndpoint = allowsEndpoint(r.provider);
+                  return (
+                    <div
+                      key={lens.id}
+                      style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '6px 8px', border: '1px solid var(--border, #333)' }}
+                    >
+                      <div style={{ fontWeight: 600 }}>
+                        {lens.label}{' '}
+                        <span style={{ fontWeight: 400, opacity: 0.8 }}>— {lens.description}</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <select
+                          aria-label={`${lens.label} provider`}
+                          className="text-input"
+                          value={r.provider}
+                          disabled={busy}
+                          onChange={(e) => updateReviewer(idx, { provider: e.target.value })}
+                        >
+                          {ALL_PROVIDERS.map((p) => (
+                            <option key={p} value={p}>
+                              {p}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          aria-label={`${lens.label} model`}
+                          className="text-input mono"
+                          placeholder="Model ID (e.g. qwen3:8b)"
+                          value={r.model_id}
+                          disabled={busy}
+                          onChange={(e) => updateReviewer(idx, { model_id: e.target.value })}
+                        />
+                        {showEndpoint && (
+                          <input
+                            aria-label={`${lens.label} endpoint`}
+                            className="text-input mono"
+                            placeholder={
+                              r.provider === 'openai_compat'
+                                ? 'Endpoint URL (required)'
+                                : 'Endpoint URL (optional)'
+                            }
+                            value={r.endpoint ?? ''}
+                            disabled={busy}
+                            onChange={(e) => updateReviewer(idx, { endpoint: e.target.value })}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    Privacy
+                    <select
+                      aria-label="Council privacy class"
+                      className="text-input"
+                      value={councilDraft.privacy_class ?? 'local_only'}
+                      disabled={busy}
+                      onChange={(e) => setCouncilDraft((prev) => ({ ...prev, privacy_class: e.target.value }))}
+                    >
+                      {PRIVACY_CLASSES.map((pc) => (
+                        <option key={pc} value={pc}>
+                          {PRIVACY_CLASS_LABEL[pc as CouncilPrivacyClass]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <input
+                      type="checkbox"
+                      checked={councilDraft.allow_paid === true}
+                      disabled={busy}
+                      onChange={(e) => setCouncilDraft((prev) => ({ ...prev, allow_paid: e.target.checked }))}
+                    />
+                    Allow paid / third-party reviewers
+                  </label>
+                </div>
+                {(councilDraft.privacy_class ?? 'local_only') !== 'local_only' && (
+                  <div className="badge warn" role="alert" style={{ display: 'block' }}>
+                    This review may send the proposal and tasks off this computer. The gateway still enforces
+                    the stricter of this chat&apos;s privacy level and any active Local Only or Airplane Mode lock.
+                  </div>
+                )}
+                {councilDraft.allow_paid === true && (
+                  <div className="badge warn" role="alert" style={{ display: 'block' }}>
+                    Paid or third-party reviewers may incur charges up to the review cost cap. Paid models must
+                    also be enabled in model settings.
+                  </div>
+                )}
+                <details>
+                  <summary>Optional budget limits</summary>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      Max output tokens / reviewer ({BUDGET_BOUNDS.max_tokens_per_reviewer.min}–{BUDGET_BOUNDS.max_tokens_per_reviewer.max})
+                      <input
+                        className="text-input mono"
+                        placeholder={String(BUDGET_BOUNDS.max_tokens_per_reviewer.default)}
+                        value={councilDraft.budget?.max_tokens_per_reviewer ?? ''}
+                        disabled={busy}
+                        onChange={(e) => updateBudget('max_tokens_per_reviewer', e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      Max input tokens / reviewer ({BUDGET_BOUNDS.max_input_tokens_per_reviewer.min}–{BUDGET_BOUNDS.max_input_tokens_per_reviewer.max})
+                      <input
+                        className="text-input mono"
+                        placeholder={String(BUDGET_BOUNDS.max_input_tokens_per_reviewer.default)}
+                        value={councilDraft.budget?.max_input_tokens_per_reviewer ?? ''}
+                        disabled={busy}
+                        onChange={(e) => updateBudget('max_input_tokens_per_reviewer', e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      Max total cost USD (up to {BUDGET_BOUNDS.max_total_cost_usd.max.toFixed(2)})
+                      <input
+                        className="text-input mono"
+                        placeholder={BUDGET_BOUNDS.max_total_cost_usd.default.toFixed(2)}
+                        value={councilDraft.budget?.max_total_cost_usd ?? ''}
+                        disabled={busy}
+                        onChange={(e) => updateBudget('max_total_cost_usd', e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      Expiry seconds ({BUDGET_BOUNDS.ttl_secs.min}–{BUDGET_BOUNDS.ttl_secs.max})
+                      <input
+                        className="text-input mono"
+                        placeholder={String(BUDGET_BOUNDS.ttl_secs.default)}
+                        value={councilDraft.budget?.ttl_secs ?? ''}
+                        disabled={busy}
+                        onChange={(e) => updateBudget('ttl_secs', e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </details>
+                <div>
+                  <button
+                    className="btn primary"
+                    disabled={busy}
+                    onClick={() => void startCouncilReview(s.change.change_id)}
+                  >
+                    {busy ? 'Starting review…' : 'Start review'}
+                  </button>
+                </div>
+              </div>
+            </details>
           )}
           <div className="control-group">
             {s.change.state === 'proposed' && s.approval_status === 'waiting' && (

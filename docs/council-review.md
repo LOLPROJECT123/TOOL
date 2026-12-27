@@ -104,8 +104,11 @@ the change screen and the apply audit row say that there was an earlier "no".
 An approving review that has expired or been used does not block applying the identical
 text: `ttl_secs` only limits naming it as the result to use (`council_review_id`).
 
-The change screen shows the newest review, with Stop while it runs, and offers
-"Apply anyway" when it did not approve. It does not start reviews.
+The change screen shows the newest review, with Stop while it runs, offers
+"Apply anyway" when it did not approve, and provides a collapsible
+"Start council review" form for proposed changes. The form defaults to
+`local_only` with `allow_paid` off and lets you pick the three reviewers
+(and optional budget limits) before sending `POST /council/sessions`.
 
 The newest 200 reviews are kept, and also every running one and, for each change still
 open, the newest review of each of its texts.
