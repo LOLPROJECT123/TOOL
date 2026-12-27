@@ -7,6 +7,7 @@ import { LOCK_RULES, LOCK_WORDS } from '../../components/privacyLevel';
 import { AirplaneSwitch } from '../../components/AirplaneSwitch';
 import { OwnCommandsCard } from '../../components/OwnCommandsCard';
 import { onShownAgain } from '../../components/shownAgain';
+import { MemoryNotes } from './memory/MemoryNotes';
 import {
   formatCount,
   formatTimestamp,
@@ -51,6 +52,7 @@ export default function SettingsScreen(_props: ScreenProps) {
   const [principals, setPrincipals] = useState<SectionState<PrincipalItem[]>>(initial);
   const [principalsOpen, setPrincipalsOpen] = useState(false);
   const [ownCommandsOpen, setOwnCommandsOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const commandsRef = useRef<HTMLDivElement>(null);
   /** Said in the sheet while a save is on its way, and on the screen after leaving one. */
   const [commandsNote, setCommandsNote] = useState<'saving' | 'left' | null>(null);
@@ -471,6 +473,25 @@ export default function SettingsScreen(_props: ScreenProps) {
         </div>
       </section>
 
+      <section className="ms-section" aria-labelledby="ms-sec-memory">
+        <div className="ms-section-head">
+          <h2 id="ms-sec-memory" className="ms-section-title">
+            Memory
+          </h2>
+        </div>
+        <div className="ms-group">
+          <button type="button" className="ms-item" onClick={() => setMemoryOpen(true)}>
+            <div className="ms-item-main">
+              <span className="ms-item-label">Memory notes</span>
+              <span className="ms-item-sub">Review what the AI may remember</span>
+            </div>
+            <span className="ms-item-right">
+              <Icon path={CHEVRON_RIGHT} size={18} />
+            </span>
+          </button>
+        </div>
+      </section>
+
       {/* About */}
       <section className="ms-section" aria-labelledby="ms-sec-about">
         <div className="ms-section-head">
@@ -559,6 +580,14 @@ export default function SettingsScreen(_props: ScreenProps) {
               <p role="status">Still saving. This stays open so you can see how it ends. Close again to leave anyway.</p>
             )}
             <OwnCommandsCard />
+          </div>
+        </Sheet>
+      )}
+
+      {memoryOpen && (
+        <Sheet title="Memory notes" onClose={() => setMemoryOpen(false)}>
+          <div className="m-scroll">
+            <MemoryNotes />
           </div>
         </Sheet>
       )}
