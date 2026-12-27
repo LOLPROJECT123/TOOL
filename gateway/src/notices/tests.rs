@@ -1039,3 +1039,133 @@ async fn no_provider_text_is_answered_or_stored() {
         r#"low-balance.deepseek.USD {"limit":"5","amounts":[["balance","1"]]}"#
     );
 }
+
+// Reminders of scheduled tasks (#140).
+
+/// A task of the owner with the name `title`.
+fn task(e: &Env, title: &str) -> String {
+    let input = serde_json::from_value(json!({
+        "title": title, "prompt": "PROMPT-TEXT", "schedule_kind": "recurring", "run_at": null,
+        "interval": "daily", "cron_expr": null, "event_trigger": null, "notify_channel": "inbox"
+    }))
+    .unwrap();
+    crate::scheduled::create_task(&e.db, input).unwrap().id
+}
+
+/// A history row as `fire_due` writes it.
+fn reminded(e: &Env, task: &str, run: &str, due: &str, late: bool) {
+    let late = if late { " It is shown late." } else { "" };
+    let summary = format!("Reminder: this was due 2026-12-20 09:00 UTC.{late} Nothing was run.");
+    history_row(e, task, run, "skipped", due, &summary);
+}
+
+fn history_row(e: &Env, task: &str, run: &str, status: &str, due: &str, summary: &str) {
+    e.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO scheduled_task_runs (id, task_id, status, started_at, finished_at, summary)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            params![run, task, status, due, summary],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+const DUE: [&str; 4] = [
+    "2026-12-20T09:00:00+00:00",
+    "2026-12-21T09:00:00+00:00",
+    "2026-12-22T09:00:00+00:00",
+    "2026-12-23T09:00:00+00:00",
+];
+
+#[tokio::test]
+async fn a_reminder_names_its_task_and_when_it_was_due() {
+    let e = env();
+    // Nothing has used scheduled tasks yet: that is not a failed read.
+    let before = read(&e).await;
+    assert_eq!((of_kind(&before, "reminder").len(), &before["unread"]), (0, &json!([])));
+    let id = task(&e, "<b>Water</b> the plants");
+    // Other rows of the history are no reminders.
+    history_row(&e, &id, "other", "succeeded", DUE[1], "Done");
+    history_row(&e, &id, "old", "skipped", DUE[1], "Manually triggered (intent recorded).");
+    assert!(of_kind(&read(&e).await, "reminder").is_empty());
+    reminded(&e, &id, "r1", DUE[0], true);
+    let report = read(&e).await;
+    assert_eq!(
+        of_kind(&report, "reminder"),
+        [json!({
+            "key": format!("reminder.{id}"), "event": "r1", "kind": "reminder",
+            "title": "<b>Water</b> the plants", "due": DUE[0], "late": true, "earlier": 0,
+            "at_least": false
+        })]
+    );
+    assert!(!report.to_string().contains("PROMPT-TEXT"));
+}
+
+#[tokio::test]
+async fn a_reminder_is_put_away_per_time_also_after_a_restart() {
+    let e = env();
+    let id = task(&e, "Water");
+    let other = task(&e, "Feed");
+    reminded(&e, &other, "o1", DUE[0], false);
+    for (run, due) in [("r1", DUE[0]), ("r2", DUE[1]), ("r3", DUE[2])] {
+        reminded(&e, &id, run, due, false);
+    }
+    // One notice per task: the newest, and how many came before it.
+    let shown = of_kind(&read(&e).await, "reminder");
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    let water = shown.iter().find(|n| n["title"] == "Water").unwrap().clone();
+    assert_eq!((&water["event"], &water["earlier"], &water["late"]), (&json!("r3"), &json!(2), &json!(false)));
+    assert_eq!(put_away(&e, &water).await.0, StatusCode::OK);
+
+    let again = Database::open(&e.state.config.db_path).unwrap();
+    let state = AppState { db: again, ..e.state.clone() };
+    let app = crate::api::build_router(state);
+    let (_, report) = call(&app, "GET", "/api/notices", ROOT, None).await;
+    let left = of_kind(&report, "reminder");
+    assert_eq!(left.len(), 1, "{report}");
+    assert_eq!(left[0]["title"], "Feed");
+
+    // A later time brings it back, counting only what was not put away.
+    reminded(&e, &id, "r4", DUE[3], false);
+    let back = of_kind(&read(&e).await, "reminder");
+    let water = back.iter().find(|n| n["title"] == "Water").unwrap();
+    assert_eq!((&water["event"], &water["earlier"]), (&json!("r4"), &json!(0)));
+    // The one that was put away before cannot be put away again for it.
+    let (status, _) = put_away(&e, &json!({ "key": water["key"], "event": "r3" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_deleted_task_has_no_reminder_and_a_failed_read_is_said() {
+    let e = env();
+    let id = task(&e, "Water");
+    reminded(&e, &id, "r1", DUE[0], false);
+    let shown = of_kind(&read(&e).await, "reminder").remove(0);
+    sql(&e, "ALTER TABLE scheduled_task_runs RENAME COLUMN summary TO gone");
+    let report = read(&e).await;
+    assert_eq!(report["unread"], json!(["reminders"]));
+    assert_eq!(put_away(&e, &shown).await.0, StatusCode::CONFLICT);
+    sql(&e, "ALTER TABLE scheduled_task_runs RENAME COLUMN gone TO summary");
+    crate::scheduled::delete_task(&e.db, &id).unwrap();
+    let report = read(&e).await;
+    assert!(of_kind(&report, "reminder").is_empty());
+    assert_eq!(report["unread"], json!([]));
+}
+
+#[tokio::test]
+async fn earlier_ones_are_at_least_so_many_once_older_rows_may_be_gone() {
+    let e = env();
+    let id = task(&e, "Water");
+    let kept = crate::scheduled::MAX_HISTORY_LIMIT;
+    let earlier = |report: &Value| {
+        let n = of_kind(report, "reminder").remove(0);
+        (n["earlier"].clone(), n["at_least"].clone())
+    };
+    for i in 0..kept - 1 {
+        reminded(&e, &id, &format!("r{i}"), DUE[0], false);
+    }
+    assert_eq!(earlier(&read(&e).await), (json!(kept - 2), json!(false)));
+    reminded(&e, &id, "last", DUE[1], false);
+    assert_eq!(earlier(&read(&e).await), (json!(kept - 1), json!(true)));
+}
