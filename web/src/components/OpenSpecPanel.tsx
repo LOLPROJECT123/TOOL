@@ -1,6 +1,6 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
-import { reviewOf, reviewSentence, stopSentence, type Review } from './openSpecReview';
+import { reviewOf, reviewSentence, stopSentence, totalCost, voteFacts, type Review } from './openSpecReview';
 import {
   ALL_PROVIDERS,
   BUDGET_BOUNDS,
@@ -62,6 +62,9 @@ async function errorText(res: Response): Promise<string> {
   return `Request failed (HTTP ${res.status}).`;
 }
 
+// How long after a start the reviews are read, until the running one is seen.
+const LOOK_AFTER_MS = [300, 1000, 3000, 8000];
+
 export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | null }) {
   const listed = useRead<{ changes: ListItem[] }>('/api/openspec/changes', (b) => lists(b, 'changes'));
   // Null while not known: not read yet, or the read failed.
@@ -69,17 +72,31 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
   const load = listed.again;
   const [selected, setSelected] = useState<Detail | null>(null);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({ change_id: '', title: '', proposal_md: '', tasks: '' });
-  // The council reviews of one change. `list` is null when they could not be read.
-  const [reviews, setReviews] = useState<{ id: string; list: Review[] | null } | null>(null);
+  // The council reviews of each change. `null`: they could not be read.
+  const [reviews, setReviews] = useState(new Map<string, Review[] | null>());
+  // Changes whose start request has not answered, and how the last one ended.
+  const [starting, setStarting] = useState<string[]>([]);
+  const [told, setTold] = useState(new Map<string, { text: string; bad: boolean }>());
+  // The change the owner asked for last: a late answer changes no other.
+  const wanted = useRef('');
+  // The change on screen, and how often the owner has opened or closed one.
+  const shown = useRef('');
+  const moves = useRef(0);
+  // The change that paid reviewers were allowed for, on screen at the time.
+  const [paidFor, setPaidFor] = useState('');
+  const startingNow = useRef(new Set<string>());
+  const reads = useRef(new Map<string, number>());
+  const looking = useRef(new Set<number>());
   // The review the owner is about to go past.
   const [pastReview, setPastReview] = useState('');
   // Draft state for starting a council review from the change view (#39).
   const [councilDraft, setCouncilDraft] = useState<CouncilStartDraft>(createDefaultCouncilDraft);
 
   const loadReviews = useCallback(async (id: string) => {
+    const mine = (reads.current.get(id) ?? 0) + 1;
+    reads.current.set(id, mine);
     let list: Review[] | null = null;
     try {
       const res = await fetch(`/api/council/sessions?openspec_change_id=${encodeURIComponent(id)}`);
@@ -87,45 +104,104 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     } catch {
       /* said on the screen as not read */
     }
-    setReviews({ id, list });
+    // A later read has been asked for: this answer is old.
+    if (reads.current.get(id) === mine) setReviews((all) => new Map(all).set(id, list));
+    return list;
   }, []);
+
+  useEffect(() => () => looking.current.forEach((t) => window.clearTimeout(t)), []);
+
+  const readDetail = async (id: string): Promise<Detail> => {
+    const res = await fetch(`/api/openspec/changes/${encodeURIComponent(id)}`);
+    if (!res.ok) throw new Error(await errorText(res));
+    return res.json();
+  };
+
+  const show = (detail: Detail) => {
+    shown.current = detail.change.change_id;
+    setSelected(detail);
+  };
 
   const open = useCallback(
     async (id: string) => {
+      // Paid reviewers are allowed for one change at a time.
+      if (wanted.current !== id) setPaidFor('');
+      wanted.current = id;
       setPastReview('');
-      const res = await fetch(`/api/openspec/changes/${encodeURIComponent(id)}`);
-      if (!res.ok) {
-        setError(await errorText(res));
+      let detail: Detail;
+      try {
+        detail = await readDetail(id);
+      } catch (e) {
+        if (wanted.current !== id) return;
+        wanted.current = shown.current;
+        setError(e instanceof Error && e.message ? e.message : 'Could not read the change.');
         return;
       }
-      setSelected(await res.json());
+      if (wanted.current !== id) return;
+      show(detail);
       await loadReviews(id);
     },
     [loadReviews],
   );
 
-  // Returns true when the request succeeded.
-  const run = async (what: () => Promise<Response>, done: string, id?: string): Promise<boolean> => {
+  const choose = (id: string) => {
+    moves.current += 1;
+    void open(id);
+  };
+
+  const close = () => {
+    moves.current += 1;
+    wanted.current = '';
+    shown.current = '';
+    setPaidFor('');
+    setSelected(null);
+    setPastReview('');
+  };
+
+  const refresh = () => {
+    setError('');
+    void load();
+    if (wanted.current) void open(wanted.current);
+  };
+  const tell = (id: string, text: string, bad = false) =>
+    setTold((all) => {
+      const next = new Map(all);
+      next.delete(id);
+      if (text) next.set(id, { text, bad });
+      return next;
+    });
+
+  // Returns true when the request succeeded. What it says is said under the
+  // change it was for.
+  // `opens`: the request makes the change that is then shown.
+  const run = async (what: () => Promise<Response>, done: string, id: string, opens = false): Promise<boolean> => {
+    const at = moves.current;
     setBusy(true);
     setError('');
-    setNotice('');
+    tell(id, '');
     let ok = false;
     try {
       const res = await what();
       if (!res.ok) {
-        setError(await errorText(res));
+        tell(id, await errorText(res), true);
       } else {
-        setNotice(done);
         ok = true;
+        const moved = opens && moves.current !== at;
+        tell(id, moved ? 'Change created. It is in the list below.' : done);
       }
     } catch {
-      setError('Could not confirm that it was done. Refresh to see the current state.');
+      tell(id, 'Could not confirm that it was done. Refresh to see the current state.', true);
     } finally {
       setBusy(false);
       try {
         await load();
-        if (id && ok) await open(id);
-        else if (id && selected?.change.change_id === id) await open(id);
+        if ((ok && opens && moves.current === at) || wanted.current === id) {
+          await open(id);
+        } else if (shown.current === id) {
+          // Another change is being read: that read is left to finish.
+          const detail = await readDetail(id);
+          if (shown.current === id) show(detail);
+        }
       } catch {
         /* the message above, or Refresh, says what is known */
       }
@@ -136,18 +212,17 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
   const stopReview = async (id: string, reviewId: string) => {
     setBusy(true);
     setError('');
-    setNotice('');
+    tell(id, '');
     try {
       const res = await fetch(`/api/council/sessions/${encodeURIComponent(reviewId)}/stop`, { method: 'POST' });
-      if (!res.ok) setError(await errorText(res));
-      else setNotice(stopSentence((await res.json()).state));
+      if (!res.ok) tell(id, await errorText(res), true);
+      else tell(id, stopSentence((await res.json()).state));
     } catch {
-      setError('Could not confirm that the review was stopped. Refresh to see where it is.');
+      tell(id, 'Could not confirm that the review was stopped. Refresh to see where it is.', true);
     }
     setBusy(false);
     await loadReviews(id);
   };
-
   const updateReviewer = (index: number, patch: Partial<CouncilStartDraft['reviewers'][number]>) => {
     setCouncilDraft((prev) => ({
       ...prev,
@@ -169,25 +244,40 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     }));
   };
 
+  // The start request answers only when the review ends, so it holds nothing
+  // else up, and the reviews are read while it runs.
   const startCouncilReview = async (id: string) => {
-    if (busy) return;
-    const built = buildCouncilStartPayload(id, councilDraft);
+    if (startingNow.current.has(id)) return;
+    const built = buildCouncilStartPayload(id, { ...councilDraft, allow_paid: paidFor === id });
     if (!built.ok) {
-      setError(built.error);
-      setNotice('');
+      tell(id, built.error, true);
       return;
     }
-    setBusy(true);
-    setError('');
-    setNotice('');
+    startingNow.current.add(id);
+    setStarting([...startingNow.current]);
+    tell(id, '');
+    setPaidFor('');
+    let answered = false;
+    let timer = 0;
+    const look = (n: number) => {
+      timer = window.setTimeout(async () => {
+        looking.current.delete(timer);
+        if (answered) return;
+        const list = await loadReviews(id);
+        if (!answered && !list?.some((r) => r.status === 'running') && n + 1 < LOOK_AFTER_MS.length) look(n + 1);
+      }, LOOK_AFTER_MS[n]);
+      looking.current.add(timer);
+    };
     try {
-      const res = await fetch('/api/council/sessions', {
+      const request = fetch('/api/council/sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(built.payload),
       });
+      look(0);
+      const res = await request;
       if (!res.ok) {
-        setError(await errorText(res));
+        tell(id, await errorText(res), true);
       } else {
         let data: { status?: string } | null = null;
         try {
@@ -195,16 +285,19 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
         } catch {
           data = null;
         }
-        setNotice(councilStartStatusMessage(data));
+        tell(id, councilStartStatusMessage(data));
       }
     } catch {
-      setError('Could not confirm whether the council review started. Refresh to check.');
+      tell(id, 'Could not confirm whether the council review started. Refresh to check.', true);
     } finally {
-      setBusy(false);
+      answered = true;
+      window.clearTimeout(timer);
+      looking.current.delete(timer);
+      startingNow.current.delete(id);
+      setStarting([...startingNow.current]);
       await loadReviews(id);
     }
   };
-
   const applyAnyway = (id: string, reviewId: string) =>
     run(
       () =>
@@ -236,6 +329,7 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
         }),
       'Change created. Read it below, then approve or deny it.',
       id,
+      true,
     ).then((ok) => {
       // Keep what was typed if create failed, so it can be fixed.
       if (ok) setForm({ change_id: '', title: '', proposal_md: '', tasks: '' });
@@ -261,14 +355,16 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
     run(() => fetch(`/api/openspec/changes/${encodeURIComponent(id)}/${action}`, { method: 'POST' }), done, id);
 
   const s = selected;
-  const read = s && reviews?.id === s.change.change_id ? reviews : null;
-  const review = s && read?.list ? reviewOf(read.list, s.current_content_sha256) : null;
+  const list = s ? reviews.get(s.change.change_id) : undefined;
+  const review = s && list ? reviewOf(list, s.current_content_sha256) : null;
   const blocking = review?.blocking ?? null;
+  const startingThis = s ? starting.includes(s.change.change_id) : false;
+  const paid = s !== null && paidFor === s.change.change_id;
   return (
     <div className="card">
       <div className="card-header">
         <h3 className="card-title">Change proposals (OpenSpec)</h3>
-        <button className="btn sm" onClick={() => void load()} disabled={busy}>
+        <button className="btn sm" onClick={refresh} disabled={busy}>
           Refresh
         </button>
       </div>
@@ -280,7 +376,11 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
         are blocked until a new request is made for the new text and you approve that.
       </p>
       {error && <div className="badge warn" role="alert" style={{ display: 'block', marginBottom: 8 }}>{error}</div>}
-      {notice && <div className="badge" style={{ display: 'block', marginBottom: 8 }}>{notice}</div>}
+      {[...told].map(([id, said]) => (
+        <div key={id} className={said.bad ? 'badge warn' : 'badge'} role={said.bad ? 'alert' : 'status'} style={{ display: 'block', marginBottom: 8 }}>
+          {id}: {said.text}
+        </div>
+      ))}
 
       <details style={{ marginBottom: 12 }}>
         <summary>New change</summary>
@@ -335,7 +435,7 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
             {items.map((it) => (
               <tr key={it.change.change_id}>
                 <td>
-                  <button className="btn sm" onClick={() => void open(it.change.change_id)}>
+                  <button className="btn sm" onClick={() => choose(it.change.change_id)}>
                     {it.change.change_id}
                   </button>
                 </td>
@@ -354,7 +454,7 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
             <h3 className="card-title">
               {s.change.change_id}: {s.change.title}
             </h3>
-            <button className="btn sm" onClick={() => setSelected(null)}>
+            <button className="btn sm" onClick={close}>
               Close
             </button>
           </div>
@@ -373,7 +473,7 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
           <pre className="mono" style={{ whiteSpace: 'pre-wrap', maxHeight: 320, overflow: 'auto' }}>{s.proposal_md}</pre>
           <h4>tasks.md</h4>
           <pre className="mono" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflow: 'auto' }}>{s.tasks_md}</pre>
-          {read && read.list === null && (
+          {list === null && (
             <div className="badge warn" role="alert" style={{ display: 'block', marginBottom: 8 }}>
               Could not read the council reviews of this change, so their result is unknown.{' '}
               <button className="btn sm" onClick={() => void loadReviews(s.change.change_id)}>
@@ -400,6 +500,28 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                   {note}
                 </p>
               ))}
+              {review.shown.status !== 'running' &&
+                (review.shown.votes?.length ? (
+                  <>
+                    {review.shown.votes.map((vote, i) => {
+                      const v = voteFacts(vote);
+                      return (
+                        <div key={i} style={{ margin: '6px 0', overflowWrap: 'anywhere' }}>
+                          <strong>{v.title}</strong>
+                          <p style={{ margin: '2px 0' }}>{v.facts}</p>
+                          {v.reasons.map((why, n) => (
+                            <p key={n} style={{ margin: '2px 0', opacity: 0.8, whiteSpace: 'pre-wrap' }}>
+                              {why}
+                            </p>
+                          ))}
+                        </div>
+                      );
+                    })}
+                    <p style={{ margin: '4px 0' }}>{totalCost(review.shown)}</p>
+                  </>
+                ) : (
+                  <p style={{ margin: '4px 0' }}>Scores, answering models and cost: not known.</p>
+                ))}
               {review.shown.status === 'running' && (
                 <div className="control-group">
                   <button className="btn" disabled={busy} onClick={() => void stopReview(s.change.change_id, review.shown!.review_id)}>
@@ -448,7 +570,7 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                         <input
                           aria-label={`${lens.label} model`}
                           className="text-input mono"
-                          placeholder="Model ID (e.g. qwen3:8b)"
+                          placeholder="Model name (e.g. qwen3:8b)"
                           value={r.model_id}
                           disabled={busy}
                           onChange={(e) => updateReviewer(idx, { model_id: e.target.value })}
@@ -491,9 +613,9 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                   <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                     <input
                       type="checkbox"
-                      checked={councilDraft.allow_paid === true}
+                      checked={paid}
                       disabled={busy}
-                      onChange={(e) => setCouncilDraft((prev) => ({ ...prev, allow_paid: e.target.checked }))}
+                      onChange={(e) => setPaidFor(e.target.checked ? s.change.change_id : '')}
                     />
                     Allow paid / third-party reviewers
                   </label>
@@ -504,7 +626,7 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                     the stricter of this chat&apos;s privacy level and any active Local Only or Airplane Mode lock.
                   </div>
                 )}
-                {councilDraft.allow_paid === true && (
+                {paid && (
                   <div className="badge warn" role="alert" style={{ display: 'block' }}>
                     Paid or third-party reviewers may incur charges up to the review cost cap. Paid models must
                     also be enabled in model settings.
@@ -558,10 +680,10 @@ export function OpenSpecPanel({ activeSessionId }: { activeSessionId: string | n
                 <div>
                   <button
                     className="btn primary"
-                    disabled={busy}
+                    disabled={busy || startingThis}
                     onClick={() => void startCouncilReview(s.change.change_id)}
                   >
-                    {busy ? 'Starting review…' : 'Start review'}
+                    {startingThis ? 'Review under way…' : 'Start review'}
                   </button>
                 </div>
               </div>

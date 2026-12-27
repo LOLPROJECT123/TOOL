@@ -183,10 +183,11 @@ export function statusLabel(status: string): string {
 }
 
 const STATUS_DESCRIPTIONS: Record<ModelIntegrityStatus, string> = {
-  verified: 'Matches the SHA-256 hash you pinned.',
-  unverified: 'Trusted on first sight; no expected SHA-256 has been pinned yet.',
+  // The record does not say who set the expected hash: a pin or a download.
+  verified: 'Matches the expected SHA-256 on record.',
+  unverified: 'Trusted on first sight; no expected SHA-256 is on record.',
   changed: 'File contents, size, or modified time changed since the baseline was recorded. Chat calls are blocked.',
-  mismatch: 'Current SHA-256 does not match the pinned hash. Chat calls are blocked.',
+  mismatch: 'The recorded SHA-256 does not match the expected one. Chat calls are blocked.',
   not_gguf: 'File does not start with a valid GGUF header. Chat calls are blocked.',
   quarantined: 'Blocked by the GGUF pre-load scanner. Chat calls are blocked.',
 };
@@ -201,6 +202,28 @@ export function statusBadgeClass(status: string): string {
   if (status === 'verified') return 'local';
   if (isBlockingStatus(status)) return 'warn';
   return '';
+}
+
+/** The gateway's words about the file, unless ours are the ones that are sure. */
+export function recordDetail(rec: ModelFileRecord): string {
+  // For these two the gateway's words say the owner recorded the hash.
+  const ours = rec.status === 'verified' || rec.status === 'mismatch';
+  return (!ours && rec.detail) || statusDescription(rec.status);
+}
+
+/** A stored time as shown here, or that it is not known. */
+export function when(stored: string): string {
+  const time = new Date(stored);
+  return Number.isNaN(time.getTime()) ? 'not known' : time.toLocaleString();
+}
+
+/**
+ * The start of the hash a changed file had at the last check, which the
+ * record holds only in its words. `null`: not known.
+ */
+export function onDiskHash(rec: ModelFileRecord): string | null {
+  const found = /SHA-256 was ([0-9a-f]{12}), now ([0-9a-f]{12})\)/.exec(rec.detail);
+  return rec.status === 'changed' && found && rec.sha256.startsWith(found[1]) ? found[2] : null;
 }
 
 /** Truncated hash prefix for compact display. */

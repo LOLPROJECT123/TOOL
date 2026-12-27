@@ -113,7 +113,7 @@ test('endpoint refused on named third-party provider and required on openai_comp
     ],
   });
   assert.equal(cloudEndpoint.ok, false);
-  assert.match(cloudEndpoint.error, /endpoint override is only allowed/i);
+  assert.match(cloudEndpoint.error, /endpoint URL can only be set/i);
 
   const missingCompat = buildCouncilStartPayload('add-retry', {
     reviewers: [
@@ -123,7 +123,7 @@ test('endpoint refused on named third-party provider and required on openai_comp
     ],
   });
   assert.equal(missingCompat.ok, false);
-  assert.match(missingCompat.error, /requires an explicit endpoint/i);
+  assert.match(missingCompat.error, /needs an endpoint URL/i);
 });
 
 test('missing change id, missing model_id, unsupported provider, and wrong reviewer count fail closed', () => {
@@ -209,7 +209,7 @@ test('unsupported privacy_class fails closed', () => {
     ],
   });
   assert.equal(res.ok, false);
-  assert.match(res.error, /Unsupported privacy_class/i);
+  assert.match(res.error, /Choose a privacy level/i);
 });
 
 test('gemini model_id rejects slashes and model_id rejects traversal characters', () => {
@@ -237,4 +237,29 @@ test('councilStartStatusMessage reports honest status labels', () => {
   assert.match(councilStartStatusMessage({ status: 'not_approved' }), /did not approve/i);
   assert.match(councilStartStatusMessage({ status: 'stopped' }), /stopped/i);
   assert.match(councilStartStatusMessage({ status: 'running' }), /running/i);
+});
+
+test('an unreadable or unfinished answer is not known', () => {
+  for (const data of [null, undefined, {}, { status: 'weird' }, { status: 'interrupted' }]) {
+    assert.match(councilStartStatusMessage(data), /not known/);
+    assert.doesNotMatch(councilStartStatusMessage(data), /finished:/);
+  }
+});
+
+test('messages use the words of the form, not field names', () => {
+  const reviewers = ['a', 'b', 'c'].map((model_id) => ({ provider: 'ollama', model_id }));
+  const said = (draft, id = 'x') => buildCouncilStartPayload(id, { reviewers, ...draft }).error;
+  const all = [
+    said({}, ' '),
+    said({ privacy_class: 'nope' }),
+    said({ reviewers: [{ provider: 'ollama', model_id: '' }, ...reviewers.slice(1)] }),
+    said({ reviewers: [{ provider: 'ollama', model_id: 'a'.repeat(201) }, ...reviewers.slice(1)] }),
+    said({ budget: { max_tokens_per_reviewer: '1' } }),
+    said({ budget: { max_input_tokens_per_reviewer: 'x' } }),
+    said({ budget: { max_total_cost_usd: '9' } }),
+    said({ budget: { ttl_secs: '1' } }),
+  ];
+  for (const text of all) assert.doesNotMatch(text, /[a-z]_[a-z]/, text);
+  assert.match(all[4], /Max output tokens per reviewer/);
+  assert.match(all[6], /Max total cost \(USD\)/);
 });
