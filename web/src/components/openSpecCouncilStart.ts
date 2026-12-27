@@ -162,10 +162,10 @@ function hasControlChars(value: string): boolean {
 
 function validateModelId(provider: string, modelId: string): string | null {
   if (!modelId || modelId.length > MAX_MODEL_ID_CHARS) {
-    return 'model_id must be between 1 and 200 characters.';
+    return 'Give a model name of 1 to 200 characters.';
   }
   if (hasControlChars(modelId)) {
-    return 'model_id must not contain control characters.';
+    return 'The model name must not contain control characters.';
   }
   if (
     modelId.includes('..') ||
@@ -174,10 +174,10 @@ function validateModelId(provider: string, modelId: string): string | null {
     modelId.includes('\\') ||
     modelId.includes('%')
   ) {
-    return 'model_id contains forbidden URL path characters.';
+    return 'The model name must not contain "..", "?", "#", "%" or a backslash.';
   }
   if (provider === 'gemini' && modelId.includes('/')) {
-    return "model_id must not contain '/' for provider 'gemini'.";
+    return "A Gemini model name must not contain '/'.";
   }
   return null;
 }
@@ -210,7 +210,7 @@ function parseOptionalCost(
   const n = Number(s);
   const { minExclusive, max } = BUDGET_BOUNDS.max_total_cost_usd;
   if (!Number.isFinite(n) || n <= minExclusive || n > max) {
-    return { ok: false, error: `max_total_cost_usd must be a finite number in (0.0, ${max.toFixed(2)}].` };
+    return { ok: false, error: `Max total cost (USD) must be above 0 and at most ${max.toFixed(2)}.` };
   }
   return { ok: true, value: n };
 }
@@ -221,14 +221,14 @@ export function buildCouncilStartPayload(
 ): CouncilStartResult {
   const changeId = (openspecChangeId ?? '').trim();
   if (!changeId) {
-    return { ok: false, error: 'openspec_change_id must not be empty.' };
+    return { ok: false, error: 'Open a change first.' };
   }
 
   const rawPrivacy = (draft.privacy_class ?? 'local_only').trim().toLowerCase();
   if (!PRIVACY_SET.has(rawPrivacy)) {
     return {
       ok: false,
-      error: `Unsupported privacy_class '${rawPrivacy}'. Use one of: ${PRIVACY_CLASSES.join(', ')}.`,
+      error: 'Choose a privacy level from the list.',
     };
   }
   const privacyClass = rawPrivacy as CouncilPrivacyClass;
@@ -238,7 +238,7 @@ export function buildCouncilStartPayload(
   if (!Array.isArray(draft.reviewers) || draft.reviewers.length !== COUNCIL_LENSES.length) {
     return {
       ok: false,
-      error: 'Provide exactly 3 reviewer specs (one per locked lens: security, architecture, verification).',
+      error: 'Choose all three reviewers: security, architecture and verification.',
     };
   }
 
@@ -251,10 +251,10 @@ export function buildCouncilStartPayload(
     const endpoint = (raw?.endpoint ?? '').trim();
 
     if (!provider || !ALL_PROVIDER_SET.has(provider)) {
-      return { ok: false, error: `${lensLabel}: unsupported reviewer provider '${provider}'.` };
+      return { ok: false, error: `${lensLabel}: choose a provider from the list.` };
     }
     if (!modelId) {
-      return { ok: false, error: `${lensLabel}: model_id is required.` };
+      return { ok: false, error: `${lensLabel}: enter a model name.` };
     }
     const modelErr = validateModelId(provider, modelId);
     if (modelErr) {
@@ -263,14 +263,14 @@ export function buildCouncilStartPayload(
     if (endpoint && !allowsEndpoint(provider)) {
       return {
         ok: false,
-        error: `${lensLabel}: an endpoint override is only allowed for local engines or openai_compat.`,
+        error: `${lensLabel}: an endpoint URL can only be set for a local engine or openai_compat.`,
       };
     }
     if (provider === 'openai_compat' && !endpoint) {
-      return { ok: false, error: `${lensLabel}: provider 'openai_compat' requires an explicit endpoint.` };
+      return { ok: false, error: `${lensLabel}: openai_compat needs an endpoint URL.` };
     }
     if (endpoint.length > MAX_ENDPOINT_CHARS) {
-      return { ok: false, error: `${lensLabel}: endpoint URL is too long.` };
+      return { ok: false, error: `${lensLabel}: the endpoint URL is too long.` };
     }
 
     const spec: CouncilReviewerPayload = endpoint
@@ -282,7 +282,7 @@ export function buildCouncilStartPayload(
   const b = draft.budget ?? {};
   const maxOut = parseOptionalInt(
     b.max_tokens_per_reviewer,
-    'max_tokens_per_reviewer',
+    'Max output tokens per reviewer',
     BUDGET_BOUNDS.max_tokens_per_reviewer.min,
     BUDGET_BOUNDS.max_tokens_per_reviewer.max,
   );
@@ -290,7 +290,7 @@ export function buildCouncilStartPayload(
 
   const maxIn = parseOptionalInt(
     b.max_input_tokens_per_reviewer,
-    'max_input_tokens_per_reviewer',
+    'Max input tokens per reviewer',
     BUDGET_BOUNDS.max_input_tokens_per_reviewer.min,
     BUDGET_BOUNDS.max_input_tokens_per_reviewer.max,
   );
@@ -301,7 +301,7 @@ export function buildCouncilStartPayload(
 
   const ttl = parseOptionalInt(
     b.ttl_secs,
-    'ttl_secs',
+    'Expiry seconds',
     BUDGET_BOUNDS.ttl_secs.min,
     BUDGET_BOUNDS.ttl_secs.max,
   );
@@ -336,7 +336,9 @@ export function councilStartStatusMessage(data: { status?: string } | null | und
       return 'Council review stopped before finishing.';
     case 'running':
       return 'Council review started and is still running.';
+    case 'interrupted':
+      return 'The council review did not finish, so its result is not known.';
     default:
-      return 'Council review finished. Check the result below.';
+      return 'The answer could not be read, so how the council review ended is not known. Check the result below.';
   }
 }

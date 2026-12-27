@@ -7,7 +7,50 @@ export interface Review {
   submission_sha256: string;
   blocking_reasons?: string[];
   notes?: string[];
+  votes?: Vote[];
+  total_cost_usd?: number | null;
+  cost_label?: string;
 }
+
+export interface Vote {
+  lens?: string;
+  provider?: string;
+  model_id?: string;
+  model_answered?: string | null;
+  score?: number | null;
+  cost_usd?: number | null;
+  cost_label?: string;
+  rationale?: string;
+  reason?: string | null;
+  critical_blockers?: string[];
+}
+
+const LENS: Record<string, string> = { security: 'Security', architecture: 'Architecture', verification: 'Verification' };
+
+const text = (v: unknown) => (typeof v === 'string' && v ? v : 'not known');
+
+/** A missing cost is "not known", never $0. */
+function money(usd: unknown, label: unknown): string {
+  if (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0) return 'not known';
+  const amount = usd > 0 && usd < 0.0001 ? 'under $0.0001' : `$${usd.toFixed(usd === 0 ? 2 : 4)}`;
+  return typeof label === 'string' && label ? `${amount} (${label})` : amount;
+}
+
+/** What one reviewer's part of the answer says. Its words are a model's. */
+export function voteFacts(vote: Vote) {
+  const score = typeof vote.score === 'number' ? `${vote.score} of 100` : 'not known';
+  return {
+    title: `${LENS[vote.lens ?? ''] ?? text(vote.lens)}: score ${score}`,
+    facts: `Asked for ${text(vote.model_id)} (${text(vote.provider)}). Answered by: ${text(vote.model_answered)}. Cost: ${money(vote.cost_usd, vote.cost_label)}.`,
+    reasons: [
+      vote.reason ? `No usable verdict: ${vote.reason}` : '',
+      vote.rationale ?? '',
+      ...(vote.critical_blockers ?? []).map((b) => `Critical blocker: ${b}`),
+    ].filter(Boolean),
+  };
+}
+
+export const totalCost = (review: Review) => `Total cost: ${money(review.total_cost_usd, review.cost_label)}.`;
 
 const SAID: Record<string, string> = {
   running: 'A council review of this text is still running.',

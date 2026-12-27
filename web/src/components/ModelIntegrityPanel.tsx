@@ -3,12 +3,15 @@ import {
   buildIntegrityActionPayload,
   canAcceptFile,
   isBlockingStatus,
+  onDiskHash,
   parseIntegrityList,
   parseIntegrityRecord,
+  recordDetail,
   shortHash,
   statusBadgeClass,
   statusDescription,
   statusLabel,
+  when,
   type ModelFileRecord,
   type ModelIntegrityAction,
 } from './modelIntegrity';
@@ -31,6 +34,10 @@ export function ModelIntegrityPanel() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // What the gateway says about its own checks.
+  const [gatewayNote, setGatewayNote] = useState<string | null>(null);
+  // The record the owner is asked about before accepting it, as it was shown.
+  const [asking, setAsking] = useState('');
   const [busyPath, setBusyPath] = useState<string | null>(null);
   const [pinDrafts, setPinDrafts] = useState<Record<string, string>>({});
   const [pinOpen, setPinOpen] = useState<Record<string, boolean>>({});
@@ -70,6 +77,7 @@ export function ModelIntegrityPanel() {
         return;
       }
       setFiles(parsed.files);
+      setGatewayNote(parsed.note);
       setLoadError(null);
     } catch (e) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -95,7 +103,13 @@ export function ModelIntegrityPanel() {
       return;
     }
 
+    const name = rec.file_name || rec.path;
+    // The request may have been carried out although no answer says so.
+    const unconfirmed = `Could not confirm whether ${name} was ${
+      action === 'accept' ? 'accepted' : action === 'expect' ? 'pinned' : 'hashed again'
+    }. Check what is shown below, or press Refresh.`;
     busyRef.current = true;
+    setAsking('');
     if (mountedRef.current) {
       setBusyPath(rec.path);
       setActionError(null);
@@ -109,7 +123,7 @@ export function ModelIntegrityPanel() {
         body: JSON.stringify(built.payload),
       });
       if (!res.ok) {
-        const msg = await readErrorMessage(res);
+        const msg = res.status >= 500 ? unconfirmed : await readErrorMessage(res);
         if (mountedRef.current) {
           setActionError(msg);
         }
@@ -120,26 +134,29 @@ export function ModelIntegrityPanel() {
           return;
         }
         if (!updated) {
-          setActionError('The gateway returned an unreadable model integrity record.');
-        } else if (action === 'accept' && isBlockingStatus(updated.status)) {
-          setActionError(updated.detail || 'File was not accepted.');
+          setActionError(unconfirmed);
         } else {
-          const doneLabel =
+          const blocked = isBlockingStatus(updated.status);
+          const done =
             action === 'verify'
-              ? `Re-hashed ${updated.file_name || rec.file_name}.`
+              ? `Hashed ${name} again.`
               : action === 'expect'
-                ? `Pinned expected SHA-256 for ${updated.file_name || rec.file_name}.`
-                : `Accepted updated file ${updated.file_name || rec.file_name}.`;
-          setNotice(doneLabel);
+                ? `You pinned a SHA-256 for ${name}.`
+                : blocked
+                  ? `${name} was not accepted.`
+                  : `Accepted ${name}.`;
+          const now = `${done} It is now: ${statusLabel(updated.status)}.`;
+          if (blocked) setActionError(now);
+          else setNotice(now);
           if (action === 'expect') {
             setPinOpen((prev) => ({ ...prev, [rec.path]: false }));
             setPinDrafts((prev) => ({ ...prev, [rec.path]: '' }));
           }
         }
       }
-    } catch (e) {
+    } catch {
       if (mountedRef.current) {
-        setActionError(`Could not reach the gateway: ${String(e)}`);
+        setActionError(unconfirmed);
       }
     } finally {
       if (mountedRef.current) {
@@ -169,10 +186,15 @@ export function ModelIntegrityPanel() {
       </div>
 
       <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--text-secondary)' }}>
-        TOOL hashes local GGUF files on disk and blocks changed, mismatched, non-GGUF, or quarantined
-        files from chat calls. There is no cryptographic signature checking, and TOOL does not load
-        model weights itself (a separate engine loads them).
+        TOOL records a SHA-256 for the GGUF files it finds. Chat requests that name a file marked
+        changed, mismatched, not GGUF or quarantined are refused. A request compares only the size and
+        modified time of the file; the whole file is hashed again by a rescan or Verify now. There is no
+        signature check, and TOOL does not load model weights itself: a separate engine does, and it
+        may load files TOOL never saw.
       </p>
+      {gatewayNote && (
+        <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--text-secondary)' }}>From the gateway: {gatewayNote}</p>
+      )}
 
       {loadError && (
         <p role="alert" style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--danger-text)' }}>
@@ -213,6 +235,10 @@ export function ModelIntegrityPanel() {
             const showAccept = canAcceptFile(rec.status);
             const isPinOpen = Boolean(pinOpen[rec.path]);
             const draft = pinDrafts[rec.path] ?? '';
+            const recorded = shortHash(rec.sha256);
+            const onDisk = onDiskHash(rec) ?? 'not known';
+            // A record that has changed since it was shown is asked about anew.
+            const shown = JSON.stringify([rec.path, rec.status, rec.sha256, rec.detail]);
 
             return (
               <div
@@ -249,13 +275,16 @@ export function ModelIntegrityPanel() {
                   style={{ gap: 12, fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}
                 >
                   <span className="mono" title={rec.sha256}>
-                    Current SHA-256: {shortHash(rec.sha256)}
+                    Recorded SHA-256: {recorded}
                   </span>
+                  {rec.status === 'changed' && <span className="mono">On disk at the last check: {onDisk}</span>}
                   {rec.expected_sha256 && (
                     <span className="mono" title={rec.expected_sha256}>
                       Expected SHA-256: {shortHash(rec.expected_sha256)}
                     </span>
                   )}
+                  <span>First recorded: {when(rec.first_seen)}</span>
+                  <span>Checked: {when(rec.last_checked)}</span>
                 </div>
 
                 <p
@@ -265,7 +294,7 @@ export function ModelIntegrityPanel() {
                     color: blocking ? 'var(--danger-text)' : 'var(--text-secondary)',
                   }}
                 >
-                  {rec.detail || statusDescription(rec.status)}
+                  {recordDetail(rec)}
                 </p>
 
                 <div className="control-group" style={{ flexWrap: 'wrap', gap: 8 }}>
@@ -292,12 +321,29 @@ export function ModelIntegrityPanel() {
                     <button
                       className="btn sm"
                       disabled={anyBusy}
-                      onClick={() => void runAction(rec, 'accept')}
+                      onClick={() => setAsking(shown)}
                     >
                       Accept updated file
                     </button>
                   )}
                 </div>
+
+                {showAccept && asking === shown && (
+                  <div role="group" aria-label={`Accept ${rec.file_name || rec.path}`} style={{ marginTop: 8, fontSize: 12.5 }}>
+                    <p style={{ margin: '0 0 6px' }}>
+                      Accept this file? Recorded SHA-256: {recorded}. On disk at the last check: {onDisk}. The
+                      gateway accepts the file as it is on disk when it reads it, which may be different again.
+                    </p>
+                    <div className="control-group" style={{ gap: 8 }}>
+                      <button className="btn sm primary" disabled={anyBusy} onClick={() => void runAction(rec, 'accept')}>
+                        Accept this file
+                      </button>
+                      <button className="btn sm" disabled={anyBusy} onClick={() => setAsking('')}>
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {showAccept && (
                   <p style={{ margin: '6px 0 0', fontSize: 11.5, color: 'var(--text-muted)' }}>

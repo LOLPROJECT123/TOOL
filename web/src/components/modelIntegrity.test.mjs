@@ -163,3 +163,104 @@ describe('status helpers', () => {
     assert.equal(shortHash(''), '—');
   });
 });
+
+// The panel itself (#353).
+
+const { button, elements, find, gateway, answer, mount, words } = await import('../mobile/shell/testing/screenStand.mjs');
+const { ModelIntegrityPanel } = await import('./ModelIntegrityPanel.tsx');
+
+const NEW_SHA = 'fedcba9876543210'.repeat(4);
+const LIST = 'GET /api/models/integrity';
+const ACT = 'POST /api/models/integrity';
+const changed = () =>
+  makeRecord({ status: 'changed', detail: `Contents changed since the gateway recorded this file (SHA-256 was ${VALID_SHA.slice(0, 12)}, now ${NEW_SHA.slice(0, 12)}). Requests that name it are refused.` });
+
+async function panel(record, more = {}, note = 'Honest gateway note.') {
+  gateway({ [LIST]: () => ({ files: [record], note }), ...more });
+  const view = mount(ModelIntegrityPanel);
+  await view.settle();
+  return view;
+}
+const press = async (view, label) => {
+  button(view.tree, label).props.onClick();
+  await view.settle();
+};
+const has = (view, label) => elements(view.tree).some((e) => e.type === 'button' && words(e).trim() === label);
+const said = (view) => words(view.tree);
+
+describe('ModelIntegrityPanel', () => {
+  it('calls the stored hash recorded, with its dates, and never current', async () => {
+    const view = await panel(makeRecord({ first_seen: '2026-11-01T10:00:00Z' }));
+    assert.ok(said(view).includes(`Recorded SHA-256: ${VALID_SHA.slice(0, 12)}`));
+    assert.ok(said(view).includes(`First recorded: ${new Date('2026-11-01T10:00:00Z').toLocaleString()}`));
+    assert.ok(!/current sha/i.test(said(view)));
+  });
+
+  it('puts both hashes of a changed file side by side, or says the new one is not known', async () => {
+    let view = await panel(changed());
+    assert.ok(said(view).includes(`Recorded SHA-256: ${VALID_SHA.slice(0, 12)}`));
+    assert.ok(said(view).includes(`On disk at the last check: ${NEW_SHA.slice(0, 12)}`));
+    view = await panel(makeRecord({ status: 'changed', detail: 'File size or modified time changed.' }));
+    assert.ok(said(view).includes('On disk at the last check: not known'));
+  });
+
+  it('says when a verified file was checked, or that the time is not known', async () => {
+    const at = '2026-12-20T08:30:00Z';
+    let view = await panel(makeRecord({ status: 'verified', expected_sha256: VALID_SHA, last_checked: at }));
+    assert.ok(said(view).includes(`Checked: ${new Date(at).toLocaleString()}`));
+    view = await panel(makeRecord({ status: 'verified', last_checked: '' }));
+    assert.ok(said(view).includes('Checked: not known'));
+  });
+
+  it('claims what the gateway does and shows its note', async () => {
+    const view = await panel(makeRecord(), {}, 'The gateway says this itself.');
+    assert.ok(said(view).includes('The gateway says this itself.'));
+    assert.ok(said(view).includes('compares only the size and modified time'));
+    assert.ok(!said(view).includes('TOOL hashes local GGUF files on disk and blocks'));
+  });
+
+  it('does not say "you pinned" for an expected hash it cannot tell the source of', async () => {
+    const detail = 'SHA-256 matches the expected hash you recorded (GGUF v3).';
+    const view = await panel(makeRecord({ status: 'verified', expected_sha256: VALID_SHA, detail }));
+    assert.ok(!/you (pinned|recorded)/.test(said(view)));
+    assert.ok(said(view).includes('Matches the expected SHA-256 on record.'));
+  });
+
+  it('says the real new state after hashing and after pinning', async () => {
+    let view = await panel(makeRecord(), { [ACT]: () => changed() });
+    await press(view, 'Verify now');
+    assert.ok(said(view).includes('Hashed tiny-q4.gguf again. It is now: Changed — blocked.'));
+    view = await panel(makeRecord(), { [ACT]: () => makeRecord({ status: 'mismatch', expected_sha256: NEW_SHA }) });
+    await press(view, 'Pin SHA-256');
+    find(view.tree, (e) => e.type === 'input').props.onChange({ target: { value: NEW_SHA } });
+    await view.settle();
+    await press(view, 'Save pin');
+    assert.ok(said(view).includes('You pinned a SHA-256 for tiny-q4.gguf. It is now: Hash mismatch — blocked.'));
+  });
+
+  it('asks before accepting, with both hashes, and sends nothing until then', async () => {
+    let sent = 0;
+    const view = await panel(changed(), { [ACT]: () => ((sent += 1), makeRecord({ sha256: NEW_SHA })) });
+    await press(view, 'Accept updated file');
+    assert.equal(sent, 0);
+    const ask = find(view.tree, (e) => e.props.role === 'group');
+    assert.ok(words(ask).includes(VALID_SHA.slice(0, 12)) && words(ask).includes(NEW_SHA.slice(0, 12)));
+    await press(view, 'Cancel');
+    assert.equal(sent, 0);
+    assert.ok(!has(view, 'Accept this file'));
+    await press(view, 'Accept updated file');
+    await press(view, 'Accept this file');
+    assert.equal(sent, 1);
+    assert.ok(said(view).includes('Accepted tiny-q4.gguf. It is now: Unverified (first sight).'));
+  });
+
+  it('says a lost answer is unconfirmed', async () => {
+    for (const reply of [() => Promise.reject(new TypeError('lost')), () => answer(500, { error: 'join' }), () => answer(200, 'what?')]) {
+      const view = await panel(changed(), { [ACT]: reply });
+      await press(view, 'Accept updated file');
+      await press(view, 'Accept this file');
+      assert.ok(said(view).includes('Could not confirm whether tiny-q4.gguf was accepted.'), said(view));
+      assert.ok(!said(view).includes('Accepted tiny-q4.gguf.'));
+    }
+  });
+});
