@@ -92,12 +92,12 @@ fn lifecycle_crud_pause_resume_and_delete() {
             interval: None,
             cron_expr: None,
             event_trigger: None,
-            notify_channel: NotifyChannel::LocalToast,
+            notify_channel: NotifyChannel::None,
         },
     )
     .unwrap();
     assert_eq!(created.status, TaskStatus::Active);
-    assert_eq!(created.notify_channel, NotifyChannel::LocalToast);
+    assert_eq!(created.notify_channel, NotifyChannel::None);
     assert!(created.next_run_at.is_some());
 
     // Edit to recurring
@@ -170,12 +170,12 @@ fn event_task_validates_trigger_and_has_no_next_run() {
             interval: None,
             cron_expr: None,
             event_trigger: Some("on_approval_resolved".into()),
-            notify_channel: NotifyChannel::PhonePush,
+            notify_channel: NotifyChannel::None,
         },
     )
     .unwrap();
     assert_eq!(ok.event_trigger.as_deref(), Some("on_approval_resolved"));
-    assert_eq!(ok.notify_channel, NotifyChannel::PhonePush);
+    assert_eq!(ok.notify_channel, NotifyChannel::None);
     assert!(ok.next_run_at.is_none());
 }
 
@@ -744,6 +744,340 @@ async fn run_now_endpoint_does_not_fabricate_a_succeeded_run() {
     assert!(after_rec.last_run_at.is_none());
 }
 
+// When a task is due (#140).
+
+fn task(kind: ScheduleKind, run_at: Option<DateTime<Utc>>) -> TaskInput {
+    TaskInput {
+        title: "Water the plants".into(),
+        prompt: "Both of them".into(),
+        schedule_kind: kind,
+        run_at: run_at.map(sent),
+        interval: (kind == ScheduleKind::Recurring).then(|| "hourly".into()),
+        cron_expr: None,
+        event_trigger: None,
+        notify_channel: NotifyChannel::Inbox,
+    }
+}
+
+fn fire(db: &Database, now: DateTime<Utc>) -> usize {
+    db.with_conn(|c| Ok(due::fire_due(c, now)?)).unwrap()
+}
+
+fn history(db: &Database, id: &str) -> Vec<ScheduledRunRecord> {
+    list_history(db, id).unwrap()
+}
+
+fn run_sql(db: &Database, sql: &str) {
+    db.with_conn(|c| Ok(c.execute_batch(sql)?)).unwrap()
+}
+
+fn next_due(db: &Database, id: &str) -> String {
+    let sql = "SELECT COALESCE(next_due_at, 'NULL') FROM scheduled_tasks WHERE id = ?1";
+    db.with_conn(|c| Ok(c.query_row(sql, params![id], |r| r.get(0))?)).unwrap()
+}
+
+/// The time the task is waiting for.
+fn waiting(db: &Database, id: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(&next_due(db, id)).unwrap().with_timezone(&Utc)
+}
+
+#[test]
+fn a_due_task_is_reminded_of_once_and_nothing_is_run() {
+    let (_dir, db) = temp_db();
+    let at = noon_in(2);
+    let due = create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap();
+    let later = create_task(&db, task(ScheduleKind::OneTime, Some(noon_in(9)))).unwrap();
+
+    assert_eq!(fire(&db, at - Duration::seconds(1)), 0);
+    assert_eq!(fire(&db, at), 1);
+    assert_eq!(fire(&db, at + Duration::seconds(30)), 0);
+
+    let rows = history(&db, &due.id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, RunStatus::Skipped);
+    assert_eq!(rows[0].started_at, at.to_rfc3339());
+    assert_eq!(rows[0].finished_at, None);
+    let said = format!("Reminder: this was due {} UTC. Nothing was run.", at.format("%Y-%m-%d %H:%M"));
+    assert_eq!(rows[0].summary, said);
+    let after = get_task(&db, &due.id).unwrap();
+    assert_eq!((after.next_run_at, after.last_run_at), (None, None));
+    assert!(history(&db, &later.id).is_empty());
+}
+
+#[test]
+fn a_time_missed_while_off_is_reminded_of_after_a_restart_and_marked_late() {
+    let (dir, db) = temp_db();
+    let at = noon_in(2);
+    let id = create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap().id;
+    drop(db);
+    let db = Database::open(&dir.path().join("test.db")).unwrap();
+    assert_eq!(get_task(&db, &id).unwrap().next_run_at, Some(at.to_rfc3339()));
+    assert_eq!(fire(&db, at + Duration::days(3)), 1);
+    let row = &history(&db, &id)[0];
+    assert_eq!(row.started_at, at.to_rfc3339());
+    assert!(row.summary.contains("It is shown late."), "{}", row.summary);
+}
+
+#[test]
+fn many_missed_times_are_one_reminder_and_a_clock_set_back_repeats_none() {
+    let (_dir, db) = temp_db();
+    let id = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    let first = waiting(&db, &id);
+    let ahead = first + Duration::hours(50) + Duration::minutes(10);
+
+    assert_eq!(fire(&db, ahead), 1);
+    assert_eq!(history(&db, &id)[0].started_at, first.to_rfc3339());
+    assert_eq!(waiting(&db, &id), first + Duration::hours(51));
+
+    // Set back to before the time reminded of: it is not said again.
+    for now in [first - Duration::minutes(1), first, first + Duration::minutes(5)] {
+        assert_eq!(fire(&db, now), 0);
+    }
+    assert_eq!(history(&db, &id).len(), 1);
+    assert_eq!(waiting(&db, &id), first + Duration::hours(1));
+}
+
+#[test]
+fn an_edit_or_a_resume_with_the_clock_set_back_repeats_no_reminder() {
+    let (_dir, db) = temp_db();
+    let id = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    let first = waiting(&db, &id);
+    // Reminded of with the clock at `first`; the real clock is now behind it.
+    assert_eq!(fire(&db, first), 1);
+    for resume in [false, true] {
+        if resume {
+            set_status(&db, &id, TaskStatus::Paused).unwrap();
+            set_status(&db, &id, TaskStatus::Active).unwrap();
+        } else {
+            let mut renamed = task(ScheduleKind::Recurring, None);
+            renamed.title = "Renamed".into();
+            update_task(&db, &id, renamed).unwrap();
+        }
+        assert_eq!(fire(&db, first), 0, "resume: {resume}");
+        assert_eq!(history(&db, &id).len(), 1);
+        assert_eq!(waiting(&db, &id), first + Duration::hours(1));
+    }
+}
+
+#[test]
+fn a_clock_that_was_ahead_does_not_silence_a_recurring_task() {
+    let (_dir, db) = temp_db();
+    let id = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    let first = waiting(&db, &id);
+    // A week ahead, twice: the second reminder is dated next week.
+    assert_eq!(fire(&db, first + Duration::days(7)), 1);
+    assert_eq!(fire(&db, waiting(&db, &id)), 1);
+    // Put right.
+    assert_eq!(fire(&db, first - Duration::minutes(1)), 0);
+    assert_eq!(fire(&db, first), 0, "said already");
+    assert_eq!(fire(&db, first + Duration::hours(1)), 1);
+}
+
+#[test]
+fn a_reminder_that_cannot_move_on_is_not_written() {
+    let (_dir, db) = temp_db();
+    let at = noon_in(2);
+    let id = create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap().id;
+    run_sql(&db, "CREATE TRIGGER stuck BEFORE UPDATE OF next_due_at ON scheduled_tasks BEGIN SELECT RAISE(ABORT, 'no'); END");
+    assert!(db.with_conn(|c| Ok(due::fire_due(c, at)?)).is_err());
+    assert!(history(&db, &id).is_empty());
+    run_sql(&db, "DROP TRIGGER stuck");
+    assert_eq!(fire(&db, at), 1);
+}
+
+#[test]
+fn a_look_with_nothing_due_takes_no_write_lock() {
+    let (dir, db) = temp_db();
+    let at = noon_in(2);
+    create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap();
+    create_task(&db, task(ScheduleKind::Recurring, None)).unwrap();
+    let other = Database::open(&dir.path().join("test.db")).unwrap();
+    run_sql(&other, "BEGIN IMMEDIATE");
+    assert_eq!(fire(&db, Utc::now()), 0);
+    run_sql(&other, "ROLLBACK");
+}
+
+#[test]
+fn a_time_worked_out_with_the_clock_ahead_is_worked_out_again() {
+    let (_dir, db) = temp_db();
+    let id = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    let first = waiting(&db, &id);
+    run_sql(&db, "UPDATE scheduled_tasks SET next_due_at = '2099-01-01T00:00:00+00:00'");
+    assert_eq!(fire(&db, first - Duration::minutes(1)), 0);
+    assert_eq!(waiting(&db, &id), first);
+    assert_eq!(fire(&db, first), 1);
+}
+
+#[test]
+fn paused_and_deleted_tasks_never_fire() {
+    let (_dir, db) = temp_db();
+    let at = noon_in(2);
+    let once = create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap().id;
+    let hourly = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    let gone = create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap().id;
+    set_status(&db, &once, TaskStatus::Paused).unwrap();
+    set_status(&db, &hourly, TaskStatus::Paused).unwrap();
+    delete_task(&db, &gone).unwrap();
+    assert_eq!(fire(&db, at + Duration::days(1)), 0);
+
+    // Resumed: nothing is owed for the pause, and the date still counts.
+    run_sql(&db, "UPDATE scheduled_tasks SET next_due_at = '2020-01-01T00:00:00+00:00' WHERE schedule_kind = 'recurring'");
+    set_status(&db, &hourly, TaskStatus::Active).unwrap();
+    assert!(waiting(&db, &hourly) > Utc::now());
+    set_status(&db, &once, TaskStatus::Active).unwrap();
+    assert_eq!(waiting(&db, &once), at);
+    // Resuming what is not paused drops nothing that is due.
+    run_sql(&db, "UPDATE scheduled_tasks SET next_due_at = '2020-01-01T00:00:00+00:00' WHERE schedule_kind = 'recurring'");
+    set_status(&db, &hourly, TaskStatus::Active).unwrap();
+    assert_eq!(next_due(&db, &hourly), "2020-01-01T00:00:00+00:00");
+}
+
+#[test]
+fn an_edit_works_the_time_out_again_without_losing_or_repeating_a_reminder() {
+    let (_dir, db) = temp_db();
+    let at = noon_in(2);
+    let id = create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap().id;
+    assert_eq!(fire(&db, at), 1);
+    update_task(&db, &id, task(ScheduleKind::OneTime, Some(at))).unwrap();
+    assert_eq!(next_due(&db, &id), "", "reminded of, and only renamed");
+    let moved = update_task(&db, &id, task(ScheduleKind::OneTime, Some(noon_in(5)))).unwrap();
+    assert_eq!(moved.next_run_at, Some(noon_in(5).to_rfc3339()));
+
+    let hourly = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    run_sql(&db, "UPDATE scheduled_tasks SET next_due_at = '2020-01-01T00:00:00+00:00' WHERE schedule_kind = 'recurring'");
+    update_task(&db, &hourly, task(ScheduleKind::Recurring, None)).unwrap();
+    assert_eq!(next_due(&db, &hourly), "2020-01-01T00:00:00+00:00", "due and not yet said");
+    let mut daily = task(ScheduleKind::Recurring, None);
+    daily.interval = Some("daily".into());
+    let daily = update_task(&db, &hourly, daily).unwrap();
+    assert_eq!(next_due(&db, &hourly), daily.next_run_at.unwrap());
+}
+
+#[test]
+fn two_connections_at_once_write_one_reminder() {
+    let (dir, db) = temp_db();
+    let at = noon_in(2);
+    let ids: Vec<String> =
+        (0..20).map(|_| create_task(&db, task(ScheduleKind::OneTime, Some(at))).unwrap().id).collect();
+    let other = Database::open(&dir.path().join("test.db")).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let written: usize = std::thread::scope(|s| {
+        let both = [&db, &other].map(|db| {
+            let start = &start;
+            s.spawn(move || {
+                start.wait();
+                fire(db, at)
+            })
+        });
+        both.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    assert_eq!(written, ids.len());
+    assert!(ids.iter().all(|id| history(&db, id).len() == 1));
+}
+
+/// The tables as they were before `next_due_at`.
+const OLD_TABLES: &str = "
+    CREATE TABLE scheduled_tasks (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL, schedule_kind TEXT NOT NULL,
+        run_at TEXT, interval TEXT, cron_expr TEXT, event_trigger TEXT, notify_channel TEXT NOT NULL,
+        status TEXT NOT NULL, last_run_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE scheduled_task_runs (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL,
+        finished_at TEXT, summary TEXT NOT NULL);";
+
+fn old_task(id: &str, kind: &str, run_at: &str, channel: &str, last_run: &str) -> String {
+    let cron = if kind == "recurring" { "'0 * * * *'" } else { "NULL" };
+    format!(
+        "INSERT INTO scheduled_tasks VALUES ('{id}', 't', 'p', '{kind}', {run_at}, NULL, {cron}, NULL, \
+         '{channel}', 'active', {last_run}, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');"
+    )
+}
+
+#[test]
+fn an_old_database_is_brought_up_to_date_by_two_at_once() {
+    let (dir, db) = temp_db();
+    run_sql(&db, OLD_TABLES);
+    let past = "'2020-05-01T09:00:00+00:00'";
+    run_sql(&db, &old_task("once", "one_time", past, "phone_push", "NULL"));
+    run_sql(&db, &old_task("used", "one_time", past, "inbox", past));
+    run_sql(&db, &old_task("hourly", "recurring", "NULL", "local_toast", "NULL"));
+    // Its date had passed, and the old button was pressed: it is still owed.
+    run_sql(&db, &old_task("button", "one_time", past, "inbox", past));
+    run_sql(
+        &db,
+        "INSERT INTO scheduled_task_runs VALUES ('r', 'button', 'succeeded', '2020-05-01T09:00:00+00:00', NULL,
+         'Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).');",
+    );
+    let other = Database::open(&dir.path().join("test.db")).unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        for db in [&db, &other] {
+            let start = &start;
+            s.spawn(move || {
+                start.wait();
+                assert_eq!(list_tasks(db).unwrap().len(), 4);
+            });
+        }
+    });
+    assert_eq!(next_due(&db, "once"), "2020-05-01T09:00:00+00:00");
+    assert_eq!(next_due(&db, "used"), "");
+    assert!(waiting(&db, "hourly") > Utc::now(), "nothing is owed from before");
+    assert_eq!(fire(&db, Utc::now()), 2);
+    assert!(history(&db, "once")[0].summary.contains("late"));
+    // A choice saved earlier stays.
+    assert_eq!(get_task(&db, "once").unwrap().notify_channel, NotifyChannel::PhonePush);
+}
+
+#[test]
+fn phone_and_desktop_alerts_cannot_be_newly_chosen() {
+    let (_dir, db) = temp_db();
+    let with = |channel| {
+        let mut input = task(ScheduleKind::Recurring, None);
+        input.notify_channel = channel;
+        input
+    };
+    for channel in [NotifyChannel::LocalToast, NotifyChannel::PhonePush] {
+        let refused = create_task(&db, with(channel)).unwrap_err();
+        assert_eq!(refused.message(), "Phone and desktop alerts are not available. Choose inbox or none.");
+    }
+    let id = create_task(&db, with(NotifyChannel::None)).unwrap().id;
+    assert!(update_task(&db, &id, with(NotifyChannel::PhonePush)).is_err());
+    run_sql(&db, "UPDATE scheduled_tasks SET notify_channel = 'local_toast'");
+    assert!(update_task(&db, &id, with(NotifyChannel::LocalToast)).is_ok(), "kept as it was");
+    assert!(update_task(&db, &id, with(NotifyChannel::PhonePush)).is_err());
+}
+
+#[test]
+fn reminders_do_not_fill_the_history_without_end() {
+    let (_dir, db) = temp_db();
+    let id = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    // Older than every reminder, and no reminder.
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO scheduled_task_runs (id, task_id, status, started_at, finished_at, summary)
+             VALUES ('run', ?1, 'succeeded', '2020-01-01T00:00:00+00:00', NULL, 'Done')",
+            params![id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut said = Vec::new();
+    for _ in 0..MAX_HISTORY_LIMIT + 3 {
+        said.push(waiting(&db, &id).to_rfc3339());
+        assert_eq!(fire(&db, waiting(&db, &id)), 1);
+    }
+    let kept: Vec<String> = db
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT started_at FROM scheduled_task_runs ORDER BY started_at")?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    // The other row, then the newest reminders.
+    assert_eq!(kept[0], "2020-01-01T00:00:00+00:00");
+    assert_eq!(kept[1..], said[3..]);
+}
+
 #[test]
 fn what_the_old_run_now_button_saved_is_taken_back() {
     let (dir, db) = temp_db();
@@ -805,4 +1139,59 @@ fn what_the_old_run_now_button_saved_is_taken_back() {
             assert!(rows.iter().filter(|r| r.status == RunStatus::Skipped).all(|r| r.finished_at.is_none()));
         }
     }
+}
+
+#[test]
+fn times_missed_after_one_already_reminded_of_are_not_lost() {
+    let (_dir, db) = temp_db();
+    let id = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    let first = waiting(&db, &id);
+    assert_eq!(fire(&db, first), 1);
+    // The clock is behind `first` again, so an edit waits for it once more.
+    update_task(&db, &id, task(ScheduleKind::Recurring, None)).unwrap();
+    assert_eq!(waiting(&db, &id), first);
+    // Then TOOL is off for some hours.
+    let now = first + Duration::hours(3) + Duration::minutes(30);
+    assert_eq!(fire(&db, now), 1);
+    let rows = history(&db, &id);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].started_at, (first + Duration::hours(1)).to_rfc3339());
+    assert_eq!(waiting(&db, &id), first + Duration::hours(4));
+}
+
+#[test]
+fn reminders_dated_by_a_wrong_clock_do_not_push_out_new_ones() {
+    let (_dir, db) = temp_db();
+    let id = create_task(&db, task(ScheduleKind::Recurring, None)).unwrap().id;
+    let first = waiting(&db, &id);
+    assert_eq!(fire(&db, first + Duration::days(365)), 1);
+    for _ in 0..MAX_HISTORY_LIMIT {
+        assert_eq!(fire(&db, waiting(&db, &id)), 1);
+    }
+    // Put right: the time is worked out again, then comes.
+    assert_eq!(fire(&db, first + Duration::minutes(1)), 0);
+    assert_eq!(fire(&db, first + Duration::hours(1)), 1);
+    let kept = history(&db, &id);
+    assert_eq!(kept.len() as i64, MAX_HISTORY_LIMIT);
+    assert!(kept.iter().any(|r| r.started_at == (first + Duration::hours(1)).to_rfc3339()));
+}
+#[test]
+fn an_upgrade_that_another_just_did_is_left_alone() {
+    let (dir, db) = temp_db();
+    run_sql(&db, OLD_TABLES);
+    // The indexes are there, so that only the upgrade has anything to write.
+    run_sql(
+        &db,
+        "CREATE INDEX idx_scheduled_runs_task_id ON scheduled_task_runs(task_id, started_at DESC);
+         CREATE INDEX idx_scheduled_runs_succeeded ON scheduled_task_runs(summary) WHERE status = 'succeeded';",
+    );
+    let other = Database::open(&dir.path().join("test.db")).unwrap();
+    run_sql(&other, "BEGIN IMMEDIATE");
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| list_tasks(&db));
+        // Long enough for it to find no column and to wait for the lock.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        run_sql(&other, "ALTER TABLE scheduled_tasks ADD COLUMN next_due_at TEXT; COMMIT");
+        assert!(waiting.join().unwrap().is_ok());
+    });
 }

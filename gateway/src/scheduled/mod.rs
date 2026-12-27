@@ -8,6 +8,9 @@
 //! No artificial plan limits or paywall gates: only sensible per-field
 //! sanity bounds are enforced. Every route is owner only.
 
+mod due;
+#[allow(unused_imports)] // The notices read these.
+pub(crate) use due::{REMINDER, REMINDER_LATE};
 #[cfg(test)]
 mod tests;
 
@@ -512,7 +515,14 @@ fn normalize_input(
     input: TaskInput,
     now: DateTime<Utc>,
     existing_run_at: Option<&str>,
+    existing_channel: Option<&str>,
 ) -> Result<NormalizedInput, Refusal> {
+    // A choice saved earlier stays; it cannot be newly made.
+    let channel = input.notify_channel;
+    if matches!(channel, NotifyChannel::LocalToast | NotifyChannel::PhonePush) && existing_channel != Some(channel.as_str()) {
+        return Err(Refusal::Bad("Phone and desktop alerts are not available. Choose inbox or none.".into()));
+    }
+
     let title = input.title.trim();
     if title.is_empty() {
         return Err(Refusal::Bad("Title is required.".into()));
@@ -689,7 +699,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_scheduled_runs_succeeded
             ON scheduled_task_runs(summary) WHERE status = 'succeeded';",
     )?;
-    repair_manual_runs(conn)
+    // Before the upgrade, which reads what the repair puts right.
+    repair_manual_runs(conn)?;
+    due::upgrade(conn)
 }
 
 fn map_task_row(row: &rusqlite::Row<'_>, now: DateTime<Utc>) -> rusqlite::Result<ScheduledTask> {
@@ -709,15 +721,21 @@ fn map_task_row(row: &rusqlite::Row<'_>, now: DateTime<Utc>) -> rusqlite::Result
     let status = TaskStatus::from_db(&status_str)
         .map_err(|e| rusqlite::Error::InvalidColumnType(9, e.message().into(), rusqlite::types::Type::Text))?;
 
-    let next_run_at = compute_next_run(
-        schedule_kind,
-        status,
-        run_at.as_deref(),
-        cron_expr.as_deref(),
-        interval.as_deref(),
-        last_run_at.as_deref(),
-        now,
-    );
+    // A one-time task shows the reminder still to come.
+    let next_run_at = if schedule_kind == ScheduleKind::OneTime {
+        let stored: Option<String> = row.get(13)?;
+        stored.filter(|due| !due.is_empty() && status == TaskStatus::Active)
+    } else {
+        compute_next_run(
+            schedule_kind,
+            status,
+            run_at.as_deref(),
+            cron_expr.as_deref(),
+            interval.as_deref(),
+            last_run_at.as_deref(),
+            now,
+        )
+    };
 
     Ok(ScheduledTask {
         id: row.get(0)?,
@@ -737,7 +755,7 @@ fn map_task_row(row: &rusqlite::Row<'_>, now: DateTime<Utc>) -> rusqlite::Result
     })
 }
 
-const TASK_COLS: &str = "id, title, prompt, schedule_kind, run_at, interval, cron_expr, event_trigger, notify_channel, status, last_run_at, created_at, updated_at";
+const TASK_COLS: &str = "id, title, prompt, schedule_kind, run_at, interval, cron_expr, event_trigger, notify_channel, status, last_run_at, created_at, updated_at, next_due_at";
 
 pub fn list_tasks(db: &Database) -> Result<Vec<ScheduledTask>, Refusal> {
     let now = Utc::now();
@@ -768,10 +786,19 @@ pub fn get_task(db: &Database, id: &str) -> Result<ScheduledTask, Refusal> {
 
 pub fn create_task(db: &Database, input: TaskInput) -> Result<ScheduledTask, Refusal> {
     let now = Utc::now();
-    let norm = normalize_input(input, now, None)?;
+    let norm = normalize_input(input, now, None, None)?;
     let id = Uuid::new_v4().to_string();
     let now_str = now.to_rfc3339();
     let status = TaskStatus::Active;
+    let next_run_at = compute_next_run(
+        norm.schedule_kind,
+        status,
+        norm.run_at.as_deref(),
+        norm.cron_expr.as_deref(),
+        norm.interval.as_deref(),
+        None,
+        now,
+    );
 
     let too_many = db.with_conn(|conn| {
         migrate(conn)?;
@@ -782,8 +809,8 @@ pub fn create_task(db: &Database, input: TaskInput) -> Result<ScheduledTask, Ref
         conn.execute(
             "INSERT INTO scheduled_tasks (
                 id, title, prompt, schedule_kind, run_at, interval, cron_expr,
-                event_trigger, notify_channel, status, last_run_at, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11)",
+                event_trigger, notify_channel, status, last_run_at, created_at, updated_at, next_due_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11, ?12)",
             params![
                 id,
                 norm.title,
@@ -796,6 +823,7 @@ pub fn create_task(db: &Database, input: TaskInput) -> Result<ScheduledTask, Ref
                 norm.notify_channel.as_str(),
                 status.as_str(),
                 now_str,
+                next_run_at.as_deref().unwrap_or_default(),
             ],
         )?;
         Ok(false)
@@ -803,16 +831,6 @@ pub fn create_task(db: &Database, input: TaskInput) -> Result<ScheduledTask, Ref
     if too_many {
         return Err(Refusal::Bad(format!("Too many saved tasks (limit is {MAX_TASKS}).")));
     }
-
-    let next_run_at = compute_next_run(
-        norm.schedule_kind,
-        status,
-        norm.run_at.as_deref(),
-        norm.cron_expr.as_deref(),
-        norm.interval.as_deref(),
-        None,
-        now,
-    );
 
     Ok(ScheduledTask {
         id,
@@ -836,20 +854,25 @@ pub fn update_task(db: &Database, id: &str, input: TaskInput) -> Result<Schedule
     let now = Utc::now();
     let existing = db.with_conn(|conn| {
         migrate(conn)?;
-        let row: Option<Option<String>> = conn
-            .query_row("SELECT run_at FROM scheduled_tasks WHERE id = ?1", params![id], |r| r.get(0))
+        let row: Option<(Option<String>, String)> = conn
+            .query_row("SELECT run_at, notify_channel FROM scheduled_tasks WHERE id = ?1", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         Ok(row)
     })?;
-    let existing_run_at = match existing {
-        Some(r) => r,
-        None => return Err(Refusal::NotFound("Scheduled task not found.".into())),
+    let Some((existing_run_at, existing_channel)) = existing else {
+        return Err(Refusal::NotFound("Scheduled task not found.".into()));
     };
-    let norm = normalize_input(input, now, existing_run_at.as_deref())?;
+    let norm = normalize_input(input, now, existing_run_at.as_deref(), Some(&existing_channel))?;
     let now_str = now.to_rfc3339();
     let changed = db.with_conn(|conn| {
         migrate(conn)?;
-        let n = conn.execute(
+        let step = crate::db::begin_step(conn)?;
+        // The time is worked out again, except that a reminder which is due,
+        // or a one-time task already reminded of, stays as it is while the
+        // schedule does.
+        let n = step.execute(
             "UPDATE scheduled_tasks SET
                 title = ?2,
                 prompt = ?3,
@@ -863,7 +886,12 @@ pub fn update_task(db: &Database, id: &str, input: TaskInput) -> Result<Schedule
                     WHEN ?4 = 'one_time' AND (schedule_kind != 'one_time' OR run_at IS NOT ?5) THEN NULL
                     ELSE last_run_at
                 END,
-                updated_at = ?10
+                updated_at = ?10,
+                next_due_at = CASE
+                    WHEN schedule_kind = ?4 AND run_at IS ?5 AND cron_expr IS ?7
+                         AND (next_due_at = '' OR next_due_at <= ?10) THEN next_due_at
+                    ELSE NULL
+                END
              WHERE id = ?1",
             params![
                 id,
@@ -878,6 +906,8 @@ pub fn update_task(db: &Database, id: &str, input: TaskInput) -> Result<Schedule
                 now_str,
             ],
         )?;
+        due::work_out(&step, now)?;
+        step.commit()?;
         Ok(n)
     })?;
     if changed == 0 {
@@ -887,13 +917,25 @@ pub fn update_task(db: &Database, id: &str, input: TaskInput) -> Result<Schedule
 }
 
 pub fn set_status(db: &Database, id: &str, status: TaskStatus) -> Result<ScheduledTask, Refusal> {
-    let now_str = Utc::now().to_rfc3339();
+    let now = Utc::now();
     let changed = db.with_conn(|conn| {
         migrate(conn)?;
-        let n = conn.execute(
-            "UPDATE scheduled_tasks SET status = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, status.as_str(), now_str],
+        let step = crate::db::begin_step(conn)?;
+        // A resumed recurring task starts from now: nothing is owed for the
+        // pause. A one-time date that passed meanwhile is still reminded of.
+        let n = step.execute(
+            "UPDATE scheduled_tasks SET
+                next_due_at = CASE
+                    WHEN status = 'paused' AND ?2 = 'active' AND schedule_kind = 'recurring' THEN NULL
+                    ELSE next_due_at
+                END,
+                status = ?2,
+                updated_at = ?3
+             WHERE id = ?1",
+            params![id, status.as_str(), now.to_rfc3339()],
         )?;
+        due::work_out(&step, now)?;
+        step.commit()?;
         Ok(n)
     })?;
     if changed == 0 {
@@ -947,7 +989,9 @@ pub fn record_run(
             params![run_id, task_id, status.as_str(), started_at, finished, redacted],
         )?;
         conn.execute(
-            "UPDATE scheduled_tasks SET last_run_at = ?2, updated_at = ?3 WHERE id = ?1",
+            "UPDATE scheduled_tasks SET last_run_at = ?2, updated_at = ?3,
+                next_due_at = CASE WHEN schedule_kind = 'one_time' THEN '' ELSE next_due_at END
+             WHERE id = ?1",
             params![task_id, started_at, now_str],
         )?;
         Ok(true)
