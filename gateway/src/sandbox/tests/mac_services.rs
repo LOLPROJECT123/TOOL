@@ -21,6 +21,7 @@ fn the_service_rules_are_these_and_stand_in_every_profile() {
         [
             "(deny mach-lookup",
             "(allow mach-lookup",
+            "(allow mach-lookup",
             "(deny mach-register",
             "(deny lsopen",
             "(deny appleevent-send",
@@ -35,13 +36,17 @@ fn the_service_rules_are_these_and_stand_in_every_profile() {
             "(deny mach-priv*",
         ]
     );
-    assert_eq!(RULES[1].matches("(global-name \"com.apple.").count(), 5);
-    assert_eq!(RULES[1].matches("-name").count(), 5, "names only, no patterns");
-    assert_eq!(RULES[9], "(allow signal (target same-sandbox))");
-    assert_eq!(RULES[11], "(allow process-info* (target same-sandbox))");
+    assert_eq!(RULES[2].matches("(global-name \"com.apple.").count(), 5);
+    let graphics = "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))";
+    assert_eq!(RULES[1], graphics);
+    assert_eq!(rules().matches("-name").count(), 7, "five names, one xpc name and the one start of a name, no other patterns");
+    assert_eq!(RULES[10], "(allow signal (target same-sandbox))");
+    assert_eq!(RULES[12], "(allow process-info* (target same-sandbox))");
     for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Container] {
         let text = profile(mode.clone(), "/not-there/project").unwrap();
         assert!(text.contains(&format!("(deny file-write*){}", rules())), "{mode:?}: {text}");
+        assert_eq!(text.matches(graphics).count(), 1, "{mode:?}: {text}");
+        assert_eq!(text.matches("xpc-service").count(), 1, "one xpc name and no pattern: {mode:?}: {text}");
     }
 }
 
@@ -328,77 +333,6 @@ mod macos {
         done = ctypes.CDLL(None).sysctl(mib, 3, text, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0\n\
         print('read' if done and sys.argv[2].encode() in text.raw[:size.value] else 'none')\n";
 
-    /// Only reports, fails nothing: which written forms of the rule about
-    /// program details this macOS takes, which of them hold, and which tools
-    /// run under each.
-    #[test]
-    fn forms_for_the_details_rule_are_reported() {
-        if !sandbox_required_for_test() || !real_sandbox_or_skip("forms_for_the_details_rule_are_reported") {
-            return;
-        }
-        let (_t, ws, _outside) = fixture();
-        let run = of_a_run(&ws);
-        let base = run.replacen(RULES[12], "", 1);
-        let mark = format!("mark-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos());
-        let other = Sleeping::start(&mark);
-        let pid = other.0.id().to_string();
-        std::fs::write(ws.join("read.py"), READ).unwrap();
-        let program = ws.join("read.py");
-        let reader = ["/usr/bin/python3", program.to_str().unwrap(), &pid, &mark];
-        let mut control = Command::new(reader[0]);
-        control.args(&reader[1..]);
-        let readable = bounded(control, 60).is_some_and(|o| o.stdout == b"read\n");
-        if !readable {
-            println!("EVIDENCE details forms: holds is not decided on this machine");
-        }
-
-        let forms = [
-            "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))",
-            "(deny sysctl-read (sysctl-name-prefix \"kern.procargs2.\"))",
-            "(deny sysctl-read (sysctl-name-regex #\"^kern\\.procargs\"))",
-            "(deny sysctl-read)",
-        ];
-        let compile = "printf 'int main(){return 0;}' > t.c && cc t.c -o t && ./t && echo ran";
-        let count = "import os,platform;print(os.cpu_count(),platform.machine())";
-        let tools: [(&str, &[&str]); 6] = [
-            ("sh", &["/bin/sh", "-c", "echo ok"]),
-            ("cc", &["/bin/sh", "-c", compile]),
-            ("python3", &["python3", "-c", count]),
-            ("git", &["git", "--version"]),
-            ("make", &["make", "-v"]),
-            ("uname", &["uname", "-m"]),
-        ];
-        let yes = |b: bool| if b { "yes" } else { "no" };
-        for (n, form) in forms.iter().enumerate() {
-            let text = format!("{base}{form}");
-            let taken = accepted(&text);
-            let holds = readable && bounded(under(&text, &ws, &reader), 60).is_some_and(|o| o.stdout == b"none\n");
-            let ran: String = tools
-                .iter()
-                .map(|(name, parts)| {
-                    let _ = std::fs::remove_file(ws.join("t"));
-                    let done = bounded(under(&text, &ws, parts), 120).is_some_and(|o| o.status.success());
-                    format!(" {name} {}", if done { "y" } else { "n" })
-                })
-                .collect();
-            println!("EVIDENCE details form {}: accepted {}, holds {}, tools{ran}", n + 1, yes(taken), yes(holds));
-        }
-
-        // Whether `ps` shows the shell that asks, without the service rules and
-        // with them.
-        let shows = |text: &str| {
-            let parts = ["/bin/sh", "-c", "echo $$; ps -o pid= -p $$; :"];
-            bounded(under(text, &ws, &parts), 60).is_some_and(|o| {
-                let said = String::from_utf8_lossy(&o.stdout);
-                let mut lines = said.lines().map(str::trim);
-                let shell = lines.next();
-                shell.is_some() && lines.next() == shell
-            })
-        };
-        let main = run.replacen(&rules(), "", 1);
-        println!("EVIDENCE ps: main {}, rules {}", if shows(&main) { "y" } else { "n" }, if shows(&run) { "y" } else { "n" });
-    }
-
     /// Makes the default device and compiles a compute function from source.
     const METAL: &str = "#import <Foundation/Foundation.h>\n\
         #import <Metal/Metal.h>\n\
@@ -416,86 +350,35 @@ mod macos {
           return 0;\n\
         }\n";
 
-    /// The name the program is built under, which the system's log shows.
-    const PROBE: &str = "tool-metal-probe";
-
-    /// Only reports, fails nothing: whether a program can use the graphics
-    /// processor without the service rules, with them, and with a name added.
+    /// A program that compiles for the graphics processor does so under the
+    /// rules too, where it does without a sandbox.
     #[test]
-    fn the_graphics_processor_is_reported() {
-        if !sandbox_required_for_test() || !real_sandbox_or_skip("the_graphics_processor_is_reported") {
+    fn a_command_can_use_the_graphics_processor() {
+        if !real_sandbox_or_skip("a_command_can_use_the_graphics_processor") {
             return;
         }
         let (_t, ws, _outside) = fixture();
         std::fs::write(ws.join("metal.m"), METAL).unwrap();
         let mut build = Command::new("/usr/bin/cc");
-        build.args(["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreGraphics", "metal.m", "-o", PROBE]);
+        build.args(["-framework", "Foundation", "-framework", "Metal", "-framework", "CoreGraphics", "metal.m", "-o", "metal"]);
         build.current_dir(&ws);
-        if !bounded(build, 120).is_some_and(|o| o.status.success()) {
-            println!("EVIDENCE metal: not decided on this machine: the program was not built");
-            return;
-        }
-        let program = ws.join(PROBE);
-        let program = program.to_str().unwrap();
         let said = |o: Option<Output>| match o {
             Some(o) if !o.stdout.is_empty() => String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
             Some(o) => format!("no answer, {}", o.status),
             None => "no answer in time".to_string(),
         };
-        let control = said(bounded(Command::new(program), 60));
-        println!("EVIDENCE metal control: {control}");
-        if control != "device yes, library yes, pipeline yes" {
-            println!("EVIDENCE metal: not decided on this machine");
+        let all = "device yes, library yes, pipeline yes";
+        let program = ws.join("metal");
+        let program = program.to_str().unwrap();
+        let built = bounded(build, 120).is_some_and(|o| o.status.success());
+        let control = if built { said(bounded(Command::new(program), 60)) } else { "the program was not built".to_string() };
+        if control != all {
+            // Where a sandbox is required the machine can do this.
+            assert!(!sandbox_required_for_test(), "control: {control}");
+            println!("EVIDENCE a_command_can_use_the_graphics_processor: not decided on this machine");
             return;
         }
-
-        let run = of_a_run(&ws);
-        let main = run.replacen(&rules(), "", 1);
-        println!("EVIDENCE metal main: {}", said(bounded(under(&main, &ws, &[program]), 60)));
-        println!("EVIDENCE metal rules: {}", said(bounded(under(&run, &ws, &[program]), 60)));
-        report_refused(PROBE);
-        for (label, rule) in [
-            ("xpc name", "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))"),
-            ("global name", "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))"),
-        ] {
-            let text = format!("{run}{rule}");
-            let what = match accepted(&text) {
-                true => said(bounded(under(&text, &ws, &[program]), 60)),
-                false => "not accepted".to_string(),
-            };
-            println!("EVIDENCE metal rules + {label}: {what}");
-        }
-    }
-
-    /// What the system's log says was refused to `program`, at most 40 lines:
-    /// the operation and the name. What names the user is left out.
-    fn report_refused(program: &str) {
-        // The log is written a moment later.
-        std::thread::sleep(Duration::from_secs(3));
-        let wanted = format!("eventMessage CONTAINS \"{program}\" AND eventMessage CONTAINS \"deny\"");
-        let mut log = Command::new("/usr/bin/log");
-        log.args(["show", "--last", "2m", "--style", "compact", "--predicate", &wanted]);
-        let Some(out) = bounded(log, 90).filter(|o| o.status.success()) else {
-            println!("EVIDENCE metal refused: log not read");
-            return;
-        };
-        let own: Vec<String> = ["HOME", "USER"].iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.is_empty()).collect();
-        let of_it = format!("{program}(");
-        let mut refused = std::collections::BTreeSet::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            // "... <program>(<number>) deny(1) <operation> <name>"
-            let Some((_, after)) = line.split_once(&of_it).and_then(|(_, rest)| rest.split_once(" deny")) else { continue };
-            let Some((_, what)) = after.split_once(' ') else { continue };
-            let (operation, name) = what.split_once(' ').unwrap_or((what, ""));
-            let named = name.contains("/Users/") || own.iter().any(|v| name.contains(v.as_str()));
-            refused.insert(format!("{operation} {}", if named { "(left out)" } else { name }));
-        }
-        if refused.is_empty() {
-            println!("EVIDENCE metal refused: nothing in the log");
-        }
-        for line in refused.iter().take(40) {
-            println!("EVIDENCE metal refused: {line}");
-        }
+        assert_eq!(said(bounded(under(&of_a_run(&ws), &ws, &[program]), 60)), all);
     }
 
     /// A program of the test's own that sleeps, ended when dropped.
