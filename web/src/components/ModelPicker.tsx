@@ -15,6 +15,7 @@ import {
 import { modelKey } from './EngineHostPanel';
 import { AUTOMATIC_WORDS, PINNED_NOTE, type AutoChange, type Effort } from './autoModel';
 import { EffortPicker } from './EffortPicker';
+import { makeWords, type Make } from './modelMake';
 import { amountWords, answerWords, type Amount } from './provider-balances/logic';
 import { formatCurrencyAmount } from './usage-meter/format';
 
@@ -66,6 +67,8 @@ interface Entry {
   capabilities: Field<string[]>;
   fit: { badge: 'fits' | 'partly_on_gpu' | 'too_large' | 'unknown' | 'not_here'; reason: string; sum: Sum | null };
   memory_gb: Field<number>;
+  /** Dense or mixture of experts. Null or absent: nothing is shown. */
+  make?: Make | null;
   file_check: { status: 'checked' | 'suspicious' | 'changed' | 'not_checked' | 'unreadable'; detail: string; blocked: boolean } | null;
   running: boolean;
   paid: boolean;
@@ -1061,6 +1064,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                           </span>
                         </p>
                       )}
+                      {makeWords(e.make) && <p className="muted-sm">{makeWords(e.make)}</p>}
                       <p className="muted-sm">{e.fit.reason}</p>
                       {e.fit.sum && <Split sum={e.fit.sum} />}
                       {e.suggested_ctx && (

@@ -3,6 +3,7 @@
 //! value we cannot get is "unknown".
 
 use super::choose::{Badge, Entry, Field, FileCheck, Fit, Group, Key, Price, Source, Suggestion, Sum, LOCATION_UNKNOWN, NOT_SAID, NOT_SENT};
+use super::experts::{Facts, Make};
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::detect::SystemDiscoveryReport;
@@ -192,6 +193,8 @@ pub struct Arch {
     pub split: Option<bool>,
     /// The header names it as changed to refuse less.
     pub refusals_removed: bool,
+    /// What it says about being dense or a mixture of experts.
+    pub(super) make: Facts,
 }
 
 impl Arch {
@@ -205,6 +208,8 @@ impl Arch {
             return;
         }
         let Some((_, rest)) = key.split_once('.') else { return };
+        // Here a count of zero is an answer too.
+        self.make.set(key, n);
         // A count of zero says nothing.
         let n = n.filter(|n| *n > 0);
         match rest {
@@ -354,7 +359,7 @@ pub fn read_arch(path: &Path) -> Option<Arch> {
         return None;
     }
     let _version = read_u32_le(&mut f).ok()?;
-    let _tensors = read_u64_le(&mut f).ok()?;
+    let tensors = read_u64_le(&mut f).ok()?;
     let count = read_u64_le(&mut f).ok()?;
     let mut arch = Arch::default();
     let mut parts = None;
@@ -372,6 +377,10 @@ pub fn read_arch(path: &Path) -> Option<Arch> {
     }
     // Without the key, "not split" is only known once every key was read.
     arch.split = parts.map(|n| n > 1).or((seen == count).then_some(false));
+    // The list of weights starts where the last field ends.
+    if seen == count {
+        arch.make.read_tensors(&mut f, tensors);
+    }
     Some(arch)
 }
 
@@ -897,7 +906,8 @@ pub async fn starting_model(report: &SystemDiscoveryReport, engines: &Engines) -
 }
 
 /// The `model_info` of an `/api/show` answer.
-fn set_model_info(arch: &mut Arch, show: &serde_json::Value) {
+pub(super) fn set_model_info(arch: &mut Arch, show: &serde_json::Value) {
+    arch.make.from_engine = true;
     for (k, v) in show["model_info"].as_object().into_iter().flatten() {
         arch.set(k, v.as_u64(), v.as_str());
         for tag in v.as_array().filter(|_| k == TAGS_KEY).into_iter().flatten().take(MAX_TAGS as usize) {
@@ -976,6 +986,13 @@ fn mark_refusals_removed(e: &mut Entry) {
     if says_refusals_removed(&id) || says_refusals_removed(&e.name) {
         e.refusals_removed = Some("name");
     }
+}
+
+/// Dense or a mixture of experts, for a model this computer runs. None:
+/// nothing is shown (another computer runs it, or it is not a model).
+pub(super) fn make_of(e: &Entry) -> Option<Make> {
+    let arch = &e.basis.as_ref().filter(|_| e.group == Group::Device)?.arch;
+    Some(arch.make.make(arch.split))
 }
 
 /// The context size the sum is worked out for: what is loaded, else what is

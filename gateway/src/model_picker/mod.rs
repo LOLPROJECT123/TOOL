@@ -7,6 +7,9 @@
 
 mod balance_note;
 pub mod choose;
+mod experts;
+#[cfg(test)]
+mod experts_tests;
 pub mod gather;
 pub mod load;
 pub mod remember;
@@ -223,6 +226,7 @@ async fn list(
             let mut v = json!(e);
             v["allowed_by_privacy"] = json!(privacy_allows(&privacy, e));
             v["context_short"] = json!(choose::context_short(e, needed));
+            v["make"] = json!(gather::make_of(e));
             v
         })
         .collect();
