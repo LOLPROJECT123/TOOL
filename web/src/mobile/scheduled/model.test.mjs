@@ -64,7 +64,7 @@ describe('scheduled model', () => {
     const d = emptyDraft();
     assert.deepEqual(buildTaskPayload(d), { ok: false, error: 'Title is required.' });
     d.title = 'Daily summary';
-    assert.deepEqual(buildTaskPayload(d), { ok: false, error: 'Instructions are required.' });
+    assert.deepEqual(buildTaskPayload(d), { ok: false, error: 'Write a note to yourself.' });
   });
 
   it('uses Saved label instead of Active', () => {
@@ -188,7 +188,7 @@ describe('scheduled model', () => {
     );
     assert.equal(
       scheduleSummary({ ...baseTask, schedule_kind: 'event', event_trigger: 'on_workspace_change' }),
-      'Workspace changed',
+      "Workspace changed · doesn't remind yet",
     );
     assert.equal(
       scheduleSummary({ ...baseTask, interval: null, cron_expr: '0 8 * * 1-5' }),
@@ -196,8 +196,8 @@ describe('scheduled model', () => {
     );
   });
 
-  it('does not offer a Run now control while tasks cannot run yet', () => {
-    assert.match(HONEST_NOTE, /TOOL can't run tasks yet/);
+  it('does not offer a Run now control, since nothing runs', () => {
+    assert.match(HONEST_NOTE, /It never runs them/);
     const screen = readFileSync(new URL('./ScheduledScreen.tsx', import.meta.url), 'utf8');
     assert.doesNotMatch(screen, /Run now/);
     assert.doesNotMatch(screen, /manualRunPath|\/run['"`]/);

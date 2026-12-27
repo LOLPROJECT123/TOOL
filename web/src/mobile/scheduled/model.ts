@@ -58,7 +58,33 @@ export interface TaskPayload {
 }
 
 export const HONEST_NOTE =
-  "TOOL can't run tasks yet. You can write them down here, but nothing starts by itself.";
+  'TOOL reminds you of these tasks. It never runs them. Reminders show here and in Needs you; no alert is sent. They show while TOOL is running, and late ones after it starts again.';
+
+export const UNREAD_REMINDERS = 'Could not read the reminders, so some may be due.';
+
+/** Alerts an earlier version let a task choose. Neither is sent. */
+export const ALERT_WORDS: Partial<Record<NotifyChannel, string>> = {
+  local_toast: 'Desktop alert: not available',
+  phone_push: 'Phone alert: not available',
+};
+
+/** How the gateway begins the history row of a reminder. */
+const REMINDER = 'Reminder: this was due ';
+/** What the "Run now" button of an earlier version saved, although nothing ran. */
+const OLD_MANUAL_RUN = 'Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).';
+
+/** One history row as it is shown. */
+export function historyWords(run: ScheduledRunRecord): { label: string; text: string; finished: string | null } {
+  if (run.summary === OLD_MANUAL_RUN) {
+    return { label: 'Not run', text: '“Run now” was pressed in an earlier version. Nothing was run.', finished: null };
+  }
+  const reminded = run.status === 'skipped' && run.summary.startsWith(REMINDER);
+  return {
+    label: reminded ? 'Reminded' : RUN_STATUS_LABELS[run.status],
+    text: run.summary || 'No summary recorded.',
+    finished: run.finished_at,
+  };
+}
 
 export const SCHEDULE_KIND_LABELS: Record<ScheduleKind, string> = {
   one_time: 'One-time',
@@ -177,7 +203,8 @@ export function scheduleSummary(task: ScheduledTask): string {
     return task.run_at ? `Planned for ${formatTimestamp(task.run_at)}` : 'One-time';
   }
   if (task.schedule_kind === 'event') {
-    return task.event_trigger ? EVENT_TRIGGER_LABELS[task.event_trigger] ?? task.event_trigger : 'Event';
+    const event = task.event_trigger ? EVENT_TRIGGER_LABELS[task.event_trigger] ?? task.event_trigger : 'Event';
+    return `${event} · doesn't remind yet`;
   }
   if (task.interval === 'hourly') {
     return 'Hourly on the hour (UTC)';
@@ -226,8 +253,8 @@ export function buildTaskPayload(
   if (title.length > 200) return { ok: false, error: 'Title must be at most 200 characters.' };
 
   const prompt = draft.prompt.trim();
-  if (!prompt) return { ok: false, error: 'Instructions are required.' };
-  if (prompt.length > 16000) return { ok: false, error: 'Instructions must be at most 16,000 characters.' };
+  if (!prompt) return { ok: false, error: 'Write a note to yourself.' };
+  if (prompt.length > 16000) return { ok: false, error: 'The note must be at most 16,000 characters.' };
 
   if (draft.schedule_kind === 'one_time') {
     if (!draft.run_at_local.trim()) return { ok: false, error: 'Pick a date and time.' };

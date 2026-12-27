@@ -154,8 +154,10 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 
 ### 11. Scheduled (`scheduled`)
 - [ ] **Scheduled** tile opens from the **More** tile grid (`web/src/mobile/scheduled/entry.tsx`, `place = 'tile'`).
-- [ ] Top notice explicitly reads: `"TOOL can't run tasks yet. You can write them down here, but nothing starts by itself."` — verify no text anywhere on the screen suggests a task will start or run automatically.
-- [ ] Create, pause, edit, and view run history for saved task entries; empty, loading, error, and 403 refusal states render in plain language.
+- [ ] Top notice reads: `"TOOL reminds you of these tasks. It never runs them. Reminders show here and in Needs you; no alert is sent. They show while TOOL is running, and late ones after it starts again."` Nothing on the screen says a task will run.
+- [ ] Due reminders show with **Put away**; one put away is also gone from **Needs you**. With the reminders unreadable the screen says so, never “Nothing due.”
+- [ ] History rows of reminders read “Reminded”; event tasks say “doesn't remind yet”; stored phone and desktop alerts read “not available”; the text of a task is “Note to yourself”.
+- [ ] Create, pause, edit, and view the history of saved task entries; empty, loading, error, and 403 refusal states render in plain language.
 - [ ] Form validation handles one-time, recurring (hourly / daily / weekly / 5-part cron), and event triggers cleanly without horizontal scroll at `320 px` or `200%` text zoom.
 
 ### 12. Composer Usage Meter (`web/src/components/usage-meter`)

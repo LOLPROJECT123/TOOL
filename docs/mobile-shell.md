@@ -158,9 +158,9 @@ and unmounted when the owner leaves it.
 - **Code** (`web/src/mobile/code/`, tile `code`): Git worktrees, paginated
   diffs, OpenSpec changes, PR feedback, and checkpoints.
 - **Scheduled** (`web/src/mobile/scheduled/`, tile `scheduled`): Write down,
-  pause, edit, and view run history for scheduled tasks. TOOL cannot run tasks
-  automatically yet (`"TOOL can't run tasks yet. You can write them down here,
-  but nothing starts by itself."`).
+  pause, edit, and view the history of scheduled tasks. TOOL reminds you of these
+  tasks and never runs them. Reminders show here and in Needs you; no alert is
+  sent. They show while TOOL is running, late ones after it starts again. Event tasks do not remind yet.
 - **Plugins** (`web/src/mobile/plugins/`, tile `plugins`): Review,
   approve/reject, activate/disable plugins and skill packs, lockfile check,
   LoRA adapters, and agent descriptions.
@@ -213,8 +213,8 @@ time while offline cannot load.
 - A real image generation model (the Images tab makes local geometric patterns
   only).
 - Separate multi-workspace projects.
-- Automatic scheduled task execution (the Scheduled tile lets you write down
-  and manage tasks, but nothing runs by itself yet).
+- Automatic scheduled task execution (the Scheduled tile only reminds you of
+  your tasks; it never runs them).
 - Phone mic upload for the Voice screen.
 - Wiring the new composer usage meter (`web/src/components/usage-meter/`) into
   the full desktop layout (`web/src/App.tsx`); it is mounted in the phone

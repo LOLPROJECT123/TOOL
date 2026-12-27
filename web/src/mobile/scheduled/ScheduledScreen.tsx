@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { changeBoard, failuresFor, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
+import { answerLost, changeBoard, failuresFor, GatewayProblem, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
+import { onShownAgain } from '../../components/shownAgain';
+import { noticeWords, parseReport, type Notice } from '../../components/notices/logic';
 import { Icon } from '../shell/icons';
 import {
+  ALERT_WORDS,
   buildTaskPayload,
   draftFromTask,
   draftsEqual,
@@ -11,13 +14,14 @@ import {
   EVENT_TRIGGERS,
   formatTimestamp,
   formatUtcAndLocalTime,
+  historyWords,
   HONEST_NOTE,
   INTERVAL_LABELS,
-  RUN_STATUS_LABELS,
   SCHEDULE_KIND_LABELS,
   scheduleSummary,
   STATUS_LABELS,
   taskContent,
+  UNREAD_REMINDERS,
   type EventTrigger,
   type RecurringInterval,
   type ScheduledRunRecord,
@@ -98,6 +102,11 @@ const actionsRowStyle: React.CSSProperties = {
   paddingTop: '0.25rem',
 };
 
+type Reminder = Extract<Notice, { kind: 'reminder' }>;
+
+const PUT_AWAY_MS = 60_000;
+const readWords = (at: Date) => `Read at ${at.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}.`;
+
 // Changes in flight and failed, by task ('new' is the task being created).
 // It lives as long as the page, not the screen.
 const board = changeBoard<TaskDraft>();
@@ -118,6 +127,16 @@ export default function ScheduledScreen() {
   const formChange = editingTask ? changes.running[formKey] : undefined;
   // This form's own save is running (not one left behind by a closed form).
   const saving = formChange !== undefined && !formChange.left;
+
+  // The reminders that are due. `null`: not read, or the read failed.
+  const [reminders, setReminders] = useState<Reminder[] | null>(null);
+  const [remindersFailed, setRemindersFailed] = useState(false);
+  const [away, setAway] = useState('');
+  // The key of the reminder being put away.
+  const [putting, setPutting] = useState('');
+  const [readAt, setReadAt] = useState<Date | null>(null);
+  const puttingRef = useRef(false);
+  const remindersSeqRef = useRef(0);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
@@ -141,10 +160,56 @@ export default function ScheduledScreen() {
   // and the focus stay while they run, and when they fail.
   const listedRef = useRef(false);
 
+  // They are the notices of "Needs you", so what is put away here is put away there.
+  const loadReminders = useCallback(async () => {
+    const seq = ++remindersSeqRef.current;
+    let found: Reminder[] | null = null;
+    try {
+      const report = parseReport(await getJson<unknown>('/api/notices', UNREAD_REMINDERS));
+      if (report && !report.unread.includes('reminders')) {
+        found = report.notices.filter((n): n is Reminder => n.kind === 'reminder');
+      }
+    } catch {
+      /* said on the screen */
+    }
+    if (seq !== remindersSeqRef.current || !mountedRef.current) return;
+    setReminders(found);
+    setRemindersFailed(found === null);
+    if (found) setReadAt(new Date());
+  }, []);
+
+  const putAway = async (reminder: Reminder) => {
+    if (puttingRef.current) return;
+    puttingRef.current = true;
+    setPutting(reminder.key);
+    setAway('');
+    try {
+      const done = await getJson<{ ok?: unknown }>(
+        `/api/notices/${encodeURIComponent(reminder.key)}/put-away`,
+        'The request was refused',
+        // A change has no time limit of its own.
+        { ...postJson({ event: reminder.event }), signal: AbortSignal.timeout(PUT_AWAY_MS) },
+      );
+      if (done?.ok !== true) throw new Error('unreadable');
+      setAway('The reminder was put away.');
+    } catch (e) {
+      const refused = messageOf(e, '');
+      setAway(
+        refused && !answerLost(e instanceof GatewayProblem ? e.status : null)
+          ? `Could not put the reminder away. ${refused}`
+          : 'Could not confirm that the reminder was put away.',
+      );
+    }
+    puttingRef.current = false;
+    setPutting('');
+    await loadReminders();
+  };
+
   const loadTasks = useCallback(async () => {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
     const quiet = listedRef.current;
+    void loadReminders();
     if (!quiet) {
       setLoading(true);
       setError(null);
@@ -166,7 +231,10 @@ export default function ScheduledScreen() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [loadReminders]);
+
+  // Times move on while the page is out of sight.
+  useEffect(() => onShownAgain(() => void loadTasks()), [loadTasks]);
 
   useEffect(() => {
     let cancelled = false;
@@ -202,17 +270,17 @@ export default function ScheduledScreen() {
     try {
       const data = await getJson<{ history: ScheduledRunRecord[] }>(
         `/api/scheduled/${encodeURIComponent(task.id)}/history`,
-        'Could not load run history',
+        'Could not load the history',
       );
       if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
       if (!Array.isArray(data?.history)) {
-        setHistoryError('Could not read run history.');
+        setHistoryError('Could not read the history.');
         return;
       }
       setHistoryRuns(data.history);
     } catch (e) {
       if (seq !== historySeqRef.current || historyTaskIdRef.current !== task.id || !mountedRef.current) return;
-      setHistoryError(messageOf(e, 'Could not load run history.'));
+      setHistoryError(messageOf(e, 'Could not load the history.'));
     } finally {
       if (seq === historySeqRef.current && historyTaskIdRef.current === task.id && mountedRef.current) {
         setHistoryLoading(false);
@@ -347,6 +415,8 @@ export default function ScheduledScreen() {
         );
         if (typeof res?.task?.id !== 'string') throw new Error('unreadable task');
         setTasks((prev) => prev.map((t) => (t.id === res.task.id ? res.task : t)));
+        // A list asked for earlier and answered later would undo it.
+        void loadTasks();
       },
     );
   };
@@ -374,6 +444,8 @@ export default function ScheduledScreen() {
         method: 'DELETE',
       });
       setTasks((prev) => prev.filter((t) => t.id !== id));
+      // Its reminder goes with it, and a list asked for earlier would bring it back.
+      void loadTasks();
     });
     // The page shows how it went, so the question closes either way.
     if (deleteGenRef.current === gen) setDeleteTarget(null);
@@ -421,6 +493,51 @@ export default function ScheduledScreen() {
         </div>
       ))}
 
+      <section aria-label="Due reminders" style={{ marginBottom: '0.75rem' }}>
+        <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
+          {away}
+        </p>
+        {remindersFailed && (
+          <div className="m-strip">
+            <span className="m-problem" role="alert">{UNREAD_REMINDERS}</span>
+            <button type="button" className="m-pill" onClick={() => void loadReminders()}>
+              Check again
+            </button>
+          </div>
+        )}
+        {reminders && (
+          <div className="m-strip">
+            <span className="m-note">
+              {reminders.length === 0 ? 'Nothing due. ' : ''}
+              {readAt ? readWords(readAt) : ''}
+            </span>
+            <button type="button" className="m-pill" onClick={() => void loadReminders()}>
+              Check again
+            </button>
+          </div>
+        )}
+        {!!reminders?.length && (
+          <ul className="m-rows">
+            {reminders.map((r) => (
+              <li key={r.key} style={cardStyle}>
+                <div style={{ overflowWrap: 'anywhere' }}>{noticeWords(r)}</div>
+                <div style={actionsRowStyle}>
+                  <button
+                    type="button"
+                    className="m-pill"
+                    aria-disabled={putting !== ''}
+                    aria-label={`${putting === r.key ? 'Putting away' : 'Put away'}: ${r.title}`}
+                    onClick={() => void putAway(r)}
+                  >
+                    {putting === r.key ? 'Putting away…' : 'Put away'}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
       {loading && <p className="m-note">Loading scheduled tasks…</p>}
 
       {!loading && error && (
@@ -437,7 +554,7 @@ export default function ScheduledScreen() {
           <Icon path={CLOCK_ICON} size={32} />
           <p>No scheduled tasks yet.</p>
           <p style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>
-            Write down one-time, recurring, or event reminders.
+            Write down a one-time or recurring reminder.
           </p>
           <button type="button" className="m-pill m-strong" onClick={openNew}>
             Create first task
@@ -469,8 +586,17 @@ export default function ScheduledScreen() {
                 </div>
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem 1rem', fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-                  <span>Planned for: {task.status === 'paused' ? 'Paused' : formatTimestamp(task.next_run_at)}</span>
-                  <span>Last run: {formatTimestamp(task.last_run_at)}</span>
+                  {task.schedule_kind !== 'event' && (
+                    <span>
+                      Next reminder:{' '}
+                      {task.status === 'paused'
+                        ? 'Paused'
+                        : task.schedule_kind === 'one_time' && !task.next_run_at
+                          ? 'none'
+                          : formatTimestamp(task.next_run_at)}
+                    </span>
+                  )}
+                  {ALERT_WORDS[task.notify_channel] && <span>{ALERT_WORDS[task.notify_channel]}</span>}
                 </div>
 
                 <div style={actionsRowStyle}>
@@ -567,7 +693,7 @@ export default function ScheduledScreen() {
                   setConfirmDiscard(false);
                   setDraft({ ...draft, title: e.target.value });
                 }}
-                placeholder="Morning PR digest"
+                placeholder="Water the plants"
                 maxLength={200}
                 style={inputStyle}
                 required
@@ -706,12 +832,13 @@ export default function ScheduledScreen() {
                     </option>
                   ))}
                 </select>
+                <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>Events don&apos;t remind yet.</small>
               </div>
             )}
 
             <div style={fieldStyle}>
               <label htmlFor="sched-prompt" style={{ fontWeight: 600, fontSize: '0.875rem' }}>
-                Instructions
+                Note to yourself
               </label>
               <textarea
                 id="sched-prompt"
@@ -721,7 +848,7 @@ export default function ScheduledScreen() {
                   setConfirmDiscard(false);
                   setDraft({ ...draft, prompt: e.target.value });
                 }}
-                placeholder="What should Harness prepare when this runs?"
+                placeholder="What do you want to remember?"
                 style={inputStyle}
                 required
               />
@@ -754,31 +881,31 @@ export default function ScheduledScreen() {
       {historyTask && (
         <Sheet title={`History: ${historyTask.title}`} onClose={closeHistory}>
           <div className="m-scroll">
-            {historyLoading && <p className="m-note">Loading run history…</p>}
+            {historyLoading && <p className="m-note">Loading the history…</p>}
             {!historyLoading && historyError && (
               <p className="m-problem" role="alert">{historyError}</p>
             )}
             {!historyLoading && !historyError && historyRuns.length === 0 && (
-              <p className="m-note">This task has not run yet.</p>
+              <p className="m-note">No reminders yet.</p>
             )}
             {!historyLoading && !historyError && historyRuns.length > 0 && (
               <ul className="m-rows">
-                {historyRuns.map((run) => (
+                {historyRuns.map((run) => ({ run, shown: historyWords(run) })).map(({ run, shown }) => (
                   <li key={run.id} style={cardStyle}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                       <span style={badgeStyle(run.status === 'succeeded' ? 'active' : 'neutral')}>
-                        {RUN_STATUS_LABELS[run.status]}
+                        {shown.label}
                       </span>
                       <small style={{ color: 'var(--text-muted)' }}>
                         {formatTimestamp(run.started_at)}
                       </small>
                     </div>
                     <div style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>
-                      {run.summary || 'No summary recorded.'}
+                      {shown.text}
                     </div>
-                    {run.finished_at && (
+                    {shown.finished && (
                       <small style={{ color: 'var(--text-muted)' }}>
-                        Finished {formatTimestamp(run.finished_at)}
+                        Finished {formatTimestamp(shown.finished)}
                       </small>
                     )}
                   </li>
@@ -796,7 +923,7 @@ export default function ScheduledScreen() {
         >
           <div className="m-scroll">
             <p style={{ overflowWrap: 'anywhere' }}>
-              Remove <strong>{deleteTarget.title}</strong> and its run history? This cannot be undone.
+              Remove <strong>{deleteTarget.title}</strong> and its history? This cannot be undone.
             </p>
             {failuresFor(changes, deleteTarget.id).map(([key, text]) => (
               <p key={key} className="m-problem" role={board.role(key)}>{text}</p>
