@@ -305,12 +305,15 @@ fn the_sign_offers_what_can_be_answered() {
 #[test]
 fn the_sign_follows_the_session() {
     let mut r = in_state("hand-back");
-    let last = |r: &Rig| r.sign.shown().unwrap().lines.last().cloned().unwrap();
+    let last_two = |r: &Rig| {
+        let lines = r.sign.shown().unwrap().lines;
+        lines[lines.len() - 2..].to_vec()
+    };
     assert_eq!(r.sign.status().as_deref(), Some(GOES_ON));
-    assert_eq!(last(&r), "Stop: Ctrl+Alt+Esc.");
+    assert_eq!(last_two(&r), ["Stop: Ctrl+Alt+Esc.", "Touching the mouse or keyboard pauses."]);
     r.watch.set(|w| w.stop_key = Some(StopKey::CtrlAltF12));
     r.draw();
-    assert_eq!(last(&r), "Stop: Ctrl+Alt+F12.");
+    assert_eq!(last_two(&r)[0], "Stop: Ctrl+Alt+F12.");
     r.s.end(None);
     r.draw();
     assert!(r.sign.shown().is_none());

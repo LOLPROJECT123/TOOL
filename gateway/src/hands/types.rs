@@ -324,6 +324,11 @@ pub enum Refusal {
     EndedSwitched,
     FellBehind,
     Administrator,
+    RemoteSession,
+    InUse,
+    WatchStuck,
+    /// The computer is named: "Mac", "Linux computer".
+    NotBuiltHere(&'static str),
     FocusElsewhere(String),
     NotInFront(String),
     ClickToFront(String),
@@ -384,6 +389,19 @@ impl fmt::Display for Refusal {
             Refusal::Administrator => {
                 "TOOL was started as administrator. Computer control stays off then, because Windows would \
                  let it reach administrator windows. Start TOOL normally."
+            }
+            Refusal::RemoteSession => "Computer control is off in a remote desktop session.",
+            Refusal::InUse => {
+                "Computer control is already in use by another TOOL on this computer, or another program is \
+                 blocking it. Close the other TOOL and try again."
+            }
+            Refusal::WatchStuck => "TOOL's watch stopped answering. Close TOOL and start it again.",
+            Refusal::NotBuiltHere(computer) => {
+                return write!(
+                    f,
+                    "Computer control is only built for Windows so far. On this {computer} nothing is read and \
+                     nothing is controlled."
+                )
             }
             Refusal::FocusElsewhere(app) => return write!(f, "The cursor is not in {app}'s window."),
             Refusal::NotInFront(app) => return write!(f, "{app} is not in front."),

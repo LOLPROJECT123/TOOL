@@ -219,13 +219,36 @@ async fn main() -> anyhow::Result<()> {
     ensemble::council_gate::mark_interrupted_at_start(&council_db);
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            asked_to_stop().await;
+            // Before the open connections are waited for, which may take long.
+            stop_hands().await;
         })
         .await?;
+    stop_hands().await;
     // Stop background commands and let them record their outcome in
     // GateLog. (If the gateway is killed instead, Windows ends them with
     // their job object and bwrap with --die-with-parent.)
     bg_procs.shutdown(std::time::Duration::from_secs(5)).await;
     engine_host::shutdown().await;
     Ok(())
+}
+
+/// Ctrl+C, or on Windows also the console window closing.
+async fn asked_to_stop() {
+    #[cfg(windows)]
+    if let Ok(mut closed) = tokio::signal::windows::ctrl_close() {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = closed.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Ends computer control, if a session of it runs.
+async fn stop_hands() {
+    if tokio::task::spawn_blocking(hands::shutdown).await.is_err() {
+        tracing::warn!("computer control: ending it failed");
+    }
 }

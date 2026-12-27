@@ -63,6 +63,16 @@ fn the_sentences_are_exact() {
         (Refusal::EndedSlept, "Ended: the computer went to sleep."),
         (Refusal::EndedSwitched, "Ended: Windows showed its own permission or sign-in screen, or another user took over."),
         (Refusal::FellBehind, "TOOL fell behind and could not keep watch, so computer control ended."),
+        (Refusal::RemoteSession, "Computer control is off in a remote desktop session."),
+        (
+            Refusal::InUse,
+            "Computer control is already in use by another TOOL on this computer, or another program is blocking it. Close the other TOOL and try again.",
+        ),
+        (Refusal::WatchStuck, "TOOL's watch stopped answering. Close TOOL and start it again."),
+        (
+            Refusal::NotBuiltHere("Mac"),
+            "Computer control is only built for Windows so far. On this Mac nothing is read and nothing is controlled.",
+        ),
         (
             Refusal::Administrator,
             "TOOL was started as administrator. Computer control stays off then, because Windows would let it reach administrator windows. Start TOOL normally.",

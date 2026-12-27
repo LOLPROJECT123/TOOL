@@ -129,13 +129,21 @@ impl Session {
     }
 
     fn fell_behind(&self) -> bool {
-        self.now().duration_since(self.ticked) > TICK_STALE
+        self.since_tick() > TICK_STALE
+    }
+
+    fn since_tick(&self) -> Duration {
+        self.now().duration_since(self.ticked)
     }
 
     /// Ends the session if its last tick is too old: what has happened since is
     /// not known.
     pub(in crate::hands) fn check_ticked(&mut self) -> Result<(), Refusal> {
-        if self.fell_behind() {
+        self.check_ticked_within(TICK_STALE)
+    }
+
+    pub(in crate::hands) fn check_ticked_within(&mut self, limit: Duration) -> Result<(), Refusal> {
+        if self.since_tick() > limit {
             self.end(Some(Refusal::FellBehind));
             return Err(Refusal::FellBehind);
         }
@@ -306,6 +314,18 @@ impl Session {
         self.run = None;
         self.shown_since = None;
         self.state = State::Held { why, pending };
+    }
+
+    /// Whether the sign has had what there is to answer on the screen.
+    pub(in crate::hands) fn on_screen(&self) -> bool {
+        self.shown_since.is_some()
+    }
+
+    /// A start that was refused: what the owner is told of it.
+    pub(in crate::hands) fn refused(&mut self, why: Refusal) {
+        if matches!(self.state, State::Off) {
+            self.notice = Some(why);
+        }
     }
 
     /// Off. The first reason a session ended with stays.

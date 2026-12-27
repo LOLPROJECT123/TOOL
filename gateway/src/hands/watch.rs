@@ -19,6 +19,8 @@ mod events;
 #[path = "watch_sign.rs"]
 mod shown;
 
+pub(in crate::hands) use shown::News;
+
 // Left out of test builds unless the screen tests of CI are asked for.
 #[cfg(all(windows, any(not(test), feature = "hands-ci-screen-tests")))]
 #[path = "win/mod.rs"]
