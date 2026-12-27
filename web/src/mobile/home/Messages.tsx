@@ -83,6 +83,11 @@ export function Messages({ chat }: { chat: Chat }) {
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
       }}
     >
+      {chat.linesReading && !sending && streamingText === null && (
+        <p className="m-meta" role="status">
+          Reading…
+        </p>
+      )}
       <ol className="m-messages">
         {events.map((ev) => (
           <Message key={ev.id} event={ev} onPutBack={chat.undoCompact} />

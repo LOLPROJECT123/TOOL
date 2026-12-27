@@ -193,14 +193,24 @@ export function EvalArenaPanel() {
 
   const [estimate, setEstimate] = useState<Estimate | null>(null);
   const [run, setRun] = useState<Run | null>(null);
-  const [runs, setRuns] = useState<Run[]>([]);
+  // null until they have been read.
+  const [runs, setRuns] = useState<Run[] | null>(null);
+  const [runsLost, setRunsLost] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   const fail = useCallback((e: unknown) => setError(e instanceof Error ? e.message : String(e)), []);
 
   const loadRuns = useCallback(async () => {
-    setRuns(await getJson<Run[]>('/api/benchmark/runs'));
+    try {
+      const list = await getJson<Run[]>('/api/benchmark/runs');
+      if (!Array.isArray(list)) throw new Error('The gateway sent no list of runs.');
+      setRuns(list);
+      setRunsLost(false);
+    } catch (e) {
+      setRunsLost(true);
+      throw e;
+    }
   }, []);
 
   const show = useCallback(async (id: string) => {
@@ -704,9 +714,18 @@ export function EvalArenaPanel() {
 
         <div className="card">
           <h3 className="card-title">Earlier runs</h3>
-          {runs.length === 0 && <p>No runs yet.</p>}
+          <div role="status">
+            {runsLost && (
+              <p>
+                Earlier runs could not be read.{runs && ' What is shown is from the last time it was read.'}{' '}
+                <button type="button" className="btn sm" onClick={() => { setError(''); void loadRuns().catch(fail); }}>Try again</button>
+              </p>
+            )}
+            {!runs && !runsLost && <p>Reading earlier runs…</p>}
+          </div>
+          {runs && runs.length === 0 && <p>No runs yet.</p>}
           <ul style={{ listStyle: 'none', padding: 0 }}>
-            {runs.map((r) => (
+            {(runs ?? []).map((r) => (
               <li key={r.id} style={row}>
                 <span style={{ flex: 1 }}>
                   {new Date(r.created_at).toLocaleString()} · {r.provider}: {r.model_id} ·{' '}

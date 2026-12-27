@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { lists, readNote, useRead } from './readOrSay';
 
 export function FleetAndServicesView() {
   return (
@@ -14,18 +15,15 @@ export function FleetAndServicesView() {
 }
 
 export function BlackboardAndOfflineView() {
-  const [docs, setDocs] = useState<Array<Record<string, unknown>>>([]);
   const [editContent, setEditContent] = useState('```mermaid\nflowchart LR\n  User --> Harnessd --> LocalModel\n```');
-  const [offlineData, setOfflineData] = useState<Record<string, unknown> | null>(null);
   const [preflight, setPreflight] = useState<Record<string, unknown> | null>(null);
 
+  const board = useRead<Array<Record<string, unknown>>>('/api/blackboard', Array.isArray);
+  const offline = useRead<{ outbox: Array<Record<string, unknown>> }>('/api/offline/outbox', (body) => lists(body, 'outbox'));
   const load = () => {
-    fetch('/api/blackboard').then((r) => r.json()).then(setDocs).catch(() => {});
-    fetch('/api/offline/outbox').then((r) => r.json()).then(setOfflineData).catch(() => {});
+    void board.again();
+    void offline.again();
   };
-  useEffect(() => {
-    load();
-  }, []);
 
   const addAgentEdit = async () => {
     await fetch('/api/blackboard/board_main/edit', {
@@ -68,9 +66,9 @@ export function BlackboardAndOfflineView() {
     load();
   };
 
-  const doc = docs[0];
+  const doc = board.data?.[0];
   const history = (doc?.history as Array<Record<string, unknown>>) ?? [];
-  const outbox = (offlineData?.outbox as Array<Record<string, unknown>>) ?? [];
+  const outbox = offline.data?.outbox ?? [];
 
   return (
     <div className="content-scroll">
@@ -86,6 +84,8 @@ export function BlackboardAndOfflineView() {
             <div className="input-row" style={{ marginBottom: 10 }}>
               <input className="text-input mono" value={editContent} onChange={(e) => setEditContent(e.target.value)} />
             </div>
+            {readNote([['the board', board]], Boolean(board.data))}
+            {!board.data && <p>{board.problem ? 'What is on the board is not known.' : 'Reading the board…'}</p>}
             {doc && (
               <>
                 <pre className="mono" style={{ padding: 10, borderRadius: 8, background: 'var(--bg-surface-subtle)', whiteSpace: 'pre-wrap' }}>
@@ -119,12 +119,15 @@ export function BlackboardAndOfflineView() {
                 Pre-Flight ran · {String(preflight.cached_sessions_count)} chats counted
               </div>
             )}
+            {readNote([['the outbox', offline]], Boolean(offline.data))}
             <table className="data-table">
               <thead>
                 <tr><th>Idempotency Key</th><th>State</th><th>Executions</th></tr>
               </thead>
               <tbody>
-                {outbox.length === 0 ? (
+                {!offline.data ? (
+                  <tr><td colSpan={3}>{offline.problem ? 'What is in the outbox is not known.' : 'Reading the outbox…'}</td></tr>
+                ) : outbox.length === 0 ? (
                   <tr><td colSpan={3} style={{ color: 'var(--text-muted)' }}>Outbox empty. Click &quot;Queue test item&quot; then &quot;Reconnect Flush&quot; to test exactly-once replay. Nothing is sent.</td></tr>
                 ) : (
                   outbox.map((item, i) => (

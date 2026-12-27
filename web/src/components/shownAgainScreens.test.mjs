@@ -147,6 +147,10 @@ test('the bots page reads its list of models again, and keeps a picked model fro
   await view.settle();
   assert.equal(create().props.disabled, true);
   assert.match(words(view.tree), /The model you picked is being checked again\./);
+  // The dropdown still names the picked model.
+  assert.equal(picker().props.value, other);
+  const named = elements(picker()).find((e) => e.type === 'option' && e.props.value === other);
+  assert.equal(words(named), 'Small');
   slow.give();
   slow = null;
   await view.settle();
@@ -197,6 +201,28 @@ test('a picked model and a list that is not ready say to open New Bot again', as
   await view.settle();
   assert.equal(createOff(view), true);
   assert.match(words(view.tree), /Close this and open New Bot to try again\./);
+});
+
+test('a picked model that is gone is not replaced, and no bot is made until another is picked', async () => {
+  const mine = { provider: 'ollama', model_id: 'Small', name: 'Small', running: true, endpoint: 'http://127.0.0.1:11434/v1' };
+  let entries = [mine, builtin];
+  const view = await newBot(() => ({ entries, privacy_class: 'api_ok' }));
+  const picker = () => find(view.tree, (e) => e.type === 'select' && e.props['aria-label'] === 'Model');
+  const options = () => elements(picker()).filter((e) => e.type === 'option');
+  const picked = options()[0].props.value;
+  picker().props.onChange({ target: { value: picked } });
+  await view.settle();
+  entries = [builtin];
+  shownAgain();
+  await view.settle();
+  assert.equal(picker().props.value, picked);
+  assert.equal(words(options().find((e) => e.props.value === picked)), 'Small');
+  assert.equal(createOff(view), true);
+  assert.match(words(view.tree), /The model you picked is no longer offered\. Pick another one\./);
+  picker().props.onChange({ target: { value: options().find((e) => e.props.value !== picked).props.value } });
+  await view.settle();
+  assert.equal(createOff(view), false);
+  assert.doesNotMatch(words(view.tree), /no longer offered/);
 });
 
 test('the strategist asks for its list again, and an older list does not win', async () => {

@@ -142,7 +142,7 @@ describe('the usage records and recent models', () => {
       const text = words(app.view.tree);
       assert.match(text, /0 recorded run\(s\)/);
       assert.match(text, /No reply has recorded a model since TOOL started\./);
-      assert.doesNotMatch(text, /could not be read/);
+      assert.doesNotMatch(text, /(usage records|recent chat models) could not be read/i);
     } finally {
       app.done();
     }

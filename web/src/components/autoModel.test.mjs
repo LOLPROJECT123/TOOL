@@ -1277,3 +1277,213 @@ describe('Automatic turned on elsewhere', () => {
     });
   });
 });
+describe('what was not read on the desktop', () => {
+  const lost = () => Promise.reject(new TypeError('lost'));
+  const sessionsLost = () => {
+    const at = { lost: true };
+    return { at, route: (r) => (at.lost && r.method === 'GET' && r.path === '/api/sessions' ? lost() : undefined) };
+  };
+
+  it('chats: not counted, not none, and a send starts no new one', async () => {
+    const { at, route } = sessionsLost();
+    await withApp({ route }, async (app) => {
+      assert.match(app.text(), /Chat\?/);
+      assert.match(app.text(), /The list of chats could not be read\..*Your chats are not known\./);
+      await app.type('Hello');
+      await app.send();
+      assert.equal(app.sent.filter((r) => r.method === 'POST' && r.path === '/api/sessions').length, 0);
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.match(app.text(), /Your chats were not read, so nothing was sent\./);
+      at.lost = false;
+      await app.press(() => find(app.view.tree, (e) => e.type === 'button' && words(e) === 'Try again').props.onClick());
+      assert.match(app.text(), /Chat2/);
+    });
+  });
+
+  it('a lost list of local models is said, and does not take the chats with it', async () => {
+    const route = (r) => (r.path === '/api/discovery' ? lost() : undefined);
+    await withApp({ route }, async (app) => {
+      assert.match(app.text(), /Chat2/);
+      assert.match(app.text(), /The models on this computer were not read/);
+    });
+  });
+
+  it('a lost list of runtimes does not take the local models with it', async () => {
+    const route = (r) => {
+      if (r.path === '/api/runtime/adapters') return lost();
+      return r.path === '/api/discovery' ? reply(200, { local_models: [] }) : undefined;
+    };
+    await withApp({ route }, async (app) => {
+      assert.doesNotMatch(app.text(), /models on this computer/i);
+    });
+  });
+
+  it('messages: a chat whose messages could not be read is not shown as new', async () => {
+    let fail = true;
+    const route = (r) => (fail && r.path.endsWith('/events') ? reply(500, {}) : undefined);
+    await withApp({ route }, async (app) => {
+      assert.match(app.text(), /This chat's messages could not be read\./);
+      assert.doesNotMatch(app.text(), /What can we build or figure out today\?/);
+      fail = false;
+      await app.press(() => find(app.view.tree, (e) => e.type === 'button' && words(e) === 'Try again').props.onClick());
+      assert.match(app.text(), /What can we build or figure out today\?/);
+      assert.doesNotMatch(app.text(), /messages could not be read/);
+    });
+  });
+
+  it('messages: with them unread nothing is sent, and the words stay', async () => {
+    let fail = true;
+    const route = (r) => (fail && r.path.endsWith('/events') ? reply(500, {}) : undefined);
+    await withApp({ route }, async (app) => {
+      await app.type('Hello');
+      await app.send();
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.match(app.text(), /This chat's messages could not be read, so nothing was sent\./);
+      fail = false;
+      await app.press(() => find(app.view.tree, (e) => e.type === 'button' && words(e) === 'Try again').props.onClick());
+      assert.doesNotMatch(app.text(), /could not be read/);
+      await app.send();
+      assert.equal(app.messages().length, 1);
+    });
+  });
+
+  it('messages: Stop ends the read before a send, with nothing sent and nothing said', async () => {
+    const never = held();
+    const route = (r) => (r.path.endsWith('/events') ? never.promise : undefined);
+    await withApp({ route }, async (app) => {
+      await app.type('Hello');
+      await app.send();
+      await app.stop();
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.doesNotMatch(app.text(), /nothing was sent/);
+      assert.ok(app.byId('send-btn'), 'Send is offered again');
+    });
+  });
+
+  it('messages: a read before a send that is never answered gives up', async () => {
+    const never = held();
+    const route = (r) => (r.path.endsWith('/events') ? never.promise : undefined);
+    const real = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...rest) => real(fn, ms === 10000 ? 0 : ms, ...rest);
+    try {
+      await withApp({ route }, async (app) => {
+        await app.type('Hello');
+        await app.send();
+        await new Promise((done) => real(done, 20));
+        await app.view.settle();
+        assert.equal(app.messages().length, 0);
+        assert.equal(app.box(), 'Hello');
+        assert.match(app.text(), /This chat's messages could not be read, so nothing was sent\./);
+      });
+    } finally {
+      globalThis.setTimeout = real;
+    }
+  });
+
+  it('messages: an answer that is no list is not taken for them', async () => {
+    let asked = 0;
+    const route = (r) => (r.path.endsWith('/events') && asked++ > 0 ? reply(200, {}) : undefined);
+    await withApp({ route }, async (app) => {
+      await app.type('Hello');
+      await app.send();
+      assert.ok(asked > 1);
+      assert.match(app.text(), /What can we build or figure out today\?/);
+    });
+  });
+
+  it('messages: an older read does not take away newer ones', async () => {
+    const line = { id: 'e1', seq: 1, session_id: 'a', actor_kind: 'user', kind: 'message', payload: { text: 'Kept line' } };
+    for (const late of [() => reply(500, {}), () => reply(200, [])]) {
+      const first = held();
+      let asked = 0;
+      const route = (r) => {
+        if (!r.path.endsWith('/sessions/a/events')) return undefined;
+        return asked++ === 0 ? first.promise : reply(200, [line]);
+      };
+      await withApp({ route }, async (app) => {
+        assert.match(app.text(), /Reading…/);
+        assert.doesNotMatch(app.text(), /What can we build or figure out today\?/);
+        await app.openChat('b');
+        await app.openChat('a');
+        first.give(late());
+        await app.view.settle();
+        assert.doesNotMatch(app.text(), /could not be read|What can we build|Reading…/);
+      });
+    }
+  });
+
+  it('a pin set elsewhere after the screen read none is not used unseen', async () => {
+    const pins = {};
+    await withApp({ pins }, async (app) => {
+      pins.a = { provider: 'opencode', model_id: 'deepseek-v4.1-flash-free' };
+      await app.type('Hello');
+      await app.send();
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.match(app.text(), /which the screen had not read/);
+      await app.send();
+      assert.equal(app.messages().length, 1);
+    });
+  });
+
+  it('a pin answer that names none either way is not read', async () => {
+    const route = (r) => (r.path.endsWith('/model-picker/pin') ? reply(200, {}) : undefined);
+    await withApp({ route }, async (app) => {
+      assert.match(app.text(), /Could not read whether this chat has a pinned model\./);
+    });
+  });
+
+  it('a pin: not read is not none, and a pin found at Send is not used unseen', async () => {
+    let fail = true;
+    const route = (r) => (fail && r.path.endsWith('/model-picker/pin') ? reply(500, {}) : undefined);
+    await withApp({ route, pins: { a: { provider: 'local_builtin', model_id: 'qwen3-4b-local' } } }, async (app) => {
+      assert.match(app.text(), /Could not read whether this chat has a pinned model\./);
+      fail = false;
+      await app.type('Hello');
+      await app.send();
+      assert.equal(app.messages().length, 0);
+      assert.equal(app.box(), 'Hello');
+      assert.match(app.text(), /which the screen had not read/);
+      assert.doesNotMatch(app.text(), /Could not read whether this chat has a pinned/);
+      await app.send();
+      assert.equal(app.messages().length, 1);
+    });
+  });
+
+  it('a queued message whose answer was lost is unconfirmed, not "not queued"', async () => {
+    const stream = held();
+    const route = (r) => {
+      if (r.path.endsWith('/messages/stream')) return stream.promise;
+      return r.method === 'POST' && r.path.endsWith('/items') ? lost() : undefined;
+    };
+    await withApp({ route }, async (app) => {
+      await app.type('one');
+      await app.send();
+      await app.type('two');
+      await app.enter();
+      assert.equal(app.box(), 'two');
+      assert.match(app.text(), /Could not confirm that the message was queued\./);
+      assert.doesNotMatch(app.text(), /could not be queued|Not queued/);
+    });
+  });
+
+  it('a command whose queued words were not answered is not called unqueued', async () => {
+    const stream = held();
+    const route = (r) => {
+      if (r.path.endsWith('/messages/stream')) return stream.promise;
+      if (r.path === '/api/commands/parse') return reply(200, { kind: 'text', text: 'two' });
+      return r.method === 'POST' && r.path.endsWith('/items') ? lost() : undefined;
+    };
+    await withApp({ route }, async (app) => {
+      await app.type('one');
+      await app.send();
+      await app.type('//two');
+      await app.enter();
+      assert.match(app.text(), /Could not confirm that the message was queued\./);
+      assert.doesNotMatch(app.text(), /could not be queued|Not queued/);
+    });
+  });
+});

@@ -131,6 +131,8 @@ export default function VoiceScreen(_props: ScreenProps) {
     const readSeq = ++loadSeqRef.current;
     const readEventSeq = ++eventSeqRef.current;
     const readLocalOnlySeq = ++localOnlySeqRef.current;
+    // The stored settings this read found, if it found them.
+    let found: VoiceSettings | null = null;
 
     try {
       const [providersRes, localOnlyRes] = await Promise.allSettled([
@@ -147,6 +149,7 @@ export default function VoiceScreen(_props: ScreenProps) {
         } else {
           setLoadError(null);
           setProviders(parsed.providers);
+          found = parsed.settings;
           if (shouldApplyLoadedSettings(readEventSeq, settingsSeqRef.current)) {
             setSettings(parsed.settings);
             setDraft((prev) => mergeRefreshedDraft(prev, parsed.settings, draftDirtyRef.current));
@@ -177,13 +180,14 @@ export default function VoiceScreen(_props: ScreenProps) {
         setLoading(false);
       }
     }
+    return found;
   }, []);
 
   const loadVoiceStatus = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     setLocalOnlyError(null);
-    await fetchVoiceStatus();
+    return fetchVoiceStatus();
   }, [fetchVoiceStatus]);
 
   useEffect(() => {
@@ -325,13 +329,28 @@ export default function VoiceScreen(_props: ScreenProps) {
     }
     settingsSeqRef.current = ++eventSeqRef.current;
     setSavingSettings(true);
+    // The answer was lost or unreadable: it may have been saved, so read again.
+    const unconfirmed = async (why: string) => {
+      setSettingsErr(`${why} Could not confirm that the settings were saved: check them.`);
+      const stored = await loadVoiceStatus();
+      if (!mountedRef.current || !stored) return;
+      const same = (Object.keys(payload) as (keyof typeof payload)[]).every((k) => stored[k] === payload[k]);
+      if (!same) {
+        setSettingsErr(`${why} The stored settings differ from what you chose: check them and save again, or press Reset changes to keep what is stored.`);
+        return;
+      }
+      setSettingsErr(null);
+      setDraft(stored);
+      updateDraftDirty(false);
+      setSettingsMsg(SAVED_SETTINGS_MESSAGE);
+    };
     try {
       let res: Response;
       try {
         res = await fetch('/api/voice/settings', postJson(payload, 'PUT'));
       } catch {
         if (!mountedRef.current) return;
-        setSettingsErr(UNREACHABLE);
+        await unconfirmed(UNREACHABLE);
         return;
       }
       if (!mountedRef.current) return;
@@ -346,7 +365,7 @@ export default function VoiceScreen(_props: ScreenProps) {
       }
       const saved = parseVoiceSettings(raw);
       if (!saved) {
-        setSettingsErr('The gateway returned unreadable voice settings.');
+        await unconfirmed('The gateway returned unreadable voice settings.');
         return;
       }
       settingsSeqRef.current = ++eventSeqRef.current;
@@ -357,7 +376,7 @@ export default function VoiceScreen(_props: ScreenProps) {
     } finally {
       if (mountedRef.current) setSavingSettings(false);
     }
-  }, [draft, localOnly, airplane, providers, refreshLocalOnly, updateDraftDirty]);
+  }, [draft, localOnly, airplane, providers, loadVoiceStatus, refreshLocalOnly, updateDraftDirty]);
 
   const handleResetDraft = useCallback(() => {
     setDraft(settings);
@@ -703,7 +722,7 @@ export default function VoiceScreen(_props: ScreenProps) {
 
             <div className="m-voice-sheet-section">
               <h2 className="m-subhead">Detected engines</h2>
-              {providers.length === 0 && !loading && (
+              {providers.length === 0 && !loading && !loadError && (
                 <p className="m-voice-meta">No voice engines reported by the gateway.</p>
               )}
               <ul className="m-voice-provider-list">

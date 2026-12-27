@@ -3,8 +3,9 @@ import { UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from '../../com
 import type { ChatOption, Key, PickedModel, Selected } from '../../components/ModelPicker';
 import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
+import { UNCONFIRMED_ADD } from '../../components/coreHelpers';
 import { useSlashCommands } from '../../components/CommandMenu';
-import { NOW_AUTOMATIC, NO_LONGER_AUTOMATIC, PIN_REMOVED,TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
+import { PIN_FOUND, NOW_AUTOMATIC, NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
 import { levelName, refusalHint } from '../../components/privacyLevel';
 import { envOnly } from '../../components/airplane';
 import { airplaneOf, type AirplaneState } from '../../components/airplane';
@@ -82,6 +83,8 @@ type Target = { model: ChatOption; line?: string } | { error: string } | { autom
 interface Seen {
   wasAuto: boolean;
   wasPinned: boolean;
+  /** It could not read whether the chat has a pinned model. */
+  pinUnseen?: boolean;
 }
 
 export interface ChatOptions {
@@ -156,6 +159,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const [setupTry, setSetupTry] = useState(0);
   const [pinned, setPinned] = useState<{ sessionId: string; model: Key } | null>(null);
   const [pinVersion, setPinVersion] = useState(0);
+  /** The chat whose pin could not be read. */
+  const [pinLost, setPinLost] = useState<string | null>(null);
+  /** The chat whose messages have not been read, and why. */
+  const [linesLost, setLinesLost] = useState<{ sid: string; why: string } | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
   /** The level noted at `submit`, while the box's words are read as a command. */
   const pressed = useRef('api_ok');
@@ -380,9 +387,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     let stale = false;
     readPin(chatId)
       .then((model) => {
-        if (!stale) setPinned(model ? { sessionId: chatId, model } : null);
+        if (stale) return;
+        setPinLost(null);
+        setPinned(model ? { sessionId: chatId, model } : null);
       })
-      .catch(() => {});
+      // Not known is not "not pinned".
+      .catch(() => !stale && setPinLost(chatId));
     return () => {
       stale = true;
     };
@@ -407,7 +417,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   // A pinned model beats Automatic.
   const autoOn = auto.mode === 'auto' && !pinModel;
   const pickHere = autoOn && autoPick?.sid === chatId ? autoPick : null;
-  const onScreen = (): Seen => ({ wasAuto: autoOn, wasPinned: Boolean(pinModel) });
+  const pinUnread = !pinModel && !!chatId && pinLost === chatId;
+  const onScreen = (): Seen => ({ wasAuto: autoOn, wasPinned: Boolean(pinModel), pinUnseen: !pinModel });
   const chooseAuto = (change: AutoChange) => {
     setAutoPick(null);
     // A failed save is said by the chat's own line, until a save works.
@@ -433,7 +444,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const modelForSend = async (
     sid: string | null,
     atPress = 'api_ok',
-    { signal, wasAuto, wasPinned = false }: Partial<Seen> & { signal?: AbortSignal } = {},
+    { signal, wasAuto, wasPinned = false, pinUnseen = false }: Partial<Seen> & { signal?: AbortSignal } = {},
   ): Promise<Target> => {
     if (!sid && autos.drafted()) return { automatic: true };
     // The pin and the setting are read side by side.
@@ -448,6 +459,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     if (signal?.aborted) return { error: NOTHING_SENT };
     const shown = () => (activeRef.current ?? sid) === sid;
     if (shown()) setPinned(sid && pin ? { sessionId: sid, model: pin } : null);
+    if (sid && shown()) setPinLost(null);
+    // A pin the screen did not show is not used until it has.
+    if (pin && pinUnseen) return { error: PIN_FOUND };
     if (!pin) {
       const read = setting && (await setting);
       if (read && 'error' in read) return read;
@@ -571,6 +585,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           if (sid === activeRef.current && canApply) {
             eventsAppliedRef.current = { sid, req };
             setLoadedEvents({ sid, list });
+            setLinesLost(null);
           }
           const open = doubtRef.current;
           if (open && open.sid === sid) {
@@ -599,7 +614,13 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
           // After a lost reply or send, that message stays up while we retry.
           const waiting = lost.current || doubtRef.current?.sid === sid;
           const canApply = eventsAppliedRef.current.sid !== sid || req >= eventsAppliedRef.current.req;
-          if (sid === activeRef.current && !waiting && canApply) setError(messageOf(e, 'Could not load this chat.'));
+          if (sid === activeRef.current && canApply) {
+            const why = messageOf(e, 'Could not load this chat.');
+            // With none of them on screen the reason stays there, with a way to
+            // read again: also then, or "Reading…" would stay.
+            if (eventsAppliedRef.current.sid !== sid) setLinesLost({ sid, why });
+            else if (!waiting) setError(why);
+          }
           return null;
         });
     },
@@ -1082,8 +1103,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const notQueued = (why: string) => {
       // Says so when that chat is no longer the one on screen.
       const elsewhere = activeRef.current !== sid;
-      setError(elsewhere ? `Not queued in the chat you were in: ${why}` : why);
-      return `This could not be queued. ${stays}`;
+      // A lost answer is not "not queued": the message may be in the queue.
+      const lost = why === UNCONFIRMED_ADD;
+      setError(elsewhere ? `${lost ? 'Unconfirmed' : 'Not queued'} in the chat you were in: ${why}` : why);
+      return lost ? `${why} ${stays}` : `This could not be queued. ${stays}`;
     };
     setError(null);
     setKept(null);
@@ -1311,6 +1334,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     picked: pickHere,
     chooseAuto,
     pinChanged: () => setPinVersion((v) => v + 1),
+    /** The chat's pin could not be read, so it is not known that it has none. */
+    pinUnread,
+    /** Why the chat's messages are not on screen, when they could not be read. */
+    linesUnread: linesLost && linesLost.sid === chatId && loadedEvents?.sid !== chatId ? linesLost.why : null,
+    /** The chat's messages are being read: none shown does not mean it has none. */
+    linesReading: Boolean(chatId) && loadedEvents?.sid !== chatId && linesLost?.sid !== chatId,
+    readLines: () => {
+      if (chatId) void loadEvents(chatId).then((list) => list && attach(chatId));
+    },
     sending,
     streamingText,
     metrics,

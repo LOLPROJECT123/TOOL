@@ -37,7 +37,9 @@ export const VoiceSettingsPanel: React.FC = () => {
   // What was picked here since the read. Until the settings are read they are
   // not known, and nothing can be saved from made-up ones.
   const [edited, setSettings] = useState<VoiceSettings | null>(null);
-  const settings = voice.problem ? null : (edited ?? voice.data?.settings ?? null);
+  // Set while a save that was not answered is checked against the gateway.
+  const [unsure, setUnsure] = useState(false);
+  const settings = voice.problem || unsure ? null : (edited ?? voice.data?.settings ?? null);
   const [demoResult, setDemoResult] = useState<string>('');
   const [error, setError] = useState<string>('');
   const [busy, setBusy] = useState(false);
@@ -59,8 +61,12 @@ export const VoiceSettingsPanel: React.FC = () => {
         setError(`Settings not saved: ${await errorText(res)}`);
       }
     } catch (e) {
-      setSettings(prev);
-      setError(`Settings not saved: ${e instanceof Error ? e.message : String(e)}`);
+      // It may have been saved: neither the old nor the new is shown until read.
+      setUnsure(true);
+      setError(`Could not confirm that the settings were saved: check them. ${e instanceof Error ? e.message : String(e)}`);
+      setSettings(null);
+      await voice.again();
+      setUnsure(false);
     }
   };
 

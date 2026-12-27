@@ -107,7 +107,9 @@ export function StrategistRunCard() {
       const res = await post('/api/model-picker', { privacy_class: level });
       if (!res.ok) throw new Error();
       const data = await res.json();
-      const list = (data.entries ?? []) as Listed[];
+      // An answer with no list is a failed read, not a list of none.
+      if (!Array.isArray(data.entries)) throw new Error();
+      const list = data.entries as Listed[];
       const used: string = data.privacy_class ?? level;
       // Which switch holds it, when the gateway holds it to this computer.
       let airplane = false;

@@ -16,13 +16,13 @@ import { CodexTerminalDrawer } from './components/CodexTerminalDrawer';
 import { CodexWorkspaceView } from './components/CodexWorkspaceView';
 import { AgentHubView } from './components/AgentHubView';
 import { PricingAndEnginePanel } from './components/PricingAndEnginePanel';
-import { readNote, useRead } from './components/readOrSay';
+import { readNote, readOnce, useRead, type Problem } from './components/readOrSay';
 import { TeamsAndRouterView } from './components/Phase2Views';
 import { EvalArenaPanel } from './components/EvalArenaPanel';
 import { ModelPicker, ModelsInMemory, UNAVAILABLE_MESSAGE, resolveSelection, useTypingLoads } from './components/ModelPicker';
 import type { ChatOption, Key, PickedModel, Selected } from './components/ModelPicker';
 import { ContextPanel } from './components/ContextPanel';
-import { AUTOMATIC_WORDS, PINNED_NOTE, SIDE_NOTE, TIGHTENED, NOW_AUTOMATIC, autoChats, notKnownModel, pickAutomatic, until, type AutoChange } from './components/autoModel';
+import { AUTOMATIC_WORDS, PINNED_NOTE, SIDE_NOTE, TIGHTENED, NOW_AUTOMATIC, PIN_FOUND, PIN_UNREAD, autoChats, notKnownModel, pickAutomatic, until, type AutoChange } from './components/autoModel';
 import { EffortPicker } from './components/EffortPicker';
 import { askToUse, MODEL_NOT_CONFIRMED } from './components/confirmModel';
 import { ALLOW_PAID_FIRST, decidePaid } from './components/startModel';
@@ -53,6 +53,7 @@ import { useSlashCommands, type BranchResult } from './components/CommandMenu';
 import { OwnCommandsCard } from './components/OwnCommandsCard';
 import { BtwPanel } from './components/BtwPanel';
 import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
+import { UNCONFIRMED_ADD } from './components/coreHelpers';
 import {
   BlackboardAndOfflineView,
   FleetAndServicesView,
@@ -103,6 +104,9 @@ const BUILTIN_MODELS = [
 const AUTOMATIC_KEY = 'automatic';
 const NO_LONGER_AUTOMATIC = 'This chat is no longer set to Automatic. Nothing was sent. Check the model and send again.';
 const PIN_REMOVED = "This chat's pin was removed. Nothing was sent. Check the model and send again.";
+const LINES_UNSENT = "This chat's messages could not be read, so nothing was sent.";
+/** How long a Send waits for the chat's messages. */
+const LINES_MS = 10000;
 /** The gateway lists this many usage records, the newest. */
 const USAGE_LIMIT = 200;
 /** For a side question while the chat is Automatic: the gateway takes a local model. */
@@ -125,7 +129,10 @@ type Target = { model: ChatOption; line?: string } | { error: string } | { autom
 async function readPin(sessionId: string, signal?: AbortSignal): Promise<Key | null> {
   const res = await fetch(`/api/model-picker/pin?session_id=${encodeURIComponent(sessionId)}`, { signal });
   if (!res.ok) throw new Error('pin');
-  return (await res.json()).pin;
+  const { pin } = await res.json();
+  // An answer that does not name one, or say there is none, is no answer.
+  if (pin === undefined) throw new Error('pin');
+  return pin;
 }
 
 /** A key that is there, not one that was tried. */
@@ -160,6 +167,16 @@ export default function App() {
 
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  /** The chat whose messages could not be read. */
+  const [linesLost, setLinesLost] = useState<string | null>(null);
+  /** The chat whose messages `events` holds, once they are known. */
+  const [linesFor, setLinesFor] = useState<string | null>(null);
+  const linesRef = useRef<{ sid: string; list: EventRecord[] } | null>(null);
+  /** Numbers each read and take of messages, so an older read does not undo a newer. */
+  const linesSeq = useRef(0);
+  const [chatsRead, setChatsRead] = useState(false);
+  const [chatsReading, setChatsReading] = useState(true);
+  const [chatsProblem, setChatsProblem] = useState<Problem | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
   // What was read stays after a failed read, and is then marked as older.
   const usageRead = useRead<UsageRecord[]>('/api/usage', Array.isArray);
@@ -175,6 +192,8 @@ export default function App() {
   // over it; nothing else replaces it.
   const [chosen, setChosen] = useState<Selected>({ provider: 'local_builtin', model_id: 'qwen3-4b-local' });
   const [pinned, setPinned] = useState<{ sessionId: string; model: Key } | null>(null);
+  /** The chat whose pin could not be read. */
+  const [pinLost, setPinLost] = useState<string | null>(null);
   const [pinVersion, setPinVersion] = useState(0);
   const [refused, setRefused] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
@@ -368,6 +387,19 @@ export default function App() {
       setLockSaving(false);
     }
   };
+  /** The list of chats. Until it has been read it is not known to be empty. */
+  const readChats = async () => {
+    setChatsProblem(null);
+    setChatsReading(true);
+    const { data, problem } = await readOnce<SessionRecord[]>('/api/sessions', Array.isArray);
+    setChatsReading(false);
+    setChatsProblem(problem);
+    if (!data) return;
+    setChatsRead(true);
+    // A chat made while this was read stays, at the front.
+    setSessions((made) => [...made.filter((m) => !data.some((s) => s.id === m.id)), ...data]);
+    if (data.length > 0) setActiveSessionId((open) => open ?? data[0].id);
+  };
   const loadInitial = async () => {
     // The built-in and Local Only until more is known, also if the gateway
     // cannot be asked. A model chosen by hand meanwhile stays.
@@ -382,15 +414,16 @@ export default function App() {
     });
     let scanned = false;
     try {
-      const [discRes, sessRes, adaptRes] = await Promise.all([
-        fetch('/api/discovery'),
-        fetch('/api/sessions'),
-        fetch('/api/runtime/adapters'),
+      // Each is read apart, so that a lost one does not take the others with it.
+      const [discRes, , adaptRes] = await Promise.all([
+        fetch('/api/discovery').catch(() => null),
+        readChats(),
+        fetch('/api/runtime/adapters').catch(() => null),
       ]);
       const lockData = await lockAnswer;
       const gatewayOff = lockData?.enabled === false;
-      setScanFailed(!discRes.ok);
-      if (discRes.ok) {
+      setScanFailed(!discRes?.ok);
+      if (discRes?.ok) {
         const d: SystemDiscoveryReport = await discRes.json();
         setDiscovery(d);
         scanned = true;
@@ -427,14 +460,7 @@ export default function App() {
           }
         })();
       }
-      if (sessRes.ok) {
-        const list: SessionRecord[] = await sessRes.json();
-        setSessions(list);
-        if (list.length > 0 && !activeSessionId) {
-          setActiveSessionId(list[0].id);
-        }
-      }
-      setAdapters(adaptRes.ok ? await adaptRes.json() : null);
+      setAdapters(adaptRes?.ok ? await adaptRes.json() : null);
     } catch {
       // Gateway may still be booting
       if (!scanned) setScanFailed(true);
@@ -482,6 +508,7 @@ export default function App() {
   const hosted = useHostedModel();
 
   const pinModel = pinned && pinned.sessionId === activeSessionId ? pinned.model : null;
+  const pinUnread = !pinModel && !!activeSessionId && pinLost === activeSessionId;
   pinNow.current = Boolean(pinModel);
   const wanted: Selected = pinModel ? { ...pinModel, fromPicker: true } : chosen;
   const wantedKey = modelKey(wanted);
@@ -517,9 +544,12 @@ export default function App() {
     let stale = false;
     readPin(activeSessionId)
       .then((model) => {
-        if (!stale) setPinned(model ? { sessionId: activeSessionId, model } : null);
+        if (stale) return;
+        setPinLost(null);
+        setPinned(model ? { sessionId: activeSessionId, model } : null);
       })
-      .catch(() => {});
+      // Not known is not "not pinned".
+      .catch(() => !stale && setPinLost(activeSessionId));
     return () => {
       stale = true;
     };
@@ -574,7 +604,8 @@ export default function App() {
     // `signal`: ends the waits, for a send that Stop can still end.
     // `wasAuto`, `wasPinned`: the screen showed Automatic, or a pin, when this
     // message was sent off. A side question gives neither.
-    { signal, wasAuto, wasPinned = false }: { signal?: AbortSignal; wasAuto?: boolean; wasPinned?: boolean } = {},
+    // `pinUnseen`: it could not read whether the chat has a pin.
+    { signal, wasAuto, wasPinned = false, pinUnseen = false }: { signal?: AbortSignal; wasAuto?: boolean; wasPinned?: boolean; pinUnseen?: boolean } = {},
   ): Promise<Target> => {
     // The pin and the setting are read side by side.
     const setting = autos.forSend(sid, signal);
@@ -589,6 +620,9 @@ export default function App() {
     // What is on screen changes only if this chat is still the one shown.
     const shown = () => (activeSessionRef.current ?? sid) === sid;
     if (shown()) setPinned(pin ? { sessionId: sid, model: pin } : null);
+    if (shown()) setPinLost(null);
+    // A pin the screen did not show is not used until it has.
+    if (pin && pinUnseen) return { error: PIN_FOUND };
     if (!pin) {
       const read = await setting;
       if ('error' in read) return read;
@@ -757,6 +791,9 @@ export default function App() {
       setSessions((prev) => [created, ...prev]);
       setActiveSessionId(created.id);
       sayWhyLocal(created.id, level);
+      // A chat just made has no messages.
+      linesRef.current = { sid: created.id, list: [] };
+      setLinesFor(created.id);
       setEvents([]);
       setTab('chat');
     }
@@ -829,7 +866,7 @@ export default function App() {
   const refreshAfterRun = async (sid: string) => {
     if (sid === activeSessionRef.current) {
       const evRes = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
-      if (evRes.ok && sid === activeSessionRef.current) setEvents(await evRes.json());
+      if (evRes.ok && sid === activeSessionRef.current) takeLines(sid, await evRes.json());
     }
     await usageRead.again();
     await warmRead.again();
@@ -988,7 +1025,7 @@ export default function App() {
       const res = await fetch(`/api/sessions/${sid}/events?after_seq=0`);
       const list: EventRecord[] | null = res.ok ? await res.json() : null;
       if (!Array.isArray(list)) return null;
-      if (sid === activeSessionRef.current) setEvents(list);
+      takeLines(sid, list);
       return list.some((e) => e.seq > after && e.actor_kind === 'user' && e.payload?.text === text);
     } catch {
       return null;
@@ -1050,6 +1087,12 @@ export default function App() {
       else giveBack();
       return;
     }
+    // With the chats not read, a send would start a new one unasked.
+    if (!activeSessionId && !chatsRead) {
+      setChatError('Your chats were not read, so nothing was sent. Read them again, or press + New chat to start one.');
+      giveBack();
+      return;
+    }
     // With no chat yet there is no pin: check before making one.
     if (!activeSessionId && selection.problem && !autos.drafted()) {
       setChatError(selection.problem === 'stopped' ? HOSTED_STOPPED_MESSAGE : UNAVAILABLE_MESSAGE);
@@ -1073,7 +1116,7 @@ export default function App() {
     let watch: string | null = null;
     // What this press of Send goes with, as the screen has it.
     const modelForSend = (to: string, at: Level) =>
-      targetFor(to, at, { signal: controller.signal, wasAuto: autoOn, wasPinned: Boolean(pinModel) });
+      targetFor(to, at, { signal: controller.signal, wasAuto: autoOn, wasPinned: Boolean(pinModel), pinUnseen: !pinModel });
     try {
       const made = await oneChatAtATime(ensureSession);
       if (!made) {
@@ -1093,6 +1136,27 @@ export default function App() {
         giveBack();
         return;
       }
+      // Whether the words were saved is told from the chat's messages, so they
+      // are known before anything is sent.
+      let lines = linesRef.current?.sid === sid ? linesRef.current.list : null;
+      if (!lines && activeSessionId === sid && !('error' in target)) {
+        // Stop ends this wait, and so does the time limit.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<null>((done) => {
+          timer = setTimeout(done, LINES_MS, null);
+        });
+        const read = readOnce<EventRecord[]>(`/api/sessions/${sid}/events?after_seq=0`, Array.isArray);
+        const data = (await until(Promise.race([read, late]), controller.signal))?.data;
+        clearTimeout(timer);
+        if (controller.signal.aborted || !data) {
+          if (abortControllerRef.current === controller) setStreamingText(null);
+          if (!controller.signal.aborted) setChatError(LINES_UNSENT);
+          giveBack();
+          return;
+        }
+        takeLines(sid, data);
+        lines = data;
+      }
       unsent.current = null;
       const refusal = 'error' in target ? target.error : tightened(level);
       if ('error' in target || refusal) {
@@ -1104,7 +1168,7 @@ export default function App() {
       if (!overrideText && typed !== undefined) removeSent(typed);
       // The draft is taken (slash input cleared the box already).
       if (takingDraft.current === mine) takingDraft.current = null;
-      const lastSeq = events.reduce((n, e) => (e.session_id === sid ? Math.max(n, e.seq) : n), 0);
+      const lastSeq = (lines ?? []).reduce((n, e) => Math.max(n, e.seq), 0);
       // After a failure the words go back only if the gateway did not save
       // them, so they are never there twice.
       const unsure = (why: string) =>
@@ -1231,7 +1295,7 @@ export default function App() {
       fetch(`/api/sessions/${sid}/events?after_seq=0`)
         .then((r) => r.json())
         .then((data) => {
-          if (sid === activeSessionRef.current && Array.isArray(data)) setEvents(data);
+          if (Array.isArray(data)) takeLines(sid, data);
         })
         .then(() => attachToRun(sid))
         .catch(() => {});
@@ -1262,15 +1326,18 @@ export default function App() {
       const title = sessions.find((s) => s.id === sid)?.title;
       const where = elsewhere ? ` in the chat “${title ?? 'you were in'}”` : '';
       keptChat.current = elsewhere ? null : sid;
-      setChatError((keptError.current = elsewhere ? `Not queued${where}: ${why}` : why));
-      return `This could not be queued${where}. ${stays}`;
+      // A lost answer is not "not queued": the message may be in the queue.
+      const lost = why === UNCONFIRMED_ADD;
+      setChatError((keptError.current = elsewhere ? `${lost ? 'Unconfirmed' : 'Not queued'}${where}: ${why}` : why));
+      if (!lost) return `This could not be queued${where}. ${stays}`;
+      return elsewhere ? `Unconfirmed${where}: ${why} ${stays}` : `${why} ${stays}`;
     };
     setChatError(null);
     const mine = {};
     takingDraft.current = mine;
     try {
       const before = stops.current;
-      let target: Target = await targetFor(sid, sentAs, { wasAuto: autoOn, wasPinned: Boolean(pinModel) });
+      let target: Target = await targetFor(sid, sentAs, { wasAuto: autoOn, wasPinned: Boolean(pinModel), pinUnseen: !pinModel });
       if ('automatic' in target) {
         // Picked now, for the queued words; the queue keeps it.
         if (stops.current === before) target = await pickFor(sid, sentAs, text);
@@ -1291,6 +1358,37 @@ export default function App() {
     }
   };
 
+  /** Messages just read for chat `sid`, shown if it is the one open. */
+  const takeLines = (sid: string, list: EventRecord[]) => {
+    if (sid !== activeSessionRef.current || !Array.isArray(list)) return;
+    linesSeq.current++;
+    linesRef.current = { sid, list };
+    setLinesFor(sid);
+    setLinesLost(null);
+    setEvents(list);
+    setChatError((e) => (e === LINES_UNSENT ? null : e));
+  };
+
+  /** A chat's messages. When they cannot be read the chat is not shown as empty. */
+  const openLines = async (sid: string) => {
+    const mine = ++linesSeq.current;
+    setLinesLost(null);
+    // Another chat's messages are not shown while these are read.
+    if (linesRef.current?.sid !== sid) {
+      linesRef.current = null;
+      setLinesFor(null);
+      setEvents([]);
+    }
+    const { data } = await readOnce<EventRecord[]>(`/api/sessions/${sid}/events?after_seq=0`, Array.isArray);
+    if (sid !== activeSessionRef.current) return;
+    // Messages taken since this read began are newer than its answer.
+    if (mine === linesSeq.current) {
+      if (data) takeLines(sid, data);
+      else if (linesRef.current?.sid !== sid) setLinesLost(sid);
+    }
+    if (data) await attachToRun(sid).catch(() => {});
+  };
+
   // Opening a chat loads its history and picks up a reply still being written.
   useEffect(() => {
     activeSessionRef.current = activeSessionId;
@@ -1305,13 +1403,7 @@ export default function App() {
       keptError.current = named;
       setChatError((e) => (e === was ? named : e));
     }
-    fetch(`/api/sessions/${sid}/events?after_seq=0`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (sid === activeSessionRef.current) setEvents(Array.isArray(data) ? data : []);
-      })
-      .then(() => attachToRun(sid))
-      .catch(() => {});
+    void openLines(sid);
     return () => {
       if (runSessionRef.current === sid) {
         // Leaving this chat only stops watching; its reply keeps going on the gateway.
@@ -1335,7 +1427,7 @@ export default function App() {
     });
     if (activeSessionId) {
       const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
-      if (r.ok) setEvents(await r.json());
+      if (r.ok) takeLines(activeSessionId, await r.json());
     }
   };
 
@@ -1350,7 +1442,7 @@ export default function App() {
     if (data.ok && data.compaction?.snapshot_id) {
       setLastCompactionId(data.compaction.snapshot_id);
       const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
-      if (r.ok) setEvents(await r.json());
+      if (r.ok) takeLines(activeSessionId, await r.json());
     }
   };
 
@@ -1369,7 +1461,7 @@ export default function App() {
     if (activeSessionId) {
       setLastCompactionId(null);
       const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
-      if (r.ok) setEvents(await r.json());
+      if (r.ok) takeLines(activeSessionId, await r.json());
     }
   };
 
@@ -1463,7 +1555,7 @@ export default function App() {
         <nav className="nav-group" aria-label="Primary surfaces">
           <div className="nav-section">Main</div>
           {([
-            ['chat','◐','Chat', String(sessions.length)],
+            ['chat','◐','Chat', chatsRead ? String(sessions.length) : '?'],
             ['agents','◎','Agents · SuperBot','Bots'],
             ['teams','⬡','Teams & Channels','Router'],
             ['blackboard','▦','Blackboard','Doc·IDE'],
@@ -1506,9 +1598,10 @@ export default function App() {
 
         <div className="section-label">Recent</div>
         <div className="session-list">
+          {readNote([['the list of chats', { data: null, problem: chatsProblem, why: '', reading: chatsReading, again: readChats }]], false, '0 10px')}
           {sessions.length === 0 ? (
             <div style={{ padding: '6px 10px', fontSize: 12.5, color: 'var(--text-muted)' }}>
-              Start a chat to create a local session.
+              {chatsRead ? 'Start a chat to create a local session.' : chatsProblem ? 'Your chats are not known.' : 'Reading your chats…'}
             </div>
           ) : (
             sessions.filter((s)=>s.title.toLowerCase().includes(chatSearch.toLowerCase())).map((s) => (
@@ -1671,7 +1764,16 @@ export default function App() {
           <div className="chat-wrap">
             <div className="chat-messages">
               <div className="message-list">
-                {events.length === 0 && (
+                {events.length === 0 && linesLost === activeSessionId && linesLost !== null && (
+                  <p role="alert">
+                    This chat's messages could not be read.{' '}
+                    <button type="button" className="btn sm" onClick={() => void openLines(linesLost)}>Try again</button>
+                  </p>
+                )}
+                {events.length === 0 && activeSessionId && linesLost !== activeSessionId && linesFor !== activeSessionId && (
+                  <p role="status">Reading…</p>
+                )}
+                {events.length === 0 && (!activeSessionId || linesFor === activeSessionId) && (
                   <div className="gemini-welcome">
                     <h2 className="gemini-greeting">What can we build or figure out today?</h2>
                     <p className="gemini-sub">
@@ -1866,10 +1968,16 @@ export default function App() {
                 {unsureNote(privacyClass, lockState, airplane) && <p className="muted-sm">{unsureNote(privacyClass, lockState, airplane)}</p>}
                 {newChatWhy && newChatWhy.sid === activeSessionId && <p className="muted-sm">{newChatWhy.why}</p>}
                 {autoOn && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{AUTOMATIC_WORDS}</p>}
+                {pinUnread && <p className="muted-sm">{PIN_UNREAD} <button type="button" className="btn sm" onClick={() => setPinVersion((v) => v + 1)}>Read it again</button></p>}
                 {auto.mode === 'auto' && pinModel && <p className="muted-sm">{PINNED_NOTE}</p>}
                 {problemLine && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{problemLine}</p>}
                 {pickHere && !sending && <p className="muted-sm" style={{ overflowWrap: 'anywhere' }}>{pickHere.line}</p>}
               </div>
+              {!discovery && (
+                <p className="muted-sm" style={{ width: '100%', maxWidth: 780, margin: '0 auto' }}>
+                  {scanFailed ? 'The models on this computer were not read, so the list may be missing some.' : 'Reading the models on this computer…'}
+                </p>
+              )}
               {/* Outside the status region: it comes and goes with every chat. */}
               {auto.unknown && !pinModel && (
                 <p className="muted-sm" style={{ width: '100%', maxWidth: 780, margin: '0 auto', overflowWrap: 'anywhere' }}>
