@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { getJson, messageOf } from '../shell/reach';
 import { switchLayout } from '../shell/layout';
+import { ApprovalCardsSheet } from './ApprovalCardsSheet';
 import { parseInboxLanes } from './normalize';
 
 const EVERY_MS = 20000;
@@ -8,6 +9,12 @@ const EVERY_MS = 20000;
 /** What needs the owner. A count that could not be read is never shown as 0. */
 export function NeedsYou({ active, reachable }: { active: boolean; reachable: boolean }) {
   const [state, setState] = useState<{ waiting: number; working: number } | { problem: string } | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const handleDecided = useCallback(() => {
+    setRefreshTick((t) => t + 1);
+  }, []);
 
   useEffect(() => {
     if (!active) return;
@@ -31,7 +38,7 @@ export function NeedsYou({ active, reachable }: { active: boolean; reachable: bo
       stale = true;
       window.clearInterval(timer);
     };
-  }, [active, reachable]);
+  }, [active, reachable, refreshTick]);
 
   return (
     <section className="m-strip" aria-label="What needs you">
@@ -47,11 +54,19 @@ export function NeedsYou({ active, reachable }: { active: boolean; reachable: bo
             <strong>{state.waiting}</strong> waiting for you · <strong>{state.working}</strong> working
           </span>
           {state.waiting > 0 && (
-            <button type="button" className="m-text-button" onClick={() => switchLayout('full')}>
-              Answer in the full layout
-            </button>
+            <span style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
+              <button type="button" className="m-pill m-strong" onClick={() => setSheetOpen(true)}>
+                Review approvals
+              </button>
+              <button type="button" className="m-text-button" onClick={() => switchLayout('full')}>
+                Full layout
+              </button>
+            </span>
           )}
         </>
+      )}
+      {sheetOpen && active && reachable && (
+        <ApprovalCardsSheet onClose={() => setSheetOpen(false)} onDecided={handleDecided} />
       )}
     </section>
   );
