@@ -116,6 +116,11 @@ impl Rig {
     pub fn tick(&mut self) {
         self.s.tick(&self.desk, &*self.watch, &self.sign);
     }
+    /// Time passes while the ticks go on, without what a tick would decide.
+    pub fn kept_up(&mut self, by: Duration) {
+        self.clock.advance(by);
+        self.s.stamp();
+    }
     /// The owner lets go and the quiet time passes.
     pub fn go(&mut self) {
         self.watch.set(|w| w.quiet = secs(2));

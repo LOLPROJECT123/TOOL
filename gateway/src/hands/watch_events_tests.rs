@@ -79,6 +79,14 @@ fn a_key_answers_only_after_its_keys_were_up_and_no_other_program_sent_one() {
 }
 
 #[test]
+fn a_watch_not_told_of_a_tick_for_two_seconds_gives_up() {
+    assert!(!gives_up(0));
+    assert!(!gives_up(1_999));
+    assert!(gives_up(2_000));
+    assert!(gives_up(u64::MAX));
+}
+
+#[test]
 fn input_the_hooks_missed_is_told_after_two_beats() {
     let mut runs = 0;
     assert!(!went_unseen(&mut runs, 1_150, 1_000), "close enough");

@@ -34,6 +34,8 @@ mod list_tests;
 mod rig;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod tick_tests;
 
 #[cfg(test)]
 mod http_tests;

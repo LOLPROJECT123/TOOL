@@ -202,6 +202,7 @@ impl Gate {
             return Err(Refusal::Off);
         }
         session.check_time()?;
+        session.check_ticked()?;
         if session.acts_used_up() {
             session.end(Some(Refusal::StepLimit));
             return Err(Refusal::StepLimit);

@@ -270,7 +270,7 @@ fn the_armed_wait_is_a_minute() {
     // Also when no tick came in between.
     let mut r = rig();
     r.s.arm(vec![notepad()], Limits::default()).unwrap();
-    r.clock.advance(secs(60));
+    r.kept_up(secs(60));
     assert_eq!(r.sign(SignAnswer::Start), Err(Refusal::Off));
     assert_eq!(*r.s.state(), State::Off);
 }
