@@ -19,7 +19,7 @@ use crate::balances::{self, Amount, Latest, Provider};
 use crate::context_view::store::clean_name;
 use crate::db::Database;
 use crate::failure_mining::chat_turns::{NOT_SAVED, OLDER_GONE, RECORDS_OFF};
-use crate::scheduled::{MAX_HISTORY_LIMIT, REMINDER, REMINDER_LATE};
+use crate::scheduled::{MAX_HISTORY_LIMIT, REMINDER, REMINDER_EVENT, REMINDER_LATE};
 use crate::spend::month_cap;
 use crate::trace_log::store::{self as trace_store, Recorder, CHAT_ROWS, MAX_SPANS};
 use chrono::{DateTime, Datelike, Duration, Utc};
@@ -80,6 +80,13 @@ pub enum What {
         earlier: i64,
         /// Only so many are kept, so there may have been more.
         at_least: bool,
+        /// For a task that waits for an event: which one. `due` is then when
+        /// it first happened.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        happened: Option<String>,
+        /// How many times it happened since `due`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        times: Option<i64>,
     },
     ChatFailures {
         count: usize,
@@ -271,23 +278,28 @@ fn reminders(db: &Database) -> anyhow::Result<Vec<Notice>> {
         if !used {
             return Ok(Vec::new());
         }
+        // One read, so that a reminder another step is rewriting is seen with
+        // its event. Nothing is written: it ends when it goes out of scope.
+        let c = c.unchecked_transaction()?;
         // Rows are numbered in the order they were written. `earlier` starts
         // after the one that was put away.
         let mut stmt = c.prepare(
             "SELECT t.id, t.title, r.id, r.started_at, instr(r.summary, ?2) > 0,
                 (SELECT COUNT(*) FROM scheduled_task_runs o
-                 WHERE o.task_id = r.task_id AND o.status = 'skipped' AND instr(o.summary, ?1) = 1
+                 WHERE o.task_id = r.task_id AND o.status = 'skipped'
+                     AND (instr(o.summary, ?1) = 1 OR instr(o.summary, ?4) = 1)
                      AND o.rowid < r.rowid
                      AND o.rowid > COALESCE((SELECT s.rowid FROM notice_put_away p
                          JOIN scheduled_task_runs s ON s.id = p.event
                          WHERE p.notice_key = ?3 || r.task_id), 0))
              FROM scheduled_task_runs r JOIN scheduled_tasks t ON t.id = r.task_id
              WHERE r.rowid IN (SELECT MAX(rowid) FROM scheduled_task_runs
-                 WHERE status = 'skipped' AND instr(summary, ?1) = 1 GROUP BY task_id)
+                 WHERE status = 'skipped' AND (instr(summary, ?1) = 1 OR instr(summary, ?4) = 1)
+                 GROUP BY task_id)
              ORDER BY r.started_at DESC",
         )?;
-        let found = stmt
-            .query_map(params![REMINDER, REMINDER_LATE, REMINDER_KEY], |r| {
+        let mut found: Vec<Notice> = stmt
+            .query_map(params![REMINDER, REMINDER_LATE, REMINDER_KEY, REMINDER_EVENT], |r| {
                 Ok(Notice {
                     key: format!("{REMINDER_KEY}{}", r.get::<_, String>(0)?),
                     event: r.get(2)?,
@@ -297,13 +309,43 @@ fn reminders(db: &Database) -> anyhow::Result<Vec<Notice>> {
                         late: r.get(4)?,
                         earlier: r.get(5)?,
                         at_least: r.get::<_, i64>(5)? >= MAX_HISTORY_LIMIT - 1,
+                        happened: None,
+                        times: None,
                     },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        name_events(&c, &mut found)?;
         Ok(found)
     })
 }
+
+/// For the reminders that are of an event: which one, and how often.
+fn name_events(c: &Connection, found: &mut [Notice]) -> rusqlite::Result<()> {
+    // Made when the first event reminder is written.
+    let used: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_event_reminders')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !used {
+        return Ok(());
+    }
+    let mut of_run = c.prepare("SELECT event, times FROM scheduled_event_reminders WHERE run_id = ?1")?;
+    for notice in found {
+        let row = of_run
+            .query_row(params![notice.event], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .optional()?;
+        if let (Some((event, count)), What::Reminder { late, happened, times, .. }) = (row, &mut notice.what) {
+            // An event is never late: a title is no mark of it.
+            *late = false;
+            *happened = Some(event);
+            *times = Some(count);
+        }
+    }
+    Ok(())
+}
+
 fn put_away_events(db: &Database) -> anyhow::Result<HashMap<String, String>> {
     db.with_conn(|c| {
         let mut stmt = c.prepare("SELECT notice_key, event FROM notice_put_away")?;

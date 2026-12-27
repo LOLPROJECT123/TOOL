@@ -34,6 +34,10 @@ export type Notice = { key: string; event: string } & (
       earlier: number;
       /** Older rows may be gone, so there were at least `earlier`. */
       at_least: boolean;
+      /** For a task that waits for an event: which one. `due` is the first time. */
+      happened?: string;
+      /** How many times it happened since `due`; absent: not known. */
+      times?: number;
     }
 );
 
@@ -60,6 +64,12 @@ export const BALANCE_PROVIDERS = [
   { id: 'ollama_cloud', name: 'Ollama Cloud' },
 ];
 
+/** The events the gateway can remind of. Another one is shown by its name. */
+const HAPPENED_WORDS: Record<string, string> = {
+  on_session_complete: 'a chat reply finished',
+  on_approval_resolved: 'an approval was decided',
+};
+
 const LONGEST = 200;
 const bounded = (text: string): string => (text.length > LONGEST ? `${text.slice(0, LONGEST)}…` : text);
 
@@ -81,7 +91,13 @@ function parseNotice(v: unknown): Notice | null {
     const { title, due, late, earlier, at_least } = n;
     if (typeof title !== 'string' || !words(due) || Number.isNaN(Date.parse(due))) return null;
     if (typeof late !== 'boolean' || !amount(earlier) || typeof at_least !== 'boolean') return null;
-    return { ...base, kind: n.kind, title: bounded(title), due, late, earlier, at_least };
+    const read: Notice = { ...base, kind: n.kind, title: bounded(title), due, late, earlier, at_least };
+    const { happened, times } = n;
+    if (happened === undefined) return read;
+    if (!words(happened)) return null;
+    // A count that cannot be read is left out: the reminder is still shown.
+    const counts = amount(times) && Number.isInteger(times) && times >= 1;
+    return { ...read, happened: bounded(happened), ...(counts && { times }) };
   }
   if (typeof n.name !== 'string') return null;
   const name = bounded(n.name);
@@ -187,11 +203,16 @@ const repliesWords = (n: { count: number; at_least: boolean }) =>
 /** A time in this device's own zone. */
 const timeWords = (at: string) => new Date(at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
 
-function reminderWords(n: { title: string; due: string; late: boolean; earlier: number; at_least: boolean }): string {
+function reminderWords(n: Extract<Notice, { kind: 'reminder' }>): string {
   const late = n.late ? ' and is shown late' : '';
   const some = n.at_least ? 'At least ' : '';
   const before = n.earlier > 0 ? ` ${some}${counted(n.earlier, 'earlier reminder')} of it came before.` : '';
-  return `Reminder: “${n.title}” was due ${timeWords(n.due)}${late}.${before}`;
+  const when = timeWords(n.due);
+  if (n.happened === undefined) return `Reminder: “${n.title}” was due ${when}${late}.${before}`;
+  const what = Object.hasOwn(HAPPENED_WORDS, n.happened) ? HAPPENED_WORDS[n.happened] : n.happened;
+  if (n.times === undefined) return `Reminder: “${n.title}”: ${what} since ${when}; how often is not known.${before}`;
+  const often = n.times > 1 ? `, ${counted(n.times, 'time')} since` : ' at';
+  return `Reminder: “${n.title}”: ${what}${often} ${when}.${before}`;
 }
 
 export function noticeWords(n: Notice): string {

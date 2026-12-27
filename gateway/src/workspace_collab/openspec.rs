@@ -704,6 +704,7 @@ pub fn decide_change(db: &Database, ws: &Path, actor: &str, id: &str, req: &Deci
         return Err(err(StatusCode::CONFLICT, "This approval request is not waiting any more. Refresh to see its state."));
     }
     audit(db, &row.session_id, actor, "openspec.decide", id, Some(&approval_id), Some(actor), &req.decision, "owner decision");
+    crate::scheduled::events::happened(db, crate::scheduled::events::Event::ApprovalDecided);
     require_row(db, id)
 }
 

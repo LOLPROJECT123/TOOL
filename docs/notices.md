@@ -21,6 +21,24 @@ A reminder only reminds: nothing is run or sent. Deleting the task removes its
 notice. TOOL keeps the last 200 reminders of a task; at that point the page says
 "at least" for the earlier ones. If the reminders cannot be read, the page says so.
 
+A task can wait for an event instead of a time:
+
+"Reminder: “Water the plants”: an approval was decided, 3 times since Dec 20,
+2026, 2:05 PM."
+
+Events that follow each other are counted in one reminder until you put it away.
+Two events remind:
+
+- A chat reply finished: a reply saved in one of your chats, also one that ended
+  at its length limit. Stopped and failed replies do not count, nor do replies to
+  bots, delegated work and channels, or temporary chats.
+- An approval was decided: approved or denied. An expired one does not count.
+
+A task waiting for "the workspace changed" does not remind. A task made, changed
+or resumed after an event is not reminded of it. An event is written just after
+it happens: one not yet written when TOOL ends is lost, and what happened while
+TOOL was off is not made up afterwards.
+
 ## Failed chat replies
 
 "4 chat replies failed since yesterday."
@@ -85,7 +103,7 @@ something new:
 
 | Notice | Comes back when |
 | --- | --- |
-| Reminder | the task is due again |
+| Reminder | the task is due again, or the event happens again |
 | Failed replies | a later reply fails |
 | Low balance | an amount above 0 has fallen to half of what you put away or less, or to 0 or below; you saved or removed the limit; it went back up to the limit and fell again; or the provider's key changed |
 | Provider cap | what is left has fallen to half or less, or to nothing; or the cap is different |
@@ -100,7 +118,7 @@ Two tables in the gateway's database: your low-balance limits, and for each
 notice you put away its id and what it stated (a time; a cap with what was left
 of it; your limit with each amount and its fixed label; or which reminder it was). No message, error, provider text, model name or
 chat title is stored. The task's title is read when the page asks and is not
-stored again.
+stored again here. The history entry of an event reminder names the task.
 
 ## Routes
 

@@ -1425,6 +1425,7 @@ impl Database {
         binding: Option<ApprovalBinding<'_>>,
     ) -> Result<ApprovalOutcome> {
         self.decide_inner(code, decision, decided_by, binding, None)
+            .inspect(|o| crate::scheduled::events::approval_decided(self, o))
     }
 
     /// Approve by code only if the approval was issued for exactly this
@@ -1438,6 +1439,7 @@ impl Database {
         action_hash: &str,
     ) -> Result<ApprovalOutcome> {
         self.decide_inner(code, "approved", decided_by, None, Some((session_id, action_hash)))
+            .inspect(|o| crate::scheduled::events::approval_decided(self, o))
     }
 
     fn decide_inner(
@@ -1704,6 +1706,11 @@ impl Database {
             return Ok(GrantOutcome::AlreadyUsed);
         }
         Ok(GrantOutcome::Consumed { decided_by: decided_by.unwrap_or_else(|| "owner".into()) })
+    }
+
+    /// Whether `other` is this same open connection.
+    pub(crate) fn same_connection(&self, other: &Database) -> bool {
+        Arc::ptr_eq(&self.conn, &other.conn)
     }
 
     /// Run `f` with the database connection held (for modules that own
