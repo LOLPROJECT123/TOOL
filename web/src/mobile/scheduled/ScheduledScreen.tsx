@@ -10,7 +10,11 @@ import {
   draftFromTask,
   draftsEqual,
   emptyDraft,
-  EVENT_TRIGGER_LABELS,
+  eventName,
+  eventReminderWords,
+  eventWhen,
+  splitEvents,
+  type Happened,
   EVENT_TRIGGERS,
   formatTimestamp,
   formatUtcAndLocalTime,
@@ -151,6 +155,9 @@ export default function ScheduledScreen() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
+  // What the due event reminders are for, by their notice.
+  const [events, setEvents] = useState<Record<string, Happened>>({});
+
   // Delete confirm Sheet state
   const [deleteTarget, setDeleteTarget] = useState<ScheduledTask | null>(null);
   // The open form was filled with words kept from a failed save.
@@ -165,9 +172,11 @@ export default function ScheduledScreen() {
     const seq = ++remindersSeqRef.current;
     let found: Reminder[] | null = null;
     try {
-      const report = parseReport(await getJson<unknown>('/api/notices', UNREAD_REMINDERS));
+      const { rest, events: happened } = splitEvents(await getJson<unknown>('/api/notices', UNREAD_REMINDERS));
+      const report = parseReport(rest);
       if (report && !report.unread.includes('reminders')) {
         found = report.notices.filter((n): n is Reminder => n.kind === 'reminder');
+        if (seq === remindersSeqRef.current && mountedRef.current) setEvents(happened);
       }
     } catch {
       /* said on the screen */
@@ -232,6 +241,14 @@ export default function ScheduledScreen() {
       }
     }
   }, [loadReminders]);
+
+  const reminderText = (r: Reminder) =>
+    events[r.key] ? eventReminderWords(r, events[r.key]) : noticeWords(r);
+
+  // A task saved with an event no longer offered keeps it on offer while edited.
+  const savedEvent = editingTask !== null && editingTask !== 'new' ? editingTask.event_trigger : null;
+  const offeredEvents: string[] = [...EVENT_TRIGGERS];
+  if (savedEvent && !offeredEvents.includes(savedEvent)) offeredEvents.push(savedEvent);
 
   // Times move on while the page is out of sight.
   useEffect(() => onShownAgain(() => void loadTasks()), [loadTasks]);
@@ -520,7 +537,7 @@ export default function ScheduledScreen() {
           <ul className="m-rows">
             {reminders.map((r) => (
               <li key={r.key} style={cardStyle}>
-                <div style={{ overflowWrap: 'anywhere' }}>{noticeWords(r)}</div>
+                <div style={{ overflowWrap: 'anywhere' }}>{reminderText(r)}</div>
                 <div style={actionsRowStyle}>
                   <button
                     type="button"
@@ -826,13 +843,13 @@ export default function ScheduledScreen() {
                   }}
                   style={inputStyle}
                 >
-                  {EVENT_TRIGGERS.map((trigger) => (
+                  {offeredEvents.map((trigger) => (
                     <option key={trigger} value={trigger}>
-                      {EVENT_TRIGGER_LABELS[trigger]}
+                      {eventName(trigger)}
                     </option>
                   ))}
                 </select>
-                <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>Events don&apos;t remind yet.</small>
+                <small style={{ color: 'var(--text-muted)', fontSize: '0.8125rem' }}>{eventWhen(draft.event_trigger)}</small>
               </div>
             )}
 

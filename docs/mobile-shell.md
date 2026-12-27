@@ -160,7 +160,8 @@ and unmounted when the owner leaves it.
 - **Scheduled** (`web/src/mobile/scheduled/`, tile `scheduled`): Write down,
   pause, edit, and view the history of scheduled tasks. TOOL reminds you of these
   tasks and never runs them. Reminders show here and in Needs you; no alert is
-  sent. They show while TOOL is running, late ones after it starts again. Event tasks do not remind yet.
+  sent. They show while TOOL is running, late ones after it starts again. A task can also wait for an
+  approval to be decided or a chat reply to finish.
 - **Plugins** (`web/src/mobile/plugins/`, tile `plugins`): Review,
   approve/reject, activate/disable plugins and skill packs, lockfile check,
   LoRA adapters, and agent descriptions.

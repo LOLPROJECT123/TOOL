@@ -68,8 +68,8 @@ export const ALERT_WORDS: Partial<Record<NotifyChannel, string>> = {
   phone_push: 'Phone alert: not available',
 };
 
-/** How the gateway begins the history row of a reminder. */
-const REMINDER = 'Reminder: this was due ';
+/** How the gateway begins the history row of a reminder: of a time, of an event. */
+const REMINDERS = ['Reminder: this was due ', 'Reminder: “'];
 /** What the "Run now" button of an earlier version saved, although nothing ran. */
 const OLD_MANUAL_RUN = 'Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).';
 
@@ -78,7 +78,7 @@ export function historyWords(run: ScheduledRunRecord): { label: string; text: st
   if (run.summary === OLD_MANUAL_RUN) {
     return { label: 'Not run', text: '“Run now” was pressed in an earlier version. Nothing was run.', finished: null };
   }
-  const reminded = run.status === 'skipped' && run.summary.startsWith(REMINDER);
+  const reminded = run.status === 'skipped' && REMINDERS.some((start) => run.summary.startsWith(start));
   return {
     label: reminded ? 'Reminded' : RUN_STATUS_LABELS[run.status],
     text: run.summary || 'No summary recorded.',
@@ -99,16 +99,78 @@ export const INTERVAL_LABELS: Record<RecurringInterval, string> = {
 };
 
 export const EVENT_TRIGGER_LABELS: Record<EventTrigger, string> = {
-  on_session_complete: 'Session completed',
-  on_approval_resolved: 'Approval resolved',
+  on_session_complete: 'Chat reply finished',
+  on_approval_resolved: 'Approval decided',
   on_workspace_change: 'Workspace changed',
 };
 
-export const EVENT_TRIGGERS: readonly EventTrigger[] = [
-  'on_session_complete',
-  'on_approval_resolved',
-  'on_workspace_change',
-];
+/** The events a new task can wait for. A task saved with another keeps it. */
+export const EVENT_TRIGGERS: readonly EventTrigger[] = ['on_session_complete', 'on_approval_resolved'];
+
+const EVENT_WHEN: Partial<Record<string, string>> = {
+  on_session_complete:
+    'Reminds you when a reply in one of your chats has finished. Not for stopped or failed replies, bots or temporary chats.',
+  on_approval_resolved: 'Reminds you when an approval is approved or rejected, not when one expires.',
+};
+
+/** When a task waiting for this event reminds. */
+export const eventWhen = (trigger: string): string =>
+  EVENT_WHEN[trigger] ?? "TOOL can't notice this event yet, so it won't remind you.";
+
+/** An event's name; one this page does not know is shown as it is. */
+export const eventName = (trigger: string | null): string =>
+  trigger ? (EVENT_TRIGGER_LABELS[trigger as EventTrigger] ?? trigger) : 'Event';
+
+/** The event a reminder is for and how often it happened; `times` is `null` when not known. */
+export interface Happened {
+  name: string;
+  times: number | null;
+}
+
+/**
+ * Takes the event fields off the reminders of a notices answer, by notice key.
+ * They are read here, so that an odd one neither makes the whole answer
+ * unreadable nor lets the reminder read as a timed one.
+ */
+export function splitEvents(answer: unknown): { rest: unknown; events: Record<string, Happened> } {
+  const events: Record<string, Happened> = {};
+  const report = answer as { notices?: unknown } | null;
+  if (!Array.isArray(report?.notices)) return { rest: answer, events };
+  const notices = report.notices.map((notice: unknown) => {
+    const { happened, times, ...plain } = (notice ?? {}) as Record<string, unknown>;
+    if (plain.kind !== 'reminder' || happened === undefined) return notice;
+    events[String(plain.key)] = {
+      name: typeof happened === 'string' && happened ? happened : 'an event',
+      times: Number.isInteger(times) && (times as number) >= 1 ? (times as number) : null,
+    };
+    return plain;
+  });
+  return { rest: { ...report, notices }, events };
+}
+
+const HAPPENED_WORDS: Partial<Record<string, string>> = {
+  on_session_complete: 'a chat reply finished',
+  on_approval_resolved: 'an approval was decided',
+};
+
+/** A due reminder of an event: `due` is when the first of them happened. */
+export function eventReminderWords(
+  r: { title: string; due: string; earlier: number; at_least: boolean },
+  { name, times }: Happened,
+): string {
+  const what = Object.hasOwn(HAPPENED_WORDS, name) ? HAPPENED_WORDS[name] : name;
+  const at = formatTimestamp(r.due);
+  const often =
+    times === null
+      ? `, first at ${at}. How often is not known.`
+      : times === 1
+        ? ` at ${at}.`
+        : `, ${times.toLocaleString('en-US')} times since ${at}.`;
+  const some = r.at_least ? 'At least ' : '';
+  const before =
+    r.earlier > 0 ? ` ${some}${r.earlier} earlier reminder${r.earlier === 1 ? '' : 's'} of it came before.` : '';
+  return `Reminder: “${r.title}”: ${what}${often}${before}`;
+}
 
 export const STATUS_LABELS: Record<TaskStatus, string> = {
   active: 'Saved',
@@ -203,8 +265,7 @@ export function scheduleSummary(task: ScheduledTask): string {
     return task.run_at ? `Planned for ${formatTimestamp(task.run_at)}` : 'One-time';
   }
   if (task.schedule_kind === 'event') {
-    const event = task.event_trigger ? EVENT_TRIGGER_LABELS[task.event_trigger] ?? task.event_trigger : 'Event';
-    return `${event} · doesn't remind yet`;
+    return `${eventName(task.event_trigger)} · ${eventWhen(task.event_trigger ?? '')}`;
   }
   if (task.interval === 'hourly') {
     return 'Hourly on the hour (UTC)';

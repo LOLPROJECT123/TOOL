@@ -188,7 +188,7 @@ describe('scheduled model', () => {
     );
     assert.equal(
       scheduleSummary({ ...baseTask, schedule_kind: 'event', event_trigger: 'on_workspace_change' }),
-      "Workspace changed · doesn't remind yet",
+      "Workspace changed · TOOL can't notice this event yet, so it won't remind you.",
     );
     assert.equal(
       scheduleSummary({ ...baseTask, interval: null, cron_expr: '0 8 * * 1-5' }),
