@@ -25,9 +25,10 @@
 //! on, and links are not followed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +38,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::git_map::{each_setting, holds_a_git_folder, is_dot_git, root_is_a_git_folder};
-use super::project_files::{open_folder, Child, Held};
+use super::project_files::{open_folder, walk_tree, Child, Held, Level, Not, Visit, MAX_DEPTH};
 use super::{LaunchOutput, OutputTail, SandboxMode, SandboxTier};
 
 /// Directory entries one listing may look at, as for the scan before a run.
@@ -106,15 +107,15 @@ fn same_on_hfs(name: &str, wanted: &str) -> bool {
     name.chars().filter(kept).map(folded).eq(wanted.chars().map(folded))
 }
 
-type Entries = Vec<(std::ffi::OsString, std::fs::FileType)>;
+type Entries = Vec<(OsString, std::fs::FileType)>;
 
-fn has(list: &Entries, wanted: &str) -> bool {
+fn has<K>(list: &[(OsString, K)], wanted: &str) -> bool {
     list.iter().any(|(n, _)| named(n, wanted))
 }
 
 /// Whether git would take a folder with these entries for a git folder,
 /// whatever kind the entries are.
-fn laid_out_as_git_folder(list: &Entries) -> bool {
+fn laid_out_as_git_folder<K>(list: &[(OsString, K)]) -> bool {
     has(list, "HEAD") && (has(list, "commondir") || (has(list, "objects") && has(list, "refs")))
 }
 
@@ -149,6 +150,8 @@ pub(crate) struct Listing {
     known: HashMap<Id, Seen>,
     known_paths: HashMap<PathBuf, Seen>,
     unread: BTreeSet<PathBuf>,
+    /// Folders below the depth the walk goes: not looked through.
+    too_deep: BTreeSet<PathBuf>,
     /// The listing stopped at its limit and is not complete.
     capped: bool,
 }
@@ -177,6 +180,80 @@ fn own_folders_below(workspace: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// What the walk of a listing does with each folder.
+struct Walked<'a> {
+    /// The listing being made; `out.workspace` is the top of the walk.
+    out: &'a mut Listing,
+    own: &'a [PathBuf],
+    /// Entries that may still be looked at.
+    left: usize,
+    /// Folders below which nothing is taken as a repository of its own when
+    /// the run's read-only folders are chosen.
+    stops: HashSet<PathBuf>,
+    folders: Vec<(PathBuf, Option<Id>)>,
+}
+
+impl Visit for Walked<'_> {
+    fn room(&self) -> usize {
+        self.left.saturating_add(1)
+    }
+
+    fn enters(&mut self, path: &Path) -> bool {
+        !self.own.iter().any(|own| own == path)
+    }
+
+    fn folder(&mut self, level: &Level) -> ControlFlow<(), Vec<OsString>> {
+        let Some(left) = self.left.checked_sub(level.entries.len()) else {
+            self.out.capped = true;
+            return ControlFlow::Break(());
+        };
+        self.left = left;
+        let (dir, list) = (level.path, level.entries);
+        if dir != self.out.workspace && (dir.file_name().is_some_and(is_dot_git) || holds_a_git_folder(list)) {
+            self.stops.insert(dir.to_path_buf());
+        }
+        if dir.file_name().is_some_and(|n| named(n, ".git")) || laid_out_as_git_folder(list) {
+            // Of the folder whose names these are.
+            let id = level.held.identity().ok();
+            self.folders.push((dir.to_path_buf(), id));
+            self.out.found.push((dir.to_path_buf(), Kind::Folder, id));
+        }
+        let mut into = Vec::new();
+        for (name, kind) in list {
+            if kind.is_dir() {
+                into.push(name.clone());
+            } else if named(name, ".git") {
+                let path = dir.join(name);
+                let id = identity(&path);
+                let what = if kind.is_symlink() { Kind::Link } else { Kind::File };
+                if let Some(text) = (what == Kind::File).then(|| read_small(level.held, name)).flatten() {
+                    self.out.texts.insert(path.clone(), Sha256::digest(text).into());
+                }
+                self.out.found.push((path, what, id));
+            }
+        }
+        ControlFlow::Continue(into)
+    }
+
+    fn not_listed(&mut self, path: &Path, why: Not) -> ControlFlow<()> {
+        match why {
+            // Removed while we looked: builds remove folders all the time.
+            Not::Gone => {}
+            Not::More => {
+                self.out.capped = true;
+                return ControlFlow::Break(());
+            }
+            Not::Failed(_) | Not::Changed => {
+                self.out.unread.insert(path.to_path_buf());
+            }
+            Not::TooDeep => {
+                self.out.too_deep.insert(path.to_path_buf());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 impl Listing {
     /// List the whole workspace. Links are never followed, and only TOOL's own
     /// data folder is left out: a repository can be anywhere, also inside
@@ -190,53 +267,16 @@ impl Listing {
         let mut out = Listing { workspace: workspace.clone(), ..Default::default() };
         let own = own_folders_below(&workspace);
         let reads = Reads::of(&workspace);
-        let mut left = max;
-        let mut todo = vec![workspace.clone()];
-        // Folders below which nothing is taken as a repository of its own when
-        // the run's read-only folders are chosen.
-        let mut stops: HashSet<PathBuf> = HashSet::new();
-        let mut folders: Vec<(PathBuf, Option<Id>)> = Vec::new();
-        while let Some(dir) = todo.pop() {
-            if own.contains(&dir) {
-                continue;
-            }
-            let list = match entries(&dir) {
-                Ok(list) => list,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(_) => {
-                    out.unread.insert(dir);
-                    continue;
-                }
-            };
-            match left.checked_sub(list.len()) {
-                Some(rest) => left = rest,
-                None => {
-                    out.capped = true;
-                    break;
-                }
-            }
-            if dir != workspace && (dir.file_name().is_some_and(is_dot_git) || holds_a_git_folder(&list)) {
-                stops.insert(dir.clone());
-            }
-            if dir.file_name().is_some_and(|n| named(n, ".git")) || laid_out_as_git_folder(&list) {
-                let id = identity(&dir);
-                folders.push((dir.clone(), id));
-                out.found.push((dir.clone(), Kind::Folder, id));
-            }
-            for (name, kind) in &list {
-                let path = dir.join(name);
-                if kind.is_dir() {
-                    todo.push(path);
-                } else if named(name, ".git") {
-                    let id = identity(&path);
-                    let what = if kind.is_symlink() { Kind::Link } else { Kind::File };
-                    if let Some(text) = (what == Kind::File).then(|| reads.small(&path)).flatten() {
-                        out.texts.insert(path.clone(), Sha256::digest(text).into());
-                    }
-                    out.found.push((path, what, id));
-                }
+        let mut walked = Walked { out: &mut out, own: &own, left: max, stops: HashSet::new(), folders: Vec::new() };
+        match open_folder(&workspace, ".") {
+            Ok(top) => walk_tree(top, &workspace, &mut walked),
+            // Nothing has the name any more: there is nothing to list.
+            Err(_) if std::fs::symlink_metadata(&workspace).is_err_and(|e| e.kind() == ErrorKind::NotFound) => {}
+            Err(_) => {
+                walked.out.unread.insert(workspace.clone());
             }
         }
+        let Walked { stops, folders, .. } = walked;
         let inside_one = |p: &Path| p.ancestors().skip(1).take_while(|a| *a != workspace).any(|a| stops.contains(a));
         let pointed: HashSet<Id> = out
             .found
@@ -286,7 +326,7 @@ impl Listing {
     }
 
     fn size(&self) -> usize {
-        self.found.len() + self.unread.len()
+        self.found.len() + self.unread.len() + self.too_deep.len()
     }
 }
 
@@ -375,6 +415,9 @@ pub(crate) struct Report {
     pub findings: Vec<Finding>,
     /// Folders that could not be listed and could before.
     pub unread: Vec<PathBuf>,
+    /// Folders that are too deep to be looked through, also those that were
+    /// before the run.
+    pub too_deep: Vec<PathBuf>,
     pub capped: bool,
     workspace: PathBuf,
 }
@@ -397,6 +440,7 @@ fn compare_beside(before: &Listing, after: &Listing, keeps: bool, around: bool) 
         return report;
     }
     report.unread = after.unread.difference(&before.unread).cloned().collect();
+    report.too_deep = after.too_deep.iter().cloned().collect();
     let old: HashSet<(&Path, Kind, Option<Id>)> = before.found.iter().map(|(p, k, i)| (p.as_path(), *k, *i)).collect();
     let reads = Reads::of(&after.workspace);
     // The git folders of the listing by identity: what a `.git` file names is
@@ -471,7 +515,7 @@ impl Report {
 
     /// Whether everything could be looked at.
     fn complete(&self) -> bool {
-        !self.capped && self.unread.is_empty()
+        !self.capped && self.unread.is_empty() && self.too_deep.is_empty()
     }
 
     /// The lines for the run's result.
@@ -484,10 +528,7 @@ impl Report {
         if self.capped {
             return vec![TOO_LARGE.into()];
         }
-        let relative = |p: &Path| {
-            let text = p.strip_prefix(&self.workspace).unwrap_or(p).to_string_lossy().replace('\\', "/");
-            format!("\"{}\"", if text.is_empty() { ".".to_string() } else { shown(&text, 120) })
-        };
+        let relative = |p: &Path| named_in(&self.workspace, p);
         let which = |f: &Finding| if f.new { "new" } else { "changed" };
         self.findings
             .iter()
@@ -505,8 +546,20 @@ impl Report {
                 )),
             })
             .chain(self.unread.iter().map(|p| format!("TOOL: the folder {} could not be read, so it was not looked through.", relative(p))))
+            .chain(self.too_deep.iter().map(|p| {
+                format!(
+                    "TOOL: the folder {} lies more than {MAX_DEPTH} folders below the project, so it was not looked through, and a repository in it has not been checked. Look at it before you run git there.",
+                    relative(p)
+                )
+            }))
             .collect()
     }
+}
+
+/// `path` as a line names it: below the project folder, cleaned and in quotes.
+pub(super) fn named_in(workspace: &Path, path: &Path) -> String {
+    let text = path.strip_prefix(workspace).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    format!("\"{}\"", if text.is_empty() { ".".to_string() } else { shown(&text, 120) })
 }
 
 /// At most five lines, then how many more.

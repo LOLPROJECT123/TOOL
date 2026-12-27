@@ -10,7 +10,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Child, End, Identity, Listing, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
+use super::{Child, End, Identity, Listed, Listing, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
 use crate::sandbox::{dir_id_of, is_unc_like, pin_dir_with_id, refused_folder, whole_line_or, NOT_THE_SAME_FOLDER};
@@ -374,6 +374,33 @@ impl Held {
     /// at most `limit` of them, and how the list ended. `Err` when nothing
     /// could be listed.
     pub(crate) fn list(&self, limit: usize) -> io::Result<Listing> {
+        let (names, end) = self.each_name(limit, |name, _| Ok(Some(name)))?;
+        Ok(Listing::new(names, limit, end))
+    }
+
+    /// As `list`, with what each name is. Where the list does not say, the name
+    /// is looked at in the folder; one that is not there any more is left out.
+    pub(crate) fn list_kinds(&self, limit: usize) -> io::Result<(Vec<(OsString, Listed)>, End)> {
+        let (found, end) = self.each_name(limit, |name, d_type| {
+            let kind = match by_entry(d_type).filter(|_| !without_kinds_now()) {
+                Some(kind) => kind,
+                None => match look(&self.folder, &name)? {
+                    Some(Kind::Folder) => Listed::Folder,
+                    Some(Kind::File) => Listed::File,
+                    Some(Kind::Link) => Listed::Link,
+                    Some(Kind::Other) => Listed::Other,
+                    None => return Ok(None),
+                },
+            };
+            Ok(Some((name, kind)))
+        })?;
+        Ok(super::at_most(found, limit, end))
+    }
+
+    /// The folder's list, without `.` and `..`, in the system's order, each name
+    /// made into what `take` says of it and of the type in its entry. It stops
+    /// once it has more than `limit`. An error of `take` ends the list.
+    fn each_name<T>(&self, limit: usize, mut take: impl FnMut(OsString, u8) -> io::Result<Option<T>>) -> io::Result<(Vec<T>, End)> {
         // A descriptor of its own: a listing moves its place in the folder.
         let again = OwnedFd::from(open_folder_at(&self.folder, OsStr::new("."))?).into_raw_fd();
         // SAFETY: `again` is an open folder that nothing else owns.
@@ -390,11 +417,11 @@ impl Held {
             #[cfg(test)]
             if !names.is_empty() {
                 if let Some(e) = super::listing_fails(&self.real) {
-                    return Ok(Listing::new(names, limit, End::Failed(e)));
+                    return Ok((names, End::Failed(e)));
                 }
             }
             if names.len() > limit {
-                return Ok(Listing::new(names, limit, End::Whole));
+                return Ok((names, End::Whole));
             }
             // A null answer is the end unless an error was set.
             clear_error();
@@ -410,13 +437,22 @@ impl Held {
                     Some(0) => End::Whole,
                     _ => End::Failed(e),
                 };
-                return Ok(Listing::new(names, limit, end));
+                return Ok((names, end));
             }
             // SAFETY: the entry is valid until the next call, and its name ends
             // in zero.
             let name = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) }.to_bytes();
             if name != b"." && name != b".." {
-                names.push(OsString::from_vec(name.to_vec()));
+                #[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+                // SAFETY: the entry is valid until the next call.
+                let d_type = unsafe { std::ptr::addr_of!((*entry).d_type).read() };
+                #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+                let d_type = libc::DT_UNKNOWN;
+                match take(OsString::from_vec(name.to_vec()), d_type) {
+                    Ok(Some(found)) => names.push(found),
+                    Ok(None) => {}
+                    Err(e) => return Ok((names, End::Failed(e))),
+                }
             }
         }
     }
@@ -476,6 +512,40 @@ impl Held {
             None => Seen::Other,
         })
     }
+}
+
+/// What the type in an entry of a list says a name is; `None` when it does not
+/// say, as on some disks and network folders.
+pub(super) fn by_entry(d_type: u8) -> Option<Listed> {
+    match d_type {
+        libc::DT_UNKNOWN => None,
+        libc::DT_DIR => Some(Listed::Folder),
+        libc::DT_REG => Some(Listed::File),
+        libc::DT_LNK => Some(Listed::Link),
+        _ => Some(Listed::Other),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WITHOUT_KINDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// On this thread, lists say nothing of what a name is while `run` runs.
+#[cfg(test)]
+pub(super) fn without_kinds<T>(run: impl FnOnce() -> T) -> T {
+    WITHOUT_KINDS.with(|w| w.set(true));
+    let out = run();
+    WITHOUT_KINDS.with(|w| w.set(false));
+    out
+}
+
+fn without_kinds_now() -> bool {
+    #[cfg(test)]
+    if WITHOUT_KINDS.with(|w| w.get()) {
+        return true;
+    }
+    false
 }
 
 /// Set the system's last error to "none".
