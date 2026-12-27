@@ -43,6 +43,10 @@ pub(super) fn may_send(db: &Database, server: &Server) -> Result<(), String> {
 /// What a row says when that check refused.
 pub(super) const REFUSED: &str = "TOOL's check before sending refused this model, so nothing was sent.";
 
+/// The same, when it refused between the two pictures of one try.
+const REFUSED_MIDWAY: &str =
+    "TOOL's check before sending refused this model after the first picture was sent, so the second was not.";
+
 /// Frees the slot however the run ends.
 struct Free(Slot);
 
@@ -130,13 +134,11 @@ impl Run {
 
     /// The result, and why the run ends here if it does.
     async fn check(&mut self, check: Check) -> (CheckResult, Option<Stop>) {
-        if check.request().is_none() {
-            return (unsent(check, "TOOL does not test pictures yet."), None);
-        }
         let (first, failed) = match self.try_once(check).await {
             Tried::Answered { verdict, failed } => (verdict, failed),
             Tried::Stopped { why, sent } => {
-                let verdict = checks::untested(why.during());
+                let note = if sent && why == Stop::FileRefused { REFUSED_MIDWAY } else { why.during() };
+                let verdict = checks::untested(note);
                 return (result(check, verdict, u8::from(sent), false), Some(why));
             }
         };
@@ -158,27 +160,35 @@ impl Run {
         }
     }
 
+    /// One try: every request of the check, up to the first that does not pass.
     async fn try_once(&mut self, check: Check) -> Tried {
-        let Some((to, body)) = check.request() else {
-            return Tried::Answered { verdict: checks::untested("TOOL does not test this."), failed: false };
-        };
-        if *self.cancel.borrow() {
-            return Tried::Stopped { why: Stop::Cancelled, sent: false };
+        let mut passed = Tried::Answered { verdict: checks::untested("TOOL does not test this."), failed: false };
+        for (at, (to, body)) in check.requests().into_iter().enumerate() {
+            // Whether an earlier request of this try went out.
+            let before = at > 0;
+            if *self.cancel.borrow() {
+                return Tried::Stopped { why: Stop::Cancelled, sent: before };
+            }
+            if may_send(&self.db, &self.server).is_err() {
+                return Tried::Stopped { why: Stop::FileRefused, sent: before };
+            }
+            let Limits { time, answer: cap, settle } = self.limits;
+            let answer = ask::ask(&self.host, &self.server, to, body, time, cap, settle);
+            let tried = tokio::select! {
+                biased;
+                _ = self.cancel.wait_for(|stop| *stop) => Tried::Stopped { why: Stop::Cancelled, sent: true },
+                answer = answer => match answer {
+                    Err(Lost::Gone { sent }) => Tried::Stopped { why: Stop::ServerGone, sent: sent || before },
+                    Err(why) => Tried::Answered { verdict: checks::lost(why), failed: false },
+                    Ok(reply) => Tried::Answered { verdict: checks::judge_at(check, at, &reply), failed: reply.status >= 500 },
+                },
+            };
+            if !matches!(&tried, Tried::Answered { verdict, .. } if verdict.outcome == Outcome::Works) {
+                return tried;
+            }
+            passed = tried;
         }
-        if may_send(&self.db, &self.server).is_err() {
-            return Tried::Stopped { why: Stop::FileRefused, sent: false };
-        }
-        let Limits { time, answer: cap, settle } = self.limits;
-        let answer = ask::ask(&self.host, &self.server, to, body, time, cap, settle);
-        tokio::select! {
-            biased;
-            _ = self.cancel.wait_for(|stop| *stop) => Tried::Stopped { why: Stop::Cancelled, sent: true },
-            answer = answer => match answer {
-                Err(Lost::Gone { sent }) => Tried::Stopped { why: Stop::ServerGone, sent },
-                Err(why) => Tried::Answered { verdict: checks::lost(why), failed: false },
-                Ok(reply) => Tried::Answered { verdict: checks::judge(check, &reply), failed: reply.status >= 500 },
-            },
-        }
+        passed
     }
 }
 

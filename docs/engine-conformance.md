@@ -3,8 +3,9 @@
 When the llama.cpp server that TOOL started is ready (see engine-host.md), the
 owner can press **Check this model** on the Hardware & Models screen. TOOL
 sends a few short requests of its own to that server and says, for each thing
-it tried, what happened. The requests hold only TOOL's fixed text: nothing of
-yours, and no address of a picture or a file.
+it tried, what happened. The requests hold only TOOL's fixed text and two small
+pictures TOOL makes itself: nothing of yours, and no address of a picture or a
+file.
 
 | Check | "Works" only when |
 |---|---|
@@ -15,7 +16,7 @@ yours, and no address of a picture or a file.
 | Several tool calls | both asked tools are called, each the same way |
 | Stops at the limit | the reply ends because of the limit, at exactly 8 tokens by the engine's count |
 | Embeddings | a list of numbers comes back |
-| Pictures | always "Not tested" for now |
+| Pictures | for both of two small pictures, the answer names the colour of the left half |
 
 The request for JSON names the asked fields in its words as well as in the
 form, so a reply that fits does not show that the engine enforces the form.
@@ -39,6 +40,13 @@ only the model's thinking do not count as reply.
   the reply to the limit check ended before the limit, TOOL's check before
   sending refused the model (for example because its file changed), or you
   cancelled. A tool call in a reply cut off at the limit is not judged.
+
+For pictures, the two have different answers, so one word given to both does
+not pass. A server that refuses pictures, or does not answer with just the colour
+of the left half, shows "Does not work" with the reason; such an answer does not
+mean the server is broken. Where the server says it has no vision part (llama.cpp asks for
+"mmproj"), the result is "Not tested". TOOL does not load a vision part when
+it starts a server, so with such a server pictures show as not tested.
 
 A check that fails is tried once more. If the two tries differ, the page says
 so, for example "Worked in 1 of 2 tries". A model can answer differently each

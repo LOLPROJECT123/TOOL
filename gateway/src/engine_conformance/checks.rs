@@ -3,6 +3,7 @@
 //! What the engine sends is untrusted. It is read to decide an outcome and then
 //! dropped: a note here is TOOL's own words, with numbers at most.
 
+use super::pictures;
 use crate::engine_host::ask::{Lost, Reply, To};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,11 +28,11 @@ fn verdict(outcome: Outcome, note: impl Into<String>) -> Verdict {
     Verdict { outcome, note: note.into() }
 }
 
-fn works(note: impl Into<String>) -> Verdict {
+pub(super) fn works(note: impl Into<String>) -> Verdict {
     verdict(Outcome::Works, note)
 }
 
-fn broken(note: impl Into<String>) -> Verdict {
+pub(super) fn broken(note: impl Into<String>) -> Verdict {
     verdict(Outcome::DoesNotWork, note)
 }
 
@@ -87,9 +88,9 @@ impl Check {
         }
     }
 
-    /// `None`: nothing is sent.
-    pub fn request(self) -> Option<(To, &'static str)> {
-        let chat = |body| Some((To::Chat, body));
+    /// What is sent for one try: one request, or one for each picture.
+    pub fn requests(self) -> Vec<(To, &'static str)> {
+        let chat = |body| vec![(To::Chat, body)];
         match self {
             Check::Plain => chat(PLAIN),
             Check::Stream => chat(STREAM),
@@ -97,8 +98,8 @@ impl Check {
             Check::OneTool => chat(ONE_TOOL),
             Check::SeveralTools => chat(SEVERAL_TOOLS),
             Check::Limit => chat(LIMIT),
-            Check::Embeddings => Some((To::Embeddings, EMBEDDINGS)),
-            Check::Pictures => None,
+            Check::Embeddings => vec![(To::Embeddings, EMBEDDINGS)],
+            Check::Pictures => pictures::requests().iter().map(|body| (To::Chat, body.as_str())).collect(),
         }
     }
 }
@@ -116,9 +117,15 @@ pub fn lost(why: Lost) -> Verdict {
 /// A reply that TOOL's own limit ended says nothing against the model.
 const CUT_OFF: &str = "The reply was cut off before it was complete.";
 
+#[cfg(test)]
 pub fn judge(check: Check, reply: &Reply) -> Verdict {
+    judge_at(check, 0, reply)
+}
+
+/// `at`: which of the check's requests this answers.
+pub fn judge_at(check: Check, at: usize, reply: &Reply) -> Verdict {
     if reply.status != 200 {
-        return refused(reply);
+        return if check == Check::Pictures { pictures::refusal(reply) } else { refused(reply) };
     }
     if check == Check::Stream {
         return stream(&reply.body);
@@ -149,6 +156,7 @@ pub fn judge(check: Check, reply: &Reply) -> Verdict {
         Check::Json => form(content),
         Check::OneTool => tools(calls, &["get_weather"]),
         Check::SeveralTools => tools(calls, &["get_weather", "get_time"]),
+        Check::Pictures => pictures::answer(content, at),
         _ => untested("TOOL does not test this."),
     };
     // An engine may close half-written arguments itself, so a cut-off tool
@@ -161,7 +169,7 @@ pub fn judge(check: Check, reply: &Reply) -> Verdict {
 }
 
 /// An answer that is not a 200.
-fn refused(reply: &Reply) -> Verdict {
+pub(super) fn refused(reply: &Reply) -> Verdict {
     let status = reply.status;
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     let kind = body["error"]["type"].as_str().unwrap_or("");

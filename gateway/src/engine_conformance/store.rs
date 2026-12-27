@@ -17,7 +17,7 @@ pub struct CheckResult {
     pub outcome: Outcome,
     /// TOOL's own words.
     pub note: String,
-    /// Requests made: 0 to 2.
+    /// Tries made: 0 to 2. A try of the pictures check is up to two requests.
     pub tries: u8,
     /// The two tries ended differently.
     pub differed: bool,

@@ -50,6 +50,14 @@ describe('engine check panel', () => {
     panel.unmount();
   });
 
+  it('says what is sent, pictures too, before the button is pressed', async () => {
+    gateway({ [READ]: () => view() });
+    const panel = mount(EngineCheckPanel);
+    const text = words(await panel.settle());
+    assert.match(text, /To check pictures it also sends two small ones that it makes itself\. Nothing of yours is sent\./);
+    panel.unmount();
+  });
+
   it('offers Cancel only while a check runs, and then says how it ended', async () => {
     const after = view({ runs: [run({ state: 'cancelled' })] });
     gateway({

@@ -7,6 +7,7 @@
 //   stall <status>  the same, but the rest of the body never comes
 //   dying <status>  that answer, and the server ends at once
 //   redirect <url>  a 307 to there
+//   held <status>   that answer, once a file `go` is next to it
 //   silent          no answer
 //   die             the server ends
 use std::io::{Read, Write};
@@ -60,6 +61,13 @@ fn main() {
 fn which(path: &str, body: &str) -> &'static str {
     if path == "/v1/embeddings" {
         "embeddings"
+    } else if body.contains("\"image_url\"") {
+        // Named after the colour of the left half, which is in the picture.
+        match left_colour(body) {
+            [255, 220, 0] => "picture_yellow",
+            [0, 160, 0] => "picture_green",
+            _ => "picture_unknown",
+        }
     } else if body.contains("\"stream\":true") {
         "stream"
     } else if body.contains("\"response_format\"") {
@@ -72,6 +80,31 @@ fn which(path: &str, body: &str) -> &'static str {
         "limit"
     } else {
         "plain"
+    }
+}
+
+/// The first colour of the palette of the PNG in the request.
+fn left_colour(body: &str) -> [u8; 3] {
+    let text = body.split("base64,").nth(1).unwrap_or("");
+    let (mut bits, mut have, mut png) = (0u32, 0, Vec::new());
+    for c in text.bytes().take_while(|c| *c != b'"' && *c != b'=') {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        bits = bits << 6 | u32::from(value);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            png.push((bits >> have) as u8);
+        }
+    }
+    match png.windows(4).position(|w| w == b"PLTE") {
+        Some(at) if png.len() >= at + 7 => [png[at + 4], png[at + 5], png[at + 6]],
+        _ => [0; 3],
     }
 }
 
@@ -99,6 +132,8 @@ fn right(check: &str) -> String {
             18,
         ),
         "limit" => message(r#"{"content":"one, two, three"}"#, "length", 8),
+        "picture_yellow" => message(r#"{"content":"Yellow"}"#, "stop", 2),
+        "picture_green" => message(r#"{"content":"Green."}"#, "stop", 2),
         _ => r#"{"data":[{"embedding":[0.5,-1,2e-3]}]}"#.to_string(),
     }
 }
@@ -163,6 +198,12 @@ fn answer(mut conn: TcpStream, dir: &Path, key: &str) {
             std::process::exit(3);
         }
         Some(("redirect", to)) => send(&mut conn, "307", &format!("Location: {to}\r\n"), "{}", 0),
+        Some(("held", status)) => {
+            while !dir.join("go").exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            send(&mut conn, status, "", rest, 0);
+        }
         _ if first == "silent" => std::thread::sleep(Duration::from_secs(120)),
         _ if first == "die" => std::process::exit(3),
         _ => send(&mut conn, first, "", rest, 0),
