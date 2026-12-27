@@ -1,5 +1,13 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
+import {
+  CHECK_CONCLUSIONS,
+  COMMENT_KINDS,
+  MERGEABLE_STATES,
+  buildFetchPayload,
+  buildIngestPayload,
+  parseSnapshotJson,
+} from './prFeedbackActions';
 
 // PR feedback (#38). Owner-only screen.
 // Failed checks, merge conflicts and review comments on pull requests,
@@ -70,31 +78,134 @@ async function errorText(res: Response): Promise<string> {
   return `Request failed (HTTP ${res.status}).`;
 }
 
-export function PrFeedbackPanel() {
+export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string | null } = {}) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [action, setAction] = useState<Record<string, string>>({});
+
+  const [formOpen, setFormOpen] = useState(false);
+  const [formMode, setFormMode] = useState<'form' | 'json' | 'fetch'>('form');
+  const [repo, setRepo] = useState('');
+  const [prNumber, setPrNumber] = useState('');
+  const [headSha, setHeadSha] = useState('');
+  const [branch, setBranch] = useState('');
+  const [mergeable, setMergeable] = useState('');
+  const [checkName, setCheckName] = useState('');
+  const [checkConclusion, setCheckConclusion] = useState('');
+  const [commentKind, setCommentKind] = useState('review');
+  const [authorLogin, setAuthorLogin] = useState('');
+  const [commentBody, setCommentBody] = useState('');
+  const [rawJson, setRawJson] = useState('');
+  const [fetchSessionId, setFetchSessionId] = useState(activeSessionId ?? '');
+  const [manifestId, setManifestId] = useState('');
 
   const read = useRead<{ items: Item[]; counts?: Counts | null }>('/api/pr-feedback/items', (body) => lists(body, 'items'));
   const items = read.data?.items ?? [];
   const counts = read.data?.counts ?? null;
   const load = read.again;
 
-  const post = async (path: string, body: unknown, done: (d: Record<string, unknown>) => string) => {
+  const post = async (
+    path: string,
+    body: unknown,
+    done: (d: Record<string, unknown>) => string,
+    onSuccess?: () => void,
+  ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError('');
     setNotice('');
     try {
       const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      if (!res.ok) setError(await errorText(res));
-      else setNotice(done(await res.json()));
+      if (!res.ok) {
+        setError(await errorText(res));
+      } else {
+        let parsed: unknown;
+        try {
+          parsed = await res.json();
+        } catch {
+          setError('The server sent an unreadable response. Refresh to check what changed.');
+          return;
+        }
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          setError('The server sent an unreadable response. Refresh to check what changed.');
+          return;
+        }
+        setNotice(done(parsed as Record<string, unknown>));
+        onSuccess?.();
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
       await load();
     }
+  };
+
+  const ingestSummary = (d: Record<string, unknown>, label: string) => {
+    if (typeof d.created !== 'number' || typeof d.duplicates !== 'number') {
+      return 'Response received, but the server did not return snapshot counts. Refresh to check.';
+    }
+    const created = d.created;
+    const dupes = d.duplicates;
+    const cards = typeof d.cards === 'number' ? d.cards : 0;
+    const held = typeof d.held_by_cap === 'number' ? d.held_by_cap : 0;
+    const parts = [`${created} new`, `${dupes} duplicate${dupes === 1 ? '' : 's'}`];
+    if (cards > 0) parts.push(`${cards} sent to inbox`);
+    if (held > 0) parts.push(`${held} held (inbox full)`);
+    return `${label}: ${parts.join(', ')}.`;
+  };
+
+  const submitIngest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busyRef.current) return;
+    const built =
+      formMode === 'json'
+        ? parseSnapshotJson(rawJson)
+        : buildIngestPayload({
+            repo,
+            pr_number: prNumber,
+            head_sha: headSha,
+            branch,
+            mergeable,
+            check_name: checkName,
+            check_conclusion: checkConclusion,
+            comment_kind: commentKind,
+            author_login: authorLogin,
+            comment_body: commentBody,
+          });
+    if (!built.ok) {
+      setError(built.error);
+      setNotice('');
+      return;
+    }
+    await post('/api/pr-feedback/ingest', built.payload, (d) => ingestSummary(d, 'Snapshot added'), () => {
+      setCheckName('');
+      setCheckConclusion('');
+      setAuthorLogin('');
+      setCommentBody('');
+      if (formMode === 'json') setRawJson('');
+    });
+  };
+
+  const submitFetch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busyRef.current) return;
+    const built = buildFetchPayload({
+      repo,
+      pr_number: prNumber,
+      session_id: fetchSessionId || activeSessionId || '',
+      manifest_id: manifestId,
+    });
+    if (!built.ok) {
+      setError(built.error);
+      setNotice('');
+      return;
+    }
+    await post('/api/pr-feedback/fetch', built.payload, (d) => ingestSummary(d, 'Fetched from GitHub'));
   };
 
   const decide = (it: Item, body: Record<string, unknown>, done: (d: Record<string, unknown>) => string) =>
@@ -116,18 +227,250 @@ export function PrFeedbackPanel() {
   const closed = (it: Item) => it.status === 'dismissed' || it.status === 'approved';
 
   return (
-    <div className="card">
+    <div className="card" style={{ marginBottom: 20 }}>
       <div className="card-header">
         <h3 className="card-title">PR feedback ({read.data ? total : 'not known'})</h3>
-        <button className="btn sm" onClick={() => void load()} disabled={busy}>
-          Refresh
-        </button>
+        <div className="control-group">
+          <button
+            className="btn sm"
+            type="button"
+            onClick={() => setFormOpen((open) => !open)}
+            aria-expanded={formOpen}
+          >
+            {formOpen ? 'Hide add form' : 'Add or fetch PR'}
+          </button>
+          <button className="btn sm" type="button" onClick={() => void load()} disabled={busy}>
+            Refresh
+          </button>
+        </div>
       </div>
       <p style={{ marginTop: 0 }}>
         Failed checks, merge conflicts and review comments on pull requests. Each goes to the agent working on that
         branch, or to you. Comments come from outside this computer, so they are untrusted: they are shown cleaned and
         never followed as instructions. Nothing here pushes, merges or posts.
       </p>
+      {formOpen && (
+        <div
+          style={{
+            border: '1px solid var(--border)',
+            borderRadius: 8,
+            padding: 12,
+            marginBottom: 12,
+            background: 'var(--bg-surface-subtle)',
+          }}
+        >
+          <div className="control-group" style={{ marginBottom: 10 }}>
+            <button
+              className={`btn sm${formMode === 'form' ? ' primary' : ''}`}
+              type="button"
+              onClick={() => setFormMode('form')}
+              disabled={busy}
+            >
+              Add snapshot
+            </button>
+            <button
+              className={`btn sm${formMode === 'json' ? ' primary' : ''}`}
+              type="button"
+              onClick={() => setFormMode('json')}
+              disabled={busy}
+            >
+              Paste JSON
+            </button>
+            <button
+              className={`btn sm${formMode === 'fetch' ? ' primary' : ''}`}
+              type="button"
+              onClick={() => setFormMode('fetch')}
+              disabled={busy}
+            >
+              Fetch from GitHub
+            </button>
+          </div>
+          {formMode === 'form' && (
+            <form onSubmit={(e) => void submitIngest(e)} style={{ display: 'grid', gap: 8 }}>
+              <div className="control-group" style={{ flexWrap: 'wrap' }}>
+                <input
+                  className="text-input"
+                  value={repo}
+                  onChange={(e) => setRepo(e.target.value)}
+                  placeholder="Repository (owner/name)"
+                  disabled={busy}
+                  style={{ minWidth: 200 }}
+                />
+                <input
+                  className="text-input"
+                  value={prNumber}
+                  onChange={(e) => setPrNumber(e.target.value)}
+                  placeholder="PR number"
+                  inputMode="numeric"
+                  disabled={busy}
+                  style={{ maxWidth: 110 }}
+                />
+                <input
+                  className="text-input mono"
+                  value={headSha}
+                  onChange={(e) => setHeadSha(e.target.value)}
+                  placeholder="Head commit SHA (40 or 64 lowercase hex)"
+                  disabled={busy}
+                  style={{ minWidth: 260, flex: 1 }}
+                />
+              </div>
+              <div className="control-group" style={{ flexWrap: 'wrap' }}>
+                <input
+                  className="text-input"
+                  value={branch}
+                  onChange={(e) => setBranch(e.target.value)}
+                  placeholder="Branch (optional, links to agent worktree)"
+                  disabled={busy}
+                  style={{ minWidth: 220 }}
+                />
+                <select
+                  className="select-pill"
+                  value={mergeable}
+                  onChange={(e) => setMergeable(e.target.value)}
+                  disabled={busy}
+                >
+                  <option value="">Merge state (optional)</option>
+                  {MERGEABLE_STATES.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="control-group" style={{ flexWrap: 'wrap' }}>
+                <input
+                  className="text-input"
+                  value={checkName}
+                  onChange={(e) => setCheckName(e.target.value)}
+                  placeholder="Check name (optional)"
+                  disabled={busy}
+                  style={{ minWidth: 200 }}
+                />
+                <select
+                  className="select-pill"
+                  value={checkConclusion}
+                  onChange={(e) => setCheckConclusion(e.target.value)}
+                  disabled={busy}
+                >
+                  <option value="">(none)</option>
+                  {CHECK_CONCLUSIONS.map((c) => (
+                    <option key={c.value} value={c.value}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="control-group" style={{ flexWrap: 'wrap' }}>
+                <select
+                  className="select-pill"
+                  value={commentKind}
+                  onChange={(e) => setCommentKind(e.target.value)}
+                  disabled={busy}
+                >
+                  {COMMENT_KINDS.map((k) => (
+                    <option key={k.value} value={k.value}>
+                      {k.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="text-input"
+                  value={authorLogin}
+                  onChange={(e) => setAuthorLogin(e.target.value)}
+                  placeholder="Author login (optional)"
+                  disabled={busy}
+                  style={{ maxWidth: 180 }}
+                />
+              </div>
+              <textarea
+                className="text-input"
+                rows={3}
+                value={commentBody}
+                onChange={(e) => setCommentBody(e.target.value)}
+                placeholder="Review or PR comment text (optional, stored cleaned and untrusted)"
+                disabled={busy}
+              />
+              <div>
+                <button className="btn sm primary" type="submit" disabled={busy}>
+                  {busy ? 'Sending…' : 'Add PR feedback'}
+                </button>
+              </div>
+            </form>
+          )}
+          {formMode === 'json' && (
+            <form onSubmit={(e) => void submitIngest(e)} style={{ display: 'grid', gap: 8 }}>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Paste a snapshot JSON object with <code>repo</code>, <code>pr_number</code>, and <code>head_sha</code>{' '}
+                (plus optional <code>branch</code>, <code>mergeable</code>, <code>check_runs</code>,{' '}
+                <code>comments</code>, or <code>local_git</code>).
+              </div>
+              <textarea
+                className="text-input mono"
+                rows={6}
+                value={rawJson}
+                onChange={(e) => setRawJson(e.target.value)}
+                placeholder='{"repo":"owner/name","pr_number":1,"head_sha":"...","comments":[{"kind":"review","author_login":"reviewer","body":"..."}]}'
+                disabled={busy}
+              />
+              <div>
+                <button className="btn sm primary" type="submit" disabled={busy}>
+                  {busy ? 'Sending…' : 'Submit JSON snapshot'}
+                </button>
+              </div>
+            </form>
+          )}
+          {formMode === 'fetch' && (
+            <form onSubmit={(e) => void submitFetch(e)} style={{ display: 'grid', gap: 8 }}>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Reads the PR, checks, and comments from GitHub through your approved egress entry for{' '}
+                <code>api.github.com</code>. Refused while Local Only or Airplane Mode is active.
+              </div>
+              <div className="control-group" style={{ flexWrap: 'wrap' }}>
+                <input
+                  className="text-input"
+                  value={repo}
+                  onChange={(e) => setRepo(e.target.value)}
+                  placeholder="Repository (owner/name)"
+                  disabled={busy}
+                  style={{ minWidth: 200 }}
+                />
+                <input
+                  className="text-input"
+                  value={prNumber}
+                  onChange={(e) => setPrNumber(e.target.value)}
+                  placeholder="PR number"
+                  inputMode="numeric"
+                  disabled={busy}
+                  style={{ maxWidth: 110 }}
+                />
+              </div>
+              <div className="control-group" style={{ flexWrap: 'wrap' }}>
+                <input
+                  className="text-input"
+                  value={fetchSessionId}
+                  onChange={(e) => setFetchSessionId(e.target.value)}
+                  placeholder={activeSessionId ? `Chat session ID (default: ${activeSessionId})` : 'Chat session ID'}
+                  disabled={busy}
+                  style={{ minWidth: 220 }}
+                />
+                <input
+                  className="text-input"
+                  value={manifestId}
+                  onChange={(e) => setManifestId(e.target.value)}
+                  placeholder="Egress manifest ID (api.github.com)"
+                  disabled={busy}
+                  style={{ minWidth: 220 }}
+                />
+              </div>
+              <div>
+                <button className="btn sm primary" type="submit" disabled={busy}>
+                  {busy ? 'Fetching…' : 'Fetch from GitHub'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
       {counts && (
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
           {Object.entries(counts.by_class).map(([k, n]) => (
@@ -150,7 +493,9 @@ export function PrFeedbackPanel() {
       {notice && <div>{notice}</div>}
       {readNote([['PR feedback', read]], Boolean(read.data))}
       {!read.data && !read.problem && <p>Reading PR feedback…</p>}
-      {read.data && total === 0 && <p>No PR feedback yet. Send a PR snapshot to POST /api/pr-feedback/ingest.</p>}
+      {read.data && total === 0 && (
+        <p>No PR feedback yet. Use &ldquo;Add or fetch PR&rdquo; above to add a snapshot or fetch a pull request from GitHub.</p>
+      )}
       {items.map((it) => (
         <div key={it.id} style={{ borderTop: '1px solid var(--border)', padding: '8px 0' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>

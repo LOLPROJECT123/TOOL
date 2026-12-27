@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { readNote, useRead } from './readOrSay';
 import { NeedsYouInboxPanel } from './NeedsYouInboxPanel';
+import { PrFeedbackPanel } from './PrFeedbackPanel';
 import { SandboxHealthCard } from './SandboxHealthCard';
 
 interface ToolExecResult {
@@ -146,6 +147,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
       <div className="container-wide">
         <NeedsYouInboxPanel />
         <SandboxHealthCard />
+        <PrFeedbackPanel activeSessionId={activeSessionId} />
         <div className="card" style={{ marginBottom: 20 }}>
           <div className="card-header">
             <h2 className="card-title">Embedded Sandboxed Terminal &amp; Exec Approvals</h2>
