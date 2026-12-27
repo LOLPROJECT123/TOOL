@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import {
   CHECKING_TEXT,
+  FIT_NOTE,
+  fitText,
   active,
   arrivedText,
   ask,
@@ -315,6 +317,52 @@ describe('the page itself', () => {
     assert.match(panel, /onSubmit=\{\(e\) => void search\(e\)\}/);
     assert.match(panel, /onChange=\{\(e\) => setText\(e\.target\.value\)\}/);
     assert.equal(panel.match(/model-downloads\/search/g).length, 1);
+  });
+});
+
+describe('whether a file fits', () => {
+  const fit = (more = {}) => ({ badge: 'fits', reason: 'About 4.65 GB needed (estimate).', memory: 'card', short_gb: null, parts: 1, ...more });
+
+  it('is called an estimate that leaves the context out', () => {
+    assert.equal(fitText(fit()), 'Estimate: fits, context not counted. About 4.65 GB needed (estimate).');
+    assert.match(fitText(fit({ badge: 'partly_on_gpu' })), /^Estimate: partly on the graphics card, the rest in main memory, which is slower\./);
+    assert.match(fitText(fit({ badge: 'too_large' })), /^Estimate: too large for the memory free now\./);
+  });
+
+  it('is not known, and never "fits", where nothing or something else was said', () => {
+    for (const given of [undefined, null, {}, fit({ badge: 'unknown', reason: 'Its size is unknown.' }), fit({ badge: 'new_word' }), fit({ reason: 7 })]) {
+      assert.match(fitText(given), /^Whether it fits is not known\./);
+      assert.doesNotMatch(fitText(given), /Estimate: fits/);
+    }
+    assert.equal(fitText(fit({ badge: 'unknown', reason: 'Its size is unknown.' })), 'Whether it fits is not known. Its size is unknown.');
+  });
+
+  it('tells the graphics card, one shared memory and no card apart', () => {
+    assert.match(fitText(fit({ memory: 'main' })), /No separate graphics card was found: it would run on the processor, from main memory\./);
+    assert.match(fitText(fit({ memory: 'shared' })), /This computer has one memory, shared by the system and the graphics processor\./);
+    assert.match(fitText(fit({ memory: 'unsure' })), /The graphics memory reading is missing or may be wrong\./);
+    assert.doesNotMatch(fitText(fit()), /graphics card was found|shared by|may be wrong/);
+  });
+
+  it('says what the system would be short of, and that parts count together', () => {
+    assert.match(fitText(fit({ short_gb: 1.65 })), /It would leave less than the system keeps free: short by 1\.65 GB\./);
+    assert.match(fitText(fit({ parts: 3 })), /All 3 parts of this model are counted together\./);
+    assert.doesNotMatch(fitText(fit()), /short by|parts/);
+  });
+
+  it('calls a vision file an addition to a model, with no verdict of its own', () => {
+    const reason = 'This is a vision file, an addition to a model. It has no estimate of its own.';
+    assert.equal(fitText(fit({ badge: 'addition', reason, memory: null })), reason);
+  });
+
+  it('says of which time each memory figure is', () => {
+    assert.match(FIT_NOTE, /against the memory free when this list was read; graphics memory is as of the last hardware scan\./);
+  });
+
+  it('says what is counted and what is not', () => {
+    assert.match(FIT_NOTE, /model file.*all its parts.*engine’s working memory/);
+    assert.match(FIT_NOTE, /Not counted: the context memory, which grows with the length of a chat, a separate vision file, and programs you open later\./);
+    assert.match(FIT_NOTE, /No estimate stops a download\./);
   });
 });
 
@@ -919,6 +967,26 @@ describe('the screen', () => {
     standIn(rowsNow(row({ state: 'paused', reason: 'Local Only is on, so TOOL downloads nothing.' })));
     const screen = mount(ModelDownloadsPanel);
     assert.match(words(await screen.settle()), /When it stopped: Local Only is on/);
+    screen.unmount();
+  });
+
+  it('says beside each file whether it fits, and a poor fit blocks and picks nothing', async () => {
+    const poor = { file: 'm-Q4_K_M.gguf', size: 5e9, refused: null, fit: { badge: 'too_large', reason: 'About 99 GB needed.', memory: 'main', short_gb: null, parts: 1 } };
+    const other = { file: 'n.gguf', size: null, refused: null };
+    const { screen, sent, tree } = await opened({}, listing('org/a', { files: [poor, other] }));
+    assert.match(words(tree), /Estimate: too large for the memory free now\. About 99 GB needed\./);
+    assert.match(words(tree), /Whether it fits is not known\./);
+    assert.equal(words(tree).split(FIT_NOTE).length, 2);
+    // Nothing is ticked for the person, and the tick still opens the download.
+    const ticked = await tick(screen, tree);
+    assert.equal(download(ticked).props['aria-disabled'], false);
+    assert.equal(sent.filter((r) => r === 'POST /api/model-downloads').length, 0);
+    screen.unmount();
+  });
+
+  it('says nothing about fit where no file is listed', async () => {
+    const { screen, tree } = await opened({}, listing('org/a', { files: [] }));
+    assert.doesNotMatch(words(tree), /estimate/i);
     screen.unmount();
   });
 

@@ -10,7 +10,7 @@ keeps what arrived; "Cancel download" removes the partial file, after a second
 press. While a resume waits for its answer, "Stop checking" stops it. Closing
 the page does not stop a download. If an answer is lost, the page
 says it could not confirm, and shows what the gateway lists. It makes no claim
-about free space, speed of the model or whether it fits in memory. The
+about free space or the speed of the model; see "Will it fit" below. The
 gateway's Local Only lock stops downloads. The Local Only tick in the sidebar
 is only for what is sent from the chat, and does not.
 
@@ -38,6 +38,31 @@ the results.
 | `POST /api/model-downloads/{id}/cancel` | Stops the running one and keeps what arrived |
 | `POST /api/model-downloads/{id}/resume` | Goes on with an unfinished one |
 | `DELETE /api/model-downloads/{id}` | Forgets an unfinished one and removes its `.part` file. A finished model is never removed here |
+
+## Will it fit
+
+The list of files shows beside each file an estimate of whether the model fits
+this computer, before anything is downloaded. It is the model picker's sum, from
+the sizes in the list already fetched, the graphics cards of the last hardware
+scan and the memory free when you press "Show files". Nothing more is asked of
+anyone for it.
+
+- **Counted:** the model file, all parts together for a model split over several
+  files, and the engine's working memory.
+- **Not counted:** the context memory, which grows with the length of a chat
+  (the list does not say enough to work it out), a separate vision file, and
+  programs you open later. So "fits" can still turn out too small.
+- A graphics card and main memory are told apart, as in the picker. With one
+  shared memory, or no graphics card, the page says so. With several cards only
+  one is counted.
+- A size or memory figure that is missing gives "not known", never "fits", as
+  does a part listed twice. A vision file (`mmproj…gguf`) is called an addition
+  to a model and gets no estimate.
+- Without a hardware scan the page says to press Rescan and then "Show files"
+  again. Graphics memory is as of the last scan.
+- The figures are in units of 1,073,741,824 bytes, as in the picker.
+
+The estimate blocks no download and picks none.
 
 ## The license
 

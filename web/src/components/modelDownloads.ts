@@ -33,10 +33,22 @@ export interface Found {
   downloads: number | null;
 }
 
+/** The model picker's estimate for a listed file, as the gateway sends it. */
+export interface Fit {
+  badge: string;
+  reason: string;
+  /** 'card', 'shared', 'main' (no graphics card) or 'unsure'. */
+  memory: string | null;
+  short_gb: number | null;
+  /** The files the whole model is in. */
+  parts: number;
+}
+
 export interface ListedFile {
   file: string;
   size: number | null;
   refused: string | null;
+  fit?: Fit | null;
 }
 
 export interface Repository {
@@ -260,6 +272,40 @@ export function sizeText(bytes: number | null | undefined): string {
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
   if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
   return `${Math.ceil(bytes / 1e3)} KB`;
+}
+
+export const FIT_NOTE =
+  'The estimates count the model file (all its parts together) and the engine’s working memory, against the memory free when this list was read; graphics memory is as of the last hardware scan. Not counted: the context memory, which grows with the length of a chat, a separate vision file, and programs you open later. 1 GB is 1,073,741,824 bytes here, so a figure can be smaller than the file size shown. No estimate stops a download.';
+
+const FITS: Record<string, string> = {
+  fits: 'Estimate: fits, context not counted.',
+  partly_on_gpu: 'Estimate: partly on the graphics card, the rest in main memory, which is slower.',
+  too_large: 'Estimate: too large for the memory free now.',
+};
+const MEMORY: Record<string, string> = {
+  main: 'No separate graphics card was found: it would run on the processor, from main memory.',
+  shared: 'This computer has one memory, shared by the system and the graphics processor.',
+  unsure: 'The graphics memory reading is missing or may be wrong.',
+};
+
+/** Whether the file would fit, in words. Anything not understood is "not known". */
+export function fitText(fit: Fit | null | undefined): string {
+  const unknown = 'Whether it fits is not known.';
+  if (!fit || typeof fit.reason !== 'string') return unknown;
+  // A vision file: there is nothing to judge, so no "not known" either.
+  if (fit.badge === 'addition') return fit.reason;
+  const head = FITS[fit.badge];
+  // Without a verdict, what is said about the memory or the parts adds nothing.
+  if (!head) return `${unknown} ${fit.reason}`;
+  return [
+    head,
+    fit.reason,
+    MEMORY[fit.memory ?? ''],
+    typeof fit.short_gb === 'number' && `It would leave less than the system keeps free: short by ${fit.short_gb.toFixed(2)} GB.`,
+    fit.parts > 1 && `All ${fit.parts} parts of this model are counted together.`,
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /** As a count of bytes that have arrived: none yet is a real zero. */
