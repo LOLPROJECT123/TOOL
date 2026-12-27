@@ -11,7 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 
-use super::{Child, End, Identity, Listing, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
+use super::{Child, End, Identity, Listed, Listing, Missing, NotOpened, Refusal, Seen, MAX_DEPTH};
 #[cfg(test)]
 use super::{at, Step};
 use crate::sandbox::git_map::{file_id, link_says, link_text_of, LinkText};
@@ -415,9 +415,13 @@ fn finish(
     }
 }
 
-/// The names in a buffer of `FILE_ID_BOTH_DIR_INFO` entries.
-fn listed_names(entries: &[u8], names: &mut Vec<OsString>) {
+/// The names in a buffer of `FILE_ID_BOTH_DIR_INFO` entries, with what each
+/// one is.
+fn listed_names(entries: &[u8], names: &mut Vec<(OsString, Listed)>) {
+    const ATTRIBUTES: usize = 56;
     const NAME_LENGTH: usize = 60;
+    // For a reparse point its tag, else the size of the extended attributes.
+    const EA_SIZE: usize = 64;
     const NAME: usize = 104;
     let number = |at: usize| entries.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
     let mut start = 0;
@@ -427,7 +431,17 @@ fn listed_names(entries: &[u8], names: &mut Vec<OsString>) {
         let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let name = OsString::from_wide(&wide);
         if name != "." && name != ".." {
-            names.push(name);
+            let (Some(attributes), Some(tag)) = (number(start + ATTRIBUTES), number(start + EA_SIZE)) else { return };
+            // A link is a reparse point that stands for another name, as the
+            // standard library tells it; any other goes by the folder attribute.
+            let kind = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0 {
+                Listed::Link
+            } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                Listed::Folder
+            } else {
+                Listed::File
+            };
+            names.push((name, kind));
         }
         if next == 0 {
             return;
@@ -441,6 +455,12 @@ impl Held {
     /// at most `limit` of them, and how the list ended. `Err` when nothing
     /// could be listed.
     pub(crate) fn list(&self, limit: usize) -> io::Result<Listing> {
+        let (found, end) = self.list_kinds(limit)?;
+        Ok(Listing::new(found.into_iter().map(|(name, _)| name).collect(), limit, end))
+    }
+
+    /// As `list`, with what each name is.
+    pub(crate) fn list_kinds(&self, limit: usize) -> io::Result<(Vec<(OsString, Listed)>, End)> {
         const ID_BOTH_DIRECTORY_INFO: i32 = 10;
         const ID_BOTH_DIRECTORY_RESTART_INFO: i32 = 11;
         const NO_MORE_FILES: i32 = 18;
@@ -457,10 +477,10 @@ impl Held {
             if ok == 0 {
                 let e = io::Error::last_os_error();
                 if matches!(e.raw_os_error(), Some(NO_MORE_FILES | FILE_NOT_FOUND)) {
-                    return Ok(Listing::new(names, limit, End::Whole));
+                    return Ok(super::at_most(names, limit, End::Whole));
                 }
                 return match class == ID_BOTH_DIRECTORY_INFO {
-                    true => Ok(Listing::new(names, limit, End::Failed(e))),
+                    true => Ok(super::at_most(names, limit, End::Failed(e))),
                     false => Err(e),
                 };
             }
@@ -469,10 +489,10 @@ impl Held {
             class = ID_BOTH_DIRECTORY_INFO;
             #[cfg(test)]
             if let Some(e) = super::listing_fails(&self.real) {
-                return Ok(Listing::new(names, limit, End::Failed(e)));
+                return Ok(super::at_most(names, limit, End::Failed(e)));
             }
             if names.len() > limit {
-                return Ok(Listing::new(names, limit, End::Whole));
+                return Ok(super::at_most(names, limit, End::Whole));
             }
         }
     }

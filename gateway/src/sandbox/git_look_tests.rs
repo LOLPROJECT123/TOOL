@@ -1117,6 +1117,117 @@ fn link_to_file(link: &Path, target: &Path) {
     }
 }
 
+/// A listing of `ws` in which `change` is made at `step` for the first path
+/// that ends in `name`.
+fn listed_changing_at(ws: &Path, step: crate::sandbox::project_files::Step, name: &str, change: impl FnOnce() + 'static) -> Listing {
+    let (wanted, mut change) = (ws.join(name), Some(change));
+    let _hook = crate::sandbox::project_files::at_step(move |at, path| {
+        if at == step && path.ends_with(wanted.file_name().unwrap()) && same_end(path, &wanted) {
+            if let Some(change) = change.take() {
+                change();
+            }
+        }
+    });
+    Listing::take(ws)
+}
+
+/// The moment a folder is about to be opened.
+fn before_opening() -> crate::sandbox::project_files::Step {
+    use crate::sandbox::project_files::Step;
+    if cfg!(windows) {
+        Step::Opening
+    } else {
+        Step::Looked
+    }
+}
+
+#[test]
+fn a_folder_that_became_a_link_is_unread_and_not_listed() {
+    let (t, ws) = project();
+    let outside = t.path().join("outside");
+    git_folder(&outside.join(".git"), PROGRAM);
+    write(&ws.join("sub/file"), "");
+    let (sub, aside) = (ws.join("sub"), ws.join("aside"));
+    let listing = listed_changing_at(&ws, before_opening(), "project/sub", move || {
+        std::fs::rename(&sub, &aside).unwrap();
+        folder_link(&sub, &outside);
+    });
+    assert_eq!(listing.unread.iter().collect::<Vec<_>>(), [&ws.join("sub")]);
+    assert!(listing.found.is_empty(), "{:?}", listing.found);
+}
+
+#[test]
+fn a_folder_that_went_away_leaves_a_listing_complete() {
+    let (_t, ws) = project();
+    write(&ws.join("sub/file"), "");
+    let sub = ws.join("sub");
+    let listing = listed_changing_at(&ws, before_opening(), "project/sub", move || std::fs::remove_dir_all(&sub).unwrap());
+    assert!(listing.unread.is_empty() && !listing.capped, "{:?}", listing.unread);
+}
+
+#[test]
+fn a_folder_not_listed_to_its_end_is_unread() {
+    let (_t, ws) = project();
+    write(&ws.join("sub/file"), "");
+    write(&ws.join("sub/other"), "");
+    let _failing = crate::sandbox::project_files::fail_listing("sub");
+    assert_eq!(Listing::take(&ws).unread.into_iter().collect::<Vec<_>>(), [ws.join("sub")]);
+}
+
+#[test]
+fn a_project_folder_that_is_gone_gives_an_empty_listing() {
+    let (_t, ws) = project();
+    std::fs::remove_dir(&ws).unwrap();
+    let listing = Listing::take(&ws);
+    assert!(listing.unread.is_empty() && listing.found.is_empty() && !listing.capped, "{:?}", listing.unread);
+}
+
+#[test]
+fn a_project_folder_that_cannot_be_opened_is_unread() {
+    let (t, ws) = project();
+    let other = t.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (from, aside) = (ws.clone(), t.path().join("aside"));
+    // A link has the name once the folder has been looked at.
+    let listing = listed_changing_at(&ws, crate::sandbox::project_files::Step::Pinned, "", move || {
+        std::fs::rename(&from, &aside).unwrap();
+        folder_link(&from, &other);
+    });
+    assert_eq!(listing.unread.into_iter().collect::<Vec<_>>(), [ws.clone()]);
+}
+
+/// The line about a folder that is too deep to be looked through.
+fn too_deep(ws: &Path, folders: usize) -> String {
+    format!(
+        "TOOL: the folder {} lies more than 64 folders below the project, so it was not looked through, and a repository in it has not been checked. Look at it before you run git there.",
+        named_in(ws, &ws.join("d/".repeat(folders)))
+    )
+}
+
+#[test]
+fn a_folder_too_deep_before_and_after_a_run_is_still_named() {
+    let (_t, ws) = project();
+    std::fs::create_dir_all(ws.join("d/".repeat(65))).unwrap();
+    let report = compare(&Listing::take(&ws), &Listing::take(&ws), true);
+    assert_eq!(report.lines(), [too_deep(&ws, 65)]);
+    assert!(!report.complete());
+}
+
+#[test]
+fn the_identity_of_a_git_folder_is_the_opened_folders() {
+    let (_t, ws) = project();
+    let (made, old) = (ws.join("r/.git"), ws.join("r/old"));
+    git_folder(&made, "");
+    let (from, to) = (made.clone(), old.clone());
+    let listing = listed_changing_at(&ws, crate::sandbox::project_files::Step::Entered, "r/.git", move || {
+        std::fs::rename(&from, &to).unwrap();
+        git_folder(&from, "");
+    });
+    let of_listed = listing.found.iter().find(|f| f.0 == made).unwrap().2;
+    assert_eq!(of_listed, identity(&old));
+    assert_ne!(of_listed, identity(&made));
+}
+
 #[test]
 fn a_settings_file_that_became_a_link_is_not_read() {
     let (t, ws) = project();
@@ -1292,15 +1403,29 @@ fn a_git_file_with_a_colon_in_a_part_names_no_folder() {
     one(&lines, "a/.git", "a .git file that names a folder outside the project");
 }
 
+/// A repository made `folders` below the project, with a `.git` file beside
+/// it that names another one.
+fn repository_below(ws: &Path, folders: usize) {
+    let deep = ws.join("d/".repeat(folders));
+    git_folder(&deep.join("sub/.git"), PROGRAM);
+    git_folder(&deep.join("store"), "");
+    write(&deep.join("a/.git"), "gitdir: ../store\n");
+}
+
 #[test]
-fn a_repository_deeper_than_the_walk_goes_is_still_judged() {
+fn a_repository_at_the_depth_the_walk_goes_is_judged() {
     let (_t, ws) = project();
-    let deep = "d/".repeat(70);
-    let lines = after(&ws, || {
-        git_folder(&ws.join(&deep).join("sub/.git"), PROGRAM);
-        git_folder(&ws.join(&deep).join("store"), "");
-        write(&ws.join(&deep).join("a/.git"), "gitdir: ../store\n");
-    });
+    // Its deepest folder, `sub/.git/objects/info`, is 64 below the project.
+    let lines = after(&ws, || repository_below(&ws, 60));
     // The path is shortened in the line.
     assert!(lines.len() == 1 && lines[0].starts_with("TOOL: the new repository at \"d/d/d/") && lines[0].contains("core.fsmonitor"), "{lines:?}");
+}
+
+#[test]
+fn a_repository_below_the_depth_the_walk_goes_is_named_and_not_judged() {
+    let (_t, ws) = project();
+    let lines = after(&ws, || repository_below(&ws, 70));
+    assert_eq!(lines, [too_deep(&ws, 65)]);
+    let said = crate::sandbox::git_map::scan(&ws).map(|_| ()).unwrap_err();
+    assert!(said.contains("is nested more than 64 folders below the project"), "{said}");
 }

@@ -10,11 +10,14 @@
 //! a separate step.
 
 use super::git_index;
+use super::git_look::named_in;
 use super::git_trees;
+use super::project_files::{open_folder, walk_tree, Child, Held, Level, Listed as Entry, Not, NotOpened, Visit, MAX_DEPTH};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::FileType;
 use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
 /// Directory entries one scan may look at. Counted, not timed. The whole
@@ -795,15 +798,7 @@ impl Scan {
         let mut out = Vec::new();
         for entry in entries {
             let entry = entry.map_err(unreadable)?;
-            self.left = self
-                .left
-                .checked_sub(1)
-                .ok_or_else(|| {
-                    format!(
-                        "the workspace has more than {} files and folders to check for repositories: open a smaller folder, or move generated files out of it",
-                        self.max
-                    )
-                })?;
+            self.left = self.left.checked_sub(1).ok_or_else(|| self.too_many())?;
             match entry.file_type() {
                 Ok(t) => out.push((entry.file_name(), t)),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -813,29 +808,49 @@ impl Scan {
         Ok(out)
     }
 
-    /// List the whole workspace for repositories: `.git` entries, and folders
-    /// laid out like a git folder. Links are not `is_dir`: never entered.
-    fn walk(&mut self) -> Result<(), String> {
-        let mut todo = vec![self.ws.clone()];
-        while let Some(dir) = todo.pop() {
-            let entries = self.list(&dir)?;
-            if dir != self.ws && holds_a_git_folder(&entries) {
-                self.add_git_dir(dir);
-                continue;
-            }
-            for (name, kind) in entries {
-                if is_dot_git(&name) {
-                    self.dot_git(&dir, &dir.join(&name), kind)?;
-                } else if kind.is_dir() {
-                    todo.push(dir.join(&name));
-                }
-            }
-        }
-        Ok(())
+    fn too_many(&self) -> String {
+        format!(
+            "the workspace has more than {} files and folders to check for repositories: open a smaller folder, or move generated files out of it",
+            self.max
+        )
     }
 
-    /// A `.git` entry in `tree`: the git folder itself, or a file naming it.
-    fn dot_git(&mut self, tree: &Path, path: &Path, kind: FileType) -> Result<(), String> {
+    /// List the whole workspace for repositories: `.git` entries, and folders
+    /// laid out like a git folder. Links are not folders: never entered.
+    fn walk(&mut self) -> Result<(), String> {
+        let top = open_folder(&self.ws, ".").map_err(|e| match e {
+            NotOpened::Refused(why) => why,
+            NotOpened::Failed(e) => format!("the workspace could not be read: {}", e),
+        })?;
+        let ws = self.ws.clone();
+        let mut walked = Walked { scan: self, refused: None };
+        walk_tree(top, &ws, &mut walked);
+        walked.refused.map_or(Ok(()), Err)
+    }
+
+    /// One listed folder of the workspace: the folders to go into.
+    fn in_folder(&mut self, level: &Level) -> Result<Vec<std::ffi::OsString>, String> {
+        self.left = self.left.checked_sub(level.entries.len()).ok_or_else(|| self.too_many())?;
+        let dir = level.path;
+        if dir != self.ws && holds_a_git_folder(level.entries) {
+            self.add_git_dir(dir.to_path_buf());
+            return Ok(Vec::new());
+        }
+        let mut into = Vec::new();
+        for (name, kind) in level.entries {
+            if is_dot_git(name) {
+                self.dot_git(level.held, dir, name, *kind)?;
+            } else if kind.is_dir() {
+                into.push(name.clone());
+            }
+        }
+        Ok(into)
+    }
+
+    /// The `.git` entry `name` of the folder `tree`, held as `held`: the git
+    /// folder itself, or a file naming it.
+    fn dot_git(&mut self, held: &Held, tree: &Path, name: &OsStr, kind: Entry) -> Result<(), String> {
+        let path = &tree.join(name);
         if kind.is_symlink() {
             return Err(format!("{} is a link", path.display()));
         }
@@ -845,7 +860,7 @@ impl Scan {
             return Ok(());
         }
         self.freeze_file(path)?;
-        let text = read_small(path)?.unwrap_or_default();
+        let text = read_held(held, name, path)?.unwrap_or_default();
         let target = text
             .strip_prefix(b"gitdir: ")
             .and_then(path_text)
@@ -1927,11 +1942,37 @@ fn join(base: &Path, rel: &str) -> PathBuf {
 /// Whether a folder below the workspace with these entries is kept as a git
 /// folder: `HEAD` a file, `objects` and `refs` folders. The look after a run
 /// asks the same.
-pub(super) fn holds_a_git_folder(entries: &[(std::ffi::OsString, FileType)]) -> bool {
+pub(super) fn holds_a_git_folder<K: EntryKind>(entries: &[(std::ffi::OsString, K)]) -> bool {
     let has = |name: &str, folder: bool| {
         entries.iter().any(|(n, k)| n.eq_ignore_ascii_case(name) && if folder { k.is_dir() } else { k.is_file() })
     };
     has("HEAD", false) && has("objects", true) && has("refs", true)
+}
+
+/// What a name in a list is, as far as the layout of a git folder asks.
+pub(super) trait EntryKind {
+    fn is_dir(&self) -> bool;
+    fn is_file(&self) -> bool;
+}
+
+impl EntryKind for FileType {
+    fn is_dir(&self) -> bool {
+        FileType::is_dir(self)
+    }
+
+    fn is_file(&self) -> bool {
+        FileType::is_file(self)
+    }
+}
+
+impl EntryKind for Entry {
+    fn is_dir(&self) -> bool {
+        Entry::is_dir(self)
+    }
+
+    fn is_file(&self) -> bool {
+        Entry::is_file(self)
+    }
 }
 
 /// The same for the workspace itself.
@@ -2257,10 +2298,61 @@ pub(super) fn file_id(f: &std::fs::File) -> std::io::Result<FileId> {
     })
 }
 
+/// What the walk of a scan does with each folder.
+struct Walked<'a> {
+    scan: &'a mut Scan,
+    refused: Option<String>,
+}
+
+impl Walked<'_> {
+    fn refuse<T>(&mut self, why: String) -> ControlFlow<(), T> {
+        self.refused = Some(why);
+        ControlFlow::Break(())
+    }
+}
+
+impl Visit for Walked<'_> {
+    fn room(&self) -> usize {
+        self.scan.left.saturating_add(1)
+    }
+
+    fn folder(&mut self, level: &Level) -> ControlFlow<(), Vec<std::ffi::OsString>> {
+        match self.scan.in_folder(level) {
+            Ok(into) => ControlFlow::Continue(into),
+            Err(why) => self.refuse(why),
+        }
+    }
+
+    fn not_listed(&mut self, path: &Path, why: Not) -> ControlFlow<()> {
+        let why = match why {
+            // Removed while we looked (another command's temporary folder).
+            Not::Gone => return ControlFlow::Continue(()),
+            Not::Failed(e) => format!("a folder could not be read: {}: {e}", path.display()),
+            Not::More => self.scan.too_many(),
+            Not::TooDeep => format!(
+                "{} is nested more than {MAX_DEPTH} folders below the project, deeper than TOOL looks: move or delete it, or open a folder nearer to it as the project",
+                named_in(&self.scan.ws, path)
+            ),
+            Not::Changed => format!("{} changed while TOOL was listing the project: run this again", path.display()),
+        };
+        self.refuse(why)
+    }
+}
+
+/// `read_small` of the file `name` in a held folder, at `path`.
+fn read_held(folder: &Held, name: &OsStr, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match folder.child(name) {
+        Ok(Child::File(file)) => read_opened(file, path).map(Some),
+        Ok(Child::Link) => Err(format!("{} is a link", path.display())),
+        Ok(Child::Folder(_) | Child::Other) => Err(format!("{} is not a plain file", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} could not be read: {}", path.display(), e)),
+    }
+}
+
 /// A small file's bytes; `None` when there is no such file. Only a regular
 /// file is read, and opening never waits.
 fn read_small(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    use std::io::Read;
     let unreadable = |e: std::io::Error| format!("{} could not be read: {}", path.display(), e);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -2271,6 +2363,13 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(unreadable(e)),
     };
+    read_opened(f, path).map(Some)
+}
+
+/// The bytes of the small file opened as `f`, at `path`.
+fn read_opened(f: std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let unreadable = |e: std::io::Error| format!("{} could not be read: {}", path.display(), e);
     if !f.metadata().map_err(unreadable)?.is_file() {
         return Err(format!("{} is not a plain file", path.display()));
     }
@@ -2279,7 +2378,7 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>, String> {
     if out.len() as u64 > MAX_SETTINGS_BYTES {
         return Err(format!("{} is too large", path.display()));
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// The git folder that holds the settings and refs of `git_dir`.
@@ -2958,6 +3057,89 @@ pub(super) mod tests {
         }
         assert!(scan_capped(&ws, 5).is_ok());
         assert!(scan_capped(&ws, 4).unwrap_err().contains("more than 4 files and folders"));
+    }
+
+    /// What a scan of `ws` says when `change` is made at the moment its walk is
+    /// about to open `name`.
+    fn scan_changed_before_opening(ws: &Path, name: &str, change: impl FnOnce() + 'static) -> Result<GitMap, String> {
+        use crate::sandbox::project_files::{at_step, Step};
+        let step = if cfg!(windows) { Step::Opening } else { Step::Looked };
+        let (wanted, mut change) = (ws.join(name), Some(change));
+        let _hook = at_step(move |at, path| {
+            if at == step && path.file_name() == wanted.file_name() {
+                if let Some(change) = change.take() {
+                    change();
+                }
+            }
+        });
+        scan_capped(ws, 10_000)
+    }
+
+    #[test]
+    fn a_folder_that_became_a_link_after_it_was_listed_is_not_entered() {
+        let (t, ws) = workspace();
+        let beside = t.path().join("beside");
+        git_dir(&beside.join(".git"), "");
+        write(&ws.join("sub/file"), "");
+        let (sub, aside) = (ws.join("sub"), ws.join("aside"));
+        let said = scan_changed_before_opening(&ws, "sub", move || {
+            std::fs::rename(&sub, &aside).unwrap();
+            folder_link(&sub, &beside);
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert!(said.ends_with("sub changed while TOOL was listing the project: run this again"), "{said}");
+        assert!(!said.contains("beside"), "{said}");
+    }
+
+    #[test]
+    fn a_folder_that_went_away_is_passed_over() {
+        let (_t, ws) = workspace();
+        write(&ws.join("sub/file"), "");
+        let sub = ws.join("sub");
+        let answer = scan_changed_before_opening(&ws, "sub", move || std::fs::remove_dir_all(&sub).unwrap());
+        assert!(answer.is_ok(), "{:?}", answer.err());
+    }
+
+    #[test]
+    fn a_folder_not_listed_to_its_end_stops_the_scan() {
+        let (_t, ws) = workspace();
+        write(&ws.join("sub/file"), "");
+        write(&ws.join("sub/other"), "");
+        let _fail = crate::sandbox::project_files::fail_listing("sub");
+        let said = scan_capped(&ws, 100).map(|_| ()).unwrap_err();
+        assert!(said.starts_with("a folder could not be read: ") && said.contains("sub: made to fail"), "{said}");
+    }
+
+    #[test]
+    fn folders_nested_deeper_than_the_walk_holds_stop_the_scan() {
+        let (_t, ws) = workspace();
+        std::fs::create_dir_all(ws.join("d/".repeat(MAX_DEPTH))).unwrap();
+        assert!(scan_capped(&ws, 1000).is_ok());
+        std::fs::create_dir_all(ws.join("d/".repeat(MAX_DEPTH + 1))).unwrap();
+        let said = scan_capped(&ws, 1000).map(|_| ()).unwrap_err();
+        let folder = named_in(&ws, &ws.join("d/".repeat(MAX_DEPTH + 1)));
+        assert!(said.starts_with(&format!("{folder} is nested more than 64 folders below the project")), "{said}");
+    }
+
+    #[test]
+    fn a_git_file_that_became_a_link_is_named_and_not_read() {
+        let (t, ws) = workspace();
+        let beside = t.path().join("beside");
+        write(&beside.join("pointer"), "gitdir: ../not-there\n");
+        write(&ws.join("a/.git"), "gitdir: ../store\n");
+        git_dir(&ws.join("store"), "");
+        let pointer = ws.join("a/.git");
+        let said = scan_changed_before_opening(&ws, "a/.git", move || {
+            std::fs::remove_file(&pointer).unwrap();
+            // Without the right to make file links, a junction to a folder.
+            if !file_link(&pointer, &beside.join("pointer").to_string_lossy()) {
+                folder_link(&pointer, &beside);
+            }
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert!(said.ends_with(".git is a link"), "{said}");
     }
 
     #[test]

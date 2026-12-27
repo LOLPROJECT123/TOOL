@@ -19,7 +19,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 /// Folders held open below the project folder.
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 
 #[cfg(unix)]
 #[path = "project_files_unix.rs"]
@@ -30,6 +30,38 @@ mod system;
 #[cfg(windows)]
 pub(crate) use system::{final_path, make_folder};
 pub(crate) use system::{open_folder, open_to_read, place, place_again, Held, Place};
+
+/// The walk that lists a project through the folders it holds, for the look
+/// for repositories.
+#[path = "project_files_tree.rs"]
+mod tree;
+pub(crate) use tree::{walk_tree, Level, Not, Visit};
+
+/// What a name in a held folder is, by the folder's own list. Nothing of it
+/// was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listed {
+    Folder,
+    File,
+    Link,
+    /// A pipe, a device and the like.
+    #[cfg_attr(windows, allow(dead_code))]
+    Other,
+}
+
+impl Listed {
+    pub(crate) fn is_dir(&self) -> bool {
+        *self == Listed::Folder
+    }
+
+    pub(crate) fn is_file(&self) -> bool {
+        *self == Listed::File
+    }
+
+    pub(crate) fn is_symlink(&self) -> bool {
+        *self == Listed::Link
+    }
+}
 
 /// What one name in a held folder is, told by what was opened.
 pub(crate) enum Child {
@@ -76,14 +108,20 @@ pub(crate) struct Listing {
 
 impl Listing {
     /// At most `limit` of `names`; `More` when some were left out.
-    fn new(mut names: Vec<OsString>, limit: usize, end: End) -> Self {
-        let end = match end {
-            End::Whole if names.len() > limit => End::More,
-            end => end,
-        };
-        names.truncate(limit);
+    fn new(names: Vec<OsString>, limit: usize, end: End) -> Self {
+        let (names, end) = at_most(names, limit, end);
         Listing { names, end }
     }
+}
+
+/// At most `limit` of `found`; `More` when some were left out.
+fn at_most<T>(mut found: Vec<T>, limit: usize, end: End) -> (Vec<T>, End) {
+    let end = match end {
+        End::Whole if found.len() > limit => End::More,
+        end => end,
+    };
+    found.truncate(limit);
+    (found, end)
 }
 
 /// What a name is, asked without the right to read it.
