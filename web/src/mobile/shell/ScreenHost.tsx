@@ -19,12 +19,12 @@ class Failed extends Component<{ children: ReactNode }, { failed: boolean }> {
 }
 
 /** A later screen, loaded when first opened. Its failure stays inside it. */
-export function ScreenHost({ entry, itemId }: { entry: MobileEntry; itemId: string | null }) {
+export function ScreenHost({ entry, itemId, openChat }: { entry: MobileEntry; itemId: string | null; openChat?: (id: string) => void }) {
   return (
     <div className="m-scroll">
       <Failed key={entry.id}>
         <Suspense fallback={<p>Loading…</p>}>
-          <entry.Component itemId={itemId} />
+          <entry.Component itemId={itemId} openChat={openChat} />
         </Suspense>
       </Failed>
     </div>

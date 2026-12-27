@@ -55,6 +55,8 @@ export default function MobileShell() {
   const [itemId, setItemId] = useState<string | null>(null);
   const [homeVisit, setHomeVisit] = useState(0);
   const [notice, setNotice] = useState<{ text: string; openFull?: boolean; isError?: boolean } | null>(null);
+  /** The screen a chat was opened from, for the way back to it. */
+  const [cameFrom, setCameFrom] = useState<{ id: string; title: string } | null>(null);
   useEffect(() => {
     const say = () =>
       setNotice({ text: 'This device does not let Harness save settings, so the layout cannot be changed.', isError: true });
@@ -81,6 +83,7 @@ export default function MobileShell() {
     if (remembered && !list.some((s) => s.id === remembered)) setProfiles((all) => forgetChat(all, remembered));
   });
   const openChat = (id: string) => {
+    setCameFrom(null);
     setListOpen(false);
     setRecentsFor(null);
     setHomeVisit((v) => v + 1);
@@ -98,6 +101,7 @@ export default function MobileShell() {
   });
 
   const showTab = (next: TabId) => {
+    setCameFrom(null);
     setItemId(null);
     setNotice(null);
     if (next === 'home' || tab === 'home') setHomeVisit((v) => v + 1);
@@ -118,6 +122,7 @@ export default function MobileShell() {
     wasSignedOut.current = !!signIn;
   }, [signIn]);
   const openScreen = (id: string) => {
+    setCameFrom(null);
     setItemId(null);
     focusNext.current = 'heading';
     change((p) => ({ ...p, recent: opened(p.recent, id), last: { ...p.last, tab: 'more', screen: id } }));
@@ -209,6 +214,22 @@ export default function MobileShell() {
         </div>
       )}
 
+      {cameFrom && tab === 'home' && (
+        <div className="m-banner">
+          <button
+            type="button"
+            className="m-text-button"
+            autoFocus
+            onClick={() => {
+              setCameFrom(null);
+              go({ tab: 'more', screen: cameFrom.id });
+            }}
+          >
+            {`Back to ${cameFrom.title}`}
+          </button>
+        </div>
+      )}
+
       {/* Home stays mounted, so a reply and a draft survive a change of tab. */}
       <main className="m-main" hidden={tab !== 'home'}>
         <HomeScreen
@@ -252,7 +273,21 @@ export default function MobileShell() {
             </button>
           </header>
           {current ? (
-            <ScreenHost entry={current} itemId={itemId} />
+            <ScreenHost
+              entry={current}
+              itemId={itemId}
+              // Only a More screen has the way back below.
+              openChat={
+                current.place !== 'tile'
+                  ? undefined
+                  : (id) => {
+                      openChat(id);
+                      setCameFrom({ id: current.id, title: current.title });
+                      // A chat made since the list was read: its privacy comes with it.
+                      void refresh();
+                    }
+              }
+            />
           ) : tab === 'more' ? (
             <MoreScreen
               tiles={tiles}

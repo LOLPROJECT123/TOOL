@@ -62,6 +62,34 @@ export function formatCount(count: number | null, singular: string, plural: stri
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+/** What a result opens, or null when the phone cannot open its kind. */
+export function targetOf(item: SearchResultItem): { kind: 'chat' | 'picture'; id: string } | null {
+  if (item.kind === 'chats' && item.id.startsWith('chat:')) return { kind: 'chat', id: item.id.slice(5) };
+  if (item.kind === 'images' && item.id.startsWith('image:')) return { kind: 'picture', id: item.id.slice(6) };
+  return null;
+}
+
+export const cannotOpen = (kind: string): string =>
+  kind === 'files' ? "Files can't be opened on the phone yet." : "This can't be opened on the phone yet.";
+
+export interface Picture {
+  id: string;
+  prompt: string;
+  aspect: string;
+  style: string;
+  svg: string;
+}
+
+/**
+ * The row with this id in a whole list, or null when the list does not have it.
+ * Anything that is not such a list is a failed read, so it is never "not there".
+ */
+export function rowOf<T extends { id: string }>(list: unknown, id: string, fits: (row: T) => boolean = () => true): T | null {
+  const rows = Array.isArray(list) ? (list as T[]) : null;
+  if (!rows || !rows.every((row) => typeof row?.id === 'string' && fits(row))) throw new Error('unreadable list');
+  return rows.find((row) => row.id === id) ?? null;
+}
+
 export function kindLabel(kind: string): string {
   if (kind === 'files') return 'File';
   if (kind === 'images') return 'Image';
