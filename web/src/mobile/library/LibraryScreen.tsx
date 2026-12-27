@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getJson, messageOf } from '../shell/reach';
+import { PATTERN_LABEL, svgToDataUrl } from '../images/logic';
+import { getJson, messageOf, namedProblem, onSignOut, shortName } from '../shell/reach';
+import { Sheet } from '../shell/Sheet';
 import {
   KIND_FILTERS,
   buildSearchUrl,
+  cannotOpen,
   formatBytes,
   formatCount,
   kindLabel,
+  rowOf,
+  targetOf,
   type LibraryKind,
+  type Picture,
   type SearchResponse,
   type SearchResultItem,
   type StorageBucket,
@@ -15,7 +21,26 @@ import {
 
 interface ScreenProps {
   itemId: string | null;
+  /** Shows a chat. Without it, chats cannot be opened from here. */
+  openChat?: (id: string) => void;
 }
+
+/** What was on screen when a result took the person elsewhere. */
+interface Kept {
+  query: string;
+  kind: LibraryKind;
+  results: SearchResultItem[];
+  searchErrors: string[];
+  truncated: boolean;
+  storage: StorageResponse | null;
+  opened: string;
+}
+
+// In memory only, for one return, and never for another owner.
+let kept: Kept | null = null;
+onSignOut(() => {
+  kept = null;
+});
 
 function StorageRow({ label, bucket, countOnly }: { label: string; bucket: StorageBucket; countOnly?: boolean }) {
   return (
@@ -36,19 +61,29 @@ function StorageRow({ label, bucket, countOnly }: { label: string; bucket: Stora
   );
 }
 
-export default function LibraryScreen(_props: ScreenProps) {
-  const [query, setQuery] = useState('');
-  const [kind, setKind] = useState<LibraryKind>('all');
-  const [results, setResults] = useState<SearchResultItem[]>([]);
-  const [searchErrors, setSearchErrors] = useState<string[]>([]);
-  const [truncated, setTruncated] = useState(false);
+export default function LibraryScreen({ openChat }: ScreenProps) {
+  const [back] = useState(() => kept);
+  const [query, setQuery] = useState(back?.query ?? '');
+  const [kind, setKind] = useState<LibraryKind>(back?.kind ?? 'all');
+  const [results, setResults] = useState<SearchResultItem[]>(back?.results ?? []);
+  const [searchErrors, setSearchErrors] = useState<string[]>(back?.searchErrors ?? []);
+  const [truncated, setTruncated] = useState(back?.truncated ?? false);
   const [searching, setSearching] = useState(false);
   // False until a search has answered: nothing can be said to be missing before.
-  const [searched, setSearched] = useState(false);
+  const [searched, setSearched] = useState(back !== null);
   const [error, setError] = useState<string | null>(null);
 
-  const [storage, setStorage] = useState<StorageResponse | null>(null);
+  const [storage, setStorage] = useState<StorageResponse | null>(back?.storage ?? null);
   const [storageError, setStorageError] = useState<string | null>(null);
+
+  const [opening, setOpening] = useState<string | null>(null);
+  const [picture, setPicture] = useState<Picture | null>(null);
+  /** What was said about a result that did not open, by result. */
+  const [notes, setNotes] = useState<Record<string, { gone: boolean; text: string }>>({});
+  const openSeqRef = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+  /** The result to go back to, until its row is on the screen. */
+  const returnToRef = useRef(back?.opened ?? null);
 
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
@@ -88,6 +123,7 @@ export default function LibraryScreen(_props: ScreenProps) {
         return;
       }
       setResults(data.results);
+      setNotes({});
       setSearchErrors(data.errors);
       setTruncated(Boolean(data.truncated));
       setSearched(true);
@@ -131,6 +167,77 @@ export default function LibraryScreen(_props: ScreenProps) {
     }
   }, []);
 
+  /** Looks that the thing is still there, then shows it. Reads only. */
+  async function open(item: SearchResultItem) {
+    const target = targetOf(item);
+    if (!target) return;
+    const seq = ++openSeqRef.current;
+    const stale = () => seq !== openSeqRef.current;
+    const name = shortName(item.title);
+    setOpening(item.id);
+    setNotes(({ [item.id]: _before, ...rest }) => rest);
+    // Anything pressed since, also outside this screen, drops the answer: it
+    // must not close a sheet or move the person elsewhere. A finger on the
+    // list itself may only be scrolling it.
+    const drop = (e: Event) => {
+      if (e.type === 'pointerdown' && rootRef.current?.contains(e.target as Node)) return;
+      openSeqRef.current += 1;
+      setOpening(null);
+    };
+    document.addEventListener('click', drop, true);
+    document.addEventListener('pointerdown', drop, true);
+    const unread = `Could not read whether “${name}” is still there`;
+    try {
+      let found: { id: string } | null;
+      if (target.kind === 'chat') {
+        found = rowOf(await getJson<unknown>('/api/sessions', unread), target.id);
+      } else {
+        const data = await getJson<{ images?: unknown } | null>('/api/images', unread);
+        found = rowOf<Picture>(data?.images, target.id, (row) => typeof row.svg === 'string');
+      }
+      if (stale()) return;
+      if (!found) {
+        setNotes((all) => ({ ...all, [item.id]: { gone: true, text: `“${name}” is gone. It was deleted after this search.` } }));
+      } else if (target.kind === 'picture') {
+        setPicture(found as Picture);
+      } else if (openChat) {
+        kept = { query, kind, results, searchErrors, truncated, storage, opened: item.id };
+        openChat(target.id);
+      }
+    } catch (e) {
+      if (stale()) return;
+      setNotes((all) => ({ ...all, [item.id]: { gone: false, text: namedProblem(e, unread) } }));
+    } finally {
+      document.removeEventListener('click', drop, true);
+      document.removeEventListener('pointerdown', drop, true);
+      if (!stale()) setOpening(null);
+    }
+  }
+
+  // A new search, or leaving, gives up what was being opened.
+  useEffect(() => {
+    return () => {
+      openSeqRef.current += 1;
+      setOpening(null);
+    };
+  }, [query, kind]);
+
+  // The kept search has been taken: the next visit starts fresh.
+  useEffect(() => {
+    kept = null;
+  }, []);
+
+  /** On the way back, the list shows the result that was opened. */
+  const goBackTo = useCallback((node: HTMLButtonElement | null) => {
+    if (!node || returnToRef.current === null) return;
+    returnToRef.current = null;
+    node.scrollIntoView({ block: 'center' });
+    node.focus();
+  }, []);
+
+  /** The pressed button is gone with the thing: the focus goes to why. */
+  const focusOnGone = useCallback((node: HTMLParagraphElement | null) => node?.focus(), []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -165,7 +272,7 @@ export default function LibraryScreen(_props: ScreenProps) {
   }, [query, kind, runSearch, clearSearchTimer]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', paddingBottom: '1rem' }}>
+    <div ref={rootRef} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', paddingBottom: '1rem' }}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -262,37 +369,88 @@ export default function LibraryScreen(_props: ScreenProps) {
         </div>
       )}
 
+      {/* Always here, so that a screen reader hears its words change. */}
+      <p className="m-note" role="status" style={{ minHeight: 0, margin: 0 }}>
+        {opening ? 'Opening…' : ''}
+      </p>
+
       {results.length > 0 && (
         <ul className="m-rows" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-          {results.map((item) => (
-            <li
-              key={item.id}
-              style={{
-                border: '1px solid var(--border)',
-                borderRadius: '1rem',
-                background: 'var(--bg-surface)',
-                padding: '0.625rem 0.75rem',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '0.25rem',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                <strong style={{ overflowWrap: 'anywhere', fontSize: '0.95rem', minWidth: 0 }}>{item.title}</strong>
-                <span className="m-meta" style={{ flex: 'none' }}>{kindLabel(item.kind)}</span>
-              </div>
-              <span style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
-                {item.subtitle}
-                {item.bytes !== null ? ` · ${formatBytes(item.bytes)}` : ''}
-              </span>
-              {item.snippet && (
-                <p style={{ margin: '0.125rem 0 0', fontSize: '0.875rem', color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>
-                  {item.snippet}
-                </p>
-              )}
-            </li>
-          ))}
+          {results.map((item) => {
+            const target = targetOf(item);
+            const opens = target !== null && (target.kind === 'picture' || openChat !== undefined);
+            const note = notes[item.id];
+            const about = `library-about-${item.id}`;
+            const content = (
+              <>
+                <span style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <strong style={{ overflowWrap: 'anywhere', fontSize: '0.95rem', minWidth: 0 }}>{item.title}</strong>
+                  <span className="m-meta" style={{ flex: 'none' }}>{kindLabel(item.kind)}</span>
+                </span>
+                <span id={about} style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', overflowWrap: 'anywhere' }}>
+                  <span style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+                    {item.subtitle}
+                    {item.bytes !== null ? ` · ${formatBytes(item.bytes)}` : ''}
+                  </span>
+                  {item.snippet && <span style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>{item.snippet}</span>}
+                </span>
+              </>
+            );
+            const box = {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.25rem',
+              padding: '0.625rem 0.75rem',
+              width: '100%',
+            } as const;
+            return (
+              <li
+                key={item.id}
+                style={{ border: '1px solid var(--border)', borderRadius: '1rem', background: 'var(--bg-surface)' }}
+              >
+                {opens && !note?.gone ? (
+                  <button
+                    type="button"
+                    ref={item.id === back?.opened ? goBackTo : undefined}
+                    aria-label={`Open ${target.kind}: ${item.title}`}
+                    aria-describedby={about}
+                    onClick={() => void open(item)}
+                    style={{ ...box, textAlign: 'left', background: 'none', border: 0, borderRadius: 'inherit', font: 'inherit', color: 'inherit' }}
+                  >
+                    {content}
+                  </button>
+                ) : (
+                  <div style={box}>
+                    {content}
+                    {!opens && <span className="m-meta">{cannotOpen(item.kind)}</span>}
+                  </div>
+                )}
+                {note && (
+                  <p
+                    className="m-problem"
+                    role="alert"
+                    tabIndex={-1}
+                    ref={note.gone ? focusOnGone : undefined}
+                    style={{ margin: 0, padding: '0 0.75rem 0.625rem' }}
+                  >
+                    {note.text}
+                  </p>
+                )}
+              </li>
+            );
+          })}
         </ul>
+      )}
+
+      {picture && (
+        <Sheet title={PATTERN_LABEL} onClose={() => setPicture(null)}>
+          <img
+            src={svgToDataUrl(picture.svg)}
+            alt={`${PATTERN_LABEL}: ${picture.prompt}`}
+            style={{ display: 'block', width: '100%', height: 'auto' }}
+          />
+          <p style={{ overflowWrap: 'anywhere' }}>{picture.prompt}</p>
+        </Sheet>
       )}
 
       {truncated && (

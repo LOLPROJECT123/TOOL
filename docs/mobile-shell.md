@@ -50,11 +50,12 @@ Rules:
 - `recents` must give a list of `{ id, title }`. If it throws or gives
   something else, the Recent panel says it could not read them.
 
-The component is the default export of its file and receives one prop:
+The component is the default export of its file and receives these props:
 
 ```ts
 interface ScreenProps {
   itemId: string | null; // the recent item that was picked, else null
+  openChat?: (id: string) => void; // tiles only: shows a chat on Home, with a way back
 }
 ```
 
@@ -146,7 +147,8 @@ and unmounted when the owner leaves it.
   only, wiped on close or reload. See [temporary-chat.md](temporary-chat.md).
 - **Library** (`web/src/mobile/library/`, tile `library`): Search across
   workspace files, images, and chats (searches the last 40 messages per chat,
-  and files up to 256 KB).
+  and files up to 256 KB). A tap opens a chat on Home or a picture over the
+  list; files cannot be opened yet.
 - **Projects** (`web/src/mobile/projects/`, tile `projects`): Groups workspace
   chats and waiting-on-you requests.
 - **Artifacts** (`web/src/mobile/artifacts/`, tile `artifacts`): In-memory

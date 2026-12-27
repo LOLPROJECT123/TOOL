@@ -10,6 +10,8 @@ export interface Recent {
 export interface ScreenProps {
   /** The recent item that was picked, else null. */
   itemId: string | null;
+  /** Shows a chat on Home, with a way back to this screen. */
+  openChat?: (id: string) => void;
 }
 
 export interface MobileEntry {
