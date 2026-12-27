@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { OFFERED, ONLY_HERE, choiceName, levelName, levelNow, type Level } from './privacyLevel';
 import { detectedModels } from '../mobile/home/models';
 import { BOT_STOP_FAILED, isStoppedReply, Run, TEAM_LOST, TEAM_STOPPED } from '../stops';
+import { CitedSearchPanel } from './CitedSearchPanel';
 import { RouteCard } from './RouteCard';
 import { StrategistRunCard } from './StrategistRunCard';
 
@@ -282,6 +283,7 @@ export function TeamsAndRouterView() {
       <div className="container-wide">
         <StrategistRunCard />
         <RouteCard />
+        <CitedSearchPanel />
 
         <div className="card">
           <div className="card-header">
