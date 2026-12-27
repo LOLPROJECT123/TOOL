@@ -626,19 +626,6 @@ fn dump(db: &Database, table: &str) -> String {
     .unwrap()
 }
 
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 async fn until(what: &str, mut f: impl FnMut() -> bool) {
     for _ in 0..3000 {
         if f() {
@@ -651,13 +638,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn a_declined_chat_turn_stores_no_reply_and_no_explanation() {
-    let logs = Logs::default();
-    let sink = logs.clone();
-    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // With a second dispatcher alive, a log line first reached by another test
-    // is not switched off for this one.
-    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+    let logs = crate::trace_log::capture::capture();
 
     for (stream, model) in [(false, "claude-sonnet-5-5-chat"), (true, "claude-sonnet-5-5-stream")] {
         let e = env();
@@ -711,7 +692,7 @@ async fn a_declined_chat_turn_stores_no_reply_and_no_explanation() {
         assert!(export.to_string().contains("harness.decline_category") && !export.to_string().contains(WHY));
         set_test_base_url(model, None);
     }
-    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+    let logged = logs.text();
     assert!(logged.contains("provider declined the request"), "the log must be captured for this to mean anything");
     assert!(!logged.contains(WHY) && !logged.contains(PARTIAL), "{logged}");
 }

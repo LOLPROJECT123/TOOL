@@ -665,19 +665,6 @@ async fn a_high_stakes_message_raises_the_effort_used() {
     assert_eq!(saved(&s, &sid).await["effort"], "low");
 }
 
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Every text and blob value in every table.
 fn all_rows(s: &AppState) -> String {
     s.db.with_conn(|c| {
@@ -711,17 +698,7 @@ async fn resolve_keeps_nothing_of_the_message_and_only_lists_models() {
     let sid = session(&s, "local_only", "Auto");
     automatic(&s, &sid, "auto").await;
 
-    let log = Captured::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // With a second dispatcher alive, a log line first reached by another test
-    // is not switched off for this one.
-    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+    let log = crate::trace_log::capture::capture();
     tracing::info!("log-is-captured");
 
     let prompt = format!("write a python function {MARK}");
@@ -737,7 +714,7 @@ async fn resolve_keeps_nothing_of_the_message_and_only_lists_models() {
     let rows = all_rows(&s);
     assert!(rows.contains("last_model"), "the tables were read");
     assert!(!rows.contains(MARK));
-    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let logged = log.text();
     assert!(logged.contains("log-is-captured"), "the log was read");
     assert!(!logged.contains(MARK));
 

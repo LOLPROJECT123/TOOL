@@ -602,29 +602,9 @@ async fn an_engine_at_localhost_answers_on_either_address_family() {
     }
 }
 
-/// What is logged while the returned guard lives.
-#[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logged {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn log_lines_name_a_refusal_category_only_when_it_is_a_known_one() {
-    let logs = Logged::default();
-    let sink = logs.clone();
-    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // With a second dispatcher alive, a log line first reached by another test
-    // is not switched off for this one.
-    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+    let logs = crate::trace_log::capture::capture();
 
     let claude = |c: &str| {
         format!(r#"{{"content":[],"stop_reason":"refusal","stop_details":{{"category":"{c}"}},"usage":{{"input_tokens":1,"output_tokens":0}}}}"#)
@@ -638,11 +618,11 @@ async fn log_lines_name_a_refusal_category_only_when_it_is_a_known_one() {
     ];
     for (i, (provider, body, stored, logged)) in cases.into_iter().enumerate() {
         let (base, _) = stand_in(reply("200 OK", "", &body)).await;
-        let start = logs.0.lock().unwrap().len();
+        let start = logs.text().len();
         let error = send(&vendor(provider, &format!("{provider}-declined-{i}"), &base)).await.unwrap_err();
         // What the caller shows and stores is the server's label, as before.
         assert_eq!(error.downcast_ref::<Declined>().unwrap().category.as_deref(), Some(stored));
-        let text = String::from_utf8(logs.0.lock().unwrap()[start..].to_vec()).unwrap();
+        let text = logs.text()[start..].to_string();
         assert!(text.contains(&format!("category=\"{logged}\"")), "{text}");
         assert!(!text.to_ascii_lowercase().contains("zzmarker"), "{text}");
     }

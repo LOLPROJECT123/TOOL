@@ -4959,28 +4959,9 @@ mod security_tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Lines {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn a_saved_key_is_in_no_log_line_answer_or_database() {
-        let logs = Lines::default();
-        let sink = logs.clone();
-        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        // With a second dispatcher alive, a log line first reached by another
-        // test is not switched off for this one.
-        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+        let logs = crate::trace_log::capture::capture();
         let dir = tempfile::tempdir().unwrap();
         let mut state = test_state(dir.path());
         state.vault = SecretVault::with_backend(Arc::new(Refusing));
@@ -4991,7 +4972,7 @@ mod security_tests {
         assert!(!String::from_utf8_lossy(&answer).contains(&key), "the answer holds the key");
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert!(answer["kept"] == false, "a refused key is said to be kept");
-        let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        let logged = logs.text();
         assert!(logged.contains("Failed to persist key"), "nothing was logged");
         assert!(!logged.contains(&key), "a log line holds the key");
         let mut databases = 0;
