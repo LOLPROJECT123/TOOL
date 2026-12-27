@@ -6,6 +6,9 @@ use super::state::*;
 use super::types::*;
 use super::watch::Watch;
 
+/// The sign's last line, always.
+pub(in crate::hands) const PAUSES: &str = "Touching the mouse or keyboard pauses.";
+
 impl Session {
     /// What the sign shows, or `None` when there is no sign.
     pub fn view(&self) -> Option<SignView> {
@@ -47,12 +50,14 @@ impl Session {
         Some(SignView { status, lines, yes, no })
     }
 
-    /// Shows the sign, with the stop key that could be set up as its last line,
-    /// and keeps since when what there is to answer has been on the screen.
+    /// Shows the sign, ending with the stop key that could be set up and what
+    /// pauses, and keeps since when what there is to answer has been on the
+    /// screen.
     pub fn draw(&mut self, sign: &dyn Sign, watch: &dyn Watch) {
         match self.view() {
             Some(mut view) => {
                 view.lines.extend(watch.stop_key().map(|key| format!("Stop: {}.", key.name())));
+                view.lines.push(PAUSES.to_string());
                 let on_screen = sign.show(&view);
                 self.sign_shows(on_screen);
             }

@@ -1,7 +1,7 @@
 //! Computer control: the rules, ahead of any code that reads a screen or sends
 //! input. Nothing here can read or control anything; the one address says so.
 
-// Nothing outside the tests calls the rules until a real desktop is added.
+// Nothing outside the tests starts a session until a route does.
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod never;
@@ -19,6 +19,15 @@ mod watch;
 
 // Cards and the owner's yes or no.
 mod cards;
+
+// The running program's one session and the thread that runs it.
+mod host;
+
+/// Called as the program ends: ends a session that runs, and never waits
+/// without a limit.
+pub fn shutdown() {
+    host::shutdown();
+}
 
 #[cfg(test)]
 mod answer_tests;
