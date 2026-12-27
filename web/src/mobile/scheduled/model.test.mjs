@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import {
   buildTaskPayload,
@@ -7,8 +8,7 @@ import {
   emptyDraft,
   formatTimestamp,
   formatUtcAndLocalTime,
-  manualRunPath,
-  parseManualRunResponse,
+  HONEST_NOTE,
   scheduleSummary,
   STATUS_LABELS,
   taskContent,
@@ -196,22 +196,10 @@ describe('scheduled model', () => {
     );
   });
 
-  it('builds manual run URL and validates manual run responses', () => {
-    assert.equal(manualRunPath('task/1 2'), '/api/scheduled/task%2F1%202/run');
-
-    const run = {
-      id: 'run-1',
-      task_id: baseTask.id,
-      status: 'succeeded',
-      started_at: '2026-06-15T12:00:00Z',
-      finished_at: '2026-06-15T12:00:00Z',
-      summary: 'Manually triggered (intent recorded; scheduled tasks do not run shell commands directly).',
-    };
-    assert.deepEqual(parseManualRunResponse({ task: baseTask, run }), { task: baseTask, run });
-    assert.equal(parseManualRunResponse(null), null);
-    assert.equal(parseManualRunResponse({ task: baseTask }), null);
-    assert.equal(parseManualRunResponse({ run }), null);
-    assert.equal(parseManualRunResponse({ task: {}, run }), null);
-    assert.equal(parseManualRunResponse({ task: baseTask, run: { id: 'run-1' } }), null);
+  it('does not offer a Run now control while tasks cannot run yet', () => {
+    assert.match(HONEST_NOTE, /TOOL can't run tasks yet/);
+    const screen = readFileSync(new URL('./ScheduledScreen.tsx', import.meta.url), 'utf8');
+    assert.doesNotMatch(screen, /Run now/);
+    assert.doesNotMatch(screen, /manualRunPath|\/run['"`]/);
   });
 });

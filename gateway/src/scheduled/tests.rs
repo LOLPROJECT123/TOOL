@@ -571,7 +571,6 @@ async fn http_routes_require_owner_auth() {
         ("PUT", "/api/scheduled/x", sample_body),
         ("POST", "/api/scheduled/x/pause", String::new()),
         ("POST", "/api/scheduled/x/resume", String::new()),
-        ("POST", "/api/scheduled/x/run", String::new()),
         ("DELETE", "/api/scheduled/x", String::new()),
         ("GET", "/api/scheduled/x/history", String::new()),
     ];
@@ -659,8 +658,8 @@ async fn http_routes_require_owner_auth() {
 }
 
 #[tokio::test]
-async fn manual_run_endpoint_records_history_and_validates_state() {
-    use axum::body::{to_bytes, Body};
+async fn run_now_endpoint_does_not_fabricate_a_succeeded_run() {
+    use axum::body::Body;
     use axum::http::Request;
     use std::sync::{Arc, RwLock};
     use tower::ServiceExt;
@@ -695,80 +694,6 @@ async fn manual_run_endpoint_records_history_and_validates_state() {
     };
     let app = crate::api::build_router(state);
 
-    // Unknown task -> 404
-    let missing_req = Request::builder()
-        .method("POST")
-        .uri("/api/scheduled/missing-id/run")
-        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(app.clone().oneshot(missing_req).await.unwrap().status(), StatusCode::NOT_FOUND);
-
-    // Create a recurring daily task and run it manually -> 200
-    let recurring = create_task(
-        &db,
-        TaskInput {
-            title: "Daily summary".into(),
-            prompt: "Summarize PRs".into(),
-            schedule_kind: ScheduleKind::Recurring,
-            run_at: None,
-            interval: Some("daily".into()),
-            cron_expr: None,
-            event_trigger: None,
-            notify_channel: NotifyChannel::Inbox,
-        },
-    )
-    .unwrap();
-
-    let run_req = Request::builder()
-        .method("POST")
-        .uri(format!("/api/scheduled/{}/run", recurring.id))
-        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
-        .body(Body::empty())
-        .unwrap();
-    let run_resp = app.clone().oneshot(run_req).await.unwrap();
-    assert_eq!(run_resp.status(), StatusCode::OK);
-    let body = to_bytes(run_resp.into_body(), 1024 * 64).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let task_val = &json["task"];
-    let run_val = &json["run"];
-    assert_eq!(run_val["task_id"].as_str(), Some(recurring.id.as_str()));
-    assert_eq!(run_val["status"].as_str(), Some("succeeded"));
-    assert_eq!(run_val["summary"].as_str(), Some(MANUAL_RUN_SUMMARY));
-    assert_eq!(task_val["last_run_at"].as_str(), run_val["started_at"].as_str());
-    let next_run = DateTime::parse_from_rfc3339(task_val["next_run_at"].as_str().unwrap())
-        .unwrap()
-        .with_timezone(&Utc);
-    assert!(next_run > Utc::now());
-
-    // History endpoint includes the manual run
-    let hist_req = Request::builder()
-        .method("GET")
-        .uri(format!("/api/scheduled/{}/history", recurring.id))
-        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
-        .body(Body::empty())
-        .unwrap();
-    let hist_resp = app.clone().oneshot(hist_req).await.unwrap();
-    assert_eq!(hist_resp.status(), StatusCode::OK);
-    let hist_body = to_bytes(hist_resp.into_body(), 1024 * 64).await.unwrap();
-    let hist_json: serde_json::Value = serde_json::from_slice(&hist_body).unwrap();
-    let history = hist_json["history"].as_array().unwrap();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0]["id"], run_val["id"]);
-    assert_eq!(history[0]["summary"].as_str(), Some(MANUAL_RUN_SUMMARY));
-
-    // Paused task -> 409 Conflict
-    set_status(&db, &recurring.id, TaskStatus::Paused).unwrap();
-    let paused_req = Request::builder()
-        .method("POST")
-        .uri(format!("/api/scheduled/{}/run", recurring.id))
-        .header("authorization", format!("Bearer {OWNER_TOKEN}"))
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(app.clone().oneshot(paused_req).await.unwrap().status(), StatusCode::CONFLICT);
-    assert_eq!(list_history(&db, &recurring.id).unwrap().len(), 1);
-
-    // One-time task clears next_run_at on manual run
     let one_time = create_task(
         &db,
         TaskInput {
@@ -783,26 +708,38 @@ async fn manual_run_endpoint_records_history_and_validates_state() {
         },
     )
     .unwrap();
-    let (after_one, _) = trigger_manual_run(&db, &one_time.id).unwrap();
-    assert!(after_one.last_run_at.is_some());
-    assert!(after_one.next_run_at.is_none());
-
-    // Event task keeps next_run_at as None on manual run
-    let event_task = create_task(
+    let recurring = create_task(
         &db,
         TaskInput {
-            title: "On session complete".into(),
-            prompt: "Record event".into(),
-            schedule_kind: ScheduleKind::Event,
+            title: "Daily summary".into(),
+            prompt: "Summarize PRs".into(),
+            schedule_kind: ScheduleKind::Recurring,
             run_at: None,
-            interval: None,
+            interval: Some("daily".into()),
             cron_expr: None,
-            event_trigger: Some("on_session_complete".into()),
+            event_trigger: None,
             notify_channel: NotifyChannel::Inbox,
         },
     )
     .unwrap();
-    let (after_event, _) = trigger_manual_run(&db, &event_task.id).unwrap();
-    assert!(after_event.last_run_at.is_some());
-    assert!(after_event.next_run_at.is_none());
+    let original_next_one_time = one_time.next_run_at.clone();
+
+    for task in [&one_time, &recurring] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/scheduled/{}/run", task.id))
+            .header("authorization", format!("Bearer {OWNER_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(list_history(&db, &task.id).unwrap().is_empty());
+    }
+
+    let tasks = list_tasks(&db).unwrap();
+    let after_one = tasks.iter().find(|t| t.id == one_time.id).unwrap();
+    let after_rec = tasks.iter().find(|t| t.id == recurring.id).unwrap();
+    assert!(after_one.last_run_at.is_none());
+    assert_eq!(after_one.next_run_at, original_next_one_time);
+    assert!(after_rec.last_run_at.is_none());
 }
