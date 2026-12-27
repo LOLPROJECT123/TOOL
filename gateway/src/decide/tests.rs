@@ -133,14 +133,6 @@ async fn mock_http(status: Option<&'static str>, body: String) -> (String, Arc<A
     (format!("http://{}/v1", addr), hits)
 }
 
-/// A loopback address where nothing listens.
-async fn dead_endpoint() -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    drop(l);
-    format!("http://{}/v1", addr)
-}
-
 /// Every other model the lane could fall back to: the draft and improve
 /// slots and a paid model, each a counting mock.
 struct Others {
@@ -467,7 +459,8 @@ async fn refusals_send_nothing_anywhere() {
 async fn a_failed_model_is_not_replaced_by_another() {
     let e = env();
     let o = others(&e, "decidetest-fallback").await;
-    let dead = dead_endpoint().await;
+    let closed = crate::providers::closed_address::ClosedAddress::new().await;
+    let dead = format!("{}/v1", closed.url());
     crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&dead), "owner").unwrap();
     let (st, v) = call(&e.app, "POST", "/api/decide", ROOT, Some(choice("hello", &["a", "b"]))).await;
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{v}");

@@ -123,6 +123,18 @@ impl T {
     fn audit(&self) -> String {
         serde_json::to_string(&self.db.list_audit_log().unwrap()).unwrap()
     }
+    /// A start that failed or exited shows its phase a moment before its audit
+    /// row is written. Wait for the rows, and a moment more so that one too
+    /// many is there as well. The test then checks the exact numbers.
+    async fn until_audited(&self, rows: &[(&str, usize)]) {
+        for _ in 0..600 {
+            if rows.iter().all(|(action, n)| self.audited(action) >= *n) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// A process a test started itself, ended however the test ends.
@@ -487,7 +499,8 @@ async fn a_server_that_ends_on_its_own_is_shown_as_exited() {
     let s = t.until(Phase::Exited).await;
     assert!(s.endpoint.is_none() && s.reason.unwrap().contains("ended on its own"));
     assert!(key_for(&reqwest::Url::parse(&format!("http://127.0.0.1:{port}/v1")).unwrap()).is_none());
-    assert!(t.audit().contains("\\\"exit\\\""));
+    t.until_audited(&[("exit", 1)]).await;
+    assert_eq!(t.audited("exit"), 1, "{}", t.audit());
 }
 
 #[tokio::test]
@@ -564,6 +577,7 @@ async fn a_port_taken_every_time_is_told_plainly_after_three_starts() {
     assert_eq!(spawned.iter().map(|s| s.0).collect::<Vec<_>>(), blocked);
     assert!(spawned[0].1 != spawned[1].1 && spawned[1].1 != spawned[2].1 && spawned[0].1 != spawned[2].1);
     t.nothing_is_left();
+    t.until_audited(&[("exit", 1)]).await;
     assert_eq!(t.audited("exit"), 1, "{}", t.audit());
 }
 
@@ -576,6 +590,7 @@ async fn a_server_that_says_its_port_is_in_use_is_started_again() {
     assert_eq!(t.spawned().len(), 3);
     let hashed = t.host.shared.hashed.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(hashed, 1, "an unchanged model file was hashed again");
+    t.until_audited(&[("start", 1), ("exit", 1)]).await;
     assert_eq!((t.audited("start"), t.audited("exit")), (1, 1), "{}", t.audit());
     t.nothing_is_left();
 }
@@ -613,6 +628,7 @@ async fn a_deadline_that_passes_during_a_repeat_starts_nothing_more() {
     let s = t.until(Phase::Failed).await;
     assert!(s.reason.unwrap().contains("not ready within 5 seconds"));
     assert_eq!(t.spawned().len(), 1, "a server was started after the deadline");
+    t.until_audited(&[("start", 1), ("exit", 1)]).await;
     assert_eq!((t.audited("start"), t.audited("exit")), (1, 1), "{}", t.audit());
     t.nothing_is_left();
 }
@@ -626,6 +642,7 @@ async fn a_model_changed_before_a_repeat_is_not_started() {
     let s = t.until(Phase::Failed).await;
     assert!(s.reason.unwrap().contains("failed its integrity check"));
     assert_eq!(t.spawned().len(), 1);
+    t.until_audited(&[("start", 1), ("exit", 1)]).await;
     assert_eq!((t.audited("start"), t.audited("exit")), (1, 1), "{}", t.audit());
     t.nothing_is_left();
 }

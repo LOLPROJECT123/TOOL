@@ -8,6 +8,8 @@ pub mod replay;
 #[cfg(test)]
 mod airplane_tests;
 #[cfg(test)]
+pub(crate) mod closed_address;
+#[cfg(test)]
 mod known_value_tests;
 #[cfg(test)]
 mod saved_key_tests;
