@@ -1,36 +1,10 @@
-import { onPaired, onSignOut } from '../shell/reach.ts';
-
 export type ArtifactKind = 'doc' | 'deck' | 'note';
 
-export interface ArtifactAttribution {
-  actorKind: 'user' | 'model';
-  label: string;
-  residency: 'local' | 'cloud' | 'unknown';
-}
-
-export interface ArtifactVersion {
-  version: number;
-  content: string;
-  createdAt: string;
-  note: string;
-  attribution: ArtifactAttribution;
-}
-
-export interface Artifact {
-  id: string;
+/** A new document, as it is sent to TOOL. */
+export interface NewDocument {
   kind: ArtifactKind;
   title: string;
-  currentVersion: number;
-  versions: ArtifactVersion[];
-  createdAt: string;
-  updatedAt: string;
-  createdBy: ArtifactAttribution;
-  lastEditedBy: ArtifactAttribution;
-  templateId: string | null;
-}
-
-export interface ArtifactDraft {
-  text: string;
+  content: string;
   note: string;
 }
 
@@ -57,13 +31,10 @@ export interface DiffLine {
   text: string;
 }
 
-export const UNSAVED_WARNING_COPY = 'Not saved by TOOL. Gone when the page reloads, the phone closes it or this device is paired again. Export to keep it.';
-
-export const USER_LOCAL_ATTRIBUTION: ArtifactAttribution = {
-  actorKind: 'user',
-  label: 'You',
-  residency: 'local',
-};
+/** Said only about words that TOOL does not have yet. */
+export const UNSAVED_WARNING_COPY =
+  'Unsaved changes are not saved by TOOL. They are gone when the page reloads or the phone closes it.';
+export const COMPOSER_COPY = 'TOOL saves the document when you press Create. Until then these words are not saved.';
 
 export const TEMPLATES: ArtifactTemplate[] = [
   {
@@ -200,14 +171,6 @@ export function kindLabel(kind: ArtifactKind): string {
   return 'Doc';
 }
 
-export function formatAttribution(attr: ArtifactAttribution): string {
-  if (attr.actorKind === 'user') {
-    return `${attr.label} (${attr.residency === 'local' ? 'local editor' : attr.residency})`;
-  }
-  const where = attr.residency === 'local' ? 'local' : attr.residency === 'cloud' ? 'cloud' : 'unknown';
-  return `Model: ${attr.label} (${where})`;
-}
-
 export function blankContent(kind: ArtifactKind, title: string, outline: string): string {
   const safeTitle = title.trim() || `Untitled ${kindLabel(kind)}`;
   if (kind === 'deck') {
@@ -219,97 +182,18 @@ export function blankContent(kind: ArtifactKind, title: string, outline: string)
   return `# ${safeTitle}\n\n${outline.trim() || 'Start writing here.'}\n`;
 }
 
-let idCounter = 0;
-
-function nextArtifactId(): string {
-  idCounter += 1;
-  return `art-${Date.now().toString(36)}-${idCounter}`;
-}
-
-export function createArtifact(options: {
-  templateId?: string | null;
-  kind: ArtifactKind;
-  title: string;
-  outline: string;
-  attribution?: ArtifactAttribution;
-  now?: string;
-}): Artifact {
-  const now = options.now ?? new Date().toISOString();
-  const attribution = options.attribution ?? USER_LOCAL_ATTRIBUTION;
-  const template = options.templateId ? TEMPLATES.find((t) => t.id === options.templateId) ?? null : null;
-  const resolvedKind = template ? template.kind : options.kind;
-  const resolvedTitle = options.title.trim() || template?.defaultTitle || `Untitled ${kindLabel(resolvedKind)}`;
-  const outline = options.outline.trim();
-  const content = template ? template.scaffold(resolvedTitle, outline) : blankContent(resolvedKind, resolvedTitle, outline);
-
+/** What the composer's words make. */
+export function newDocument(draft: ComposerDraft): NewDocument {
+  const template = TEMPLATES.find((t) => t.id === draft.templateId) ?? null;
+  const kind = template ? template.kind : draft.kind;
+  const title = draft.title.trim() || template?.defaultTitle || `Untitled ${kindLabel(kind)}`;
+  const outline = draft.outline.trim();
   return {
-    id: nextArtifactId(),
-    kind: resolvedKind,
-    title: resolvedTitle,
-    currentVersion: 1,
-    versions: [
-      {
-        version: 1,
-        content,
-        createdAt: now,
-        note: template ? `Created from ${template.name} template` : `Created blank ${kindLabel(resolvedKind).toLowerCase()}`,
-        attribution,
-      },
-    ],
-    createdAt: now,
-    updatedAt: now,
-    createdBy: attribution,
-    lastEditedBy: attribution,
-    templateId: template?.id ?? null,
+    kind,
+    title,
+    content: template ? template.scaffold(title, outline) : blankContent(kind, title, outline),
+    note: template ? `Created from ${template.name} template` : `Created blank ${kindLabel(kind).toLowerCase()}`,
   };
-}
-
-export function currentContent(artifact: Artifact): string {
-  return artifact.versions.find((v) => v.version === artifact.currentVersion)?.content ?? '';
-}
-
-export function saveNewVersion(
-  artifact: Artifact,
-  options: {
-    content: string;
-    note?: string;
-    attribution?: ArtifactAttribution;
-    now?: string;
-  },
-): Artifact {
-  const now = options.now ?? new Date().toISOString();
-  const attribution = options.attribution ?? USER_LOCAL_ATTRIBUTION;
-  const nextVersion = artifact.currentVersion + 1;
-  const entry: ArtifactVersion = {
-    version: nextVersion,
-    content: options.content,
-    createdAt: now,
-    note: options.note?.trim() || `Edited v${nextVersion}`,
-    attribution,
-  };
-  return {
-    ...artifact,
-    currentVersion: nextVersion,
-    versions: [entry, ...artifact.versions],
-    updatedAt: now,
-    lastEditedBy: attribution,
-  };
-}
-
-export function restoreVersion(
-  artifact: Artifact,
-  targetVersion: number,
-  attribution: ArtifactAttribution = USER_LOCAL_ATTRIBUTION,
-  now?: string,
-): Artifact {
-  const found = artifact.versions.find((v) => v.version === targetVersion);
-  if (!found) return artifact;
-  return saveNewVersion(artifact, {
-    content: found.content,
-    note: `Restored from v${targetVersion}`,
-    attribution,
-    now,
-  });
 }
 
 /** Simple line-level diff comparing `oldText` to `newText`. */
@@ -366,14 +250,18 @@ function sanitizeCommentField(value: string): string {
   return value.replaceAll('-->', '- - >').replace(/[\r\n]+/g, ' ').trim();
 }
 
-export function buildExportMarkdown(artifact: Artifact, overrideContent?: string): string {
-  const hasOverride = overrideContent !== undefined && overrideContent !== currentContent(artifact);
-  const body = (overrideContent !== undefined ? overrideContent : currentContent(artifact)).trimEnd();
-  const title = sanitizeCommentField(artifact.title);
-  const attr = sanitizeCommentField(formatAttribution(artifact.lastEditedBy));
-  const versionLabel = hasOverride ? `v${artifact.currentVersion} + unsaved edits` : `v${artifact.currentVersion}`;
-  const meta = `<!-- ${title} | ${kindLabel(artifact.kind)} | ${versionLabel} | Last edited by: ${attr} -->`;
-  return `${meta}\n\n${body}\n`;
+export function buildExportMarkdown(
+  doc: { title: string; kind: ArtifactKind; version: number },
+  content: string,
+  /** `null`: not named, as for words typed over an older version. */
+  savedByName: string | null,
+  unsaved: boolean,
+): string {
+  const title = sanitizeCommentField(doc.title);
+  const by = savedByName === null ? '' : ` | Last saved by: ${sanitizeCommentField(savedByName)}`;
+  const versionLabel = unsaved ? `v${doc.version} + unsaved edits` : `v${doc.version}`;
+  const meta = `<!-- ${title} | ${kindLabel(doc.kind)} | ${versionLabel}${by} -->`;
+  return `${meta}\n\n${content.trimEnd()}\n`;
 }
 
 export function safeFileSlug(title: string): string {
@@ -388,11 +276,6 @@ export function safeFileSlug(title: string): string {
 
 export function slideCount(content: string): number {
   return content.split(/^\s*---\s*$/m).length;
-}
-
-export function isArtifactDraftDirty(artifact: Artifact, draft: ArtifactDraft | undefined): boolean {
-  if (!draft) return false;
-  return draft.text !== currentContent(artifact) || draft.note.trim().length > 0;
 }
 
 export function applyTemplateToComposer(draft: ComposerDraft, templateId: string): ComposerDraft {
@@ -417,62 +300,8 @@ export function isComposerDraftDirty(draft: ComposerDraft | null): boolean {
   return draft.outline.trim().length > 0 || (draft.titleEdited && draft.title.trim().length > 0);
 }
 
-/**
- * In-memory session store so user artifacts and unsaved drafts survive tab switches
- * and sheet closes without storing any document titles or text in localStorage.
- */
-let sessionArtifacts: Artifact[] = [];
-const artifactDrafts = new Map<string, ArtifactDraft>();
-const exportedVersions = new Map<string, number>();
+/** The composer's words, in memory only, so that closing the sheet keeps them. */
 let composerDraft: ComposerDraft | null = null;
-
-// A sign-out leaves documents and drafts, so that they can still be exported.
-// A new pairing may be another owner's: then they go.
-let signedOutSince = false;
-onSignOut(() => {
-  signedOutSince = true;});
-onPaired(() => {
-  signedOutSince = false;
-  sessionArtifacts = [];
-  artifactDrafts.clear();
-  exportedVersions.clear();
-  composerDraft = null;
-});
-
-/** Signed out, and not paired again since. */
-export const isSignedOut = () => signedOutSince;
-export const SIGNED_OUT_COPY = 'Not signed in. Unsaved documents are still here: export them before you pair this device again, which erases them.';
-
-export function getSessionArtifacts(): Artifact[] {
-  return sessionArtifacts;
-}
-
-export function setSessionArtifacts(next: Artifact[]): void {
-  sessionArtifacts = next;
-}
-
-/** Append to the latest in-memory list so async operations never overwrite concurrent saves. */
-export function addArtifactToSession(artifact: Artifact): Artifact[] {
-  sessionArtifacts = [artifact, ...sessionArtifacts];
-  return sessionArtifacts;
-}
-
-export function updateArtifactInSession(updated: Artifact): Artifact[] {
-  sessionArtifacts = sessionArtifacts.map((a) => (a.id === updated.id ? updated : a));
-  return sessionArtifacts;
-}
-
-export function getArtifactDraft(artifactId: string): ArtifactDraft | undefined {
-  return artifactDrafts.get(artifactId);
-}
-
-export function setArtifactDraft(artifactId: string, draft: ArtifactDraft): void {
-  artifactDrafts.set(artifactId, draft);
-}
-
-export function clearArtifactDraft(artifactId: string): void {
-  artifactDrafts.delete(artifactId);
-}
 
 export function getComposerDraft(): ComposerDraft | null {
   return composerDraft;
@@ -485,35 +314,3 @@ export function setComposerDraft(draft: ComposerDraft): void {
 export function clearComposerDraft(): void {
   composerDraft = null;
 }
-
-export function markArtifactExported(artifactId: string, version: number): void {
-  exportedVersions.set(artifactId, version);
-}
-
-export function hasUnexportedWork(artifacts: Artifact[] = sessionArtifacts): boolean {
-  if (isComposerDraftDirty(composerDraft)) return true;
-  for (const art of artifacts) {
-    if (isArtifactDraftDirty(art, artifactDrafts.get(art.id))) return true;
-    if (exportedVersions.get(art.id) !== art.currentVersion) return true;
-  }
-  return false;
-}
-
-let beforeUnloadRegistered = false;
-
-/**
- * Register the leave confirmation once at module level so navigating away from
- * the Artifacts screen (e.g. to Home or More) still warns before a reload.
- */
-export function ensureBeforeUnloadListener(): void {
-  if (beforeUnloadRegistered) return;
-  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
-  beforeUnloadRegistered = true;
-  window.addEventListener('beforeunload', (e: BeforeUnloadEvent) => {
-    if (hasUnexportedWork(sessionArtifacts)) {
-      e.preventDefault();
-    }
-  });
-}
-
-ensureBeforeUnloadListener();

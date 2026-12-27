@@ -151,9 +151,10 @@ and unmounted when the owner leaves it.
   list; files cannot be opened yet.
 - **Projects** (`web/src/mobile/projects/`, tile `projects`): Groups workspace
   chats and waiting-on-you requests.
-- **Artifacts** (`web/src/mobile/artifacts/`, tile `artifacts`): In-memory
-  Markdown doc and deck editor with export (no titles or text stored in
-  `localStorage`).
+- **Artifacts** (`web/src/mobile/artifacts/`, tile `artifacts`): Markdown docs
+  and decks saved by TOOL, with versions and export. Unsaved words stay in
+  memory only (no titles or text stored in `localStorage`); after a session
+  expires they show again once the owner can read the list.
 - **Code** (`web/src/mobile/code/`, tile `code`): Git worktrees, paginated
   diffs, OpenSpec changes, PR feedback, and checkpoints.
 - **Scheduled** (`web/src/mobile/scheduled/`, tile `scheduled`): Write down,
