@@ -114,8 +114,9 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 ### 5. Projects & Artifacts (`projects`, `artifacts`)
 - [ ] **Projects** tile opens from **More**; supports `All`, `Waiting`, and `Pinned` filters.
 - [ ] Unreadable inbox waiting count stays unknown (never faked as `0`).
-- [ ] **Artifacts** tile opens from **More**; starter templates (**Doc Brief**, **Slide Deck**, **Feature Spec**, etc.) scaffold v1 locally.
-- [ ] Unsaved artifact draft triggers a warning on `beforeunload` (closing/refreshing tab); the leave warning stays after saving, until the current version is exported.
+- [ ] **Artifacts** tile opens from **More**; starter templates (**Doc Brief**, **Slide Deck**, **Feature Spec**, etc.) make version 1, saved by TOOL.
+- [ ] Unsaved words trigger a warning on `beforeunload` (closing/refreshing tab); once TOOL confirmed the save there is no warning.
+- [ ] After the session expires, documents are gone from the page and unsaved words are not shown; after signing in from another tab they are there again.
 - [ ] Saving a new version keeps prior versions and allows restoring an earlier version.
 
 ### 6. Plugins & Skill Packs (`plugins`)

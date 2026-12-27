@@ -1,43 +1,48 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { FormEvent } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
+import { onShownAgain } from '../../components/shownAgain';
 import type { SessionRecord } from '../../types';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { changeBoard, chatCheck, getJson, onPaired, onSignOut, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
 import {
+  COMPOSER_COPY,
   TEMPLATES,
-  SIGNED_OUT_COPY,
   UNSAVED_WARNING_COPY,
-  USER_LOCAL_ATTRIBUTION,
-  addArtifactToSession,
   applyTemplateToComposer,
   buildExportMarkdown,
-  clearArtifactDraft,
   clearComposerDraft,
   computeLineDiff,
-  createArtifact,
-  currentContent,
-  ensureBeforeUnloadListener,
-  formatAttribution,
-  getArtifactDraft,
   getComposerDraft,
-  getSessionArtifacts,
-  isArtifactDraftDirty,
   isComposerDraftDirty,
-  isSignedOut,
   kindLabel,
-  markArtifactExported,
-  restoreVersion,
+  newDocument,
   safeFileSlug,
-  saveNewVersion,
-  setArtifactDraft,
   setComposerDraft,
   slideCount,
-  updateArtifactInSession,
 } from './artifacts';
-import type { Artifact, ArtifactKind, ComposerDraft } from './artifacts';
+import type { ArtifactKind, ComposerDraft } from './artifacts';
+import {
+  createDocument,
+  dismiss,
+  dismissCreate,
+  dropDraft,
+  library,
+  readDocument,
+  readList,
+  readVersion,
+  removeDocument,
+  restoreVersion,
+  savedBy,
+  saveVersion,
+  swapKeptForm,
+  forgetCreate,
+  discardKeptForm,
+  typed,
+  watchLibrary,
+} from './library';
 import './artifacts.css';
 
 type Tab = 'explore' | 'yours';
@@ -53,27 +58,31 @@ const EMPTY_COMPOSER: ComposerDraft = {
   alsoStartChat: false,
 };
 
-ensureBeforeUnloadListener();
+/** The most of a text that a card shows. */
+const PREVIEW = 120;
 
 // Chats being made for artifacts, and their failures. It lives as long as the
 // page, not the screen.
 const chats = changeBoard();
 
+const when = (at: string) => new Date(at).toLocaleString();
+
 export default function ArtifactsScreen() {
+  const lib = useSyncExternalStore(watchLibrary, library);
   const [tab, setTab] = useState<Tab>('explore');
-  const [artifacts, setArtifacts] = useState<Artifact[]>(() => getSessionArtifacts());
   const changes = useSyncExternalStore(chats.subscribe, chats.get);
-  // The artifact whose chat the open form is waiting for.
+  // The document whose chat the open form is waiting for.
   const chatForRef = useRef('');
   useEffect(() => () => chats.leaveScreen(), []);
 
   const [composerOpen, setComposerOpen] = useState(false);
-  const [composer, setComposer] = useState<ComposerDraft>(() => getComposerDraft() ?? EMPTY_COMPOSER);
-  const [composerProblem, setComposerProblem] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  // The composer's words live with the page; this only draws them again.
+  const [, setTyped] = useState(0);
+  const composer = getComposerDraft() ?? EMPTY_COMPOSER;
 
   const mountedRef = useRef(true);
   const createGenRef = useRef(0);
+  const formRef = useRef<HTMLFormElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const clearCopyTimer = () => {
@@ -92,147 +101,122 @@ export default function ArtifactsScreen() {
   }, []);
 
   const [activeId, setActiveId] = useState<string | null>(null);
+  const activeRef = useRef<string | null>(null);
   const [editorMode, setEditorMode] = useState<EditorMode>('preview');
-  const [editText, setEditText] = useState('');
-  const [editNote, setEditNote] = useState('');
   const [diffVersion, setDiffVersion] = useState<number | null>(null);
-  const [confirmRestoreVersion, setConfirmRestoreVersion] = useState<number | null>(null);
+  const [confirmRestore, setConfirmRestore] = useState<number | null>(null);
+  // The newest version when Delete was pressed.
+  const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
   const [copyState, setCopyState] = useState<CopyState>('idle');
 
-  const [signedOutNow, setSignedOutNow] = useState(isSignedOut);
-  useEffect(() => onSignOut(() => setSignedOutNow(true)), []);
-  // A new pairing empties the documents and drafts; the screen follows.
-  useEffect(
-    () =>
-      onPaired(() => {
-        setSignedOutNow(false);
-        setArtifacts(getSessionArtifacts());
-        setComposer(EMPTY_COMPOSER);
+  useEffect(() => {
+    activeRef.current = activeId;
+  }, [activeId]);
+
+  useEffect(() => {
+    let gone = false;
+    void Promise.resolve().then(() => {
+      if (!gone) void readList();
+    });
+    const stops = [
+      onSignOut(() => {
         setComposerOpen(false);
         setActiveId(null);
-        setEditText('');
-        setEditNote('');
       }),
-    [],
-  );
+      // A new pairing shows what TOOL holds.
+      onPaired(() => void readList()),
+      onShownAgain(() => {
+        void readList();
+        if (activeRef.current) void readDocument(activeRef.current);
+      }),
+    ];
+    return () => {
+      gone = true;
+      for (const stop of stops) stop();
+    };
+  }, []);
 
-  const activeArtifact = useMemo(
-    () => artifacts.find((a) => a.id === activeId) ?? null,
-    [artifacts, activeId],
-  );
+  const opened = activeId ? lib.opened[activeId] : undefined;
+  const draft = activeId ? lib.drafts[activeId] : undefined;
+  const listed = lib.list?.find((d) => d.id === activeId);
+  const activeTitle = opened?.doc.title ?? listed?.title ?? 'Document';
+  const busy = activeId ? lib.busy[activeId] : undefined;
+  const said = activeId ? lib.said[activeId] : undefined;
+  const text = draft?.text ?? opened?.content ?? '';
+  const note = draft?.note ?? '';
+  // Saved by someone else since these words were begun.
+  const conflict = !!draft && !!opened && draft.base !== opened.doc.version && busy === undefined;
 
-  const activeDraftDirty = useMemo(() => {
-    if (!activeArtifact) return false;
-    return isArtifactDraftDirty(activeArtifact, { text: editText, note: editNote });
-  }, [activeArtifact, editText, editNote]);
+  // What TOOL holds, and what has unsaved words but is not in that list.
+  const listedIds = new Set(lib.list?.map((d) => d.id));
+  const kept = Object.keys(lib.drafts)
+    .filter((id) => !listedIds.has(id) && lib.opened[id])
+    .map((id) => lib.opened[id].doc);
+  const cards = [...(lib.list ?? []), ...kept];
+  // Words of a document that is neither listed nor held as read.
+  const orphans = lib.list ? Object.entries(lib.drafts).filter(([id]) => !listedIds.has(id) && !lib.opened[id]) : [];
 
-  const composerDirty = isComposerDraftDirty(composer);
-
-  const updateComposer = (patch: Partial<ComposerDraft>) => {
-    setComposer((prev) => {
-      const next = { ...prev, ...patch };
-      setComposerDraft(next);
-      return next;
-    });
+  const updateComposer = (next: ComposerDraft) => {
+    setComposerDraft(next);
+    setTyped((n) => n + 1);
   };
 
   const openComposer = (templateId?: string) => {
     createGenRef.current += 1;
-    const saved = getComposerDraft();
-    let next = saved ?? { ...EMPTY_COMPOSER };
-    if (templateId) {
-      next = applyTemplateToComposer(next, templateId);
-      setComposerDraft(next);
-    }
-    setComposer(next);
-    setCreating(false);
-    setComposerProblem(null);
+    if (templateId && !lib.creating) updateComposer(applyTemplateToComposer(composer, templateId));
     setComposerOpen(true);
   };
 
   const closeComposer = () => {
-    // Draft stays stored in memory and restores on reopen.
+    // The words stay in memory and are there on reopen.
     createGenRef.current += 1;
     chats.leave(chatForRef.current);
-    setCreating(false);
-    setComposerProblem(null);
     setComposerOpen(false);
   };
 
   const discardComposer = () => {
     clearComposerDraft();
-    setComposer({ ...EMPTY_COMPOSER });
-    setComposerProblem(null);
+    dismissCreate();
+    setTyped((n) => n + 1);
   };
 
-  const openEditor = (artifact: Artifact) => {
+  const openEditor = (id: string) => {
     clearCopyTimer();
-    const savedDraft = getArtifactDraft(artifact.id);
-    setActiveId(artifact.id);
-    setEditorMode(savedDraft && isArtifactDraftDirty(artifact, savedDraft) ? 'edit' : 'preview');
-    setEditText(savedDraft ? savedDraft.text : currentContent(artifact));
-    setEditNote(savedDraft ? savedDraft.note : '');
+    setActiveId(id);
+    setEditorMode(library().drafts[id] ? 'edit' : 'preview');
     setDiffVersion(null);
-    setConfirmRestoreVersion(null);
+    setConfirmRestore(null);
+    setConfirmDelete(null);
     setCopyState('idle');
+    void readDocument(id);
   };
 
-  const handleEditTextChange = (value: string) => {
-    setEditText(value);
-    if (activeArtifact) {
-      setArtifactDraft(activeArtifact.id, { text: value, note: editNote });
-    }
+  const closeEditor = () => {
+    clearCopyTimer();
+    setActiveId(null);
   };
 
-  const handleEditNoteChange = (value: string) => {
-    setEditNote(value);
-    if (activeArtifact) {
-      setArtifactDraft(activeArtifact.id, { text: editText, note: value });
-    }
-  };
-
-  const handleDiscardDraft = () => {
-    if (!activeArtifact) return;
-    clearArtifactDraft(activeArtifact.id);
-    setEditText(currentContent(activeArtifact));
-    setEditNote('');
-  };
-
-  const handleCreate = async (e: FormEvent) => {
-    e.preventDefault();
-    if (creating) return;
+  const handleCreate = async (e?: FormEvent, anotherOne = false) => {
+    e?.preventDefault();
+    if (library().creating) return;
     const gen = ++createGenRef.current;
-    setCreating(true);
-    setComposerProblem(null);
+    const form = composer;
+    const doc = await createDocument(newDocument(form), form, anotherOne);
+    // Not confirmed: the sheet and its words stay.
+    if (!doc) return;
+    if (mountedRef.current) setTab('yours');
 
-    const created = createArtifact({
-      templateId: composer.templateId === 'blank' ? null : composer.templateId,
-      kind: composer.kind,
-      title: composer.title,
-      outline: composer.outline,
-      attribution: USER_LOCAL_ATTRIBUTION,
-    });
-
-    // Save the artifact FIRST using the latest session list so concurrent edits are never overwritten.
-    const nextList = addArtifactToSession(created);
-    if (mountedRef.current) {
-      setArtifacts(nextList);
-      clearComposerDraft();
-      setComposer({ ...EMPTY_COMPOSER });
-      setTab('yours');
-    }
-
-    if (composer.alsoStartChat) {
-      const name = shortName(created.title);
+    if (form.alsoStartChat) {
+      const name = shortName(doc.title);
       const failed = `"${name}": Artifact created, but the chat was not created`;
-      chatForRef.current = created.id;
+      chatForRef.current = doc.id;
       const words = {
         running: stillRunning('creating the chat for', name),
         failed,
         action: 'chat',
-        // The artifact is here; only its chat is looked for on the gateway.
+        // The document is saved; only its chat is looked for on the gateway.
         check: {
-          ...chatCheck(name, created.title),
+          ...chatCheck(name, doc.title),
           found: (count: number) =>
             count === 1
               ? `“${name}”: Artifact created, and its chat is in your recent chats now.`
@@ -242,12 +226,12 @@ export default function ArtifactsScreen() {
           unread: `“${name}”: Artifact created, but could not confirm that the chat was created. Check your recent chats.`,
         },
       };
-      await chats.run(created.id, words, async () => {
+      await chats.run(doc.id, words, async () => {
         await getJson<SessionRecord>(
           '/api/sessions',
           failed,
           postJson({
-            title: created.title,
+            title: doc.title,
             privacy_class: 'local_only',
             provider: 'local_builtin',
             model_id: 'qwen3-4b-local',
@@ -259,19 +243,16 @@ export default function ArtifactsScreen() {
       });
     }
 
-    if (!mountedRef.current) return;
-
-    // Do not close or overwrite a newly opened/closed sheet.
-    if (createGenRef.current === gen) {
-      setCreating(false);
+    // Do not close or overwrite a newly opened or closed sheet.
+    if (mountedRef.current && createGenRef.current === gen) {
       setComposerOpen(false);
-      openEditor(created);
+      openEditor(doc.id);
     }
   };
 
-  const chatStatus = (text: string) => (
+  const chatStatus = (words: string) => (
     <p className="m-note" role="status" style={{ minHeight: 0, overflowWrap: 'anywhere' }}>
-      {text}
+      {words}
     </p>
   );
   const chatNotes = (
@@ -287,52 +268,93 @@ export default function ArtifactsScreen() {
     </>
   );
 
-  const handleSaveVersion = () => {
-    if (!activeArtifact) return;
-    const updated = saveNewVersion(activeArtifact, {
-      content: editText,
-      note: editNote,
-      attribution: USER_LOCAL_ATTRIBUTION,
-    });
-    const nextList = updateArtifactInSession(updated);
-    setArtifacts(nextList);
-    clearArtifactDraft(activeArtifact.id);
-    setEditNote('');
-    setEditorMode('preview');
+  /** How a change ended, with its way out. */
+  const outcome = (key: string, message: { text: string; failed: boolean }, close: () => void) => (
+    <p key={key} className={message.failed ? 'm-problem' : 'm-note'} role={message.failed ? 'alert' : 'status'}>
+      <span>{message.text}</span>{' '}
+      <button type="button" className="m-text-button" aria-label={`Dismiss: ${message.text}`} onClick={close}>
+        Dismiss
+      </button>
+    </p>
+  );
+  const createOutcome = lib.createSaid && outcome('create', lib.createSaid, dismissCreate);
+  const unconfirmedList = lib.unsure.length > 0 && (
+    <div>
+      <p className="m-note">Not confirmed as saved:</p>
+      <ul>
+        {lib.unsure.map(({ key, title }) => (
+          <li key={key}>
+            {title}{' '}
+            <button type="button" className="m-text-button" aria-label={`Forget ${title}`} onClick={() => forgetCreate(key)}>
+              Forget
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+  const earlierWords = lib.keptForms.map((words, at) => (
+    <div key={at}>
+      <p className="m-note">Earlier words for a new document are still kept:</p>
+      <pre className="m-art-diff">{[words.title, words.outline].filter(Boolean).join('\n')}</pre>
+      <div className="m-art-actions">
+        <button
+          type="button"
+          className="m-pill"
+          disabled={lib.creating}
+          onClick={() => {
+            swapKeptForm(at);
+            setTyped((n) => n + 1);
+          }}
+        >
+          Use the earlier words
+        </button>
+        <button type="button" className="m-pill" onClick={() => discardKeptForm(at)}>
+          Discard the earlier words
+        </button>
+      </div>
+    </div>
+  ));
+
+  const handleRestore = (version: number) => {
+    if (!activeId) return;
+    setConfirmRestore(null);
+    setDiffVersion(null);
+    void restoreVersion(activeId, version);
   };
 
   const requestRestore = (version: number) => {
-    if (!activeArtifact) return;
-    if (activeDraftDirty) {
-      setConfirmRestoreVersion(version);
-      return;
-    }
-    handleRestore(version);
+    if (draft) setConfirmRestore(version);
+    else handleRestore(version);
   };
 
-  const handleRestore = (version: number) => {
-    if (!activeArtifact) return;
-    const updated = restoreVersion(activeArtifact, version, USER_LOCAL_ATTRIBUTION);
-    const nextList = updateArtifactInSession(updated);
-    setArtifacts(nextList);
-    clearArtifactDraft(activeArtifact.id);
-    setEditText(currentContent(updated));
-    setEditNote('');
-    setDiffVersion(null);
-    setConfirmRestoreVersion(null);
-    setEditorMode('preview');
+  const handleDelete = async () => {
+    const id = activeId;
+    const version = confirmDelete;
+    if (!id || version === null) return;
+    setConfirmDelete(null);
+    const gone = await removeDocument(id, activeTitle, version);
+    // Only the sheet of the document that was deleted.
+    if (gone) setActiveId((open) => (open === id ? null : open));
+  };
+
+  // Words typed over an older version go out under that one, with no name.
+  const exportVersion = draft?.base ?? opened?.doc.version ?? 0;
+  const exported = () => {
+    const older = exportVersion !== opened!.doc.version;
+    const doc = { ...opened!.doc, version: exportVersion };
+    return buildExportMarkdown(doc, text, older ? null : savedBy(opened!.doc.updated_by), !!draft);
   };
 
   const handleCopy = async () => {
-    if (!activeArtifact) return;
+    if (!opened) return;
     if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
       setCopyState('failed');
       return;
     }
     clearCopyTimer();
     try {
-      const contentToCopy = activeDraftDirty ? editText : undefined;
-      await navigator.clipboard.writeText(buildExportMarkdown(activeArtifact, contentToCopy));
+      await navigator.clipboard.writeText(exported());
       if (!mountedRef.current) return;
       clearCopyTimer();
       setCopyState('copied');
@@ -346,29 +368,20 @@ export default function ArtifactsScreen() {
   };
 
   const handleExport = () => {
-    if (!activeArtifact) return;
-    const contentToExport = activeDraftDirty ? editText : undefined;
-    const md = buildExportMarkdown(activeArtifact, contentToExport);
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    if (!opened) return;
+    const blob = new Blob([exported()], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    const suffix = activeDraftDirty ? `-v${activeArtifact.currentVersion}-draft` : `-v${activeArtifact.currentVersion}`;
-    a.download = `${safeFileSlug(activeArtifact.title)}${suffix}.md`;
+    a.download = `${safeFileSlug(opened.doc.title)}-v${exportVersion}${draft ? '-draft' : ''}.md`;
     a.click();
-    if (!activeDraftDirty) {
-      markArtifactExported(activeArtifact.id, activeArtifact.currentVersion);
-    }
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const activeText = activeArtifact ? currentContent(activeArtifact) : '';
-  const diffLines = useMemo(() => {
-    if (!activeArtifact || diffVersion === null) return [];
-    const target = activeArtifact.versions.find((v) => v.version === diffVersion);
-    if (!target) return [];
-    return computeLineDiff(target.content, activeText);
-  }, [activeArtifact, activeText, diffVersion]);
+  const older = activeId && diffVersion !== null ? lib.old[`${activeId}/${diffVersion}`]?.text : undefined;
+  const newest = opened?.content ?? '';
+  const diffLines = useMemo(() => (older === undefined ? [] : computeLineDiff(older, newest)), [older, newest]);
+  const composerDirty = isComposerDraftDirty(composer);
 
   return (
     <section aria-label="Artifacts">
@@ -378,7 +391,7 @@ export default function ArtifactsScreen() {
             Explore
           </button>
           <button type="button" aria-pressed={tab === 'yours'} onClick={() => setTab('yours')}>
-            Yours ({artifacts.length})
+            Yours{lib.list ? ` (${lib.list.length})` : ''}
           </button>
         </div>
         <button type="button" className="m-pill m-strong" onClick={() => openComposer()}>
@@ -389,11 +402,20 @@ export default function ArtifactsScreen() {
 
       {/* Always here, so that a screen reader hears its words change. Empty
           while a sheet, which has its own, is over the page. */}
-      {chatStatus(composerOpen || activeArtifact ? '' : statusText(changes))}
-      {!composerOpen && !activeArtifact && chatNotes}
-      {signedOutNow && (
-        <p className="m-problem" role="alert">
-          {SIGNED_OUT_COPY}
+      {chatStatus(composerOpen || activeId ? '' : statusText(changes))}
+      {!composerOpen && !activeId && (
+        <>
+          {chatNotes}
+          {createOutcome}
+          {unconfirmedList}
+          {earlierWords}
+          {Object.entries(lib.said).map(([id, message]) => outcome(id, message, () => dismiss(id)))}
+        </>
+      )}
+      {lib.held && !lib.list && (
+        <p className="m-note" role="status">
+          Your unsaved words are kept on this page and show again after you sign in. Reloading this page loses them, and
+          so does opening the sign-in link in this tab: open it in a new one.
         </p>
       )}
 
@@ -423,40 +445,59 @@ export default function ArtifactsScreen() {
             ))}
           </ul>
         </>
-      ) : artifacts.length === 0 ? (
-        <div className="m-art-empty">
-          <strong>No artifacts yet</strong>
-          <p>{UNSAVED_WARNING_COPY}</p>
-          <button type="button" className="m-pill m-strong" onClick={() => openComposer()}>
-            Make doc / deck
-          </button>
-        </div>
       ) : (
         <>
-          <p className="m-note">{UNSAVED_WARNING_COPY}</p>
+          {lib.listProblem && (
+            <div>
+              <p className="m-problem" role="alert">
+                {lib.listProblem}
+              </p>
+              <button type="button" className="m-pill" disabled={lib.listReading} onClick={() => void readList()}>
+                Try again
+              </button>
+            </div>
+          )}
+          {!lib.list && !lib.listProblem && <p className="m-note">Reading…</p>}
+          {orphans.map(([id, words]) => (
+            <div key={id}>
+              <p className="m-note">Unsaved words of a document TOOL no longer lists. Copy what you want to keep.</p>
+              <pre className="m-art-diff">{words.text}</pre>
+              <button type="button" className="m-pill" onClick={() => dropDraft(id)}>
+                Discard these words
+              </button>
+            </div>
+          ))}
+          {lib.list && cards.length === 0 && (
+            <div className="m-art-empty">
+              <strong>No documents yet</strong>
+              <p>What you make here is saved by TOOL.</p>
+              <button type="button" className="m-pill m-strong" onClick={() => openComposer()}>
+                Make doc / deck
+              </button>
+            </div>
+          )}
           <ul className="m-art-grid">
-            {artifacts.map((art) => {
-              const dirty = isArtifactDraftDirty(art, getArtifactDraft(art.id));
+            {cards.map((doc) => {
+              // Only from a text that was already read, and only if it is the newest.
+              const seen = lib.opened[doc.id];
+              const preview = seen?.doc.version === doc.version ? seen.content : null;
               return (
-                <li key={art.id} className="m-art-card">
-                  <button
-                    type="button"
-                    className="m-art-card-btn"
-                    onClick={() => openEditor(art)}
-                    aria-label={`Open ${art.title}`}
-                  >
+                <li key={doc.id} className="m-art-card">
+                  <button type="button" className="m-art-card-btn" onClick={() => openEditor(doc.id)} aria-label={`Open ${doc.title}`}>
                     <div className="m-art-badges">
-                      <span className={art.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
-                        {kindLabel(art.kind)}
+                      <span className={doc.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
+                        {kindLabel(doc.kind)}
                       </span>
-                      <span className="m-art-badge m-art-badge-ver">v{art.currentVersion}</span>
-                      {art.kind === 'deck' && (
-                        <span className="m-art-badge">{slideCount(currentContent(art))} slides</span>
-                      )}
-                      {dirty && <span className="m-art-badge">Unsaved changes</span>}
+                      <span className="m-art-badge m-art-badge-ver">v{doc.version}</span>
+                      {doc.kind === 'deck' && preview !== null && <span className="m-art-badge">{slideCount(preview)} slides</span>}
+                      {lib.drafts[doc.id] && <span className="m-art-badge">Unsaved changes</span>}
+                      {lib.list && !listedIds.has(doc.id) && <span className="m-art-badge">No longer in TOOL</span>}
                     </div>
-                    <span className="m-art-title">{art.title}</span>
-                    <span className="m-art-meta">Edited by {formatAttribution(art.lastEditedBy)}</span>
+                    <span className="m-art-title">{doc.title}</span>
+                    {preview !== null && <span className="m-art-desc">{preview.slice(0, PREVIEW)}</span>}
+                    <span className="m-art-meta">
+                      Saved by {savedBy(doc.updated_by)} · {when(doc.updated_at)}
+                    </span>
                   </button>
                 </li>
               );
@@ -467,12 +508,12 @@ export default function ArtifactsScreen() {
 
       {composerOpen && (
         <Sheet title="Make doc or deck" onClose={closeComposer}>
-          <form onSubmit={(e) => void handleCreate(e)}>
-            <p className="m-note">{UNSAVED_WARNING_COPY}</p>
+          <form ref={formRef} tabIndex={-1} onSubmit={(e) => void handleCreate(e)}>
+            <p className="m-note">{COMPOSER_COPY}</p>
             {composerDirty && (
               <div className="m-art-badges">
                 <span className="m-art-badge">Unsaved changes</span>
-                <button type="button" className="m-text-button" onClick={discardComposer} disabled={creating}>
+                <button type="button" className="m-text-button" onClick={discardComposer} disabled={lib.creating}>
                   Discard draft
                 </button>
               </div>
@@ -483,12 +524,8 @@ export default function ArtifactsScreen() {
               <select
                 id="m-art-tpl"
                 value={composer.templateId}
-                disabled={creating}
-                onChange={(e) => {
-                  const next = applyTemplateToComposer(composer, e.target.value);
-                  setComposer(next);
-                  setComposerDraft(next);
-                }}
+                disabled={lib.creating}
+                onChange={(e) => updateComposer(applyTemplateToComposer(composer, e.target.value))}
               >
                 {TEMPLATES.map((tpl) => (
                   <option key={tpl.id} value={tpl.id}>
@@ -505,8 +542,8 @@ export default function ArtifactsScreen() {
                 <select
                   id="m-art-kind"
                   value={composer.kind}
-                  disabled={creating}
-                  onChange={(e) => updateComposer({ kind: e.target.value as ArtifactKind })}
+                  disabled={lib.creating}
+                  onChange={(e) => updateComposer({ ...composer, kind: e.target.value as ArtifactKind })}
                 >
                   <option value="doc">Doc</option>
                   <option value="deck">Deck</option>
@@ -521,8 +558,10 @@ export default function ArtifactsScreen() {
                 id="m-art-title"
                 type="text"
                 value={composer.title}
-                disabled={creating}
-                onChange={(e) => updateComposer({ title: e.target.value, titleEdited: e.target.value.trim().length > 0 })}
+                disabled={lib.creating}
+                onChange={(e) =>
+                  updateComposer({ ...composer, title: e.target.value, titleEdited: e.target.value.trim().length > 0 })
+                }
                 placeholder="e.g. Q1 roadmap"
               />
             </div>
@@ -532,8 +571,8 @@ export default function ArtifactsScreen() {
               <textarea
                 id="m-art-outline"
                 value={composer.outline}
-                disabled={creating}
-                onChange={(e) => updateComposer({ outline: e.target.value })}
+                disabled={lib.creating}
+                onChange={(e) => updateComposer({ ...composer, outline: e.target.value })}
                 placeholder="Optional key points to seed the draft"
               />
             </div>
@@ -542,207 +581,282 @@ export default function ArtifactsScreen() {
               <input
                 type="checkbox"
                 checked={composer.alsoStartChat}
-                disabled={creating}
-                onChange={(e) => updateComposer({ alsoStartChat: e.target.checked })}
+                disabled={lib.creating}
+                onChange={(e) => updateComposer({ ...composer, alsoStartChat: e.target.checked })}
               />
               <span>Also create an empty Local Only chat with this title</span>
             </label>
 
-            {composerProblem && (
-              <p className="m-problem" role="alert">
-                {composerProblem}
-              </p>
+            {createOutcome}
+            {lib.createAsk === JSON.stringify(newDocument(composer)) && (
+              <div>
+                <p className="m-note">Press Make another one to send it anyway.</p>
+                <button
+                  type="button"
+                  className="m-pill"
+                  onClick={() => {
+                    // The button goes away: the focus stays in this form.
+                    formRef.current?.focus();
+                    void handleCreate(undefined, true);
+                  }}
+                >
+                  Make another one
+                </button>
+              </div>
             )}
+            {unconfirmedList}
+            {earlierWords}
             {chatStatus(statusText(changes))}
             {chatNotes}
 
             <div className="m-art-actions">
-              <button type="submit" className="m-pill m-strong" disabled={creating}>
-                {creating ? 'Creating…' : 'Create artifact'}
+              <button type="submit" className="m-pill m-strong" disabled={lib.creating}>
+                {lib.creating ? 'Creating…' : 'Create artifact'}
               </button>
               <button type="button" className="m-pill" onClick={closeComposer}>
-                {creating ? 'Close' : 'Cancel'}
+                {lib.creating ? 'Close' : 'Cancel'}
               </button>
             </div>
           </form>
         </Sheet>
       )}
 
-      {activeArtifact && (
-        <Sheet
-          title={activeArtifact.title}
-          onClose={() => {
-            clearCopyTimer();
-            setActiveId(null);
-          }}
-        >
+      {activeId && (
+        <Sheet title={activeTitle} onClose={closeEditor}>
           <div className="m-scroll">
-            <p className="m-note">{UNSAVED_WARNING_COPY}</p>
             {chatStatus(statusText(changes))}
             {chatNotes}
-            <div className="m-art-badges">
-              <span className={activeArtifact.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
-                {kindLabel(activeArtifact.kind)}
-              </span>
-              <span className="m-art-badge m-art-badge-ver">v{activeArtifact.currentVersion}</span>
-              {activeArtifact.kind === 'deck' && (
-                <span className="m-art-badge">{slideCount(activeText)} slides</span>
-              )}
-              {activeDraftDirty && <span className="m-art-badge">Unsaved changes</span>}
-            </div>
-            <p className="m-art-meta">
-              Created by {formatAttribution(activeArtifact.createdBy)} · Last edited by{' '}
-              {formatAttribution(activeArtifact.lastEditedBy)}
-            </p>
-
-            <div className="m-switch m-art-switch" role="group" aria-label="Editor view">
-              <button type="button" aria-pressed={editorMode === 'preview'} onClick={() => setEditorMode('preview')}>
-                Preview
-              </button>
-              <button
-                type="button"
-                aria-pressed={editorMode === 'edit'}
-                onClick={() => setEditorMode('edit')}
-              >
-                Edit
-              </button>
-              <button type="button" aria-pressed={editorMode === 'history'} onClick={() => setEditorMode('history')}>
-                History ({activeArtifact.versions.length})
-              </button>
-            </div>
-
-            <div className="m-art-actions">
-              <button type="button" className="m-pill" onClick={() => void handleCopy()}>
-                {copyState === 'copied' ? 'Copied' : activeDraftDirty ? 'Copy draft Markdown' : 'Copy Markdown'}
-              </button>
-              <button type="button" className="m-pill" onClick={handleExport}>
-                {activeDraftDirty ? 'Export draft .md' : 'Export .md'}
-              </button>
-            </div>
-
-            {copyState === 'failed' && (
-              <p className="m-problem" role="alert">
-                Could not copy to clipboard. Select the text or use Export .md.
-              </p>
-            )}
-
-            {editorMode === 'preview' && (
-              <div className="m-art-preview" style={{ marginTop: '0.75rem' }}>
-                <MarkdownRenderer content={activeText} />
+            {said && outcome(activeId, said, () => dismiss(activeId))}
+            {lib.openProblem[activeId] && (
+              <div>
+                <p className="m-problem" role="alert">
+                  {lib.openProblem[activeId]}
+                  {opened ? ' What is shown was read earlier.' : ''}
+                </p>
+                <button type="button" className="m-pill" onClick={() => void readDocument(activeId)}>
+                  Try again
+                </button>
               </div>
             )}
+            {!opened && !lib.openProblem[activeId] && <p className="m-note">Reading…</p>}
 
-            {editorMode === 'edit' && (
-              <div>
-                <div className="m-art-field">
-                  <label htmlFor="m-art-body">
-                    {activeArtifact.kind === 'deck' ? 'Slides (separate with ---)' : 'Markdown'}
-                  </label>
-                  <textarea
-                    id="m-art-body"
-                    value={editText}
-                    onChange={(e) => handleEditTextChange(e.target.value)}
-                  />
+            {opened && (
+              <>
+                {draft && <p className="m-note">{UNSAVED_WARNING_COPY}</p>}
+                <div className="m-art-badges">
+                  <span className={opened.doc.kind === 'deck' ? 'm-art-badge m-art-badge-deck' : 'm-art-badge'}>
+                    {kindLabel(opened.doc.kind)}
+                  </span>
+                  <span className="m-art-badge m-art-badge-ver">v{opened.doc.version}</span>
+                  {opened.doc.kind === 'deck' && <span className="m-art-badge">{slideCount(opened.content)} slides</span>}
+                  {draft && <span className="m-art-badge">Unsaved changes</span>}
                 </div>
-                <div className="m-art-field">
-                  <label htmlFor="m-art-note">Version note</label>
-                  <input
-                    id="m-art-note"
-                    type="text"
-                    value={editNote}
-                    onChange={(e) => handleEditNoteChange(e.target.value)}
-                    placeholder="What changed?"
-                  />
-                </div>
-                <div className="m-art-actions">
-                  <button type="button" className="m-pill m-strong" onClick={handleSaveVersion}>
-                    Save as v{activeArtifact.currentVersion + 1}
-                  </button>
-                  {activeDraftDirty && (
-                    <button type="button" className="m-pill" onClick={handleDiscardDraft}>
-                      Discard
-                    </button>
-                  )}
-                  <button type="button" className="m-pill" onClick={() => setEditorMode('preview')}>
+                <p className="m-art-meta">
+                  Created by {savedBy(opened.doc.created_by)} · Last saved by {savedBy(opened.doc.updated_by)}
+                </p>
+
+                {conflict && (
+                  <div>
+                    <p className="m-problem" role="alert">
+                      A newer version was saved after you began typing. Your words are under Edit. Choose which to keep.
+                    </p>
+                    <p className="m-art-meta">
+                      Saved as version {opened.doc.version} by {savedBy(opened.doc.updated_by)}:
+                    </p>
+                    <pre className="m-art-diff">{opened.content}</pre>
+                    <div className="m-art-actions">
+                      <button
+                        type="button"
+                        className="m-pill m-strong"
+                        onClick={() => void saveVersion(activeId, text, note.trim(), opened.doc.version)}
+                      >
+                        Save mine as v{opened.doc.version + 1}
+                      </button>
+                      <button type="button" className="m-pill" onClick={() => dropDraft(activeId)}>
+                        Keep the saved version
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="m-switch m-art-switch" role="group" aria-label="Editor view">
+                  <button type="button" aria-pressed={editorMode === 'preview'} onClick={() => setEditorMode('preview')}>
                     Preview
                   </button>
+                  <button type="button" aria-pressed={editorMode === 'edit'} onClick={() => setEditorMode('edit')}>
+                    Edit
+                  </button>
+                  <button type="button" aria-pressed={editorMode === 'history'} onClick={() => setEditorMode('history')}>
+                    History ({opened.versions.length})
+                  </button>
                 </div>
-              </div>
-            )}
 
-            {editorMode === 'history' && (
-              <div style={{ marginTop: '0.75rem' }}>
-                {activeArtifact.versions.map((ver) => (
-                  <article key={ver.version} className="m-art-version">
-                    <div className="m-art-badges">
-                      <span className="m-art-badge m-art-badge-ver">v{ver.version}</span>
-                      {ver.version === activeArtifact.currentVersion && (
-                        <span className="m-art-badge">Current</span>
-                      )}
+                <div className="m-art-actions">
+                  <button type="button" className="m-pill" onClick={() => void handleCopy()}>
+                    {copyState === 'copied' ? 'Copied' : draft ? 'Copy draft Markdown' : 'Copy Markdown'}
+                  </button>
+                  <button type="button" className="m-pill" onClick={handleExport}>
+                    {draft ? 'Export draft .md' : 'Export .md'}
+                  </button>
+                  <button
+                    type="button"
+                    className="m-pill"
+                    disabled={busy !== undefined}
+                    onClick={() => setConfirmDelete(opened.doc.version)}
+                  >
+                    Delete
+                  </button>
+                </div>
+
+                {confirmDelete !== null && (
+                  <div className="m-art-actions">
+                    <span className="m-problem" role="alert">
+                      Delete “{opened.doc.title}” and all its versions?{draft ? ' Your unsaved words are deleted too.' : ''}{' '}
+                      This cannot be undone.
+                    </span>
+                    <button type="button" className="m-pill m-strong" onClick={() => void handleDelete()}>
+                      Delete “{shortName(opened.doc.title)}”
+                    </button>
+                    <button type="button" className="m-pill" onClick={() => setConfirmDelete(null)}>
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
+                {copyState === 'failed' && (
+                  <p className="m-problem" role="alert">
+                    Could not copy to clipboard. Select the text or use Export .md.
+                  </p>
+                )}
+
+                {editorMode === 'preview' && (
+                  <div className="m-art-preview" style={{ marginTop: '0.75rem' }}>
+                    <MarkdownRenderer content={opened.content} />
+                  </div>
+                )}
+
+                {editorMode === 'edit' && (
+                  <div>
+                    <div className="m-art-field">
+                      <label htmlFor="m-art-body">
+                        {opened.doc.kind === 'deck' ? 'Slides (separate with ---)' : 'Markdown'}
+                      </label>
+                      <textarea id="m-art-body" value={text} onChange={(e) => typed(activeId, e.target.value, note)} />
                     </div>
-                    <div className="m-art-desc">{ver.note}</div>
-                    <div className="m-art-meta">
-                      {formatAttribution(ver.attribution)} · {new Date(ver.createdAt).toLocaleString()}
+                    <div className="m-art-field">
+                      <label htmlFor="m-art-note">Version note</label>
+                      <input
+                        id="m-art-note"
+                        type="text"
+                        value={note}
+                        onChange={(e) => typed(activeId, text, e.target.value)}
+                        placeholder="What changed?"
+                      />
                     </div>
-                    {ver.version !== activeArtifact.currentVersion && (
-                      <div className="m-art-actions">
-                        <button
-                          type="button"
-                          className="m-pill"
-                          aria-label={
-                            diffVersion === ver.version
-                              ? `Hide diff for v${ver.version}`
-                              : `Diff v${ver.version} vs current`
-                          }
-                          onClick={() => setDiffVersion(diffVersion === ver.version ? null : ver.version)}
-                        >
-                          {diffVersion === ver.version ? 'Hide diff' : 'Diff vs current'}
-                        </button>
+                    <div className="m-art-actions">
+                      {!conflict && (
                         <button
                           type="button"
                           className="m-pill m-strong"
-                          aria-label={`Restore v${ver.version} as v${activeArtifact.currentVersion + 1}`}
-                          onClick={() => requestRestore(ver.version)}
+                          disabled={!draft || busy !== undefined}
+                          onClick={() => draft && void saveVersion(activeId, text, note.trim(), draft.base)}
                         >
-                          Restore as v{activeArtifact.currentVersion + 1}
+                          {busy ?? `Save as v${opened.doc.version + 1}`}
                         </button>
-                      </div>
-                    )}
-                    {confirmRestoreVersion === ver.version && (
-                      <div className="m-art-actions">
-                        <span className="m-problem" role="alert">
-                          You have unsaved edits. Restore anyway?
-                        </span>
-                        <button type="button" className="m-pill m-strong" onClick={() => handleRestore(ver.version)}>
-                          Restore
+                      )}
+                      {draft && (
+                        <button type="button" className="m-pill" disabled={busy !== undefined} onClick={() => dropDraft(activeId)}>
+                          Discard
                         </button>
-                        <button type="button" className="m-pill" onClick={() => setConfirmRestoreVersion(null)}>
-                          Cancel
-                        </button>
-                      </div>
-                    )}
-                    {diffVersion === ver.version && (
-                      <pre className="m-art-diff" aria-label={`Diff from v${ver.version} to current`}>
-                        {diffLines.map((line, i) => (
-                          <div
-                            key={i}
-                            className={
-                              line.type === 'added'
-                                ? 'm-art-diff-add'
-                                : line.type === 'removed'
-                                  ? 'm-art-diff-rem'
-                                  : undefined
-                            }
-                          >
-                            {line.type === 'added' ? '+ ' : line.type === 'removed' ? '- ' : '  '}
-                            {line.text}
+                      )}
+                      <button type="button" className="m-pill" onClick={() => setEditorMode('preview')}>
+                        Preview
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {editorMode === 'history' && (
+                  <div style={{ marginTop: '0.75rem' }}>
+                    {[...opened.versions].reverse().map((ver) => (
+                      <article key={ver.version} className="m-art-version">
+                        <div className="m-art-badges">
+                          <span className="m-art-badge m-art-badge-ver">v{ver.version}</span>
+                          {ver.version === opened.doc.version && <span className="m-art-badge">Current</span>}
+                        </div>
+                        <div className="m-art-desc">{ver.note}</div>
+                        <div className="m-art-meta">
+                          {savedBy(ver.made_by)} · {when(ver.made_at)}
+                        </div>
+                        {ver.version !== opened.doc.version && (
+                          <div className="m-art-actions">
+                            <button
+                              type="button"
+                              className="m-pill"
+                              aria-label={
+                                diffVersion === ver.version ? `Hide diff for v${ver.version}` : `Diff v${ver.version} vs current`
+                              }
+                              onClick={() => {
+                                if (diffVersion === ver.version) return setDiffVersion(null);
+                                setDiffVersion(ver.version);
+                                void readVersion(activeId, ver.version);
+                              }}
+                            >
+                              {diffVersion === ver.version ? 'Hide diff' : 'Diff vs current'}
+                            </button>
+                            <button
+                              type="button"
+                              className="m-pill m-strong"
+                              disabled={busy !== undefined}
+                              aria-label={`Restore v${ver.version} as v${opened.doc.version + 1}`}
+                              onClick={() => requestRestore(ver.version)}
+                            >
+                              Restore as v{opened.doc.version + 1}
+                            </button>
                           </div>
-                        ))}
-                      </pre>
-                    )}
-                  </article>
-                ))}
-              </div>
+                        )}
+                        {lib.old[`${activeId}/${ver.version}`]?.problem && (
+                          <p className="m-problem" role="alert">
+                            {lib.old[`${activeId}/${ver.version}`].problem}
+                          </p>
+                        )}
+                        {confirmRestore === ver.version && (
+                          <div className="m-art-actions">
+                            <span className="m-problem" role="alert">
+                              Your unsaved words are thrown away. Restore anyway?
+                            </span>
+                            <button type="button" className="m-pill m-strong" onClick={() => handleRestore(ver.version)}>
+                              Restore
+                            </button>
+                            <button type="button" className="m-pill" onClick={() => setConfirmRestore(null)}>
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                        {diffVersion === ver.version && older !== undefined && (
+                          <pre className="m-art-diff" aria-label={`Diff from v${ver.version} to current`}>
+                            {diffLines.map((line, i) => (
+                              <div
+                                key={i}
+                                className={
+                                  line.type === 'added'
+                                    ? 'm-art-diff-add'
+                                    : line.type === 'removed'
+                                      ? 'm-art-diff-rem'
+                                      : undefined
+                                }
+                              >
+                                {line.type === 'added' ? '+ ' : line.type === 'removed' ? '- ' : '  '}
+                                {line.text}
+                              </div>
+                            ))}
+                          </pre>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </Sheet>
