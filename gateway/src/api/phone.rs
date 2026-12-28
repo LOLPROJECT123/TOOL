@@ -371,8 +371,14 @@ pub fn build_lanes(snap: &InboxSnapshot, now: DateTime<Utc>) -> Vec<Lane> {
 }
 
 async fn lanes_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
-    let lanes = build_lanes(&state.inbox.snapshot(&state.db), Utc::now());
-    Json(json!({ "lanes": lanes })).into_response()
+    let snapshot = match state.inbox.snapshot(&state.db) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            tracing::warn!(cause = %format!("{e:#}"), "Could not read what needs you.");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read what needs you.");
+        }
+    };
+    Json(json!({ "lanes": build_lanes(&snapshot, Utc::now()) })).into_response()
 }
 
 #[cfg(test)]

@@ -1032,7 +1032,7 @@ async fn approvals_are_bound_to_the_requesting_agent() {
     // The inbox card names the requester.
     let id3 = agent_request_approval(&e, &tok_b, write_req("s1", "c.txt")).await;
     let inbox = crate::inbox::InboxState::open(&e.data_dir.join("harness.db"), ROOT).unwrap();
-    let snap = serde_json::to_value(inbox.snapshot(&e.db)).unwrap().to_string();
+    let snap = serde_json::to_value(inbox.snapshot(&e.db).unwrap()).unwrap().to_string();
     assert!(snap.contains("asked by agent:other"), "{snap}");
     let _ = id3;
 }

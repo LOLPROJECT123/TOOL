@@ -1479,7 +1479,13 @@ impl AttachStream {
 /// live frames until the run ends. Every run frame carries `id: <epoch>:<seq>`
 /// (usable as `?cursor=` or `Last-Event-ID`). Dropping this stream only drops
 /// the subscriber; the run itself keeps going.
-fn run_sse_response(hub: RunHub, session_id: String, status: &str, a: Attachment) -> axum::response::Response {
+fn run_sse_response(
+    hub: RunHub,
+    session_id: String,
+    status: &str,
+    needs_you_unknown: bool,
+    a: Attachment,
+) -> axum::response::Response {
     let mut st = AttachStream {
         hub,
         session_id: session_id.clone(),
@@ -1490,7 +1496,7 @@ fn run_sse_response(hub: RunHub, session_id: String, status: &str, a: Attachment
         done: false,
     };
     st.pending.push_back(SseEvent::default().event("snapshot").data(
-        serde_json::json!({ "session_id": session_id, "status": status, "run": a.snapshot, "reset": a.reset })
+        serde_json::json!({ "session_id": session_id, "status": status, "needs_you_unknown": needs_you_unknown, "run": a.snapshot, "reset": a.reset })
             .to_string(),
     ));
     if !a.reset {
@@ -1527,17 +1533,24 @@ fn run_sse_response(hub: RunHub, session_id: String, status: &str, a: Attachment
     Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
 }
 
-fn session_has_open_needs_you(state: &AppState, session_id: &str) -> bool {
-    state
+fn session_has_open_needs_you(state: &AppState, session_id: &str) -> anyhow::Result<bool> {
+    Ok(state
         .inbox
-        .snapshot(&state.db)
+        .snapshot(&state.db)?
         .needs_you
         .iter()
-        .any(|c| c.session_id == session_id)
+        .any(|c| c.session_id == session_id))
 }
 
-fn registry_status(state: &AppState, session_id: &str, db_status: &str, run: Option<&RunSnapshot>) -> &'static str {
-    session_status(run, db_status, session_has_open_needs_you(state, session_id))
+/// Whether the chat has a card waiting; `None` when that could not be read
+/// and a reply is being written, which is answered with all the same so that
+/// it can be shown and stopped. With no such reply a failed read is an error.
+fn needs_you_of(state: &AppState, session_id: &str, working: bool) -> Result<Option<bool>, axum::response::Response> {
+    match session_has_open_needs_you(state, session_id) {
+        Ok(needs_you) => Ok(Some(needs_you)),
+        Err(_) if working => Ok(None),
+        Err(e) => Err(inbox_unread(&e)),
+    }
 }
 
 /// `GET /api/sessions/{id}/run`: registry status and live run snapshot.
@@ -1548,8 +1561,14 @@ async fn get_session_run(State(state): State<AppState>, Path(session_id): Path<S
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     };
     let run = state.agents.runs.snapshot(&session_id);
-    let status = registry_status(&state, &session_id, &session.status, run.as_ref());
-    Json(serde_json::json!({ "session_id": session_id, "status": status, "run": run })).into_response()
+    let working = run.as_ref().is_some_and(|r| r.state == RunState::Working);
+    let needs_you = match needs_you_of(&state, &session_id, working) {
+        Ok(needs_you) => needs_you,
+        Err(unread) => return unread,
+    };
+    let status = session_status(run.as_ref(), &session.status, needs_you.unwrap_or(false));
+    Json(serde_json::json!({ "session_id": session_id, "status": status, "needs_you_unknown": needs_you.is_none(), "run": run }))
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1590,17 +1609,25 @@ async fn attach_session_run(
         },
     };
     let hub = state.agents.runs.clone();
+    // Read before attaching: attaching marks a finished reply as seen.
+    let working = hub.snapshot(&session_id).is_some_and(|r| r.state == RunState::Working);
+    let needs_you = match needs_you_of(&state, &session_id, working) {
+        Ok(needs_you) => needs_you,
+        Err(unread) => return unread,
+    };
+    let unknown = needs_you.is_none();
+    let needs_you = needs_you.unwrap_or(false);
     match hub.attach(&session_id, cursor.as_ref()) {
         Some(a) => {
-            let status = registry_status(&state, &session_id, &session.status, Some(&a.snapshot));
-            run_sse_response(hub, session_id, status, a)
+            let status = session_status(Some(&a.snapshot), &session.status, needs_you);
+            run_sse_response(hub, session_id, status, unknown, a)
         }
         None => {
             // No run in memory (never streamed here, or from before a
             // restart): the persisted events are the whole story.
-            let status = registry_status(&state, &session_id, &session.status, None);
+            let status = session_status(None, &session.status, needs_you);
             let mut evs = vec![SseEvent::default().event("snapshot").data(
-                serde_json::json!({ "session_id": session_id, "status": status, "run": null, "reset": cursor.is_some() })
+                serde_json::json!({ "session_id": session_id, "status": status, "needs_you_unknown": unknown, "run": null, "reset": cursor.is_some() })
                     .to_string(),
             )];
             if cursor.is_some() {
@@ -2293,7 +2320,7 @@ pub(crate) async fn stream_message(
     hub.set_abort(&session_id, &epoch, handle.abort_handle());
 
     let status = if hub.is_working(&session_id) { "working" } else { "idle" };
-    run_sse_response(hub, session_id, status, attachment)
+    run_sse_response(hub, session_id, status, false, attachment)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2460,8 +2487,18 @@ async fn list_approvals(_owner: crate::principal::OwnerOnly, State(state): State
     }
 }
 
-async fn get_inbox_snapshot(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.inbox.snapshot(&state.db))
+const INBOX_UNREAD: &str = "Could not read what needs you.";
+
+fn inbox_unread(cause: &anyhow::Error) -> axum::response::Response {
+    tracing::warn!(cause = %format!("{cause:#}"), "{INBOX_UNREAD}");
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": INBOX_UNREAD }))).into_response()
+}
+
+async fn get_inbox_snapshot(State(state): State<AppState>) -> axum::response::Response {
+    match state.inbox.snapshot(&state.db) {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(e) => inbox_unread(&e),
+    }
 }
 
 async fn stream_inbox_counts(State(state): State<AppState>) -> impl IntoResponse {
@@ -2469,10 +2506,13 @@ async fn stream_inbox_counts(State(state): State<AppState>) -> impl IntoResponse
         if !first {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        let counts = state.inbox.snapshot(&state.db).counts;
-        let ev = SseEvent::default()
-            .event("counts")
-            .data(serde_json::to_string(&counts).unwrap_or_else(|_| "{}".into()));
+        // No counts are sent for an inbox that could not be read.
+        let ev = match state.inbox.snapshot(&state.db) {
+            Ok(snapshot) => SseEvent::default()
+                .event("counts")
+                .data(serde_json::to_string(&snapshot.counts).unwrap_or_else(|_| "{}".into())),
+            Err(_) => SseEvent::default().event("counts-unknown").data("{}"),
+        };
         Some((Ok::<SseEvent, Infallible>(ev), (state, false)))
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
