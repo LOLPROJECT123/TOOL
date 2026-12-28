@@ -53,6 +53,10 @@ import { AutoCompactNotices, AutoCompactPanel } from './components/autocompact/A
 import { useSlashCommands, type BranchResult } from './components/CommandMenu';
 import { OwnCommandsCard } from './components/OwnCommandsCard';
 import { BtwPanel } from './components/BtwPanel';
+import { SideQuestionPanel } from './components/quote-side/SideQuestionPanel';
+import { passageFrom } from './components/quote-side/passage';
+import { sanitizeQuoteWithMeta } from './components/quote-side/logic';
+import type { QuoteItem } from './components/quote-side/types';
 import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
 import { UNCONFIRMED_ADD } from './components/coreHelpers';
 import {
@@ -308,6 +312,23 @@ export default function App() {
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
   // Side question panel (#110): the chat it was opened for and its first question.
   const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
+  // "Ask about this": the passage of a reply the side panel is open on. One
+  // side panel shows at a time.
+  const [passage, setPassage] = useState<{ sid: string; quote: QuoteItem; opener: HTMLElement; n: number } | null>(null);
+  const askAbout = (ev: EventRecord, button: HTMLElement) => {
+    if (!activeSessionId) return;
+    const marked = passageFrom(button, String(ev.payload?.text ?? ''), window.getSelection?.() ?? null);
+    const { text, shortened } = sanitizeQuoteWithMeta(marked);
+    if (!text) return;
+    const n = Date.now();
+    setBtw(null);
+    setPassage({
+      sid: activeSessionId,
+      n,
+      opener: button,
+      quote: { id: `${ev.id}-${n}`, messageId: String(ev.id), messageLabel: `Reply #${ev.seq}`, author: 'assistant', text, shortened, createdAt: n },
+    });
+  };
   const preloadTimer = useRef<number | null>(null);
 
   // Before the page is painted, so it is never shown in the other look first.
@@ -1556,7 +1577,9 @@ export default function App() {
       agents: () => setTab('agents'),
       eval: () => setTab('benchmark'),
       btw: (question) => {
-        if (activeSessionId) setBtw({ sid: activeSessionId, question, n: Date.now() });
+        if (!activeSessionId) return;
+        setPassage(null);
+        setBtw({ sid: activeSessionId, question, n: Date.now() });
       },
     },
   });
@@ -1877,6 +1900,14 @@ export default function App() {
                             >
                               Go deeper
                             </button>
+                            <button
+                              className="btn sm"
+                              // Pressing it would otherwise take the marking away.
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={(e) => askAbout(ev, e.currentTarget)}
+                            >
+                              Ask about this
+                            </button>
                           </>
                         )}
                       </div>
@@ -2039,7 +2070,21 @@ export default function App() {
                   onAddToChat={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
                 />
               )}
-              {btw && btw.sid === activeSessionId && autoOn && <p className="muted-sm">{SIDE_NOTE}</p>}
+              {passage?.sid === activeSessionId && (
+                <SideQuestionPanel
+                  key={passage.n}
+                  sessionId={passage.sid}
+                  initialQuote={passage.quote}
+                  opener={passage.opener}
+                  models={modelOptions}
+                  current={autoOn || (auto.unknown && !pinModel) ? NO_MODEL_NAMED : selectedModel}
+                  checkCurrent={sideModel}
+                  privacyClass={sentAs}
+                  onClose={() => setPassage(null)}
+                  onPromoteToMain={(t) => handlePromptChange(prompt ? `${prompt}\n\n${t}` : t)}
+                />
+              )}
+              {(btw?.sid === activeSessionId || passage?.sid === activeSessionId) && autoOn && <p className="muted-sm">{SIDE_NOTE}</p>}
               {chatQueue.panel}
               {slash.menu}
               <div role="status" style={{ width: '100%', maxWidth: 780, margin: '0 auto' }}>

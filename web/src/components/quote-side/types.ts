@@ -86,12 +86,15 @@ export interface SideQuestionItem extends BtwItem {
   quote?: QuoteItem | null;
   /** True when the excerpt had to be shortened to fit the length limit. */
   quoteShortened?: boolean;
+  quoteSent?: number;
 }
 
 export interface BtwQuestionResult {
   question: string;
   quoteShortened: boolean;
   quoteOmitted: boolean;
+  /** Characters of the passage that are in `question`. */
+  quoteSent?: number;
 }
 
 export interface BtwModel {
@@ -100,15 +103,6 @@ export interface BtwModel {
   label: string;
   residency: string;
   endpoint?: string;
-}
-
-export interface EphemeralAskResult {
-  answer: string;
-  model?: string;
-  provider?: string;
-  residency?: string;
-  cost_usd?: number;
-  cost_source?: string;
 }
 
 export interface KeyboardShortcutLike {

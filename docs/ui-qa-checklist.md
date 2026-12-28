@@ -202,11 +202,23 @@ These components exist on `main`, but nothing mounts them in `web/src/App.tsx`, 
 - [ ] `useFocusTrap` traps `Tab`/`Shift+Tab` inside sheets/dialogs, closes only the topmost trap on `Escape`, ignores hidden/inert elements, and restores focus on close; `rovingTabIndexKeyDown` is RTL-aware for horizontal arrows.
 - [ ] Pure WCAG 2.2 AA audit helpers in `src/i18n/a11yAudit.ts` verify contrast (`>= 4.5:1` normal, `>= 3.0:1` large), heading order, `44×44 px` touch targets, and accessible names.
 
-### Quote + Side Question (`src/components/quote-side`, PR #178)
+### Quote toolbar and chips (`src/components/quote-side`, PR #178)
 - [ ] `SelectionToolbar` tracks text selections inside `[data-message-id]` elements, clamps the floating toolbar to the viewport, supports `Ctrl+L` / `Cmd+L` (Quote) and `Ctrl+E` / `Cmd+E` (Side Question) plus `Escape`, and adapts touch/long-press handling on coarse pointers.
 - [ ] `QuoteChipsBar` displays attached quotes with editable text (`MAX_QUOTE_CHARS`), `"Edited"` / `"Shortened to fit"` indicators, remove / clear-all controls, and jump-to-source message links.
-- [ ] `SideQuestionPanel` supports dockable desktop `panel` mode and mobile `sheet` mode, `/btw <question>` auto-ask, optional `"Promote to main"` (prefills main composer without auto-sending), and `ephemeral` temporary-chat mode (no `/api/btw/history` or `/api/btw/ask` persistence calls).
-- [ ] Paid-model selection is blocked when `ephemeral` or restricted by `privacyClass` (Local Only); 403 and gateway errors display plain-language messages via `problemText`.
+
+---
+
+## Ask about this (desktop layout)
+
+`SideQuestionPanel` is mounted in `web/src/App.tsx`. The phone layout does not offer it.
+- [ ] "Ask about this" under a reply opens the panel with the marked passage (or the whole reply) as a quote and an empty question; nothing is sent until Ask.
+- [ ] A cut passage says how many characters are sent; an edited one is marked "edited".
+- [ ] While the model is being checked, the panel says closing means the question is not sent; once sent, that closing does not stop it.
+- [ ] Stop ends the question under way, and says when it could not confirm that.
+- [ ] A paid model is offered only where paid use is allowed, and is picked for one question.
+- [ ] Earlier side questions that cannot be read are said, with "Try again".
+- [ ] "Add answer to composer" only fills the message box, and says when the answer was cut at 1500 characters.
+- [ ] Close and Escape give the focus back to the button that opened the panel.
 
 ---
 

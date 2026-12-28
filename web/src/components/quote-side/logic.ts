@@ -357,7 +357,7 @@ function truncateBlockquotedExcerpt(prefixed: string, maxCodePoints: number): st
  */
 export function buildBtwQuestionWithQuote(
   question: string,
-  quote: Pick<QuoteItem, 'messageLabel' | 'text'> | null | undefined,
+  quote: Pick<QuoteItem, 'messageLabel' | 'text' | 'edited'> | null | undefined,
   maxChars = MAX_BTW_QUESTION,
 ): BtwQuestionResult {
   const cleanQuestion = question.trim();
@@ -384,7 +384,7 @@ export function buildBtwQuestionWithQuote(
   const cleanQuote = sliceCodePoints(rawCleanQuote, MAX_QUOTE_CHARS);
   const cappedByQuoteLimit = codePointLength(rawCleanQuote) > codePointLength(cleanQuote);
 
-  const label = sanitizeQuoteLabel(quote.messageLabel, 'chat message');
+  const label = sanitizeQuoteLabel(quote.messageLabel, 'chat message') + (quote.edited ? ' (edited)' : '');
   const header = `${BTW_QUOTE_HEADER_PREFIX}Source: ${label}\n`;
   const overhead = codePointLength(header) + codePointLength(BTW_QUOTE_FOOTER);
   const availableForQuote = maxChars - overhead - codePointLength(cleanQuestion);
@@ -408,6 +408,8 @@ export function buildBtwQuestionWithQuote(
     question: `${header}${excerpt}${BTW_QUOTE_FOOTER}${cleanQuestion}`,
     quoteShortened: cappedByQuoteLimit || needsShortening,
     quoteOmitted: false,
+    // Without the "> " of each line and the closing ellipsis.
+    quoteSent: codePointLength(needsShortening ? excerpt.replace(/^> /gm, '').replace(/…$/, '') : cleanQuote),
   };
 }
 
@@ -458,6 +460,9 @@ export function parseSavedBtwQuestion(rawQuestion: string): ParsedBtwQuestion | 
   return { quoteLabel, quoteText, question };
 }
 
+/** The most of an answer that goes to the message box. */
+export const MAX_PROMOTED_ANSWER = 1500;
+
 /**
  * Format a side-question answer (and optionally its quote) as plain text for
  * composer prefill. Never auto-sends. Marks unbacked answers honestly.
@@ -465,10 +470,10 @@ export function parseSavedBtwQuestion(rawQuestion: string): ParsedBtwQuestion | 
 export function buildPromoteText(
   mode: PromoteMode,
   item: { question: string; answer: string; model: string; backed: boolean },
-  quote?: Pick<QuoteItem, 'messageLabel' | 'text'> | null,
+  quote?: Pick<QuoteItem, 'messageLabel' | 'text' | 'edited'> | null,
 ): string {
   const mark = item.backed ? '' : ' (not backed by recorded data)';
-  const answer = sliceCodePoints(item.answer, 1500);
+  const answer = sliceCodePoints(item.answer, MAX_PROMOTED_ANSWER);
   const modelPart = item.model ? `${item.model}${mark}` : mark ? mark.trimStart() : 'unknown model';
   const ownQuestion = extractOwnBtwQuestion(item.question);
   const answerBlock = `Side question: ${ownQuestion}\nAnswer (${modelPart}): ${answer}`;
@@ -476,7 +481,7 @@ export function buildPromoteText(
   if (mode === 'quote_and_answer' && quote) {
     const cleanQuote = sanitizeQuoteText(quote.text);
     if (cleanQuote) {
-      const label = sanitizeQuoteLabel(quote.messageLabel, 'message');
+      const label = sanitizeQuoteLabel(quote.messageLabel, 'message') + (quote.edited ? ' (edited)' : '');
       const quotedLines = formatBlockquotedExcerpt(cleanQuote);
       return `> Quoted from ${label}:\n${quotedLines}\n\n${answerBlock}`;
     }
