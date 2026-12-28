@@ -381,7 +381,6 @@ impl SecretVault {
     /// again. A store that says nothing counts as having removed it, and the
     /// Linux Secret Service says nothing for a locked key whose unlock dialog
     /// was closed: that key stays there.
-    #[allow(dead_code)] // The page's answer to a removal comes in its own change.
     pub fn remove_key(&self, provider: &str) -> Result<()> {
         let _one_at_a_time = self.one_writer();
         self.delete_from_store(provider)?;
