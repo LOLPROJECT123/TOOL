@@ -62,6 +62,19 @@ one while a reply is being written.
 - The list of changed files covers the whole shared workspace, not only this
   chat, also when you pick a paid model.
 
+### Ask about this
+
+On the desktop layout, mark a passage in a reply and press "Ask about this"
+under it. With nothing marked, the whole reply is taken. A panel opens with the
+passage as a quote and an empty question; nothing is sent until you press Ask.
+
+- The passage goes as part of the question's own text, as if you had typed it.
+  At most the first 1200 characters are sent, and the panel says when it was cut.
+- The answer stays in the panel. "Add answer to composer" only puts text in the
+  message box.
+- Stop ends a question under way. Closing the panel does not stop an answer that
+  is on its way.
+
 ## Branching a chat (`/branch`)
 
 `/branch` makes a copy of the open chat and opens the copy. The first chat stays
