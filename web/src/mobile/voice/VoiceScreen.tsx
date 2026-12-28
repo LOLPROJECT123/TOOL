@@ -33,9 +33,8 @@ import {
 import type { VoiceProviderInfo, VoiceSettings, VoiceSttResult, VoiceTtsResult } from './logic';
 import { AIRPLANE_BADGE, TREATED_AS_ON, airplaneHolds } from '../../components/airplane';
 import { onShownAgain } from '../../components/shownAgain';
+import RecordCard from './RecordCard';
 import './voice.css';
-
-const MIC_PATH = 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3ZM6 11a6 6 0 0 0 12 0M12 17v4M8 21h8';
 
 export default function VoiceScreen(_props: ScreenProps) {
   const [providers, setProviders] = useState<VoiceProviderInfo[]>([]);
@@ -451,13 +450,7 @@ export default function VoiceScreen(_props: ScreenProps) {
         </div>
       )}
 
-      <section className="m-voice-notice" aria-label="Phone microphone status">
-        <Icon path={MIC_PATH} size={28} />
-        <p className="m-voice-notice-title">Talking to TOOL from the phone isn&apos;t possible yet.</p>
-        <p className="m-voice-sub">
-          You can still transcribe a .wav file that is already in your workspace, turn text into a .wav file in your workspace, or run a local voice check below.
-        </p>
-      </section>
+      <RecordCard reloadKey={settings?.enabled} />
 
       <section className="m-voice-card" aria-label="Speech to text">
         <h2>Speech to text</h2>
