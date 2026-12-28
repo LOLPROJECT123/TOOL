@@ -108,6 +108,12 @@ fn name_ok(s: &str, max: usize, extra: &[char]) -> bool {
         && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.') || extra.contains(&c))
 }
 
+/// The shape of the `<name>` in a rule's `egress:<name>` key. The key stores
+/// go by it too.
+pub(crate) fn secret_name_ok(name: &str) -> bool {
+    name_ok(name, 64, &[])
+}
+
 fn header_ok(name: &str) -> bool {
     let Ok(h) = axum::http::HeaderName::from_bytes(name.as_bytes()) else { return false };
     let lower = h.as_str();
@@ -187,7 +193,7 @@ pub fn validate_entry(e: &EgressManifestEntry, gateway_port: u16) -> R<()> {
         return Err(bad("inject_header_prefix must be short plain text (for example \"Bearer \")."));
     }
     match e.vault_secret_ref.strip_prefix(SECRET_PREFIX) {
-        Some(n) if name_ok(n, 64, &[]) => {}
+        Some(n) if secret_name_ok(n) => {}
         _ => {
             return Err(bad(format!(
                 "vault_secret_ref must be '{}<name>' (lowercase letters, digits, '-', '_', '.'). Store the key first as that provider name.",
