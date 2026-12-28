@@ -3,6 +3,15 @@
 Phones and the Tauri mobile app open a layout of their own, with a tab bar
 (Home, Agent, Images, More). Everything else opens the full layout.
 
+## What waits for you
+
+A small number on the More tab and on the Projects tile says how many requests
+wait for the owner; above 99 it reads "99+". It is the same reading as the line
+on Home (`web/src/mobile/shell/waiting.ts`), asked on every tab, every 20
+seconds while the page is visible and Harness can be reached. "?" means it could not be checked. There is none before the
+first answer, when nothing waits, after sign-out, and on a device that may not
+read the inbox.
+
 ## Which layout opens
 
 Decided once, when the app starts, in `web/src/mobile/shell/layout.ts`:

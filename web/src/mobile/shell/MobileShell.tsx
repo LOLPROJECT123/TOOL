@@ -17,6 +17,7 @@ import { EntryRecents, RecentsSheet } from './RecentsSheet';
 import { useRegistry } from './registry';
 import { ScreenHost } from './ScreenHost';
 import { TabBar } from './TabBar';
+import { useWaitingBadge, waiting } from './waiting';
 
 keepShellFiles();
 document.documentElement.dataset.shell = 'mobile';
@@ -43,6 +44,7 @@ export default function MobileShell() {
   const short = height !== 'enough';
   const signIn = useSignInNotice();
   const registry = useRegistry();
+  const badge = useWaitingBadge(reachable, !!signIn);
   const tabEntry = (id: TabId) => registry.entries.find((e) => e.place === 'tab' && e.id === id);
   const tiles = registry.entries.filter((e) => e.place === 'tile');
   /** Where focus goes after a screen was opened or left. */
@@ -115,6 +117,7 @@ export default function MobileShell() {
     readAgain.current = () => {
       chat.retrySetup();
       void refresh();
+      waiting.signedIn();
     };
   });
   useEffect(() => {
@@ -300,6 +303,7 @@ export default function MobileShell() {
               theme={theme}
               setTheme={setTheme}
               problems={[...registry.problems, ...(canStore ? [] : [NOT_STORED])]}
+              badge={badge}
             />
           ) : (
             <div className="m-scroll m-center">
@@ -309,7 +313,7 @@ export default function MobileShell() {
         </main>
       )}
 
-      {!typing && !tabsInList && <TabBar tab={tab} onTab={showTab} onRecents={setRecentsFor} />}
+      {!typing && !tabsInList && <TabBar tab={tab} onTab={showTab} onRecents={setRecentsFor} badge={badge} />}
 
       {listOpen && (
         <Sidebar
@@ -326,6 +330,7 @@ export default function MobileShell() {
           tabs={
             tabsInList && (
               <TabBar
+                badge={badge}
                 tab={tab}
                 onTab={(next) => {
                   setListOpen(false);

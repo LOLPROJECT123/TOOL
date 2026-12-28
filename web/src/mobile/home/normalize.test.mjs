@@ -146,6 +146,9 @@ describe('parseInboxLanes', () => {
       { lanes: [{ key: 'waiting', count: Infinity }, { key: 'working', count: 0 }] },
       { lanes: [{ key: 'waiting', count: -1 }, { key: 'working', count: 0 }] },
       { lanes: [{ key: 'waiting', count: '1' }, { key: 'working', count: 0 }] },
+      { lanes: [{ key: 'waiting', count: 1.5 }, { key: 'working', count: 0 }] },
+      { lanes: [{ key: 'waiting', count: 2 ** 53 }, { key: 'working', count: 0 }] },
+      { lanes: [{ key: 'waiting', count: 0 }, { key: 'working', count: 0.5 }] },
     ]) {
       assert.equal(parseInboxLanes(bad), null, `expected null for ${String(bad)}`);
     }

@@ -104,9 +104,11 @@ globalThis.localStorage = { getItem: () => null, setItem: nothing, removeItem: n
 
 /** Renders the screen again and again, as long as it changes its own state. */
 export function mount(Screen, props = {}) {
-  slots = [];
+  // Each screen keeps its own hooks, so two can be on the stand at once.
+  const mine = [];
   const view = { tree: null };
   const render = () => {
+    slots = mine;
     dirty = false;
     at = 0;
     effects = [];
@@ -126,7 +128,9 @@ export function mount(Screen, props = {}) {
     if (dirty) render();
     return view.tree;
   };
-  view.unmount = () => slots.forEach((s) => typeof s?.leave === 'function' && s.leave());
+  /** Renders again, for a test that changed `props`. */
+  view.rerender = render;
+  view.unmount = () => mine.forEach((s) => typeof s?.leave === 'function' && s.leave());
   render();
   return view;
 }
