@@ -187,4 +187,11 @@ describe('replyMarks', () => {
       assert.deepEqual(replyMarks(payload), []);
     }
   });
+
+  it('says what was shortened before sending, after how the reply ended', () => {
+    const shortened = { messages: 1, current_message_long: false };
+    const words = 'Sent shortened, to fit the window TOOL assumes: 1 earlier message or tool result';
+    assert.deepEqual(replyMarks({ shortened }), [words]);
+    assert.deepEqual(replyMarks({ cut_off: true, shortened }), [cut, words]);
+  });
 });

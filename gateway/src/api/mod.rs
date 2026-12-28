@@ -52,6 +52,8 @@ mod phone;
 #[cfg(test)]
 mod reply_wait_tests;
 #[cfg(test)]
+mod shortened_tests;
+#[cfg(test)]
 mod airplane_tests;
 #[cfg(test)]
 mod spend_tests;
@@ -1245,7 +1247,7 @@ async fn answer_message(
             Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
                 permit.settle(&mut gen_resp.metrics);
                 let assistant_ev =
-                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref())
+                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened())
                         .inspect_err(|_| trace.not_saved())?;
                 crate::scheduled::events::happened(&db_bg, crate::scheduled::events::Event::ChatReply);
                 let usage = UsageRecord {
@@ -1379,6 +1381,7 @@ fn append_assistant_event(
     session_id: &str,
     resp: &crate::providers::GenerationResponse,
     reasoning: Option<&crate::providers::replay::ReasoningRecord>,
+    shortened: Option<crate::runtime::small_window::Shortened>,
 ) -> anyhow::Result<crate::db::EventRecord> {
     let mut payload = serde_json::json!({
         "text": resp.text,
@@ -1388,6 +1391,9 @@ fn append_assistant_event(
     });
     if reasoning.is_some() {
         payload["has_reasoning"] = serde_json::Value::Bool(true);
+    }
+    if let Some(s) = shortened {
+        payload["shortened"] = serde_json::to_value(s)?;
     }
     let ev = db.append_event(session_id, "assistant", &resp.model_used, "message", payload, false)?;
     if let Some(r) = reasoning {
@@ -2236,7 +2242,8 @@ pub(crate) async fn stream_message(
                     trace.stop_won();
                     return;
                 }
-                let assistant_ev = append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref());
+                let assistant_ev =
+                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened());
                 if assistant_ev.is_err() {
                     trace.not_saved();
                 }
@@ -2287,12 +2294,15 @@ pub(crate) async fn stream_message(
                     // Says that the chat now holds what was shown.
                     let mut saved = false;
                     if !partial.trim().is_empty() {
-                        let payload = serde_json::json!({
+                        let mut payload = serde_json::json!({
                             "text": format!("{partial}\n\n{}", crate::chat_queue::CUT_OFF),
                             "provider": gen_req.provider,
                             "model": gen_req.model_id,
                             "stopped_early": true,
                         });
+                        if let Some(s) = sw_report.shortened() {
+                            payload["shortened"] = serde_json::json!(s);
+                        }
                         saved = db_bg.append_event(&sid_bg, "assistant", &gen_req.model_id, "message", payload, false).is_ok();
                         msg.push_str(if saved { " What had arrived is kept." } else { " What had arrived could not be saved." });
                     }

@@ -75,8 +75,29 @@ pub struct SmallWindowReport {
     pub system_bytes_total: usize,
     pub system_tokens_est: usize,
     pub messages_truncated: usize,
+    /// How many of `messages_truncated` are system text (notes, skills, a compaction summary).
+    pub system_truncated: usize,
     /// The user's current message is kept whole; true if it alone exceeds `max_bytes`/`max_lines`.
     pub current_user_message_over_budget: bool,
+}
+
+/// What a reply says about what the model was sent.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct Shortened {
+    /// Earlier chat messages and tool results that were cut (a tool result is sent with the
+    /// role `user`). System text is not counted.
+    pub messages: usize,
+    /// The current message is over the budget. It was sent whole.
+    pub current_message_long: bool,
+}
+
+impl SmallWindowReport {
+    /// `None` when there is nothing to say.
+    pub fn shortened(&self) -> Option<Shortened> {
+        let messages = self.messages_truncated.saturating_sub(self.system_truncated);
+        let current_message_long = self.current_user_message_over_budget;
+        (messages > 0 || current_message_long).then_some(Shortened { messages, current_message_long })
+    }
 }
 
 const PREAMBLE: &str =
@@ -197,6 +218,7 @@ pub fn apply_small_window_profile_to_messages(
         if over_contract(&msg.content, &profile.truncation) {
             msg.content = truncate_for_small_window(&msg.content, &profile.truncation).content;
             report.messages_truncated += 1;
+            report.system_truncated += usize::from(msg.role == "system");
         }
     }
     if report.messages_truncated > 0 {
@@ -409,6 +431,40 @@ mod tests {
         }
         assert_eq!(msgs[4].content, "short current question");
         assert!(!r.current_user_message_over_budget);
+    }
+
+    #[test]
+    fn what_a_reply_says_counts_messages_and_tool_output_but_not_system_text() {
+        let p = SmallWindowProfile::for_context_limit(8192);
+        let mut msgs = vec![
+            msg("system", big_lines(400, 60)),
+            msg("user", big_lines(400, 60)),
+            msg("assistant", "short".into()),
+            msg("tool", big_lines(400, 60)),
+            msg("user", "next".into()),
+        ];
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut ReplayHistory::default(), &p);
+        assert_eq!((r.messages_truncated, r.system_truncated), (3, 1));
+        assert_eq!(r.shortened(), Some(Shortened { messages: 2, current_message_long: false }));
+
+        let mut only_system = vec![msg("system", big_lines(400, 60)), msg("user", "next".into())];
+        let r = apply_small_window_profile_to_messages(&mut only_system, &mut ReplayHistory::default(), &p);
+        assert_eq!(r.shortened(), None);
+
+        let mut long_now = vec![msg("user", big_lines(400, 60))];
+        let r = apply_small_window_profile_to_messages(&mut long_now, &mut ReplayHistory::default(), &p);
+        assert_eq!(r.shortened(), Some(Shortened { messages: 0, current_message_long: true }));
+    }
+
+    #[test]
+    fn a_current_message_is_long_by_its_lines_alone() {
+        let p = SmallWindowProfile::for_context_limit(16384);
+        let lines = vec!["a"; p.truncation.max_lines + 1].join("\n");
+        assert!(lines.len() < p.truncation.max_bytes);
+        let mut msgs = vec![msg("user", lines.clone())];
+        let r = apply_small_window_profile_to_messages(&mut msgs, &mut ReplayHistory::default(), &p);
+        assert_eq!(r.shortened(), Some(Shortened { messages: 0, current_message_long: true }));
+        assert_eq!(msgs[1].content, lines);
     }
 
     #[test]
