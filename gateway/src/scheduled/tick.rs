@@ -53,8 +53,8 @@ fn look(db: &Database, what: impl FnOnce(&Connection) -> rusqlite::Result<usize>
 mod tests {
     use super::super::{create_task, list_history, NotifyChannel, ScheduleKind, TaskInput};
     use super::*;
+    use crate::trace_log::capture::capture;
     use chrono::{DateTime, Duration, SecondsFormat};
-    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
     fn temp_db() -> (TempDir, Database) {
@@ -134,38 +134,21 @@ mod tests {
         let at = noon_in(2);
         let id = task(&db, Some(at));
         let mut looks = 0;
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).finish();
-        tracing::subscriber::with_default(subscriber, || {
-            let clock = || {
-                looks += 1;
-                assert!(looks > 1, "the first look fails");
-                at
-            };
-            let mut waits = 0;
-            run(&db, clock, || {
-                waits += 1;
-                waits < 2
-            })
+        let log = capture();
+        let clock = || {
+            looks += 1;
+            assert!(looks > 1, "the first look fails");
+            at
+        };
+        let mut waits = 0;
+        run(&db, clock, || {
+            waits += 1;
+            waits < 2
         });
         assert_eq!(rows(&db, &id), 1);
-        let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let said = log.text();
         assert!(said.contains("could not look for due tasks"), "{said}");
         assert!(!said.contains("TITLE-TEXT"), "{said}");
-    }
-
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
     }
 
     #[test]
@@ -175,22 +158,18 @@ mod tests {
         let id = task(&db, Some(at));
         let sql = |statement: &str| db.with_conn(|c| Ok(c.execute_batch(statement)?)).unwrap();
         sql("CREATE TRIGGER stuck BEFORE UPDATE OF next_due_at ON scheduled_tasks BEGIN SELECT RAISE(ABORT, 'no'); END");
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).finish();
+        let log = capture();
         let mut waits = 0;
-        tracing::subscriber::with_default(subscriber, || {
-            run(&db, || at, || {
-                waits += 1;
-                if waits == 1 {
-                    assert_eq!(rows(&db, &id), 0);
-                    sql("DROP TRIGGER stuck");
-                }
-                waits < 2
-            })
+        run(&db, || at, || {
+            waits += 1;
+            if waits == 1 {
+                assert_eq!(rows(&db, &id), 0);
+                sql("DROP TRIGGER stuck");
+            }
+            waits < 2
         });
         assert_eq!(rows(&db, &id), 1);
-        let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let said = log.text();
         assert!(said.contains("could not look for due tasks"), "{said}");
         assert!(!said.contains("TITLE-TEXT") && !said.contains("PROMPT-TEXT"), "{said}");
     }

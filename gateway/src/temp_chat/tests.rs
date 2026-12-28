@@ -5,10 +5,10 @@
 use super::*;
 use crate::btw::tests::{call, env, Env, ROOT};
 use crate::principal::{DeviceScope, IssueAgent, IssueDevice, Principal};
+use crate::trace_log::capture::{capture, Capture};
 use axum::body::Body;
 use axum::http::Request;
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -279,22 +279,9 @@ fn files_holding_the_marker(dir: &std::path::Path, seen: &mut usize) -> Vec<Stri
     found
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Log {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// After any request: only the ledgers and the audit log have grown, and the
 /// marker is in no file, table or log line.
-fn nothing_kept(e: &Env, before: &BTreeMap<String, i64>, log: &Log, after_what: &str) {
+fn nothing_kept(e: &Env, before: &BTreeMap<String, i64>, log: &Capture, after_what: &str) {
     let after = rows(e);
     assert_eq!(before.len(), after.len(), "{after_what}: a table appeared");
     for (table, n) in &after {
@@ -305,20 +292,13 @@ fn nothing_kept(e: &Env, before: &BTreeMap<String, i64>, log: &Log, after_what: 
     let mut seen = 0;
     assert_eq!(files_holding_the_marker(&e.state.config.data_dir, &mut seen), Vec::<String>::new(), "{after_what}");
     assert!(seen > 0, "no file was searched");
-    let log = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+    let log = log.text();
     assert!(!log.contains(MARKER), "{after_what}: {log}");
 }
 
 #[tokio::test]
 async fn replies_refusals_errors_and_stops_keep_nothing_of_the_chat() {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let log = capture();
     tracing::info!("log capture is on");
 
     let e = env();
@@ -383,7 +363,7 @@ async fn replies_refusals_errors_and_stops_keep_nothing_of_the_chat() {
     let audit = serde_json::to_string(&e.db.list_audit_log().unwrap()).unwrap();
     assert!(audit.contains("temporary chat reply"), "{audit}");
     assert!(!audit.contains(MARKER), "{audit}");
-    assert!(String::from_utf8_lossy(&log.0.lock().unwrap()).contains("log capture is on"));
+    assert!(log.text().contains("log capture is on"));
 }
 
 #[tokio::test]
@@ -670,14 +650,7 @@ async fn nothing_an_answer_names_is_stored_or_logged() {
     let m = model().await;
     let id = "temptest-echo";
     price(&e, id, &m, 2.0);
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let log = capture();
     let others = [("claude", "temptest-claude", Mode::ClaudeRefusal), ("gemini", "temptest-gemini", Mode::GeminiRefusal)];
     for (provider, id, _) in others {
         price_of(&e, provider, id, &m, 2.0);
@@ -724,20 +697,17 @@ async fn nothing_an_answer_names_is_stored_or_logged() {
     assert!(ledger(&e).iter().all(|(status, _, _)| status != "reserved"), "{:?}", ledger(&e));
     // Last, so that the checks above run even when a log line fails this one.
     nothing_kept(&e, &before, &log, "an answer that names the chat's words");
+    assert!(log.text().contains("provider declined the request"), "the refusals were not logged");
 }
 
 #[tokio::test]
 async fn refused_bodies_are_quoted_nowhere() {
     let e = env();
     let m = model().await;
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let log = capture();
+    // These requests log nothing, so a line of the test's own shows that the
+    // log is being read.
+    tracing::info!("log capture is on");
     let before = rows(&e);
     let good = local(&m).to_string();
     let json = Some("application/json");
@@ -770,6 +740,7 @@ async fn refused_bodies_are_quoted_nowhere() {
     }
     assert_eq!(m.hits(), 0);
     nothing_kept(&e, &before, &log, "refused bodies");
+    assert!(log.text().contains("log capture is on"));
 }
 
 #[tokio::test]

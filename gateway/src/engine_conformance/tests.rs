@@ -7,7 +7,7 @@ use crate::model_integrity::{self, scanner::build_test_gguf};
 use axum::body::Body;
 use axum::http::Request;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tower::ServiceExt;
 
@@ -707,29 +707,9 @@ async fn a_result_is_current_only_for_the_same_file_program_and_settings() {
     rig.stop().await;
 }
 
-/// Collects what is logged on this thread.
-#[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logged {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn no_key_and_no_text_of_the_model_is_kept_shown_or_logged() {
-    let logged = Logged::default();
-    let writer = logged.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let logged = crate::trace_log::capture::capture();
 
     let rig = Rig::started().await;
     rig.says("plain", "500\n{\"error\":{\"message\":\"ZEBRAWORDS failed\"}}");
@@ -745,8 +725,9 @@ async fn no_key_and_no_text_of_the_model_is_kept_shown_or_logged() {
         .map(|r| format!("{r:?}"))
         .collect();
     let audit = serde_json::to_string(&rig.state.db.list_audit_log().unwrap()).unwrap();
-    let log = String::from_utf8_lossy(&logged.0.lock().unwrap()).into_owned();
+    let log = logged.text();
     assert!(audit.contains("engine_check"), "{audit}");
+    assert!(log.contains("connecting to 127.0.0.1"), "the calls to the engine were not logged: {log}");
     for (place, text) in [("answer", &view), ("rows", &rows), ("audit", &audit), ("log", &log)] {
         assert!(!text.contains(&key), "the key is in the {place}");
         assert!(!text.contains("ZEBRAWORDS"), "text of the model is in the {place}: {text}");

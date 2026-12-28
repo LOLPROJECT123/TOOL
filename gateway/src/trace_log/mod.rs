@@ -13,6 +13,8 @@ pub mod routes;
 pub mod store;
 
 #[cfg(test)]
+pub(crate) mod capture;
+#[cfg(test)]
 mod origin_tests;
 #[cfg(test)]
 mod tests;

@@ -386,32 +386,9 @@ async fn null_and_values_that_change_nothing_pass_and_are_not_named() {
     assert_eq!(turns(&e), before + 1, "an accepted request makes one turn");
 }
 
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn an_unused_field_is_named_in_the_reply_and_its_value_is_not() {
-    let logs = Logs::default();
-    let sink = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || sink.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // With a second dispatcher alive, a log line first reached by another test
-    // is not switched off for this one.
-    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+    let logs = crate::trace_log::capture::capture();
 
     let e = env();
     let model = "v1honest-ignored";
@@ -456,7 +433,8 @@ async fn an_unused_field_is_named_in_the_reply_and_its_value_is_not() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{answer}");
     turns(&e);
 
-    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+    let logged = logs.text();
+    assert!(logged.contains("connecting to 127.0.0.1"), "the call to the stand-in was not logged: {logged}");
     assert!(!logged.contains(MARK), "{logged}");
 }
 

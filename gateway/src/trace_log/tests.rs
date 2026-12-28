@@ -11,7 +11,7 @@ use axum::Router;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tower::ServiceExt;
 
@@ -289,26 +289,10 @@ pub(super) fn table_text(db: &Database) -> String {
     .unwrap()
 }
 
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn no_content_reaches_the_table_the_export_the_logs_or_the_audit() {
     const CANARY: &str = "ZQXCANARY";
-    let logs = Logs::default();
-    let sink = logs.clone();
-    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let logs = crate::trace_log::capture::capture();
 
     let e = env();
     let sid = chat(&e, "ZQXCANARY title");
@@ -369,7 +353,8 @@ async fn no_content_reaches_the_table_the_export_the_logs_or_the_audit() {
     let trace_audit: Vec<Value> =
         e.db.list_audit_log().unwrap().into_iter().filter(|a| a["tool_name"].as_str().unwrap().starts_with("trace_log")).collect();
     assert!(!serde_json::to_string(&trace_audit).unwrap().contains(CANARY));
-    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+    let logged = logs.text();
+    assert!(logged.contains("small_window_profile_applied"), "the turns were not logged: {logged}");
     let ours: Vec<&str> = logged.lines().filter(|l| l.contains("trac")).collect();
     assert!(ours.iter().all(|l| !l.contains(CANARY)), "{ours:?}");
 }

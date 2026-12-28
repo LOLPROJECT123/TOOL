@@ -997,7 +997,7 @@ fn warnings(work: impl FnOnce()) -> String {
     let said = Said::default();
     let to = said.clone();
     let log = tracing_subscriber::fmt().with_ansi(false).with_max_level(tracing::Level::WARN).with_writer(move || to.clone()).finish();
-    tracing::subscriber::with_default(log, work);
+    crate::trace_log::capture::with_default(log, work);
     let bytes = said.0.lock().unwrap().clone();
     String::from_utf8(bytes).unwrap()
 }
