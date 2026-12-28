@@ -745,24 +745,40 @@ export default function App() {
 
   const handleSaveKey = async () => {
     setKeyStatus(null);
-    const res = await fetch('/api/providers/key', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider: keyProvider, api_key: apiKeyInput }),
-    });
-    if (res.ok) {
-      const answer: { kept?: boolean; notice?: string } | null = await res.json().catch(() => null);
-      const where =
-        answer?.kept === true
-          ? " in your system's key store. It stays after a restart."
-          : answer?.kept === false
-            ? ' in memory only. Enter it again after a restart.'
-            : '.';
-      const done = apiKeyInput.trim() ? `Saved the ${keyProvider} key${where}` : `Removed the ${keyProvider} key.`;
-      setKeyStatus(answer?.notice ? `${done} ${answer.notice}` : done);
-      setApiKeyInput('');
-      handleRescan();
+    let answered = false;
+    let answer: { ok?: boolean; kept?: boolean; notice?: string; error?: string } | null = null;
+    try {
+      const res = await fetch('/api/providers/key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: keyProvider, api_key: apiKeyInput }),
+      });
+      answer = await res.json();
+      answered = res.ok && answer?.ok === true;
+    } catch {
+      // Lost or unreadable: said below.
     }
+    if (!answered) {
+      // A refusal says why. Without its words nothing is known of what was done.
+      const change = apiKeyInput.trim() ? 'saved' : 'removed';
+      setKeyStatus(
+        typeof answer?.error === 'string'
+          ? answer.error
+          : `Could not confirm that the ${keyProvider} key was ${change}. Check the list before you try again.`,
+      );
+      handleRescan();
+      return;
+    }
+    const where =
+      answer?.kept === true
+        ? " in your system's key store. It stays after a restart."
+        : answer?.kept === false
+          ? ' in memory only. Enter it again after a restart.'
+          : '.';
+    const done = apiKeyInput.trim() ? `Saved the ${keyProvider} key${where}` : `Removed the ${keyProvider} key.`;
+    setKeyStatus(answer?.notice ? `${done} ${answer.notice}` : done);
+    setApiKeyInput('');
+    handleRescan();
   };
 
   /** Runs `make` unless a chat is already being made. */

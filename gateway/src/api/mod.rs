@@ -587,14 +587,24 @@ struct ProviderKeyReq {
 async fn set_provider_key(
     State(state): State<AppState>,
     Json(req): Json<ProviderKeyReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let removing = req.api_key.trim().is_empty();
     let notice = if removing {
         Some("If TOOL was already hiding this key, it goes on until it restarts.")
     } else {
         crate::sandbox::why_not_hidden(&req.api_key)
     };
-    let kept = state.vault.set_key(&req.provider, req.api_key);
+    let kept = if removing {
+        // A key the store would not remove is still there, so nothing is said
+        // to have changed.
+        if let Err(e) = state.vault.remove_key(&req.provider) {
+            let body = Json(serde_json::json!({ "error": e.to_string() }));
+            return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
+        }
+        false
+    } else {
+        state.vault.set_key(&req.provider, req.api_key)
+    };
     let note = if removing {
         "Key removed."
     } else if kept {
@@ -612,6 +622,7 @@ async fn set_provider_key(
         "kept": kept,
         "note": note
     }))
+    .into_response()
 }
 
 async fn get_runtime_adapters() -> impl IntoResponse {
@@ -5036,6 +5047,53 @@ mod security_tests {
             }
         }
         assert!(databases >= 1, "no database file was read");
+    }
+
+    /// A store that holds a key and will not remove it.
+    struct Stuck;
+
+    impl crate::providers::keychain::KeychainBackend for Stuck {
+        fn label(&self) -> &'static str {
+            "stuck"
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn set_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn get_secret(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some(["zzmade-up-", "key-that-stays"].concat()))
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("refused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_the_key_store_refuses_answers_with_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        state.vault = SecretVault::with_backend(Arc::new(Stuck));
+        state.vault.set_key("deepseek", ["zzmade-up-", "key-that-stays"].concat());
+        let remove = || ProviderKeyReq { provider: "deepseek".into(), api_key: " ".into() };
+        let res = set_provider_key(State(state.clone()), Json(remove())).await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let words = "The key could not be removed from this computer's key store. It is still saved there.";
+        assert_eq!(answer, serde_json::json!({ "error": words }));
+        assert_eq!(state.vault.configured_providers(), ["deepseek"]);
+
+        // A store that removes it: answered as done, and no longer listed.
+        state.vault = SecretVault::with_backend(Arc::new(crate::providers::keychain::MemoryFallbackKeychain::default()));
+        state.vault.set_key("deepseek", ["zzmade-up-", "key-that-goes"].concat());
+        let res = set_provider_key(State(state.clone()), Json(remove())).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!((&answer["ok"], &answer["note"]), (&true.into(), &"Key removed.".into()));
+        assert!(state.vault.configured_providers().is_empty());
     }
 
     #[tokio::test]
