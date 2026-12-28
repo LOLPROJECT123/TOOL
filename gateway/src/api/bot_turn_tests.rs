@@ -11,9 +11,9 @@ use tower::ServiceExt;
 const ROOT: &str = "test-token-0123456789abcdef0123456789";
 
 pub(super) struct Env {
-    _dir: tempfile::TempDir,
     pub(super) state: AppState,
     pub(super) app: Router,
+    _dir: tempfile::TempDir,
 }
 
 pub(super) fn env() -> Env {
@@ -322,6 +322,7 @@ async fn a_turn_cut_off_by_a_restart_is_idle_at_the_next_start() {
     let after = Env { _dir: tempfile::tempdir().unwrap(), app: build_router(state.clone()), state };
     assert_eq!(shown(&after, &id).await, ("idle".into(), TURN_RESTARTED.into(), "idle".into()));
     turn.abort();
+    let _ = turn.await;
 }
 
 #[tokio::test]

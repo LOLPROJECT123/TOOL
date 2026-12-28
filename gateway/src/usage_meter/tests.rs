@@ -25,11 +25,11 @@ const ROOT: &str = "test-token-0123456789abcdef0123456789";
 const MARKER: &str = "PLANTEDMESSAGETEXT";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     state: AppState,
     app: Router,
     cache: std::sync::Mutex<Cache>,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

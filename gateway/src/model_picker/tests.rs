@@ -1941,12 +1941,12 @@ async fn the_warm_pool_routes_load_nothing_for_others_or_when_off() {
 }
 
 struct Llama {
-    dir: tempfile::TempDir,
     s: AppState,
     loads: Loads,
     host: crate::engine_host::Host,
     one: std::path::PathBuf,
     two: std::path::PathBuf,
+    dir: tempfile::TempDir,
 }
 
 /// Two model files and a stand-in llama-server; `record_two` records the second.

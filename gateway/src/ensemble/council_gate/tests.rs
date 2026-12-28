@@ -14,9 +14,9 @@ pub(super) const ROOT: &str = "rootCOUNCILtoken0123456789abcdef0123456";
 pub(super) const OK_REPLY: &str = r#"{"score":90,"critical_blockers":[],"rationale":"clean"}"#;
 
 pub(super) struct Env {
-    pub _dir: tempfile::TempDir,
     pub state: AppState,
     pub app: Router,
+    pub _dir: tempfile::TempDir,
 }
 
 pub(super) fn env() -> Env {

@@ -8,9 +8,9 @@ use crate::sandbox::*;
 use tempfile::{tempdir, TempDir};
 
 struct Env {
-    _dir: TempDir,
     ws: PathBuf,
     db: Database,
+    _dir: TempDir,
 }
 
 fn env() -> Env {

@@ -18,10 +18,10 @@ use tower::ServiceExt;
 pub(super) const ROOT: &str = "test-token-0123456789abcdef0123456789";
 
 pub(super) struct Env {
-    _dir: tempfile::TempDir,
     pub(super) db: Database,
     pub(super) state: AppState,
     pub(super) app: Router,
+    _dir: tempfile::TempDir,
 }
 
 pub(super) fn env() -> Env {

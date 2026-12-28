@@ -12,10 +12,10 @@ use tower::ServiceExt;
 const ROOT: &str = "rootSENTINELdatadirtoken0123456789abcdef";
 
 struct Env {
-    _dir: tempfile::TempDir,
     data_dir: PathBuf,
     db: Database,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 /// Agents are refused outright on hosts without an OS sandbox. So that the

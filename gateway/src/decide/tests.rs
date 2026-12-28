@@ -15,9 +15,9 @@ use tower::ServiceExt;
 const ROOT: &str = "rootDECIDEtoken0123456789abcdef012345678";
 
 struct Env {
-    _dir: tempfile::TempDir,
     state: AppState,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

@@ -20,10 +20,10 @@ use tower::ServiceExt;
 pub(crate) const ROOT: &str = "rootBTWtoken0123456789abcdef0123456789";
 
 pub(crate) struct Env {
-    _dir: tempfile::TempDir,
     pub db: Database,
     pub state: AppState,
     pub app: Router,
+    _dir: tempfile::TempDir,
 }
 
 pub(crate) fn env() -> Env {

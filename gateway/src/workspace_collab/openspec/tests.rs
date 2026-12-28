@@ -11,11 +11,11 @@ use tower::ServiceExt;
 const ROOT: &str = "rootSENTINELopenspectoken0123456789abcdef";
 
 struct Env {
-    dir: tempfile::TempDir,
     ws: PathBuf,
     db: Database,
     app: Router,
     session: String,
+    dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

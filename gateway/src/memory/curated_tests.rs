@@ -16,10 +16,10 @@ use tower::ServiceExt;
 const ROOT: &str = "rootCURATEDtoken0123456789abcdef01234567";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     store: MemoryStore,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

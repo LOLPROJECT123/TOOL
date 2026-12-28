@@ -320,9 +320,9 @@ fn calls_at_the_same_time_never_pass_the_limit_together() {
 }
 
 struct Env {
-    _dir: tempfile::TempDir,
     state: AppState,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

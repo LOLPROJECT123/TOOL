@@ -20,10 +20,10 @@ fn secret() -> String {
 }
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     state: AppState,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

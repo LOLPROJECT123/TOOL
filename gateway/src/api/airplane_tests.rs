@@ -12,7 +12,6 @@ const ROOT: &str = "rootAIRPLANEtoken0123456789abcdef012345";
 const PAID: &str = "airplane-paid";
 
 struct Env {
-    _dir: tempfile::TempDir,
     state: AppState,
     app: Router,
     /// Connections made to the stand-in.
@@ -20,6 +19,7 @@ struct Env {
     base: String,
     /// What came to the stand-in.
     seen: Seen,
+    _dir: tempfile::TempDir,
 }
 
 thread_local! {

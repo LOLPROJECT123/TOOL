@@ -125,7 +125,6 @@ type Answer = std::result::Result<(InboxCard, bool), String>;
 
 #[derive(Clone)]
 struct Env {
-    _dir: Arc<tempfile::TempDir>,
     db: Database,
     inbox: InboxState,
     vault: SecretVault,
@@ -133,6 +132,7 @@ struct Env {
     session: String,
     /// What was logged while the submits ran.
     logs: Arc<Mutex<String>>,
+    _dir: Arc<tempfile::TempDir>,
 }
 
 impl Env {

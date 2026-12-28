@@ -46,12 +46,14 @@ fn install(root: &Path, mode: &str) -> PathBuf {
 }
 
 struct T {
-    _dir: tempfile::TempDir,
     db: Database,
     data: PathBuf,
     bin: PathBuf,
     model: PathBuf,
     host: Host,
+    // Last: fields are dropped in this order, and Windows cannot delete a
+    // folder while the database or a program in it is still open.
+    _dir: tempfile::TempDir,
 }
 
 fn record_model(db: &Database, dir: &Path) -> PathBuf {
@@ -169,6 +171,14 @@ fn read_port(path: &Path) -> u16 {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("no port in {}", path.display());
+}
+
+#[tokio::test]
+async fn dropping_the_setup_removes_its_folder() {
+    let t = setup("ok");
+    let folder = t._dir.path().to_path_buf();
+    drop(t);
+    assert!(!folder.exists(), "the test's folder was left behind");
 }
 
 #[tokio::test]

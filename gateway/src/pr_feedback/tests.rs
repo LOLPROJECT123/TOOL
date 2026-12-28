@@ -19,9 +19,9 @@ const FAKE_GH_TOKEN: &str = "ghp_FAKEtestTOKEN0123456789abcdefghijklmn";
 const EGRESS_KEY: &str = "egrTESTgithubKEY0123456789";
 
 struct Env {
-    _dir: tempfile::TempDir,
     state: AppState,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn assume_sandboxed_host() {

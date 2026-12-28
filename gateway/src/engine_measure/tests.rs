@@ -92,12 +92,12 @@ async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<S
 }
 
 struct T {
-    dir: tempfile::TempDir,
     bin: PathBuf,
     model: PathBuf,
     state: AppState,
     host: Host,
     app: Router,
+    dir: tempfile::TempDir,
 }
 
 /// A running, ready server with `change` applied to a plain start.

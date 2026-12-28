@@ -28,11 +28,13 @@ use tower::ServiceExt;
 const ROOT: &str = "rootFAILtoken0123456789abcdef0123456789ab";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     state: AppState,
     vault: SecretVault,
     app: Router,
+    // Last: fields are dropped in this order, and Windows cannot delete a
+    // database that is still open.
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

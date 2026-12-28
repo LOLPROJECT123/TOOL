@@ -460,9 +460,9 @@ fn small_job_models_are_on_this_computer() {
 const ROOT: &str = "rootGATEtoken0123456789abcdef0123456789ab";
 
 struct Env {
-    _dir: tempfile::TempDir,
     state: crate::api::AppState,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

@@ -20,9 +20,11 @@ const STEP: &str = "/api/router/strategist/step";
 const LEDGER: &str = "/api/router/strategist/ledger";
 
 struct Env {
-    dir: tempfile::TempDir,
     state: AppState,
     app: Router,
+    // Last: fields are dropped in this order, and Windows cannot delete a
+    // database that is still open.
+    dir: tempfile::TempDir,
 }
 
 fn open_env(dir: &Path) -> (AppState, Router) {
@@ -63,6 +65,14 @@ fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (state, app) = open_env(dir.path());
     Env { dir, state, app }
+}
+
+#[tokio::test]
+async fn dropping_the_environment_removes_its_folder() {
+    let e = env();
+    let folder = e.dir.path().to_path_buf();
+    drop(e);
+    assert!(!folder.exists(), "the test's folder was left behind");
 }
 
 async fn send(

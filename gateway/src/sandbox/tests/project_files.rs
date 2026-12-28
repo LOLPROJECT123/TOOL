@@ -13,11 +13,11 @@ use tempfile::{tempdir, TempDir};
 const MARKER: &str = "OUTSIDE_MARKER_7731";
 
 struct Env {
-    _dir: TempDir,
     ws: PathBuf,
     /// A folder next to the project, with `a.txt`.
     outside: PathBuf,
     db: Database,
+    _dir: TempDir,
 }
 
 fn env() -> Env {
