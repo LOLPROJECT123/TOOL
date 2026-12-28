@@ -12,9 +12,9 @@ use tower::ServiceExt;
 const ROOT: &str = "rootSPENDtoken0123456789abcdef0123456789";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

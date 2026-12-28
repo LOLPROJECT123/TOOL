@@ -12,11 +12,11 @@ use tower::ServiceExt;
 const ROOT: &str = "rootSENTINELworktreetoken0123456789abcdef";
 
 struct Env {
-    _dir: tempfile::TempDir,
     data_dir: PathBuf,
     ws: PathBuf,
     db: Database,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 /// Same as `principal::tests`: agents are refused on hosts without an OS

@@ -19,11 +19,11 @@ const SECRET: &str = "egr+TEST/key=0123456789&abc";
 const GATEWAY_PORT: u16 = 7700;
 
 struct Env {
-    _dir: tempfile::TempDir,
     data_dir: std::path::PathBuf,
     db: Database,
     vault: crate::providers::SecretVault,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn state_for(data_dir: &std::path::Path) -> crate::api::AppState {

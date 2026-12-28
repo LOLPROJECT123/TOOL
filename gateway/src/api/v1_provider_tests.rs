@@ -137,9 +137,9 @@ fn the_repeated_name_is_bounded() {
 const ROOT: &str = "rootV1PROVIDERtoken0123456789abcdef01234";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

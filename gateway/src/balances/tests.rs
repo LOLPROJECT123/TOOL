@@ -116,13 +116,13 @@ impl StandIn {
 // ---- gateway ---------------------------------------------------------------
 
 struct Env {
-    _dir: tempfile::TempDir,
     state: AppState,
     stand_in: StandIn,
     now: Arc<AtomicI64>,
     engine: Engine,
     /// The module's routes as the owner, with the test's engine.
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn state(dir: &std::path::Path) -> AppState {

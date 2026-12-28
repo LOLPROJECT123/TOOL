@@ -23,10 +23,10 @@ const WHY: &str = "PLANTEDEXPLANATION";
 const PARTIAL: &str = "PLANTEDPARTIALTEXT";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     state: AppState,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn vault() -> SecretVault {

@@ -26,11 +26,11 @@ use tower::ServiceExt;
 const ROOT: &str = "rootEVALtoken0123456789abcdef0123456789ab";
 
 struct Env {
-    dir: tempfile::TempDir,
     db: Database,
     vault: SecretVault,
     state: AppState,
     app: Router,
+    dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

@@ -518,10 +518,10 @@ fn the_forwarder_ends_soon_quietly_and_with_0() {
 // ---- the routes -----------------------------------------------------------
 
 struct Env {
-    dir: tempfile::TempDir,
     db: Database,
     state: AppState,
     app: Router,
+    dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

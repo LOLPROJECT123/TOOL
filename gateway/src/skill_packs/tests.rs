@@ -34,10 +34,12 @@ fn skill_md(name: &str, body: &str) -> String {
 }
 
 struct Env {
-    dir: tempfile::TempDir,
     db: Database,
     vault: crate::providers::SecretVault,
     app: Router,
+    // Last: fields are dropped in this order, and Windows cannot delete a
+    // database that is still open.
+    dir: tempfile::TempDir,
 }
 
 fn env() -> Env {
@@ -72,6 +74,14 @@ fn env() -> Env {
     };
     let (db, vault) = (state.db.clone(), state.vault.clone());
     Env { dir, db, vault, app: crate::api::build_router(state) }
+}
+
+#[tokio::test]
+async fn dropping_the_environment_removes_its_folder() {
+    let e = env();
+    let folder = e.dir.path().to_path_buf();
+    drop(e);
+    assert!(!folder.exists(), "the test's folder was left behind");
 }
 
 // ---------------------------------------------------------------------------

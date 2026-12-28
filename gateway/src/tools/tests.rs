@@ -12,10 +12,10 @@ use tempfile::TempDir;
 const SECRET: &str = "sk-SECRETVALUE0123456789";
 
 struct Env {
-    _dir: TempDir,
     db: Database,
     ws: PathBuf,
     outside: PathBuf,
+    _dir: TempDir,
 }
 
 fn env() -> Env {

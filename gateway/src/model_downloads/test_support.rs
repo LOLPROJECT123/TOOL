@@ -163,7 +163,6 @@ impl Resolve for Names {
 // ---- gateway ---------------------------------------------------------------
 
 pub struct Env {
-    pub dir: tempfile::TempDir,
     pub state: AppState,
     pub stand_in: StandIn,
     /// Free bytes on the pretend disk.
@@ -171,6 +170,7 @@ pub struct Env {
     pub engine: Engine,
     pub app: Router,
     pub content: Vec<u8>,
+    pub dir: tempfile::TempDir,
 }
 
 fn state(dir: &std::path::Path) -> AppState {

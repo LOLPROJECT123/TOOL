@@ -12,10 +12,10 @@ use tower::ServiceExt;
 const ROOT: &str = "rootBGlifecycletoken0123456789abcdef0123";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     app: Router,
     mgr: BgProcessManager,
+    _dir: tempfile::TempDir,
 }
 
 /// Router tests that never run a program label this thread as sandboxed on

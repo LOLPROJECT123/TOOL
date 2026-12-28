@@ -13,10 +13,10 @@ const ROOT: &str = "rootV1HONESTtoken0123456789abcdef012345";
 const MARK: &str = "v1mark7Qz";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     vault: SecretVault,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {

@@ -103,7 +103,6 @@ async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<&
 
 /// A started stand-in server and the check routes over it.
 pub(crate) struct Rig {
-    _dir: tempfile::TempDir,
     state: AppState,
     pub(crate) host: Host,
     bin: PathBuf,
@@ -111,6 +110,7 @@ pub(crate) struct Rig {
     model: PathBuf,
     checker: Checker,
     app: Router,
+    _dir: tempfile::TempDir,
 }
 
 fn app_for(state: &AppState, checker: Checker) -> Router {

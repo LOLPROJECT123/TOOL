@@ -35,9 +35,9 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 "#;
 
 struct Env {
-    dir: tempfile::TempDir,
     db: Database,
     app: Router,
+    dir: tempfile::TempDir,
 }
 
 fn env() -> Env {
