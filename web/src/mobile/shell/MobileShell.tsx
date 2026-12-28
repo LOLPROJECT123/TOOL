@@ -243,6 +243,7 @@ export default function MobileShell() {
           modelsOpen={modelsOpen}
           setModelsOpen={setModelsOpen}
           openTask={agent ? () => showTab('agent') : null}
+          openScreen={openScreen}
           active={tab === 'home'}
           homeVisit={homeVisit}
           reachable={reachable}
