@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../shell/icons';
 import { Sheet } from '../shell/Sheet';
-import { getJson, messageOf } from '../shell/reach';
+import { GatewayProblem, READ_MS, SIGNED_OUT, UNREACHABLE, getJson, messageOf, onSignOut, problemText } from '../shell/reach';
 import { AIRPLANE_BADGE, TREATED_AS_ON, airplaneHolds, airplaneOf } from '../../components/airplane';
 import { onShownAgain } from '../../components/shownAgain';
 import {
@@ -52,7 +52,12 @@ const ICON_PATHS = {
 type WidgetCountState =
   | { kind: 'loading' }
   | { kind: 'ok'; waiting: number; working: number }
-  | { kind: 'error'; message: string };
+  | { kind: 'error'; message: string }
+  /** This device may not read it: said instead of counts and lock. */
+  | { kind: 'elsewhere' };
+
+const ON_THE_COMPUTER =
+  'Waiting items and the Local Only lock are not shown on this device. On the computer running TOOL, in the full layout, waiting items are in the Terminal tab under “Needs you”, and the lock is in Settings → Privacy → Local Only lock.';
 
 type ApprovalsState =
   | { kind: 'loading' }
@@ -63,6 +68,65 @@ type LocalOnlyState =
   | { kind: 'loading' }
   | { kind: 'ok'; enabled: boolean; airplane: boolean }
   | { kind: 'error'; message: string };
+
+/** The waiting and working counts, or that this is a paired phone. */
+async function readCounts(): Promise<WidgetCountState> {
+  const otherwise = 'Could not read waiting items.';
+  const limit = AbortSignal.timeout(READ_MS);
+  try {
+    const res = await fetch('/api/inbox/lanes', { signal: limit });
+    const data = await res.json().catch(() => null);
+    if (limit.aborted) return { kind: 'error', message: UNREACHABLE };
+    const said = (data as { error?: unknown } | null)?.error;
+    // A 403 is also how a wrong address is refused, with the reason why.
+    if (res.status === 403 && typeof said === 'string' && said) {
+      return /^(Phone tokens|This phone)/.test(said) ? { kind: 'elsewhere' } : { kind: 'error', message: said };
+    }
+    if (!res.ok || data === null) return { kind: 'error', message: problemText(res.status, data, otherwise) };
+    const lanes: Lane[] = Array.isArray(data.lanes) ? data.lanes : [];
+    const waiting = lanes.find((l) => l.key === 'waiting')?.count;
+    const working = lanes.find((l) => l.key === 'working')?.count;
+    if (!isNonNegativeWholeNumber(waiting) || !isNonNegativeWholeNumber(working)) {
+      return { kind: 'error', message: 'Waiting count could not be read.' };
+    }
+    return { kind: 'ok', waiting, working };
+  } catch {
+    return { kind: 'error', message: UNREACHABLE };
+  }
+}
+
+async function readApprovals(): Promise<{ state: ApprovalsState; status: number | null }> {
+  const otherwise = 'Could not check pending approvals.';
+  try {
+    const raw = await getJson<{ approvals?: PhoneApprovalSummary[] } | PhoneApprovalSummary[]>('/api/phone/approvals', otherwise);
+    const items = Array.isArray(raw) ? raw : raw?.approvals;
+    return {
+      state: Array.isArray(items) ? { kind: 'ok', items } : { kind: 'error', message: 'Pending approvals could not be read.' },
+      status: null,
+    };
+  } catch (e) {
+    return {
+      state: { kind: 'error', message: messageOf(e, otherwise) },
+      status: e instanceof GatewayProblem ? e.status : null,
+    };
+  }
+}
+
+async function readLock(): Promise<LocalOnlyState> {
+  const otherwise = 'Could not read Local Only setting.';
+  try {
+    const got = await getJson<{ enabled?: unknown }>('/api/settings/local-only', otherwise);
+    const enabled = got?.enabled;
+    // Held by Airplane Mode alone, the Local Only lock itself is off.
+    const held = airplaneHolds(got);
+    const airplane = airplaneOf(got) === 'on';
+    // Without both answers it is not said to be off.
+    if (typeof enabled === 'boolean' && airplaneOf(got) !== 'unreadable') return { kind: 'ok', enabled: enabled && !held, airplane };
+    return { kind: 'error', message: 'Local Only setting could not be read.' };
+  } catch (e) {
+    return { kind: 'error', message: messageOf(e, otherwise) };
+  }
+}
 
 function readInitialWatchLater(): WatchLaterItem[] {
   try {
@@ -105,84 +169,61 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
-
+  // The gateway refused this phone the owner's lists: they are not asked for
+  // again until a sign-out, a new pairing or a 401.
+  const refusedRef = useRef(false);
+  const signInRef = useRef(0);
   // Link tester sheet state
   const [validatorOpen, setValidatorOpen] = useState(false);
   const [uriInput, setUriInput] = useState('harness://intent/quick_ask');
 
   const nativeShell = useMemo(() => isNativeTauri(), []);
 
-  const fetchStatus = useCallback(async () => {
-    const [lanesResult, approvalsResult, localOnlyResult] = await Promise.allSettled([
-      getJson<{ lanes: Lane[] }>('/api/inbox/lanes', 'Could not read waiting items.'),
-      getJson<{ approvals?: PhoneApprovalSummary[] } | PhoneApprovalSummary[]>(
-        '/api/phone/approvals',
-        'Could not check pending approvals.',
-      ),
-      getJson<{ enabled?: unknown }>('/api/settings/local-only', 'Could not read Local Only setting.'),
-    ]);
-
-    const nextWidget: WidgetCountState = (() => {
-      if (lanesResult.status === 'fulfilled') {
-        const lanes = Array.isArray(lanesResult.value.lanes) ? lanesResult.value.lanes : [];
-        const waiting = lanes.find((l) => l.key === 'waiting')?.count;
-        const working = lanes.find((l) => l.key === 'working')?.count;
-        if (!isNonNegativeWholeNumber(waiting) || !isNonNegativeWholeNumber(working)) {
-          return { kind: 'error', message: 'Waiting count could not be read.' };
-        }
-        return { kind: 'ok', waiting, working };
-      }
-      return {
-        kind: 'error',
-        message: messageOf(lanesResult.reason, 'Could not read waiting items.'),
-      };
-    })();
-
-    const nextApprovals: ApprovalsState = (() => {
-      if (approvalsResult.status === 'fulfilled') {
-        const raw = approvalsResult.value;
-        if (Array.isArray(raw)) return { kind: 'ok', items: raw };
-        if (raw && typeof raw === 'object' && Array.isArray(raw.approvals)) {
-          return { kind: 'ok', items: raw.approvals };
-        }
-        return { kind: 'error', message: 'Pending approvals could not be read.' };
-      }
-      return {
-        kind: 'error',
-        message: messageOf(approvalsResult.reason, 'Could not check pending approvals.'),
-      };
-    })();
-
-    const nextLocalOnly: LocalOnlyState = (() => {
-      if (localOnlyResult.status === 'fulfilled') {
-        const enabled = localOnlyResult.value?.enabled;
-        // Held by Airplane Mode alone, the Local Only lock itself is off.
-        const held = airplaneHolds(localOnlyResult.value);
-        const airplane = airplaneOf(localOnlyResult.value) === 'on';
-        // Without both answers it is not said to be off.
-        if (typeof enabled === 'boolean' && airplaneOf(localOnlyResult.value) !== 'unreadable') return { kind: 'ok', enabled: enabled && !held, airplane };
-        return { kind: 'error', message: 'Local Only setting could not be read.' };
-      }
-      return {
-        kind: 'error',
-        message: messageOf(localOnlyResult.reason, 'Could not read Local Only setting.'),
-      };
-    })();
-
-    return { nextWidget, nextApprovals, nextLocalOnly };
+  const showSignedOut = useCallback(() => {
+    setWidgetState({ kind: 'error', message: SIGNED_OUT });
+    setLocalOnlyState({ kind: 'error', message: SIGNED_OUT });
   }, []);
 
+  // Forgets a refusal, and takes back the words that came with it.
+  const signedOutHere = useCallback(() => {
+    signInRef.current += 1;
+    if (!refusedRef.current) return;
+    refusedRef.current = false;
+    showSignedOut();
+  }, [showSignedOut]);
+
+  useEffect(() => onSignOut(signedOutHere), [signedOutHere]);
+
+  // Each part is shown as it arrives. Only the lock waits, for the list alone.
   const loadStatus = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-    setWidgetState({ kind: 'loading' });
+    const late = () => !mountedRef.current || seq !== loadSeqRef.current;
+    const signIn = signInRef.current;
     setApprovalsState({ kind: 'loading' });
-    setLocalOnlyState({ kind: 'loading' });
-    const { nextWidget, nextApprovals, nextLocalOnly } = await fetchStatus();
-    if (!mountedRef.current || seq !== loadSeqRef.current) return;
-    setWidgetState(nextWidget);
-    setApprovalsState(nextApprovals);
-    setLocalOnlyState(nextLocalOnly);
-  }, [fetchStatus]);
+
+    const approvals = readApprovals().then(({ state, status }) => {
+      if (late()) return;
+      setApprovalsState(state);
+      if (status === 401) signedOutHere();
+    });
+
+    if (!refusedRef.current) {
+      setWidgetState({ kind: 'loading' });
+      setLocalOnlyState({ kind: 'loading' });
+      const counts = await readCounts();
+      if (late()) return;
+      if (counts.kind === 'elsewhere') {
+        if (signIn !== signInRef.current) return showSignedOut();
+        refusedRef.current = true;
+        setWidgetState(counts);
+        return;
+      }
+      setWidgetState(counts);
+      const lock = await readLock();
+      if (!late()) setLocalOnlyState(lock);
+    }
+    await approvals;
+  }, [signedOutHere, showSignedOut]);
 
   useEffect(() => {
     let cancelled = false;
@@ -325,7 +366,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             marginBottom: '0.75rem',
           }}
         >
-          {widgetState.kind === 'loading' ? (
+          {widgetState.kind === 'elsewhere' ? null : widgetState.kind === 'loading' ? (
             <p style={{ margin: 0, color: 'var(--text-muted)' }}>Checking waiting items…</p>
           ) : widgetState.kind === 'error' ? (
             <p className="m-problem" role="alert" style={{ margin: 0 }}>
@@ -336,15 +377,26 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
               <strong>{widgetState.waiting}</strong> waiting for you · <strong>{widgetState.working}</strong> working
             </p>
           )}
-          <p role="status" style={{ margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }}>
-            Local Only lock:{' '}
-            {localOnlyState.kind === 'loading'
-              ? TREATED_AS_ON
-              : localOnlyState.kind === 'error'
-                ? `${TREATED_AS_ON}. ${localOnlyState.message}`
-                : localOnlyState.enabled
-                  ? 'On (read-only)'
-                  : 'Off (read-only)'}
+          {/* Always there, so that a change of its words is announced. */}
+          <p
+            role="status"
+            style={
+              widgetState.kind === 'elsewhere'
+                ? { margin: 0 }
+                : { margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }
+            }
+          >
+            {widgetState.kind === 'elsewhere'
+              ? ON_THE_COMPUTER
+              : `Local Only lock: ${
+                  localOnlyState.kind === 'loading'
+                    ? TREATED_AS_ON
+                    : localOnlyState.kind === 'error'
+                      ? `${TREATED_AS_ON}. ${localOnlyState.message}`
+                      : localOnlyState.enabled
+                        ? 'On (read-only)'
+                        : 'Off (read-only)'
+                }`}
           </p>
           {localOnlyState.kind === 'ok' && localOnlyState.airplane && (
             <p style={{ margin: '0.375rem 0 0', fontSize: '0.875rem', color: 'var(--text-muted)' }}>{AIRPLANE_BADGE}</p>
