@@ -1,11 +1,14 @@
 //! The watch on Windows: a thread of its own with a hook for the keyboard, one
 //! for the mouse and the stop key. It keeps the numbers and marks of the
 //! watch's memory; of a record it reads single fields and nothing else.
-//! Nothing starts it yet.
+//! `machine.rs` starts it for a session.
 
 mod hooks;
+mod machine;
 mod sign;
 mod thread;
+
+pub(super) use machine::Windows;
 
 // This module is in a test build only when the CI feature is on.
 #[cfg(test)]
@@ -14,6 +17,7 @@ mod ci_tests;
 use super::shown::{self, News};
 use super::{events, Halt, StopKey, Watch};
 use crate::hands::desk::Sign;
+use crate::hands::host::Arming;
 use crate::hands::session::SharedClock;
 use crate::hands::types::{Refusal, SignView};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
@@ -252,8 +256,8 @@ impl Sign for WinSign {
 }
 
 impl WinWatch {
-    /// `clock` is the session's own, which dates the proofs. Private: a maker
-    /// for a session the owner starts comes with the session's wiring.
+    /// `clock` is the session's own, which dates the proofs. Private: the two
+    /// makers below are the ways in.
     fn start(clock: SharedClock) -> Result<Self, Refusal> {
         let shared = Arc::new(Shared::new());
         let tag = events::session_tag(Uuid::new_v4().as_u128() as u64);
@@ -292,6 +296,12 @@ impl WinWatch {
     /// The maker of the screen tests, which run on CI's runner only.
     #[cfg(test)]
     fn for_ci(_: &ci_tests::CiRunner, clock: SharedClock) -> Result<Self, Refusal> {
+        Self::start(clock)
+    }
+
+    /// The watch of a session: only what holds the sessions can make an
+    /// `Arming`.
+    fn for_owner(_: Arming, clock: SharedClock) -> Result<Self, Refusal> {
         Self::start(clock)
     }
 }

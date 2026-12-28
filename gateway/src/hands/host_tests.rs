@@ -479,7 +479,7 @@ fn a_computer_is_ruled_out_unless_it_is_known_not_to_be() {
 }
 
 #[test]
-fn no_computer_is_wired_up_yet() {
+fn a_test_build_has_no_real_machine() {
     let hands = Hands::new(this_machine());
     assert_eq!(hands.try_the_stop(1), Err(Refusal::NotBuiltHere(THIS)));
 }
@@ -507,6 +507,40 @@ fn a_session_is_armed_and_its_machine_started_in_one_place() {
     assert_eq!(named(concat!("Arm", "ing(())")), [here(2)]);
     // Nothing calls it yet; no route does.
     assert_eq!(named(concat!("try_the_", "stop(")), [here(1)]);
+    let maker = concat!("for_", "owner(");
+    assert_eq!(named(maker), [("win/machine.rs".to_string(), 1), ("win/mod.rs".to_string(), 1)]);
+}
+
+/// What the start on Windows calls on, and in which order: no test runs it
+/// past its refusals.
+#[test]
+fn the_windows_machine_refuses_then_claims_then_starts() {
+    let machine = include_str!("win/machine.rs");
+    let uses: Vec<&str> = machine.lines().filter(|l| l.starts_with("use windows::")).collect();
+    assert_eq!(
+        uses,
+        [
+            "use windows::core::{w, PCWSTR};",
+            "use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};",
+            "use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};",
+            "use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};",
+            "use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTECONTROL, SM_REMOTESESSION};",
+        ]
+    );
+
+    // Those five lines are the only mentions: nothing else of Windows is named.
+    assert_eq!(machine.matches("windows::").count(), 5);
+
+    let start = machine.split("impl Machine for Windows {").nth(1).expect("the machine");
+    let start = start.split("struct Claim").next().unwrap();
+    let at = |word: &str| start.find(word).unwrap_or_else(|| panic!("{word} is not in the start"));
+    let refusals = at("ruled_out(elevated(), remote_session())");
+    let claim = at("Claim::take(CLAIM)");
+    let watch = at(concat!("for_", "owner("));
+    assert!(refusals < claim && claim < watch, "{refusals}, {claim}, {watch}");
+
+    assert_eq!(machine.matches("CreateMutexW(").count(), 1);
+    assert_eq!(machine.matches("mem::forget(claim)").count(), 1);
 }
 
 #[test]

@@ -315,7 +315,11 @@ jobs:
             "$t::sign_tests::hands_ci_a_sent_click_answers_nothing" \
             "$t::sign_tests::hands_ci_answer_keys_are_taken_only_for_a_question" \
             "$t::sign_tests::hands_ci_an_unticked_watch_gives_up" \
+            "$t::sign_tests::hands_ci_an_elevated_start_is_refused" \
+            "$t::sign_tests::hands_ci_a_session_leaves_nothing" \
             --nocapture --test-threads=1 2>&1 | tee "$log"
+          # Tries of the session test that a held-up runner could not judge.
+          echo "session tries not judged: $(grep -cF 'HANDS_SESSION not judged' "$log")"
           # A test name that matches nothing would pass, so each test's own
           # line is looked for.
           grep -qF 'HANDS_PROBE {"ok":true' "$log"
@@ -326,6 +330,8 @@ jobs:
           grep -qF 'HANDS_SYSTEM_EVENTS ok' "$log"
           grep -qF 'HANDS_TAKEN_KEY ok' "$log"
           grep -qF 'HANDS_UNTICKED ok' "$log"
+          grep -qF 'HANDS_ELEVATED ok' "$log"
+          grep -qF 'HANDS_SESSION ok' "$log"
           grep -qF 'HANDS_ANSWER_KEYS ok' "$log"
           grep -qF 'HANDS_POSTED_KEY ok' "$log"
           grep -qF 'HANDS_SIGN_CLICK ok' "$log"

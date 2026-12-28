@@ -614,7 +614,7 @@ fn the_windows_watch_reads_no_key_and_no_text() {
             assert!(!text.contains(word), "{file} names {word}");
         }
     }
-    assert_eq!(read, 5, "the files of the Windows watch");
+    assert_eq!(read, 6, "the files of the Windows watch");
 
     // The hooks keep to the memory's list too: no log and no text.
     let hooks = &files.iter().find(|(file, _)| file == "win/hooks.rs").unwrap().1;
@@ -632,7 +632,7 @@ fn the_windows_watch_is_started_and_set_up_in_one_place() {
     let product = || files.iter().filter(|(file, _)| !file.ends_with("_tests.rs"));
 
     for (word, expected) in [
-        (concat!("Self::", "start("), &[("win/mod.rs", 1)][..]),
+        (concat!("Self::", "start("), &[("win/mod.rs", 2)][..]),
         (concat!("thread::", "run("), &[("win/mod.rs", 1)]),
         (concat!("SetWindowsHook", "ExW("), &[("win/thread.rs", 2)]),
         (concat!("RegisterHot", "Key("), &[("win/sign_answers.rs", 1), ("win/thread.rs", 1)]),
@@ -658,11 +658,13 @@ fn the_windows_watch_is_started_and_set_up_in_one_place() {
         assert_eq!(lines[at - 1].trim(), "#[cfg(test)]", "{start}");
     }
 
-    // The one start is the screen tests' maker, which a test build alone has.
+    // The two starts: the screen tests' maker, which a test build alone has,
+    // and the one that asks for an `Arming`.
     let lines = text_of("win/mod.rs").lines().collect::<Vec<_>>();
-    let at = lines.iter().position(|l| l.contains(concat!("Self::", "start("))).unwrap();
-    assert!(lines[at - 1].starts_with("    fn for_ci(_: &ci_tests::CiRunner,"), "{}", lines[at - 1]);
-    assert_eq!(lines[at - 2], "    #[cfg(test)]");
+    let at: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].contains(concat!("Self::", "start("))).collect();
+    assert!(lines[at[0] - 1].starts_with("    fn for_ci(_: &ci_tests::CiRunner,"), "{}", lines[at[0] - 1]);
+    assert_eq!(lines[at[0] - 2], "    #[cfg(test)]");
+    assert!(lines[at[1] - 1].starts_with(concat!("    fn for_", "owner(_: Arming,")), "{}", lines[at[1] - 1]);
 
     for (file, text) in &files {
         assert!(!text.contains(concat!("SendInput", "(")) || file == "win/ci_tests.rs", "{file} sends input");
@@ -690,7 +692,7 @@ fn every_screen_test_is_ignored_and_asks_for_the_runner_first() {
             assert!(ci.contains(&format!("\"$t::{module}{name}\"")), "CI does not run {name}");
         }
     }
-    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (12, 12));
+    assert_eq!((tests, ci.matches("grep -qF 'HANDS_").count()), (14, 14));
 }
 
 /// The screen tests run in one place only: CI's own step on Windows.
