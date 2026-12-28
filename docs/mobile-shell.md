@@ -176,8 +176,9 @@ and unmounted when the owner leaves it.
   gateway asks a model again and again towards a goal, within limits set before
   the start. A paid model needs a tick for that one run, and a run goes on when
   the page is closed. See [strategist-step.md](strategist-step.md).
-- **Voice** (`web/src/mobile/voice/`, tile `voice`): Voice screen merged on
-  `main` (phone mic upload is not built yet).
+- **Voice** (`web/src/mobile/voice/`, tile `voice`): record speech and get it
+  as text, transcribe a .wav file, and turn text into speech (see
+  [voice.md](voice.md)).
 - **Settings** (`web/src/mobile/settings/`, tile `settings`): Read-only
   `Local Only` status, record-timing toggle, paired devices list, spending
   summary, and gateway info.
@@ -223,7 +224,6 @@ time while offline cannot load.
 - Separate multi-workspace projects.
 - Automatic scheduled task execution (the Scheduled tile only reminds you of
   your tasks; it never runs them).
-- Phone mic upload for the Voice screen.
 - Wiring the new composer usage meter (`web/src/components/usage-meter/`) into
   the full desktop layout (`web/src/App.tsx`); it is mounted in the phone
   layout composer (`web/src/mobile/home/Composer.tsx`).

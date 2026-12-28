@@ -139,7 +139,7 @@ Touch targets on mobile layouts must be at least **44 × 44 px**, and no screen 
 
 ### 9. Voice (`web/src/mobile/voice`)
 - [ ] Voice view loads cleanly without horizontal scroll at `320 px` and respects light/dark theme contrast.
-- [ ] Phone mic recording isn't built yet; UI states this honestly rather than faking a recording state.
+- [ ] Record asks for the microphone only after the press, shows the time with Stop and Discard, and says plainly when it can't record.
 - [ ] Error and denied/unavailable states use plain language.
 
 ### 10. Code (`code`)
