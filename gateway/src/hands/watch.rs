@@ -26,6 +26,12 @@ pub(in crate::hands) use shown::News;
 #[path = "win/mod.rs"]
 mod win;
 
+/// Computer control on Windows itself. A test build does not get it here.
+#[cfg(all(windows, not(test)))]
+pub(in crate::hands) fn windows_machine() -> Box<dyn super::host::Machine> {
+    Box::new(win::Windows)
+}
+
 /// The key that ends a session, as it could be set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopKey {

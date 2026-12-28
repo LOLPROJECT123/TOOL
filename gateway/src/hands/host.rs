@@ -90,7 +90,7 @@ pub(in crate::hands) struct Hands {
     closing: Arc<AtomicBool>,
 }
 
-/// The running program's one.
+/// The running program's one. A test build has no real machine in it.
 static HANDS: LazyLock<Hands> = LazyLock::new(|| Hands::new(this_machine()));
 
 /// Ends the session and waits for its thread, never without a limit.
@@ -98,9 +98,15 @@ pub(in crate::hands) fn shutdown() {
     HANDS.shutdown();
 }
 
-/// Nothing is wired to a computer yet, whatever the system.
 fn this_machine() -> Box<dyn Machine> {
-    Box::new(NoMachine)
+    #[cfg(all(windows, not(test)))]
+    {
+        super::watch::windows_machine()
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        Box::new(NoMachine)
+    }
 }
 
 impl Hands {
@@ -407,9 +413,11 @@ impl Desk for NoDesk {
     }
 }
 
-/// Where computer control is not built.
+/// Where computer control is not built, and in a test build.
+#[cfg(any(not(windows), test))]
 struct NoMachine;
 
+#[cfg(any(not(windows), test))]
 impl Machine for NoMachine {
     fn start(&self, _: Arming, _: SharedClock) -> Result<Box<dyn Parts>, Refusal> {
         Err(Refusal::NotBuiltHere(THIS))

@@ -2,12 +2,17 @@
 //! each fails at once anywhere but on GitHub's own Windows runner.
 
 use super::super::super::{shown, Answered};
-use super::super::{Halt, News, Sign, StopKey, Watch, WinWatch};
-use super::{alone, ci_runner, send, send_keys, send_moves, started, within, CiRunner};
+use super::super::machine::{Claim, Running};
+use super::super::{Halt, News, Sign, StopKey, Watch, WinWatch, Windows};
+use super::{alone, ci_runner, elevated, send, send_keys, send_moves, started, within, CiRunner};
 use crate::hands::fake::FakeClock;
+use crate::hands::host::{Arming, Hands, Machine, Parts};
+use crate::hands::session::SharedClock;
 use crate::hands::state::SignAnswer;
-use crate::hands::types::SignView;
-use std::sync::atomic::Ordering::SeqCst;
+use crate::hands::types::{Refusal, SignView};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use windows::core::{w, PCWSTR};
@@ -262,6 +267,127 @@ fn hands_ci_an_unticked_watch_gives_up() {
     // The stop key and the answer keys can be taken again.
     drop((Taken::new(10, VK_ESCAPE), Taken::new(12, VK_RETURN), Taken::new(13, VK_BACK)));
     println!("HANDS_UNTICKED ok");
+}
+
+/// CI's runner runs as administrator, so what the owner would start is refused
+/// there, and the name that says it runs can be claimed once.
+#[test]
+#[ignore = "needs a real screen: CI's own step runs it"]
+fn hands_ci_an_elevated_start_is_refused() {
+    let runner = ci_runner();
+    let _one = alone();
+    assert!(elevated(), "the runner is elevated");
+    let hands = Hands::new(Box::new(Windows));
+    let _ended = Ended(&hands);
+    assert_eq!(hands.try_the_stop(1), Err(Refusal::Administrator));
+    assert_eq!(a_sign(&runner), 0, "nothing was started");
+
+    let name = w!("Local\\TOOL-ci-claim");
+    let first = Claim::take(name).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(Claim::take(name).err(), Some(Refusal::InUse));
+    drop(first);
+    assert!(Claim::take(name).is_ok(), "given back");
+    println!("HANDS_ELEVATED ok");
+}
+
+/// Ends a session also where a test fails, so the next tests find no sign,
+/// stop key or claim of it.
+struct Ended<'a>(&'a Hands);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+/// The window of a sign, or 0.
+fn a_sign(_: &CiRunner) -> isize {
+    // SAFETY: looks for a window by its class.
+    unsafe { FindWindowW(w!("harnessd-sign"), PCWSTR::null()) }.0
+}
+
+/// The screen tests' own watch, run by the session's thread as the owner's is.
+struct OnTheRunner;
+
+impl Machine for OnTheRunner {
+    fn start(&self, _: Arming, clock: SharedClock) -> Result<Box<dyn Parts>, Refusal> {
+        let claim = Claim::take(w!("Local\\TOOL-ci-claim"))?;
+        let watch = WinWatch::for_ci(&ci_runner(), clock)?;
+        Ok(Box::new(Running::new(watch, claim)))
+    }
+}
+
+/// Measures how long this program was not run: a thread that sleeps 20 ms in a
+/// loop. What it returns ends the thread and gives its largest gap.
+fn stall_meter() -> impl FnOnce() -> Duration {
+    let stop = Arc::new(AtomicBool::new(false));
+    let told = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let (mut last, mut most) = (Instant::now(), Duration::ZERO);
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = Instant::now();
+            most = most.max(now - last);
+            last = now;
+            if told.load(SeqCst) {
+                return most;
+            }
+        }
+    });
+    move || {
+        stop.store(true, SeqCst);
+        thread.join().expect("the meter")
+    }
+}
+
+/// A gap from which the computer may have been too slow for the session.
+const STALL: Duration = Duration::from_millis(200);
+
+/// The sign of a started session stays past the watch's own limit, and the end
+/// of the program leaves no sign and no key taken.
+///
+/// A try is not judged, and made again, only where the session ended because it
+/// fell behind or could not see its input and this program was held up too.
+#[test]
+#[ignore = "needs a real screen: CI's own step runs it"]
+fn hands_ci_a_session_leaves_nothing() {
+    let runner = ci_runner();
+    let _one = alone();
+    for _ in 0..3 {
+        let hands = Hands::new(Box::new(OnTheRunner));
+        let _ended = Ended(&hands);
+        let meter = stall_meter();
+        let tried = catch_unwind(AssertUnwindSafe(|| a_session(&runner, &hands)));
+        let stall = meter();
+        let Err(failed) = tried else {
+            println!("HANDS_SESSION ok");
+            return;
+        };
+        match hands.read().1 {
+            Some(why @ (Refusal::FellBehind | Refusal::NotSeen)) if stall >= STALL => {
+                println!("HANDS_SESSION not judged: {why:?}, stall {} ms", stall.as_millis());
+            }
+            _ => resume_unwind(failed),
+        }
+    }
+    panic!("not judged three times");
+}
+
+fn a_session(runner: &CiRunner, hands: &Hands) {
+    let name = w!("Local\\TOOL-ci-claim");
+    assert_eq!(hands.try_the_stop(1), Ok(()));
+    assert_eq!(Claim::take(name).err(), Some(Refusal::InUse), "the session holds it");
+    assert_ne!(a_sign(runner), 0, "the sign is there");
+    std::thread::sleep(Duration::from_millis(2500));
+    // Before the next start below, which would replace why it ended.
+    assert_eq!(hands.read(), ("waiting", None));
+    assert_ne!(a_sign(runner), 0, "the ticks reach the watch");
+    assert_eq!(hands.try_the_stop(1), Err(Refusal::AlreadyOn));
+    hands.shutdown();
+    assert_eq!(a_sign(runner), 0, "no sign is left");
+    assert!(Claim::take(name).is_ok(), "given back");
+    drop((Taken::new(10, VK_ESCAPE), Taken::new(12, VK_RETURN), Taken::new(13, VK_BACK)));
+    assert_eq!(hands.try_the_stop(1), Err(Refusal::Off));
 }
 
 /// With the first stop key taken the second is used; with both, nothing starts
