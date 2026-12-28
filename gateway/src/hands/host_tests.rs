@@ -215,7 +215,11 @@ fn a_start_given_in_the_first_round_after_a_late_paint_is_taken() {
     // is asked, not `read`, so nothing is checked between that and a tick.
     let says = |status: &str| world.sign.status().as_deref() == Some(status);
     assert!(within(secs(5), || says(GOES_ON)), "{:?}", hands.read());
-    world.clock.advance(secs(2));
+    {
+        // Between two ticks: one that is under way would be dated two seconds back.
+        let _no_tick = locked(&hands.session);
+        world.clock.advance(secs(2));
+    }
     assert!(within(secs(5), || says("On: nothing to control")), "{:?}", world.sign.status());
     assert_eq!(hands.read(), ("on", None));
     // An end from the sign ends the parts too.
