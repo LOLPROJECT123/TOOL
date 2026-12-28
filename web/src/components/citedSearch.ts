@@ -13,7 +13,7 @@ export type SearchChannel = (typeof SEARCH_CHANNELS)[number];
 
 /** What the gateway's workspace search leaves out, said where nothing matched. */
 export const NOT_SEARCHED =
-  'Not searched: files over 512 KB, any beyond the first 500, .env, key and password files, the .git, target, node_modules, dist and .harness-worktrees folders, links, and files that aren’t text.';
+  'Not searched: files over 512 KB, any beyond the first 500, .env, key and password files, the .git, target, node_modules, dist and .harness-worktrees folders, links, files that aren’t text, and folders or files that could not be opened.';
 
 export function noMatches(query: string, channel: SearchChannel): string {
   return channel === 'local_workspace'

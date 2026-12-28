@@ -153,6 +153,9 @@ and unmounted when the owner leaves it.
   workspace files, images, and chats (searches the last 40 messages per chat,
   and files up to 256 KB). A tap opens a chat on Home or a picture over the
   list; files cannot be opened yet.
+- **Cited search** (`web/src/mobile/search/`, tile `cited-search`): Looks
+  for words in the workspace files and names the file and line of each match
+  (the best 10). Nothing goes to the web.
 - **Projects** (`web/src/mobile/projects/`, tile `projects`): Groups workspace
   chats and waiting-on-you requests.
 - **Artifacts** (`web/src/mobile/artifacts/`, tile `artifacts`): Markdown docs

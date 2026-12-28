@@ -1,0 +1,53 @@
+/* Cited search on the phone: one column, safe at 320px and with large text. */
+
+.cs-root {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  overflow-x: clip;
+  overflow-wrap: anywhere;
+  padding-bottom: 1.5rem;
+}
+
+.cs-root p { margin: 0; }
+
+.cs-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.cs-form .text-input { flex: 1 1 12rem; min-width: 0; }
+
+.cs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cs-list > li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  padding: 0.625rem 0.75rem;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+}
+
+.cs-source {
+  font-family: var(--font-mono, monospace);
+  font-size: 0.875rem;
+}
+
+.cs-snippet { white-space: pre-wrap; color: var(--text-secondary); }
+
+.cs-quiet {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
