@@ -172,6 +172,10 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Apart from `error`, so that neither takes the other off the screen.
+  const [runNote, setRunNote] = useState<{ sid: string; why: string } | null>(null);
+  /** Numbers the looks for a reply and the sends: a look's failure is said only while it is the newest. */
+  const runLooks = useRef(0);
   /** The line under a refusal, kept with the error it belongs to. */
   const [hint, setHint] = useState<{ error: string; line: string } | null>(null);
   const [btw, setBtw] = useState<{ sid: string; question: string; n: number } | null>(null);
@@ -715,9 +719,19 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const attach = async (sid: string) => {
     if (controllerRef.current && !controllerRef.current.signal.aborted) return;
     const encoded = encodeURIComponent(sid);
+    const look = ++runLooks.current;
     const state = await fetch(`/api/sessions/${encoded}/run`).catch(() => null);
+    if (state?.status === 500) {
+      const why = (await state.json().catch(() => null))?.error;
+      // Not for a chat left since, nor once a later look or a send has begun.
+      if (look !== runLooks.current || sid !== activeRef.current) return;
+      const said = 'Could not check whether a reply is still being written.';
+      setRunNote({ sid, why: typeof why === 'string' && why ? `${said} ${why}` : said });
+      return;
+    }
     if (!state?.ok) return;
     const st = await state.json().catch(() => null);
+    setRunNote((note) => (note?.sid === sid ? null : note));
     if (sid !== activeRef.current) return;
     if (st?.status !== 'working') {
       // It ended while nobody was watching: the chat holds it now.
@@ -897,6 +911,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setAsking(null);
     setError(null);
     setAutoPick(null);
+    setRunNote(null);
+    runLooks.current++;
     lost.current = false;
     setStreamingText('');
     setMetrics(null);
@@ -1371,6 +1387,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     error,
     errorHint: hint && hint.error === error ? hint.line : null,
     closeError: () => setError(null),
+    runNote: !sending && runNote && runNote.sid === chatId ? runNote.why : null,
+    closeRunNote: () => setRunNote(null),
     holding,
     stop,
     queueDraft,

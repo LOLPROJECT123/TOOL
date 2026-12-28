@@ -583,7 +583,12 @@ async fn the_queue_waits_when_the_inbox_cannot_be_read() {
     add(&e, &m, &sid, "hello", MODE_QUEUE).await;
     settle_down().await;
     assert_eq!(m.hits(), 0);
-    assert_eq!(view_of(&e, &sid).await["waiting_for_you"], true);
+    // The same field as before for an older page, and one that says why.
+    let view = view_of(&e, &sid).await;
+    assert_eq!(view["waiting_for_you"], true, "{view}");
+    assert_eq!(view["questions_unchecked"], true, "{view}");
+    e.db.with_conn(|c| Ok(c.execute_batch("ALTER TABLE inbox_cards_away RENAME TO inbox_cards")?)).unwrap();
+    assert_eq!(view_of(&e, &sid).await["questions_unchecked"], false);
 }
 
 #[tokio::test]

@@ -252,7 +252,8 @@ export const InboxApprovalControls: React.FC<{
 
 export const NeedsYouInboxPanel: React.FC = () => {
   const [bucket, setBucket] = useState<'needs_you' | 'working' | 'unread'>('needs_you');
-  const [liveCounts, setLiveCounts] = useState<InboxCounts | null>(null);
+  // 'unknown' once the stream says the gateway could not read the inbox.
+  const [liveCounts, setLiveCounts] = useState<InboxCounts | 'unknown' | null>(null);
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -264,7 +265,8 @@ export const NeedsYouInboxPanel: React.FC = () => {
   );
   const overview = useRead<{ lanes: Lane[] }>('/api/inbox/lanes', (b) => lists(b, 'lanes'));
   // Old lanes are taken off: their counts would read as current.
-  const lanes = overview.problem ? [] : (overview.data?.lanes ?? []);
+  const unknown = liveCounts === 'unknown';
+  const lanes = overview.problem || unknown ? [] : (overview.data?.lanes ?? []);
   const loadInbox = async () => {
     await Promise.all([inbox.again(), overview.again()]);
   };
@@ -281,6 +283,7 @@ export const NeedsYouInboxPanel: React.FC = () => {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = '';
+        let event = '';
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
@@ -289,7 +292,9 @@ export const NeedsYouInboxPanel: React.FC = () => {
           while (nl !== -1) {
             const line = buf.slice(0, nl).trim();
             buf = buf.slice(nl + 1);
+            if (line.startsWith('event:')) event = line.slice(6).trim();
             if (line.startsWith('data:')) {
+              if (event === 'counts-unknown') setLiveCounts('unknown');
               try {
                 const parsed = JSON.parse(line.slice(5).trim());
                 if (typeof parsed.needs_you === 'number') {
@@ -310,7 +315,7 @@ export const NeedsYouInboxPanel: React.FC = () => {
   }, []);
 
   // A count from before a failed read is not shown; the stream may send newer ones.
-  const counts = liveCounts ?? (inbox.problem ? null : (inbox.data?.counts ?? null));
+  const counts = liveCounts === 'unknown' ? null : (liveCounts ?? (inbox.problem ? null : (inbox.data?.counts ?? null)));
   const count = (which: keyof InboxCounts) => counts?.[which] ?? 'unknown';
   const activeCards = inbox.data?.[bucket] ?? [];
 
@@ -419,7 +424,7 @@ export const NeedsYouInboxPanel: React.FC = () => {
       )}
 
       {activeCards.length === 0 ? (
-        !inbox.problem && <p className="muted">{inbox.data ? 'No items in this bucket.' : 'Reading the inbox…'}</p>
+        !inbox.problem && !unknown && <p className="muted">{inbox.data ? 'No items in this bucket.' : 'Reading the inbox…'}</p>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12 }}>
           {activeCards.map((card) => (
