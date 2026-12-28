@@ -1481,7 +1481,7 @@ impl Database {
                 params![code],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
-            .ok()
+            .optional()?
         };
 
         let record_failure = |conn: &Connection| -> Result<ApprovalOutcome> {
@@ -1971,6 +1971,22 @@ mod tests {
         };
         assert!(v.get("code").is_none(), "decide must not return the code");
         assert!(!v.to_string().contains(&code));
+    }
+
+    /// Guard: a code that could not be looked up is an error, not a wrong code,
+    /// and does not count toward the lockout.
+    #[test]
+    fn a_code_that_cannot_be_looked_up_is_not_counted_as_wrong() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("lookup.db")).unwrap();
+        db.with_conn(|c| Ok(c.execute_batch("ALTER TABLE approvals RENAME TO approvals_away")?)).unwrap();
+
+        assert!(db.decide_approval("C0DE", "approved", "owner", None).is_err());
+
+        let counted: i64 = db
+            .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM approval_failures", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(counted, 0);
     }
 
     /// After APPROVAL_MAX_FAILED_ATTEMPTS wrong codes, even the correct code

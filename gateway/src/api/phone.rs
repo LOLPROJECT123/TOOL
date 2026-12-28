@@ -136,12 +136,6 @@ fn is_expired(expires_at: &str, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Every pending, unexpired approval, read directly (no newest-N cap). The
-/// rows carry no code.
-fn open_approvals(state: &AppState) -> Vec<PendingApproval> {
-    state.db.list_open_approvals().unwrap_or_default()
-}
-
 /// Characters that can hide, reorder or break text on a screen: control
 /// characters (newlines, tabs, escapes), bidi marks, overrides and isolates,
 /// zero-width and other invisible format characters, line/paragraph
@@ -228,7 +222,12 @@ async fn list_handler(caller: PhoneCaller, State(state): State<AppState>) -> Res
     if !caller.has_scope(DeviceScope::ReadApprovals) {
         return json_error(StatusCode::FORBIDDEN, "This phone cannot see approvals.");
     }
-    let cards = phone_cards(&state, &open_approvals(&state), Utc::now());
+    // Every pending, unexpired approval, read directly (no newest-N cap). The
+    // rows carry no code. A failed read is not an empty list.
+    let Ok(pending) = state.db.list_open_approvals() else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the pending approvals.");
+    };
+    let cards = phone_cards(&state, &pending, Utc::now());
     Json(json!({ "approvals": cards })).into_response()
 }
 
@@ -257,8 +256,12 @@ async fn decide_handler(
     }
     // Looked up by id directly (no newest-N cap). Expiry is left to
     // `decide_approval_card`, which answers 410 for it.
-    let Some(pending) = state.db.get_pending_approval(&id).ok().flatten() else {
-        return refuse(StatusCode::NOT_FOUND, "No pending approval has this id. Reload the list. Nothing was decided.");
+    let pending = match state.db.get_pending_approval(&id) {
+        Ok(Some(pending)) => pending,
+        Ok(None) => {
+            return refuse(StatusCode::NOT_FOUND, "No pending approval has this id. Reload the list. Nothing was decided.")
+        }
+        Err(_) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the approval. Nothing was decided."),
     };
     // Approve only what the phone could show exactly; checked before the
     // code is tried, so a refusal here never counts as a wrong code.
@@ -275,6 +278,11 @@ async fn decide_handler(
             "approval": { "id": v["id"], "status": v["status"], "decided_by": v["decided_by"] },
         }))
         .into_response(),
+        // A statement that failed changed nothing. It is not a wrong code.
+        Err(e) if e.chain().any(|cause| cause.is::<rusqlite::Error>()) => {
+            tracing::warn!(cause = %format!("{e:#}"), "The approval could not be read or saved.");
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, "The approval could not be read or saved. Nothing was decided.")
+        }
         Err(e) => {
             // `decide_approval_card` reports these as text; map to plain words.
             let m = e.to_string();
