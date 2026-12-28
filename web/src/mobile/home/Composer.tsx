@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { SendChoices, sendModeOf } from '../../components/ChatQueue';
 import { SIDE_NOTE } from '../../components/autoModel';
 import { BtwPanel } from '../../components/BtwPanel';
@@ -21,11 +21,16 @@ interface Props {
   /** Home is the screen shown. */
   active: boolean;
   openVoice: () => void;
+  /** Shown above the box: the line of Improve prompt. */
+  above?: ReactNode;
+  /** The message box, for Home to put the focus back into. */
+  boxRef?: RefObject<HTMLTextAreaElement | null>;
 }
 
-export function Composer({ chat, chatId, onSettings, active, openVoice }: Props) {
+export function Composer({ chat, chatId, onSettings, active, openVoice, above, boxRef }: Props) {
   const { prompt, slash, sending, btw } = chat;
-  const box = useRef<HTMLTextAreaElement>(null);
+  const own = useRef<HTMLTextAreaElement>(null);
+  const box = boxRef ?? own;
   /** When dictated text last arrived: a press meant for before it sends nothing. */
   const arrived = useRef(-STOP_AFTER_MS);
   const justArrived = () => performance.now() - arrived.current < STOP_AFTER_MS;
@@ -167,6 +172,7 @@ export function Composer({ chat, chatId, onSettings, active, openVoice }: Props)
         sending={sending}
         refreshKey={chat.events.length}
       />
+      {above}
       {dictation.bar}
       <div className="m-composer">
         {/* Always there, so it is announced. It lies over what is above the box and moves nothing. */}

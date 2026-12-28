@@ -71,6 +71,7 @@ async function open({ stream, active = true, setup = READY } = {}) {
     sent.push(at);
     if (at === 'GET /api/voice/recording') return reply(200, setup);
     if (at === 'POST /api/voice/recording') return reply(200, { text: 'Spoken.' });
+    if (at === 'POST /api/prompt/improve') return reply(200, { changed: true, improved: 'Hello.', model: 'small', context_used: false });
     if (at === 'GET /api/settings/local-only') return reply(200, { enabled: false, airplane: false });
     if (at === 'GET /api/discovery') return reply(200, { local_models: [] });
     if (at === 'GET /api/model-picker/starting-model') return reply(404, {});
@@ -98,6 +99,7 @@ async function open({ stream, active = true, setup = READY } = {}) {
       modelsOpen, setModelsOpen, openTask: null, active, homeVisit: 0, reachable: true, signedOut: false,
       openScreen: (id) => opened.push(id),
     });
+    at.home = home;
     at.box = find(home, (e) => e.type === Composer).props;
     // A test may put the chat into a state that is long to reach.
     return { type: 'div', props: { children: [Composer({ ...at.box, chat: { ...at.box.chat, ...at.override } })] } };
@@ -190,6 +192,58 @@ describe('dictation in the message box', () => {
     assert.equal(again, 1);
     stream.give(reply(200, 'event: done\ndata: {}\n\n'));
     await screen.view.settle();
+    screen.view.unmount();
+  });
+
+  it('does not stop on a press just as the Send button became Stop', async () => {
+    const stream = held();
+    const screen = await open({ stream: stream.promise });
+    await screen.press(() => screen.at.chat.changePrompt('hello'));
+    await screen.enter();
+    await screen.press(() => screen.labelled('Stop the reply').props.onClick());
+    assert.equal(screen.cancels(), 0);
+    assert.equal(words(screen.why()), 'That button had just changed, so the press did nothing.');
+    clock += 600;
+    await screen.press(() => screen.labelled('Stop the reply').props.onClick());
+    assert.equal(screen.cancels(), 1);
+    stream.give(reply(200, 'event: done\ndata: {}\n\n'));
+    await screen.view.settle();
+    screen.view.unmount();
+  });
+
+  it('offers Improve prompt from Home, above the box only when there is text', async () => {
+    const screen = await open();
+    const offers = () => elements(screen.view.tree).filter((e) => e.type === 'button' && words(e) === 'Improve prompt');
+    assert.equal(offers().length, 0);
+    await screen.press(() => screen.at.chat.changePrompt('hello'));
+    assert.equal(offers().length, 1);
+    const inHome = () => elements(screen.at.home);
+    const improveSheet = () => inHome().filter((e) => e.props.title === 'Improve prompt').length;
+    await screen.press(() => offers()[0].props.onClick());
+    assert.equal(improveSheet(), 1);
+    await screen.press(() => inHome().find((e) => e.props.title === 'Improve prompt').props.onClose());
+    assert.equal(improveSheet(), 0);
+
+    // With hardly any height the offer is in the settings sheet.
+    await screen.press(() => screen.at.box.onSettings());
+    await screen.press(() => button(screen.at.home, 'Improve prompt').props.onClick());
+    assert.equal(improveSheet(), 1);
+    assert.equal(inHome().some((e) => e.props.title === 'Model and privacy'), false);
+    screen.view.unmount();
+  });
+
+  it('puts the focus into the message box itself after an accepted suggestion', async () => {
+    const screen = await open();
+    let focused = 0;
+    assert.equal(screen.labelled('Message').props.ref, screen.at.box.boxRef);
+    screen.at.box.boxRef.current = { focus: () => focused++ };
+    await screen.press(() => screen.at.chat.changePrompt('hello'));
+    await screen.press(() => button(screen.view.tree, 'Improve prompt').props.onClick());
+    await screen.press(() => button(screen.at.home, 'Suggest a clearer version').props.onClick());
+    clock += 600;
+    await screen.press(() => button(screen.at.home, 'Accept').props.onClick());
+    assert.equal(screen.at.chat.prompt, 'Hello.');
+    assert.equal(focused, 1);
     screen.view.unmount();
   });
 

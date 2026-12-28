@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { AutoCompactNotices, AutoCompactPanel } from '../../components/autocompact/AutoCompactPanel';
 import { ModelPicker } from '../../components/ModelPicker';
 import { EFFORTS, PIN_UNREAD, notKnownModel } from '../../components/autoModel';
@@ -16,6 +16,7 @@ import { AIRPLANE_NOTE, AIRPLANE_WORDS } from '../../components/airplane';
 import { LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, choiceName, mayChoose, phoneBadge, type LockState } from '../../components/privacyLevel';
 import { lockLine } from './normalize';
 import type { Chat } from './useChat';
+import { useImprove } from './useImprove';
 import { useReadOnOpen } from './useReadOnOpen';
 
 interface Props {
@@ -55,6 +56,8 @@ export function HomeScreen(props: Props) {
   const { readLock } = chat;
   useReadOnOpen(props.active, readLock);
   useReadOnOpen(privacyOpen, readLock);
+  const messageBox = useRef<HTMLTextAreaElement>(null);
+  const improve = useImprove({ chat, chatId, active: props.active, box: messageBox });
   const openModels = () => {
     if (!chat.ready) return;
     setModelNote('');
@@ -205,14 +208,29 @@ export function HomeScreen(props: Props) {
             onSettings={() => setSettingsOpen(true)}
             active={props.active}
             openVoice={() => props.openScreen('voice')}
+            above={improve.line}
+            boxRef={messageBox}
           />
         </>
       )}
 
+      {improve.sheet}
       {settingsOpen && (
         <Sheet title="Model and privacy" onClose={() => setSettingsOpen(false)}>
           <div className="m-scroll">
             <div className="m-chips">{chips(() => setSettingsOpen(false))}</div>
+            {chat.prompt.trim() && (
+              <button
+                type="button"
+                className="m-pill"
+                onClick={() => {
+                  setSettingsOpen(false);
+                  improve.show();
+                }}
+              >
+                Improve prompt
+              </button>
+            )}
           </div>
         </Sheet>
       )}
