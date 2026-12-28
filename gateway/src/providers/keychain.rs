@@ -37,6 +37,32 @@ pub trait KeychainBackend: Send + Sync {
     fn delete_secret(&self, service: &str, account: &str) -> Result<()>;
 }
 
+/// The programs some systems' key stores are read with.
+#[allow(dead_code)] // Each system runs its own; every one is tested on all.
+#[derive(Clone, Copy)]
+enum KeyProgram {
+    MacSecurity,
+    SecretTool,
+}
+
+/// What a failed read by one of them means: `Ok(None)` where it says there is
+/// no such key, an error where the store could not be read. The error has none
+/// of the program's own words.
+#[allow(dead_code)]
+fn failed_read(program: KeyProgram, code: Option<i32>, stderr: &[u8]) -> Result<Option<String>> {
+    let no_such_key = match program {
+        // The low byte of errSecItemNotFound (-25300).
+        KeyProgram::MacSecurity => code == Some(44),
+        // It ends without a word; a failure says why.
+        KeyProgram::SecretTool => code.is_some() && stderr.is_empty(),
+    };
+    match (no_such_key, program) {
+        (true, _) => Ok(None),
+        (false, KeyProgram::MacSecurity) => Err(anyhow!("The macOS keychain could not be read.")),
+        (false, KeyProgram::SecretTool) => Err(anyhow!("The Secret Service could not be read.")),
+    }
+}
+
 /// Clearly-labeled in-memory fallback when no OS keychain is available.
 #[derive(Default)]
 pub struct MemoryFallbackKeychain {
@@ -282,7 +308,7 @@ impl KeychainBackend for MacosKeychain {
             .stderr(Stdio::null())
             .output()?;
         if !out.status.success() {
-            return Ok(None);
+            return failed_read(KeyProgram::MacSecurity, out.status.code(), &out.stderr);
         }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if s.is_empty() {
@@ -347,10 +373,9 @@ impl KeychainBackend for LinuxSecretService {
         let out = sanitized_command("secret-tool")
             .args(["lookup", "service", service, "account", account])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()?;
         if !out.status.success() {
-            return Ok(None);
+            return failed_read(KeyProgram::SecretTool, out.status.code(), &out.stderr);
         }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if s.is_empty() {
@@ -414,6 +439,26 @@ pub fn default_keychain_backend() -> Arc<dyn KeychainBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_item_not_found_is_no_key_for_the_macos_program() {
+        let read = |code| failed_read(KeyProgram::MacSecurity, code, b"");
+        assert_eq!(read(Some(44)).unwrap(), None);
+        // A refused or locked keychain, a usage error, a stop by a signal.
+        for code in [Some(36), Some(51), Some(128), Some(2), Some(1), None] {
+            assert!(read(code).is_err(), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_secret_tool_failure_with_words_is_not_no_key() {
+        let read = |code, stderr: &[u8]| failed_read(KeyProgram::SecretTool, code, stderr);
+        assert_eq!(read(Some(1), b"").unwrap(), None);
+        let said = b"secret-tool: Cannot autolaunch D-Bus: made-up words";
+        let failed = read(Some(1), said).unwrap_err().to_string();
+        assert_eq!(failed, "The Secret Service could not be read.");
+        assert!(read(None, b"").is_err());
+    }
 
     #[test]
     fn macos_security_stdin_formatter_escapes_and_rejects_injection() {
