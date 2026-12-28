@@ -398,7 +398,17 @@ impl KeychainBackend for LinuxSecretService {
 
 /// Select the best available OS keychain backend, falling back cleanly to a clearly-labeled
 /// in-memory store when no OS keychain is reachable.
+///
+/// Test builds always get the in-memory store, so that a test never reads or
+/// writes the computer's own keys.
 pub fn default_keychain_backend() -> Arc<dyn KeychainBackend> {
+    if cfg!(test) {
+        return Arc::new(MemoryFallbackKeychain::default());
+    }
+    system_keychain_backend()
+}
+
+fn system_keychain_backend() -> Arc<dyn KeychainBackend> {
     #[cfg(target_os = "windows")]
     {
         Arc::new(WindowsCredentialManager)
@@ -439,6 +449,13 @@ pub fn default_keychain_backend() -> Arc<dyn KeychainBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_vault_of_a_test_keeps_keys_in_memory_only() {
+        let vault = crate::providers::SecretVault::default();
+        assert_eq!(vault.storage_backend_label(), "memory_only_fallback");
+        assert!(!vault.is_keychain_persistent());
+    }
 
     #[test]
     fn only_item_not_found_is_no_key_for_the_macos_program() {
