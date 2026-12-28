@@ -104,7 +104,7 @@ describe('the cited search panel', () => {
       p
         .text()
         .includes(
-          'No matches for “thing” in the files searched. Not searched: files over 512 KB, any beyond the first 500, .env, key and password files, the .git, target, node_modules, dist and .harness-worktrees folders, links, and files that aren’t text.',
+          'No matches for “thing” in the files searched. Not searched: files over 512 KB, any beyond the first 500, .env, key and password files, the .git, target, node_modules, dist and .harness-worktrees folders, links, files that aren’t text, and folders or files that could not be opened.',
         ),
       p.text(),
     );
