@@ -65,6 +65,17 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           </button>
         )}
       </div>
+      {chat.runNote && (
+        <div className="m-problem m-error" data-run-note>
+          <span role="alert">{chat.runNote}</span>
+          <button type="button" className="m-text-button" onClick={chat.reconnect}>
+            Look again
+          </button>
+          <button type="button" className="m-text-button" aria-label="Close this notice about the reply" onClick={chat.closeRunNote}>
+            Close
+          </button>
+        </div>
+      )}
       {chat.linesUnread && (
         <div className="m-problem m-error">
           <span role="alert">This chat&apos;s messages could not be read. {chat.linesUnread}</span>

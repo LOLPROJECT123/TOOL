@@ -67,7 +67,7 @@ describe('words and room', () => {
   it('names every visible Close button with the word Close', () => {
     const composer = source('./Composer.tsx');
     const labels = [...composer.matchAll(/aria-label="([^"]*)"[^>]*>\s*Close\s*<\/button>/g)].map((m) => m[1]);
-    assert.equal(labels.length, 3);
+    assert.equal(labels.length, 4);
     for (const label of labels) assert.match(label, /\bClose\b/);
   });
 

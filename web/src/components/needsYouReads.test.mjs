@@ -106,6 +106,35 @@ describe('the inbox', () => {
     }
   });
 
+  it('shows no count from before once the stream says the counts are not known', async () => {
+    stand({ 'GET /api/inbox': () => inbox([card]) });
+    const rest = globalThis.fetch;
+    let stream;
+    const live = new ReadableStream({ start: (c) => (stream = c) });
+    globalThis.fetch = (input, init) =>
+      input === '/api/inbox/stream' ? Promise.resolve(new Response(live)) : rest(input, init);
+    const send = (text) => stream.enqueue(new TextEncoder().encode(text));
+    const screen = mount(NeedsYouInboxPanel);
+    // The first read is answered before the stream's first frame.
+    await screen.settle();
+    send('event: counts\ndata: {"needs_you":3,"working":2,"unread":1}\n\n');
+    let tree = await screen.settle();
+    assert.deepEqual(counts(tree), ['Needs You (3)', 'Working (2)', 'Unread (1)']);
+    send('event: counts-unknown\ndata: {}\n\n');
+    tree = await screen.settle();
+    assert.deepEqual(counts(tree), ['Needs You (unknown)', 'Working (unknown)', 'Unread (unknown)']);
+    assert.ok(!lanesShown(tree));
+    button(tree, 'Working (unknown)').props.onClick();
+    tree = await screen.settle();
+    assert.doesNotMatch(words(tree), /No items in this bucket/);
+    send('event: counts\ndata: {"needs_you":1,"working":0,"unread":0}\n\n');
+    tree = await screen.settle();
+    assert.deepEqual(counts(tree), ['Needs You (1)', 'Working (0)', 'Unread (0)']);
+    assert.ok(lanesShown(tree));
+    stream.close();
+    screen.unmount();
+  });
+
   it('says when the overview of chats cannot be read, and takes the old one off', async () => {
     for (const [i, reply] of bad.entries()) {
       const screen = await open(NeedsYouInboxPanel, { 'GET /api/inbox/lanes': (n) => (n === 0 ? lanes : reply()) });

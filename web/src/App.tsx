@@ -298,6 +298,11 @@ export default function App() {
   const [chatError, setChatError] = useState<string | null>(null);
   // An error that stays until the owner types, sends or closes it.
   const keptError = useRef<string | null>(null);
+  // The gateway could not check for a reply still being written in this chat.
+  // Apart from `chatError`, so that neither takes the other off the screen.
+  const [runNote, setRunNote] = useState<{ sid: string; why: string } | null>(null);
+  /** Numbers the looks for a reply and the sends: a look's failure is said only while it is the newest. */
+  const runLooks = useRef(0);
   // The chat a kept error is about, while its words do not name it.
   const keptChat = useRef<string | null>(null);
   const [lastCompactionId, setLastCompactionId] = useState<string | null>(null);
@@ -995,9 +1000,19 @@ export default function App() {
   /** Pick up a reply that is still being written (after a reload, a closed tab, or switching chats). */
   const attachToRun = async (sid: string) => {
     if (abortControllerRef.current && !abortControllerRef.current.signal.aborted) return;
+    const look = ++runLooks.current;
     const stRes = await fetch(`/api/sessions/${sid}/run`).catch(() => null);
+    if (stRes?.status === 500) {
+      const why = (await stRes.json().catch(() => null))?.error;
+      // Not for a chat left since, nor once a later look or a send has begun.
+      if (look !== runLooks.current || sid !== activeSessionRef.current) return;
+      const said = 'Could not check whether a reply is still being written.';
+      setRunNote({ sid, why: typeof why === 'string' && why ? `${said} ${why}` : said });
+      return;
+    }
     if (!stRes?.ok) return;
     const st = await stRes.json().catch(() => null);
+    setRunNote((note) => (note?.sid === sid ? null : note));
     if (st?.status !== 'working' || sid !== activeSessionRef.current) return;
     if (abortControllerRef.current && !abortControllerRef.current.signal.aborted) return;
     const controller = new AbortController();
@@ -1117,6 +1132,8 @@ export default function App() {
       return;
     }
     setChatError(null);
+    setRunNote(null);
+    runLooks.current++;
     setStreamingText('');
     setStreamMetrics(null);
     setSending(true);
@@ -1924,6 +1941,17 @@ export default function App() {
                   </div>
                 )}
               </div>
+              {runNote && runNote.sid === activeSessionId && !sending && (
+                <div role="alert" className="context-meter chat-error" style={{ color: 'var(--danger-text)', marginBottom: 8 }}>
+                  <span tabIndex={0}>{runNote.why}</span>
+                  <button type="button" className="btn sm" onClick={() => void attachToRun(runNote.sid)}>
+                    Look again
+                  </button>
+                  <button type="button" className="btn sm" aria-label="Close this notice about the reply" onClick={() => setRunNote(null)}>
+                    Close
+                  </button>
+                </div>
+              )}
               {!autoCompactOpen && <AutoCompactNotices active={tab === 'chat'} />}
               <DesktopMeter
                 chatId={activeSessionId}

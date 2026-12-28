@@ -29,6 +29,8 @@ interface View {
   paused: string | null;
   running: boolean;
   waiting_for_you: boolean;
+  /** The gateway could not check for a question, so it holds the queue. */
+  questions_unchecked?: boolean;
 }
 
 const NO_STEERING =
@@ -290,7 +292,13 @@ export function useChatQueue({ sessionId, watching, currentModel, onSent }: Opti
             Continue
           </button>
         )}
-        {view?.waiting_for_you && <span role="status">Waiting for your answer before sending more.</span>}
+        {view?.waiting_for_you && (
+          <span role="status">
+            {view.questions_unchecked
+              ? 'Could not check whether a question is waiting for you. Messages wait until it can be checked.'
+              : 'Waiting for your answer before sending more.'}
+          </span>
+        )}
         {waiting.length > 0 && (
           <button
             type="button"

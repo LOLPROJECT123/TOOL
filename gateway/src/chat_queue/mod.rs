@@ -218,9 +218,14 @@ fn next(db: &Database, session_id: &str) -> anyhow::Result<Option<Item>> {
     }
 }
 
+/// Whether the chat has a card waiting. `None` when that could not be read.
+fn open_question(state: &AppState, session_id: &str) -> Option<bool> {
+    state.inbox.snapshot(&state.db).ok().map(|s| s.needs_you.iter().any(|c| c.session_id == session_id))
+}
+
 fn waiting_for_owner(state: &AppState, session_id: &str) -> bool {
     // A read that failed counts as waiting, never as nothing waiting.
-    state.inbox.snapshot(&state.db).map_or(true, |s| s.needs_you.iter().any(|c| c.session_id == session_id))
+    open_question(state, session_id).unwrap_or(true)
 }
 
 /// Is the owner sign-in still good? The root token has no session to revoke.
@@ -562,11 +567,13 @@ fn view_after(state: &AppState, session_id: &str, saved: bool) -> Reply {
         })
         .collect();
     let run = state.agents.runs.snapshot(session_id);
+    let question = open_question(state, session_id);
     Ok(Json(json!({
         "items": items,
         "paused": store::paused(db, session_id).map_err(internal)?,
         "running": run.is_some_and(|r| r.state == RunState::Working),
-        "waiting_for_you": waiting_for_owner(state, session_id),
+        "waiting_for_you": question.unwrap_or(true),
+        "questions_unchecked": question.is_none(),
         "limit": MAX_ITEMS,
         "saved": saved,
     }))
