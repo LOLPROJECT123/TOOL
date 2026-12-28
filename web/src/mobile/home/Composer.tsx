@@ -8,6 +8,7 @@ import { useHeight } from '../shell/device';
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import type { Chat } from './useChat';
+import { useDictation } from './useDictation';
 
 /** Send and Stop share a place: a tap meant for one must not land on the other. */
 const STOP_AFTER_MS = 500;
@@ -17,10 +18,18 @@ interface Props {
   chatId: string | null;
   /** Opens model and privacy, when there is no height to show them. */
   onSettings: () => void;
+  /** Home is the screen shown. */
+  active: boolean;
+  openVoice: () => void;
 }
 
-export function Composer({ chat, chatId, onSettings }: Props) {
+export function Composer({ chat, chatId, onSettings, active, openVoice }: Props) {
   const { prompt, slash, sending, btw } = chat;
+  const box = useRef<HTMLTextAreaElement>(null);
+  /** When dictated text last arrived: a press meant for before it sends nothing. */
+  const arrived = useRef(-STOP_AFTER_MS);
+  const justArrived = () => performance.now() - arrived.current < STOP_AFTER_MS;
+  const dictation = useDictation({ chat, active, openVoice, box, onAdded: () => (arrived.current = performance.now()) });
   const short = useHeight() === 'short';
   const since = useRef(-STOP_AFTER_MS);
   const was = useRef(sending);
@@ -30,19 +39,24 @@ export function Composer({ chat, chatId, onSettings }: Props) {
     was.current = sending;
     since.current = performance.now();
   }, [sending]);
-  /** A press came too soon after the button changed, and did nothing. */
-  const [early, setEarly] = useState(false);
+  /** Why a press that came too soon did nothing. */
+  const [early, setEarly] = useState<'button' | 'text' | null>(null);
   useEffect(() => {
     if (!early) return;
-    const timer = window.setTimeout(() => setEarly(false), 1500);
+    const timer = window.setTimeout(() => setEarly(null), 1500);
     return () => window.clearTimeout(timer);
   }, [early]);
   const press = (act: () => void) => () => {
-    if (performance.now() - since.current < STOP_AFTER_MS) setEarly(true);
+    if (performance.now() - since.current < STOP_AFTER_MS) setEarly('button');
     else {
-      setEarly(false);
+      setEarly(null);
       act();
     }
+  };
+  /** For what sends the box's words: not right after dictated text arrived. */
+  const unlessNew = (act: () => void) => () => {
+    if (justArrived()) setEarly('text');
+    else act();
   };
   // A key held down must not press again once the button has changed.
   const noRepeat = (e: { key: string; repeat: boolean; preventDefault: () => void }) => {
@@ -109,9 +123,6 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           Still sending. Your new text is kept in the box.
         </p>
       )}
-      <p className="m-hidden" role="status">
-        {early ? 'That button had just changed, so the press did nothing.' : ''}
-      </p>
       {btw && btw.sid === chatId && (
         <div className="m-extra">
           <BtwPanel
@@ -132,7 +143,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
       {chat.asking && (
         <div className="m-problem m-ask">
           <span role="alert">Harness can't tell yet whether this message arrived.</span>
-          <button type="button" className="m-text-button" onClick={chat.sendAnyway}>
+          <button type="button" className="m-text-button" onClick={unlessNew(chat.sendAnyway)}>
             Send it again
           </button>
           <button type="button" className="m-text-button" onClick={chat.keepWaiting}>
@@ -146,7 +157,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
       </div>
       {sending && (
         <div className="m-choices">
-          <SendChoices disabled={!prompt.trim()} onSend={(mode) => void chat.queueDraft(mode)} />
+          <SendChoices disabled={!prompt.trim()} onSend={(mode) => unlessNew(() => void chat.queueDraft(mode))()} />
         </div>
       )}
       <UsageMeterStrip
@@ -156,7 +167,13 @@ export function Composer({ chat, chatId, onSettings }: Props) {
         sending={sending}
         refreshKey={chat.events.length}
       />
+      {dictation.bar}
       <div className="m-composer">
+        {/* Always there, so it is announced. It lies over what is above the box and moves nothing. */}
+        <p className="m-early" role="status">
+          {early === 'button' && 'That button had just changed, so the press did nothing.'}
+          {early === 'text' && 'Dictated text had just arrived, so the press did nothing.'}
+        </p>
         <button
           type="button"
           className="m-icon m-settings"
@@ -168,6 +185,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           <Icon path={ICONS.sliders} />
         </button>
         <textarea
+          ref={box}
           aria-label="Message"
           placeholder="Message"
           rows={1}
@@ -175,6 +193,13 @@ export function Composer({ chat, chatId, onSettings }: Props) {
           onChange={(e) => chat.changePrompt(e.target.value)}
           {...slash.inputProps}
           onKeyDown={(e) => {
+            // Pressed as dictated text arrives: meant for what was there before.
+            // (A held key is already ignored by the command reader below.)
+            if (e.key === 'Enter' && !e.shiftKey && justArrived()) {
+              e.preventDefault();
+              setEarly('text');
+              return;
+            }
             if (slash.onKeyDown(e)) return;
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
@@ -183,6 +208,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
             }
           }}
         />
+        {dictation.button}
         {sending ? (
           <button
             type="button"
@@ -199,7 +225,7 @@ export function Composer({ chat, chatId, onSettings }: Props) {
             type="button"
             className="m-round"
             style={early ? { opacity: 0.45 } : undefined}
-            onClick={press(() => void slash.submit())}
+            onClick={() => unlessNew(press(() => void slash.submit()))()}
             onKeyDown={noRepeat}
             disabled={!prompt.trim()}
             aria-label="Send"
