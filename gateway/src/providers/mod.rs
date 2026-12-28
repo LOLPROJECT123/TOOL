@@ -297,10 +297,15 @@ pub struct SecretVault {
     /// Held while a key is saved or removed, so that a look for one and the
     /// save that follows are one step.
     write: Arc<Mutex<()>>,
-    /// Raised for every key set, replaced or removed, while `keys` is held for
-    /// writing, so that a read of the store can tell it was overtaken.
+    /// Raised for every key set, replaced or removed, once the store is done and
+    /// while `keys` is held for writing, so that a read of the store can tell it
+    /// was overtaken. What was read before that is overwritten or removed.
     changes: Arc<AtomicU64>,
 }
+
+/// What the owner is told when a saved key could not be removed.
+const KEY_NOT_REMOVED: &str =
+    "The key could not be removed from this computer's key store. It is still saved there.";
 
 /// How often a read of the key store starts over when keys changed during it.
 const READ_ATTEMPTS: usize = 3;
@@ -371,6 +376,19 @@ impl SecretVault {
         Ok(Some(self.save_key(provider, key)))
     }
 
+    /// Removes a saved key. An error, and the key stays as it was, where the
+    /// system's key store says it would not remove it and may be read from
+    /// again. A store that says nothing counts as having removed it, and the
+    /// Linux Secret Service says nothing for a locked key whose unlock dialog
+    /// was closed: that key stays there.
+    #[allow(dead_code)] // The page's answer to a removal comes in its own change.
+    pub fn remove_key(&self, provider: &str) -> Result<()> {
+        let _one_at_a_time = self.one_writer();
+        self.delete_from_store(provider)?;
+        self.forget(provider);
+        Ok(())
+    }
+
     fn one_writer(&self) -> MutexGuard<'_, ()> {
         // Nothing is behind the lock that a panic could leave half done.
         self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -379,22 +397,40 @@ impl SecretVault {
     fn save_key(&self, provider: &str, key: String) -> bool {
         // Before it goes anywhere.
         crate::sandbox::register_secret_value(key.trim());
+        if key.trim().is_empty() {
+            // Forgotten here either way. A refusal is logged; `remove_key`
+            // is for a caller that answers to it.
+            let _ = self.delete_from_store(provider);
+            self.forget(provider);
+            return false;
+        }
+        // `keys` is not held while the store works: it can take long, and
+        // other keys are read meanwhile. The caller is the one writer.
+        let stored = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key);
+        if let Err(e) = &stored {
+            tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to persist key in keychain backend; keeping in memory only");
+        }
         let mut map = self.keys.write().unwrap();
         self.changes.fetch_add(1, SeqCst);
-        if key.trim().is_empty() {
-            map.remove(provider);
-            if let Err(e) = self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider) {
-                tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to delete key from keychain backend");
+        map.insert(provider.to_string(), key);
+        stored.is_ok() && self.backend.is_persistent()
+    }
+
+    fn delete_from_store(&self, provider: &str) -> Result<()> {
+        if let Err(e) = self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider) {
+            tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to delete key from keychain backend");
+            // Where the store says it has none, none can be read from it again.
+            if !matches!(self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider), Ok(None)) {
+                return Err(anyhow!(KEY_NOT_REMOVED));
             }
-            false
-        } else {
-            let stored = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key);
-            if let Err(e) = &stored {
-                tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to persist key in keychain backend; keeping in memory only");
-            }
-            map.insert(provider.to_string(), key);
-            stored.is_ok() && self.backend.is_persistent()
         }
+        Ok(())
+    }
+
+    fn forget(&self, provider: &str) {
+        let mut map = self.keys.write().unwrap();
+        self.changes.fetch_add(1, SeqCst);
+        map.remove(provider);
     }
 
     /// The key the owner stored (in memory or the keychain), never one from
