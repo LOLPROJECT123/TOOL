@@ -165,6 +165,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/voice/stt", post(voice_stt_handler))
         .route("/voice/tts", post(voice_tts_handler))
         .route("/voice/demo", post(run_voice_demo_handler))
+        // Recorded speech written down by Whisper (#46): owner only.
+        .merge(crate::voice::recording::routes())
         .route("/providers/key", post(set_provider_key))
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/runtime/small-window", get(get_small_window_profile_handler))
