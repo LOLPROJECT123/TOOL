@@ -397,6 +397,52 @@ fn answers_no_such_key(success: bool, code: Option<i32>, stderr: &[u8]) -> bool 
     !success && matches!(failed_read(KeyProgram::SecretTool, code, stderr), Ok(None))
 }
 
+/// The names TOOL saves keys under, apart from those of egress rules.
+#[cfg(any(target_os = "linux", test))]
+const KEY_NAMES: &[&str] = &[
+    "claude",
+    "gemini",
+    "openai",
+    "openrouter",
+    "opencode",
+    "deepseek",
+    "minimax",
+    "qwen",
+    "bedrock",
+    "azure_foundry",
+    "databricks",
+    "openai_compat",
+    "ollama_cloud",
+];
+
+/// What the name in an egress rule's `egress:<name>` key is made of.
+#[cfg(any(target_os = "linux", test))]
+const RULE_NAME_CHARACTERS: &str = "abcdefghijklmnopqrstuvwxyz0123456789-_.";
+
+/// The name of an entry as it is passed to another program, in TOOL's own
+/// text: one off `KEY_NAMES`, or for an egress rule's key the prefix and then
+/// the rule's characters, each taken from `RULE_NAME_CHARACTERS`. `None` for
+/// any other name. It is built from our own text so that anyone, also a code
+/// scanner, can see that no text from a request reaches the command line.
+#[cfg(any(target_os = "linux", test))]
+fn name_to_pass(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
+    if let Some(&known) = KEY_NAMES.iter().find(|&&known| known == name) {
+        return Some(Cow::Borrowed(known));
+    }
+    let prefix = crate::egress::cred_proxy::SECRET_PREFIX;
+    let rule = name.strip_prefix(prefix)?;
+    if rule.is_empty() || rule.len() > 64 {
+        return None;
+    }
+    let mut own = prefix.to_string();
+    for character in rule.chars() {
+        let at = RULE_NAME_CHARACTERS.find(character)?;
+        own.push(char::from(RULE_NAME_CHARACTERS.as_bytes()[at]));
+    }
+    Some(Cow::Owned(own))
+}
+
 /// The Linux Secret Service, through `secret-tool`. Built for the tests on
 /// every Unix, with a stand-in program.
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -428,6 +474,11 @@ mod secret_service {
         status: ExitStatus,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+    }
+
+    /// The name to pass for an entry of TOOL's own, under its one service.
+    fn entry_name(service: &str, account: &str) -> Option<std::borrow::Cow<'static, str>> {
+        name_to_pass(account).filter(|_| service == KEYCHAIN_SERVICE_NAME)
     }
 
     fn read_aside(mut from: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
@@ -538,6 +589,9 @@ mod secret_service {
             if secret.len() > MAX_KEY_BYTES {
                 return Err(anyhow!("The Secret Service cannot keep a key this long."));
             }
+            let name = entry_name(service, account)
+                .ok_or_else(|| anyhow!("TOOL saves no key under this name."))?;
+            let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
             let label = format!("{} ({})", service, account);
             let args = [
                 "store", "--label", &label, "service", service, "account", account,
@@ -549,6 +603,11 @@ mod secret_service {
         }
 
         fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+            // Nothing is saved under any other name.
+            let Some(name) = entry_name(service, account) else {
+                return Ok(None);
+            };
+            let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
             let ran = self
                 .run(
                     &["lookup", "service", service, "account", account],
@@ -565,6 +624,11 @@ mod secret_service {
 
         fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
             let not_removed = || anyhow!("The Secret Service did not remove the key.");
+            // Nothing is saved under any other name, so none is to be removed.
+            let Some(name) = entry_name(service, account) else {
+                return Ok(());
+            };
+            let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
             // `clear` sees unlocked entries only, shows no dialog and ends
             // well on a locked key ring. So the key is looked up first, which
             // asks for the unlock. A closed dialog reads as "no such key",

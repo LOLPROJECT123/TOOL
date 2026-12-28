@@ -12,6 +12,59 @@ fn the_program_is_taken_from_the_fixed_folders_only() {
     assert_eq!(find_secret_tool(|_| false), None);
 }
 
+/// A new provider goes on `KEY_NAMES` too, or its key is not kept.
+#[test]
+fn every_provider_the_app_offers_a_key_for_has_its_name_on_the_list() {
+    // The pickers of the page, read from its source.
+    let page = include_str!("../../../web/src/App.tsx");
+    let pickers: Vec<Vec<&str>> = page
+        .split("value={keyProvider}")
+        .skip(1)
+        .map(|rest| {
+            let picker = rest.split("</select>").next().unwrap();
+            let options = picker.split("<option value=\"").skip(1);
+            options.map(|o| o.split('"').next().unwrap()).collect()
+        })
+        .collect();
+    assert_eq!(pickers.len(), 2);
+    assert!(pickers.iter().all(|p| p.len() >= 12), "{pickers:?}");
+
+    let offered = pickers.concat().into_iter();
+    let balances = crate::balances::Provider::ALL.map(|p| p.id());
+    for name in offered
+        .chain(balances)
+        .chain(crate::spend::PAID_PROVIDERS.iter().copied())
+        .chain(crate::inbox::ALLOWED_SECRET_PROVIDERS.iter().copied())
+    {
+        assert_eq!(name_to_pass(name).as_deref(), Some(name));
+    }
+}
+
+#[test]
+fn an_egress_rule_key_has_a_name_in_the_shape_the_rules_take() {
+    let longest = format!("egress:{}", "a".repeat(64));
+    for name in ["egress:github", "egress:a-b_c.9", "egress:-x", &longest] {
+        assert_eq!(name_to_pass(name).as_deref(), Some(name));
+    }
+    let too_long = format!("egress:{}", "a".repeat(65));
+    for name in [
+        "made-up-provider",
+        "-x",
+        "--label",
+        "",
+        "OpenAI",
+        "openai ",
+        "egress:",
+        "egress:A",
+        "egress:a b",
+        "egress:a/b",
+        "egress:a\nb",
+        &too_long,
+    ] {
+        assert_eq!(name_to_pass(name), None, "{name:?}");
+    }
+}
+
 #[test]
 fn only_a_silent_no_counts_as_an_answer() {
     assert!(answers_no_such_key(false, Some(1), b""));
@@ -386,6 +439,30 @@ exit 0
             .unwrap_err()
             .to_string();
         assert_eq!(why, "The Secret Service did not save the key.");
+    }
+
+    #[test]
+    fn for_a_name_tool_does_not_save_under_nothing_is_started() {
+        let stand = Stand::new();
+        for (service, account) in [
+            (NAME, "made-up-provider"),
+            (NAME, "-x"),
+            (NAME, "--label"),
+            (NAME, "egress:a b"),
+            ("-x", "openai"),
+        ] {
+            let store = &stand.service;
+            assert!(store.set_secret(service, account, SECRET).is_err());
+            assert_eq!(store.get_secret(service, account).unwrap(), None);
+            assert!(store.delete_secret(service, account).is_ok());
+        }
+        assert!(!stand.dir.path().join("calls").exists(), "it was run");
+
+        stand
+            .service
+            .set_secret(NAME, "egress:github", SECRET)
+            .unwrap();
+        assert!(stand.got("args").ends_with("account\negress:github\n"));
     }
 
     /// The program would keep the first 8192 bytes and report success.
