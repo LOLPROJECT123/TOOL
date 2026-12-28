@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { find, mount, words } from '../mobile/shell/testing/screenStand.mjs';
+import { elements, find, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 import { shortenedMarks } from './shortened.ts';
 
 const said = (shortened) => shortenedMarks({ shortened });
 const long = 'Your message is over the size TOOL shortens at; it was sent whole.';
-const earlier = (what) => `Sent shortened, to fit the window TOOL assumes: ${what}`;
+const earlier = (what) => `Sent shortened, to fit the window TOOL counts with: ${what}`;
 
 test('says how many earlier messages or tool results were shortened', () => {
   assert.deepEqual(said({ messages: 1, current_message_long: false }), [earlier('1 earlier message or tool result')]);
@@ -36,6 +36,32 @@ test('says nothing without the field or about a value that is not well formed', 
     { messages: 0, current_message_long: 1 },
   ];
   for (const value of odd) assert.deepEqual(said(value), [], JSON.stringify(value));
+});
+
+test('the Context tab calls a window nobody named TOOL’s default', async () => {
+  const { ContextPanel } = await import('./ContextPanel.tsx');
+  const chat = find(ContextPanel({ sessionId: 'a' }), (e) => e.type?.name === 'ContextForChat');
+  const row = (limit_stated) => ({
+    provider: 'ollama', model_asked: 'm', model_served: null, served_tracked: true, declined: false, cut_off: false,
+    context_limit: 16384, limit_stated, unreadable: false, parts: [], total_bytes: 0, adds_up: true, replied: true,
+  });
+  const turn = (seq, stated) => ({ seq, at: '2026-01-01T00:00:00Z', request: row(stated), previous: null, actions: [], more_actions: false, note: null });
+  gateway({
+    'GET /api/sessions/a/context': () => ({ turns: [turn(3, false), turn(1, true)], next_before: null, limit_note: null, not_linked: [], more_not_linked: false }),
+    'GET /api/sessions/a/context/tucked': () => ({ tucked: [], next_before: null }),
+  });
+  const real = globalThis.fetch;
+  const view = mount(chat.type, chat.props);
+  try {
+    await view.settle();
+    const shown = elements(view.tree).filter((e) => e.type?.name === 'Request').map((e) => words(e.type(e.props)));
+    const limit = (16384).toLocaleString();
+    assert.match(shown[0], new RegExp(`of TOOL’s default window, ${limit} tokens \\(estimate\\)`));
+    assert.match(shown[1], new RegExp(`of ${limit} tokens \\(estimate\\)`));
+  } finally {
+    view.unmount();
+    globalThis.fetch = real;
+  }
 });
 
 test('the desktop layout shows the words under the reply', async () => {

@@ -1094,7 +1094,11 @@ async fn answer_message(
         stated: req.context_limit,
         endpoint: req.endpoint.as_deref(),
     };
-    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    let owner_privacy = principal.is_owner().then_some(kept_class.as_str());
+    let asked = crate::autocompact::ask(&state, &session_id, &target, &req.text, owner_privacy).await;
+    let reported = asked.as_ref().map(|a| &a.window);
+    let sw_profile =
+        crate::autocompact::cut_profile(&state, &session_id, &target, reported, &req.text, owner_privacy.is_some());
     // Read after the wait.
     let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
     if state.agents.runs.is_working(&session_id) {
@@ -1136,12 +1140,8 @@ async fn answer_message(
     }
 
     // 2. Compile context & auto-compact using small-window profile when ctx <= 32k
-    // Only when the client stated its window or the provider is local: the 16384 fallback is a
-    // guess and must not truncate ordinary cloud chats.
-    let sw_profile =
-        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
     let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
-    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
+    let auto = crate::autocompact::decide(&state, &session_id, asked, req.context_limit, cut, running);
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =
@@ -1744,7 +1744,11 @@ pub(crate) async fn stream_message(
         stated: req.context_limit,
         endpoint: req.endpoint.as_deref(),
     };
-    let window = crate::autocompact::ask(&state, &session_id, &target, &req.text).await;
+    let owner_privacy = principal.is_owner().then_some(kept_class.as_str());
+    let asked = crate::autocompact::ask(&state, &session_id, &target, &req.text, owner_privacy).await;
+    let reported = asked.as_ref().map(|a| &a.window);
+    let sw_profile =
+        crate::autocompact::cut_profile(&state, &session_id, &target, reported, &req.text, owner_privacy.is_some());
     // Read after the wait.
     let running = state.db.get_session(&session_id).ok().flatten().is_none_or(|s| s.status == "running");
 
@@ -1794,12 +1798,8 @@ pub(crate) async fn stream_message(
 
     let _ = state.db.update_session_status(&session_id, "running");
 
-    // Only when the client stated its window or the provider is local: the 16384 fallback is a
-    // guess and must not truncate ordinary cloud chats.
-    let sw_profile =
-        crate::runtime::small_window::profile_for_request(req.context_limit, &provider, context_limit);
     let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
-    let auto = crate::autocompact::decide(&state, &session_id, window, req.context_limit, cut, running);
+    let auto = crate::autocompact::decide(&state, &session_id, asked, req.context_limit, cut, running);
     // Trace (#48): metadata only.
     let trace = crate::trace_log::Turn::start(&state.db, &session_id, &provider, &model_id, &privacy_class);
     let (mut messages, compaction, _compiled_tokens, mut replay_history) =

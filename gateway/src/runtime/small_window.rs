@@ -168,9 +168,10 @@ pub fn is_local_provider(provider: &str) -> bool {
 
 /// The profile to use for one chat request, or `None` to leave the request untouched.
 ///
-/// The web app sends no `context_limit`, and the gateway's fallback (16384) is a guess, not a
-/// fact about the model. A guessed small window must not truncate an ordinary cloud chat, so
-/// the profile is used only when the client stated `context_limit` or the provider is local.
+/// The web app sends no `context_limit`. `effective_context_limit` is then the window a local
+/// engine reports, or the gateway's fallback (16384). A cloud model is not asked, and a guessed
+/// small window must not truncate an ordinary cloud chat, so the profile is used only when the
+/// client stated `context_limit` or the provider is local.
 pub fn profile_for_request(
     client_context_limit: Option<i64>,
     provider: &str,

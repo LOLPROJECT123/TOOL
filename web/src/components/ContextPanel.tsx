@@ -251,7 +251,7 @@ function Request({ r, previous }: { r: RequestRow; previous: RequestRow | null }
       <Bar r={r} />
       <PartsTable r={r} previous={previous} />
       <ul>
-        <li>Context window used: about {share(estimated(r), r.context_limit)} of {r.limit_stated ? '' : 'the window TOOL assumed, '}{n(r.context_limit)} tokens (estimate).</li>
+        <li>Context window used: about {share(estimated(r), r.context_limit)} of {r.limit_stated ? '' : 'TOOL’s default window, '}{n(r.context_limit)} tokens (estimate).</li>
         <li>Input tokens the provider reported: {reported(r.input_tokens)}.</li>
         <li>
           Read from cache: {reported(r.cached_tokens)}. Written to cache: {reported(r.cache_write_tokens)}.
