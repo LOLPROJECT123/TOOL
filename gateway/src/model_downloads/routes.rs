@@ -1,7 +1,7 @@
 //! Owner-only routes. Agent, helper and phone tokens are refused by their
 //! route allowlists and, again, by `OwnerOnly`.
 
-use super::fetch::{blocked, held_words, Active, Engine, Slot, Stop};
+use super::fetch::{self, blocked, held_words, Active, Engine, Serving, Slot, Stop};
 use super::hub::{self, Listed};
 use super::names::{self, part_of, plain_len, IN_USE};
 use super::store::{self, Row};
@@ -48,6 +48,7 @@ pub fn routes_with(engine: Engine) -> Router<AppState> {
         .route("/model-downloads/search", post(search))
         .route("/model-downloads/files", post(files))
         .route("/model-downloads/{id}", delete(remove))
+        .route("/model-downloads/{id}/file", delete(delete_file))
         .route("/model-downloads/{id}/cancel", post(cancel))
         .route("/model-downloads/{id}/resume", post(resume))
         .layer(Extension(engine))
@@ -621,6 +622,125 @@ async fn remove(
         Ok(()) => Json(json!({ "removed": id })).into_response(),
         Err(e) => unreadable(e),
     }
+}
+
+// ---- deleting a finished model ----------------------------------------------
+
+const NOT_FINISHED: &str = "This download is not finished, so there is no model to delete.";
+const CHECKING_STILL: &str = "TOOL is still checking this file. Try again when that is over.";
+const ONE_PART: &str = "This is one part of a model split over several files. TOOL cannot delete all parts together, so it deletes none.";
+const NOT_AT_RECORD: &str = "The file is not where TOOL's record says, so TOOL deleted nothing.";
+const SERVING: &str = "TOOL's llama.cpp server is running this model, or TOOL cannot tell which model it runs. Stop the server, then delete the file.";
+const KEPT: &str = "The system did not let TOOL delete the file. Another program may be using it. Nothing was changed.";
+const BUSY_DELETE: &str = "Another download is running. Delete the file when it is over.";
+const NOT_LISTED: &str = "The file was deleted, but TOOL could not update its list of downloads.";
+const GONE_LISTED: &str = "The file is already gone, but TOOL could not update its list of downloads.";
+
+/// Every finished record of one place, when its file is not there any more.
+fn forget(state: &AppState, final_path: &str) -> anyhow::Result<()> {
+    store::list(&state.db)?
+        .iter()
+        .filter(|r| r.state == store::DONE && r.final_path == final_path)
+        .try_for_each(|r| store::remove(&state.db, &r.id))
+}
+
+fn audit_delete(state: &AppState, what: serde_json::Value) {
+    if let Err(e) = state.db.record_audit("model_downloads", "owner", "model_downloads", &what.to_string(), "n/a", None, Some("owner"), "ok", "") {
+        tracing::warn!(error = %e, "could not write the audit row for a deleted model");
+    }
+}
+
+/// Whether the server holds `file`. What cannot be told counts as holding it.
+fn server_holds(state: &AppState, engine: &Engine, file: &std::path::Path) -> bool {
+    let id = match fetch::serving(engine) {
+        Serving::Nothing => return false,
+        Serving::Model(None) => return true,
+        Serving::Model(Some(id)) => id,
+    };
+    let Ok(records) = state.db.list_model_files() else { return true };
+    let Some(record) = records.into_iter().find(|r| crate::engine_host::model_id_of(&r.path) == id) else { return true };
+    match (std::fs::canonicalize(&record.path), std::fs::canonicalize(file)) {
+        (Ok(held), Ok(asked)) => held == asked,
+        _ => true,
+    }
+}
+
+/// Delete the file of a finished download. The place comes from the record,
+/// never from the request. No folder is removed, and nobody is asked anything
+/// over the network.
+async fn delete_file(
+    _: OwnerOnly,
+    State(state): State<AppState>,
+    Extension(engine): Extension<Engine>,
+    Path(id): Path<String>,
+) -> Response {
+    // Holding the slot keeps a start or a resume from coming in between.
+    let Some(_claim) = Claim::take(&engine, &id) else {
+        return fail(StatusCode::CONFLICT, BUSY_DELETE);
+    };
+    let row = match settle(&state, &engine).and_then(|()| store::get(&state.db, &id)) {
+        Ok(Some(row)) => row,
+        other => return answer(other),
+    };
+    if row.state != store::DONE {
+        return fail(StatusCode::CONFLICT, NOT_FINISHED);
+    }
+    // A newer record of the same place may be the one still being checked.
+    let same_place = match store::list(&state.db) {
+        Ok(rows) => rows.into_iter().filter(|r| r.final_path == row.final_path).map(|r| r.id).collect::<Vec<_>>(),
+        Err(e) => return unreadable(e),
+    };
+    let checking = {
+        let recording = engine.recording.lock().unwrap_or_else(|e| e.into_inner());
+        same_place.iter().any(|id| recording.contains(id))
+    };
+    if checking {
+        return fail(StatusCode::CONFLICT, CHECKING_STILL);
+    }
+    if !names::one_file(&row.file) {
+        return fail(StatusCode::CONFLICT, ONE_PART);
+    }
+    let path = std::path::PathBuf::from(&row.final_path);
+    // Worked out again from the names: the only place this download goes.
+    let at_record = names::repo(&row.repo)
+        .filter(|_| names::file_refusal(&row.file).is_none())
+        .is_some_and(|(owner, repo)| names::model_dir(&state.config.data_dir, owner, repo).join(&row.file) == path);
+    // Nothing to delete: only the records go, so that the row does not stay.
+    if at_record && names::gone(&state.config.data_dir, &path) {
+        if names::locked_elsewhere(&path) {
+            return fail(StatusCode::CONFLICT, IN_USE);
+        }
+        if let Err(e) = forget(&state, &row.final_path) {
+            tracing::warn!(error = %e, "model downloads: could not forget a file that is gone");
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, GONE_LISTED);
+        }
+        audit_delete(&state, json!({ "action": "forget", "file": format!("{}/{}", row.repo, row.file), "why": "already gone" }));
+        return Json(json!({ "deleted": id, "file": row.file, "freed": 0, "gone": true })).into_response();
+    }
+    // Asked right before the file is looked at.
+    if server_holds(&state, &engine, &path) {
+        return fail(StatusCode::CONFLICT, SERVING);
+    }
+    let size = u64::try_from(row.size).unwrap_or(0);
+    if let Err(why) = names::deletable(&state.config.data_dir, &path, size) {
+        return fail(StatusCode::CONFLICT, why);
+    }
+    if !at_record {
+        return fail(StatusCode::CONFLICT, NOT_AT_RECORD);
+    }
+    if names::locked_elsewhere(&path) {
+        return fail(StatusCode::CONFLICT, IN_USE);
+    }
+    if std::fs::remove_file(&path).is_err() {
+        return fail(StatusCode::CONFLICT, KEPT);
+    }
+    audit_delete(&state, json!({ "action": "delete", "file": format!("{}/{}", row.repo, row.file), "bytes": size }));
+    // Every finished record of this place is of the file that is gone now.
+    if let Err(e) = forget(&state, &row.final_path) {
+        tracing::warn!(error = %e, "model downloads: could not forget a deleted file");
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, NOT_LISTED);
+    }
+    Json(json!({ "deleted": id, "file": row.file, "freed": size })).into_response()
 }
 
 #[cfg(test)]

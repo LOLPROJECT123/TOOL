@@ -38,6 +38,35 @@ the results.
 | `POST /api/model-downloads/{id}/cancel` | Stops the running one and keeps what arrived |
 | `POST /api/model-downloads/{id}/resume` | Goes on with an unfinished one |
 | `DELETE /api/model-downloads/{id}` | Forgets an unfinished one and removes its `.part` file. A finished model is never removed here |
+| `DELETE /api/model-downloads/{id}/file` | Deletes the model file of a finished one and forgets its record. Answers `{deleted, file, freed}`, with `gone: true` and `freed: 0` when the file was already gone |
+
+## Deleting a downloaded model
+
+"Delete model file", under a finished download, asks once, naming the file and
+its size. It deletes only a file TOOL downloaded and still has a record of. The
+place comes from that record, never from the request, and no folder is removed.
+It works under Local Only and Airplane Mode: nothing is sent.
+
+It is refused, and nothing changes, when the file is not where the record says,
+is a link or behind one, lies outside the models folder, or has another size
+than recorded; while TOOL still checks it or another TOOL holds it; while
+TOOL's llama.cpp server runs it, or TOOL cannot tell which model the server
+runs; while a download is running; and when the system does not let the file go
+(on Windows, a file in use). A file the server runs was not looked for in
+programs TOOL did not start.
+
+If the models folder is there and the file of a finished download is certainly
+not, the same button only takes the download off the list, and the page says the
+file was already gone. The audit log gets its own line for that. Any other doubt
+about the file is refused as above. A limit: on Linux and macOS a disk that is
+not mounted leaves its empty mount folder, so if that is the models folder or a
+folder in it, its files count as gone and their downloads leave the list. The freed size is the size of the file; the
+system frees less if the file has another name elsewhere (a hard link).
+
+One line in the audit log says which file was deleted, without the folder it was
+in. The model file check keeps its own record of the path, so a different file
+put there later is still noticed. The engine panel keeps listing the name, says
+that the file is no longer there, and does not offer it.
 
 ## Will it fit
 

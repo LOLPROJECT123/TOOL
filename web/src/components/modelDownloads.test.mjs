@@ -10,6 +10,7 @@ import {
   ask,
   canStart,
   createPoller,
+  deleteQuestion,
   hubLink,
   latest,
   licenseText,
@@ -1002,6 +1003,160 @@ describe('the screen', () => {
     const screen = mount(ModelDownloadsPanel);
     assert.match(words(await screen.settle()), /Press Refresh lists in the panel above, then pick it there\./);
     screen.unmount();
+  });
+
+  describe('deleting a downloaded model', () => {
+    const DELETE = 'DELETE /api/model-downloads/a/file';
+    const done = (more = {}) => row({ state: 'done', size: 1_500_000_000, bytes_done: 1_500_000_000, ...more });
+    const deleteButton = (tree) =>
+      find(tree, (e) => e.type === 'button' && /^(Delete model file|Confirm: delete)/.test(e.props['aria-label'] ?? ''));
+    const pressDelete = async (screen, detail = 1) => {
+      deleteButton(await screen.settle()).props.onClick({ detail });
+      return screen.settle();
+    };
+    /** Both steps. */
+    const confirmed = async (more, pass) => {
+      const sent = standIn(more);
+      const screen = mount(ModelDownloadsPanel);
+      await pressDelete(screen);
+      pass(700);
+      const tree = await pressDelete(screen);
+      return { sent, screen, tree };
+    };
+
+    it('asks first, naming the file and its size, and deletes on a later single press', () =>
+      clocked(async (pass) => {
+        const sent = standIn({ ...rowsNow(done()), [DELETE]: () => ({ deleted: 'a', freed: 1_500_000_000 }) });
+        const screen = mount(ModelDownloadsPanel);
+        assert.doesNotMatch(words(await screen.settle()), /from this computer/);
+        const asked = await pressDelete(screen);
+        assert.match(words(asked), /Delete m-Q4_K_M\.gguf \(1\.50 GB\) from this computer\?/);
+        assert.match(words(asked), /It can be downloaded again from Hugging Face, unless the publisher removes or closes it\./);
+        assert.equal(words(deleteButton(asked)), 'Confirm: delete the file');
+        pass(100);
+        await pressDelete(screen, 2);
+        pass(1000);
+        await pressDelete(screen, 2);
+        assert.equal(sent.includes(DELETE), false);
+        await pressDelete(screen);
+        assert.equal(sent.filter((r) => r === DELETE).length, 1);
+        screen.unmount();
+      }));
+
+    it('says nothing of downloading again where the record cannot give it', () => {
+      const changed = { reason: 'The file changed after it was checked. TOOL will not start it.' };
+      for (const more of [{ revision: 'main' }, { revision: '' }, { repo: 'nowhere' }, changed]) {
+        assert.doesNotMatch(deleteQuestion(done(more)), /again/, JSON.stringify(more));
+        assert.match(deleteQuestion(done(more)), /^Delete m-Q4_K_M\.gguf \(1\.50 GB\) from this computer\?$/);
+      }
+    });
+
+    it('takes the question back when the keyboard leaves the button', () =>
+      clocked(async () => {
+        standIn(rowsNow(done()));
+        const screen = mount(ModelDownloadsPanel);
+        deleteButton(await pressDelete(screen)).props.onBlur();
+        assert.doesNotMatch(words(await screen.settle()), /from this computer/);
+        screen.unmount();
+      }));
+
+    it('says Deleted and the freed space only once the gateway says so', () =>
+      clocked(async (pass) => {
+        const slow = held();
+        let lists = 0;
+        const { screen, tree } = await confirmed(
+          { 'GET /api/model-downloads': () => ({ downloads: lists++ ? [] : [done()] }), [DELETE]: () => slow.promise },
+          pass,
+        );
+        assert.deepEqual(notices(tree), []);
+        slow.give({ deleted: 'a', freed: 1_400_000_000 });
+        assert.deepEqual(notices(await screen.settle()), ['Deleted m-Q4_K_M.gguf. About 1.40 GB freed.']);
+        assert.equal(lists, 2);
+        screen.unmount();
+      }));
+
+    it('does not say Deleted for a file that was already gone', () =>
+      clocked(async (pass) => {
+        const { screen, tree } = await confirmed({ ...rowsNow(done()), [DELETE]: () => ({ deleted: 'a', freed: 0, gone: true }) }, pass);
+        assert.deepEqual(notices(tree), ['The file was already gone. TOOL took it off this list.']);
+        screen.unmount();
+      }));
+
+    it('takes the question back when the row becomes something else', () =>
+      clocked(async () => {
+        let paused = false;
+        standIn({ 'GET /api/model-downloads': () => ({ downloads: [row({ state: paused ? 'paused' : 'downloading' })] }) });
+        const screen = mount(ModelDownloadsPanel);
+        removeButton(await screen.settle()).props.onClick({ detail: 1 });
+        assert.match(words(removeButton(await screen.settle())), /^Confirm:/);
+        paused = true;
+        await new Promise((go) => setTimeout(go, 1800));
+        assert.equal(words(removeButton(await screen.settle())), 'Cancel download');
+        screen.unmount();
+      }));
+
+    it('does not take a question about cancelling as one about deleting', () =>
+      clocked(async (pass) => {
+        let finished = false;
+        const sent = standIn({
+          'GET /api/model-downloads': () => ({ downloads: [finished ? done() : row({ state: 'downloading' })] }),
+          [DELETE]: () => ({ deleted: 'a', freed: 1 }),
+        });
+        const screen = mount(ModelDownloadsPanel);
+        removeButton(await screen.settle()).props.onClick({ detail: 1 });
+        assert.match(words(removeButton(await screen.settle())), /^Confirm:/);
+        // It finishes: the list is read again while something is active.
+        finished = true;
+        await new Promise((go) => setTimeout(go, 1800));
+        pass(700);
+        const asked = await pressDelete(screen);
+        assert.equal(sent.includes(DELETE), false);
+        assert.equal(words(deleteButton(asked)), 'Confirm: delete the file');
+        screen.unmount();
+      }));
+
+    it('says it could not confirm after a lost or odd answer, and reads the list again', () =>
+      clocked(async (pass) => {
+        for (const given of [answer(502, '<html>'), { removed: 'a' }, { deleted: 'b', freed: 5 }]) {
+          const { sent, screen, tree } = await confirmed({ ...rowsNow(done()), [DELETE]: () => given }, pass);
+          assert.deepEqual(notices(tree), ['Could not confirm that m-Q4_K_M.gguf was deleted.'], JSON.stringify(given));
+          assert.equal(sent.filter((r) => r === 'GET /api/model-downloads').length, 2);
+          screen.unmount();
+        }
+      }));
+
+    it('shows the refusal in the words of the gateway', () =>
+      clocked(async (pass) => {
+        const said = 'The system did not let TOOL delete the file.';
+        const { screen, tree } = await confirmed({ ...rowsNow(done()), [DELETE]: () => answer(409, { error: said }) }, pass);
+        assert.deepEqual(notices(tree), [said]);
+        screen.unmount();
+      }));
+
+    it('offers it only for a finished file that nothing is working on', async () => {
+      for (const [more, offered] of [
+        [{}, true],
+        [{ reason: 'The file changed after it was checked. TOOL will not start it.' }, true],
+        [{ reason: 'Downloaded. The check for the engine is still being prepared.' }, false],
+        [{ reason: 'In use by another TOOL.' }, false],
+        [{ state: 'paused' }, false],
+        [{ state: 'downloading' }, false],
+      ]) {
+        standIn(rowsNow(done(more)));
+        const screen = mount(ModelDownloadsPanel);
+        const found = elements(await screen.settle()).some((e) => /^Delete model file/.test(e.props['aria-label'] ?? ''));
+        assert.equal(found, offered, JSON.stringify(more));
+        screen.unmount();
+      }
+    });
+
+    it('offers it under Local Only too', async () => {
+      standIn({ ...rowsNow(done()), 'GET /api/settings/local-only': () => ({ enabled: true, airplane: true }) });
+      const screen = mount(ModelDownloadsPanel);
+      const control = deleteButton(await screen.settle());
+      assert.equal(!!control.props.disabled || !!control.props['aria-disabled'], false);
+      screen.unmount();
+    });
   });
 
   it('reads no more once the page is closed', async () => {

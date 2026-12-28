@@ -25,6 +25,7 @@ const PREPARING = 'Downloaded. The check for the engine is still being prepared.
 const NOT_PREPARED = 'Downloaded. TOOL was stopped before it recorded the SHA-256. The engine start checks the file.';
 const NOT_RECORDED = 'Downloaded, but TOOL could not record its SHA-256 for later checks.';
 const IN_USE = 'In use by another TOOL.';
+const CHANGED_AFTER = 'The file changed after it was checked. TOOL will not start it.';
 
 export interface Found {
   repo: string;
@@ -338,6 +339,30 @@ export function hubLink(repo: string, revision?: string): string | null {
   if (revision !== undefined && !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(revision)) return null;
   return `https://huggingface.co/${parts[0]}/${parts[1]}${revision ? `/tree/${revision}` : ''}`;
 }
+
+// --- deleting a downloaded model ---
+
+/** A finished file that nothing is working on. The gateway checks the rest. */
+export const deletable = (row: Row) => row.state === 'done' && row.reason !== PREPARING && row.reason !== IN_USE;
+
+/** Asked before a model file is deleted. */
+export function deleteQuestion(row: Row): string {
+  const asked = `Delete ${row.file} (${sizeText(row.size)}) from this computer?`;
+  // Only where the record says exactly what to ask Hugging Face for, and the
+  // file was not found changed: a changed file is not what would be downloaded.
+  return row.reason !== CHANGED_AFTER && hubLink(row.repo, row.revision)
+    ? `${asked} It can be downloaded again from Hugging Face, unless the publisher removes or closes it.`
+    : asked;
+}
+
+/** The bytes the gateway says it freed, or null when the answer does not say this file was deleted. */
+export function deletedBytes(data: unknown, id: string): number | null {
+  const said = data as { deleted?: unknown; freed?: unknown } | null;
+  return said?.deleted === id && typeof said.freed === 'number' ? said.freed : null;
+}
+
+/** The file was not there any more, so the gateway only took it off its list. */
+export const saysGone = (data: unknown) => (data as { gone?: unknown } | null)?.gone === true;
 
 /** A tick counts for the licence and revision it was made under, nothing else. */
 export const tickKey = (repo: Repository) => JSON.stringify([repo.repo, repo.revision, repo.license]);
