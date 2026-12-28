@@ -21,7 +21,6 @@ fn the_service_rules_are_these_and_stand_in_every_profile() {
         [
             "(deny mach-lookup",
             "(allow mach-lookup",
-            "(allow mach-lookup",
             "(deny mach-register",
             "(deny lsopen",
             "(deny appleevent-send",
@@ -36,17 +35,15 @@ fn the_service_rules_are_these_and_stand_in_every_profile() {
             "(deny mach-priv*",
         ]
     );
-    assert_eq!(RULES[2].matches("(global-name \"com.apple.").count(), 5);
-    let graphics = "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))";
-    assert_eq!(RULES[1], graphics);
-    assert_eq!(rules().matches("-name").count(), 7, "five names, one xpc name and the one start of a name, no other patterns");
-    assert_eq!(RULES[10], "(allow signal (target same-sandbox))");
-    assert_eq!(RULES[12], "(allow process-info* (target same-sandbox))");
+    assert_eq!(RULES[1].matches("(global-name \"com.apple.").count(), 5);
+    assert_eq!(rules().matches("-name").count(), 6, "five names and the one start of a name, no other patterns");
+    assert_eq!(RULES[9], "(allow signal (target same-sandbox))");
+    assert_eq!(RULES[11], "(allow process-info* (target same-sandbox))");
     for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Container] {
         let text = profile(mode.clone(), "/not-there/project").unwrap();
         assert!(text.contains(&format!("(deny file-write*){}", rules())), "{mode:?}: {text}");
-        assert_eq!(text.matches(graphics).count(), 1, "{mode:?}: {text}");
-        assert_eq!(text.matches("xpc-service").count(), 1, "one xpc name and no pattern: {mode:?}: {text}");
+        assert_eq!(text.matches("(allow mach-lookup").count(), 1, "the five names only: {mode:?}: {text}");
+        assert_eq!(text.matches("xpc-service").count(), 0, "no xpc name and no pattern: {mode:?}: {text}");
     }
 }
 
@@ -350,11 +347,11 @@ mod macos {
           return 0;\n\
         }\n";
 
-    /// A program that compiles for the graphics processor does so under the
-    /// rules too, where it does without a sandbox.
+    /// Commands that need the graphics card usually won't run in the sandbox
+    /// on a Mac.
     #[test]
-    fn a_command_can_use_the_graphics_processor() {
-        if !real_sandbox_or_skip("a_command_can_use_the_graphics_processor") {
+    fn a_command_that_needs_the_graphics_card_usually_does_not_run() {
+        if !real_sandbox_or_skip("a_command_that_needs_the_graphics_card_usually_does_not_run") {
             return;
         }
         let (_t, ws, _outside) = fixture();
@@ -375,10 +372,12 @@ mod macos {
         if control != all {
             // Where a sandbox is required the machine can do this.
             assert!(!sandbox_required_for_test(), "control: {control}");
-            println!("EVIDENCE a_command_can_use_the_graphics_processor: not decided on this machine");
+            println!("EVIDENCE a_command_that_needs_the_graphics_card_usually_does_not_run: not decided on this machine");
             return;
         }
-        assert_eq!(said(bounded(under(&of_a_run(&ws), &ws, &[program]), 60)), all);
+        let inside = said(bounded(under(&of_a_run(&ws), &ws, &[program]), 60));
+        println!("EVIDENCE a_command_that_needs_the_graphics_card_usually_does_not_run: {inside}");
+        assert!(inside.starts_with("device ") && inside.contains(", library no, pipeline no"), "{inside}");
     }
 
     /// A program of the test's own that sleeps, ended when dropped.
