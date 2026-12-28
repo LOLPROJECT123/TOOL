@@ -5,7 +5,8 @@
 use super::*;
 use axum::body::Body;
 use axum::http::Request;
-use std::sync::RwLock;
+use std::sync::atomic::AtomicU32;
+use std::sync::{OnceLock, RwLock};
 use tower::ServiceExt;
 
 const ROOT: &str = "rootBGlifecycletoken0123456789abcdef0123";
@@ -131,6 +132,10 @@ fn quick_argv() -> Vec<String> {
     }
 }
 
+/// Added to a marker to make the Unix sleep length. A range of its own, so that
+/// no sleep of another test module is counted here.
+const SLEEP_BASE: u32 = 1_880_000;
+
 /// A command that runs until stopped. `marker` (the sleep length) is
 /// unique per test, so the process can be found by its command line.
 fn long_argv(marker: u32) -> Vec<String> {
@@ -142,16 +147,16 @@ fn long_argv(marker: u32) -> Vec<String> {
             .collect()
     } else {
         // Unique per test (found with pgrep); the 120 s timeout still applies.
-        vec!["sleep".into(), format!("{}", 1_900_000 + marker)]
+        vec!["sleep".into(), format!("{}", SLEEP_BASE + marker)]
     }
 }
 
-/// Live processes running `sleep <1_900_000 + marker>` (pgrep -f). Under
+/// Live processes running `sleep <SLEEP_BASE + marker>` (pgrep -f). Under
 /// bwrap this also counts bwrap itself, whose command line names the sleep.
 #[cfg(unix)]
 fn count_sleepers_with(marker: u32) -> usize {
     let out = std::process::Command::new("pgrep")
-        .args(["-f", &format!("sleep {}", 1_900_000 + marker)])
+        .args(["-f", &format!("sleep {}", SLEEP_BASE + marker)])
         .output()
         .expect("pgrep is needed for the stop evidence");
     assert!(matches!(out.status.code(), Some(0) | Some(1)), "pgrep failed: {:?}", out.status);
@@ -201,8 +206,28 @@ fn count_sleepers_with(marker: u32) -> usize {
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(usize::MAX)
 }
 
+/// Four digits (1000..=8999, `pgrep` finds the number without an end anchor),
+/// never the same twice in one test process: tests side by side count processes
+/// over the whole computer by this value.
 fn marker() -> u32 {
-    1000 + (uuid::Uuid::new_v4().as_u128() % 8000) as u32
+    static START: OnceLock<u32> = OnceLock::new();
+    static GIVEN: AtomicU32 = AtomicU32::new(0);
+    let start = *START.get_or_init(|| (uuid::Uuid::new_v4().as_u128() % 8000) as u32);
+    let i = GIVEN.fetch_add(1, Ordering::Relaxed);
+    assert!(i < 8000, "this test process has used all 8000 markers");
+    1000 + (start + i) % 8000
+}
+
+#[test]
+fn markers_are_never_given_twice() {
+    // Far more than enough for a random draw to repeat, and a small part of
+    // the range, which the other tests share.
+    let threads: Vec<_> = (0..6).map(|_| std::thread::spawn(|| (0..100).map(|_| marker()).collect::<Vec<u32>>())).collect();
+    let mut given: Vec<u32> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+    assert!(given.iter().all(|m| (1000..=8999).contains(m)), "{given:?}");
+    given.sort_unstable();
+    given.dedup();
+    assert_eq!(given.len(), 600, "a marker was given twice");
 }
 
 /// Agents cannot send approval codes (403, nothing pending is consumed),
@@ -1388,7 +1413,7 @@ fn tree_argv(m: u32) -> Vec<String> {
             ),
         ]
     } else {
-        let n = 1_900_000 + m;
+        let n = SLEEP_BASE + m;
         vec!["sh".into(), "-c".into(), format!("sleep {n} & sleep {n} & wait")]
     }
 }
@@ -1400,7 +1425,7 @@ fn count_tree(m: u32) -> usize {
     #[cfg(unix)]
     {
         let out = std::process::Command::new("pgrep")
-            .args(["-f", &format!("^sleep {}$", 1_900_000 + m)])
+            .args(["-f", &format!("^sleep {}$", SLEEP_BASE + m)])
             .output()
             .expect("pgrep is needed for the stop evidence");
         assert!(matches!(out.status.code(), Some(0) | Some(1)), "pgrep failed: {:?}", out.status);
