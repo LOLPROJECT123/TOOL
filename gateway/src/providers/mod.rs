@@ -23,7 +23,8 @@ use keychain::{default_keychain_backend, KeychainBackend, KEYCHAIN_SERVICE_NAME}
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,7 +294,16 @@ pub struct GenerationResponse {
 pub struct SecretVault {
     keys: Arc<RwLock<HashMap<String, String>>>,
     backend: Arc<dyn KeychainBackend>,
+    /// Held while a key is saved or removed, so that a look for one and the
+    /// save that follows are one step.
+    write: Arc<Mutex<()>>,
+    /// Raised for every key set, replaced or removed, while `keys` is held for
+    /// writing, so that a read of the store can tell it was overtaken.
+    changes: Arc<AtomicU64>,
 }
+
+/// How often a read of the key store starts over when keys changed during it.
+const READ_ATTEMPTS: usize = 3;
 
 impl std::fmt::Debug for SecretVault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -319,6 +329,8 @@ impl SecretVault {
         Self {
             keys: Arc::new(RwLock::new(HashMap::new())),
             backend,
+            write: Arc::default(),
+            changes: Arc::default(),
         }
     }
 
@@ -339,9 +351,36 @@ impl SecretVault {
     /// Says whether the system's key store kept the key, so that it is there
     /// after a restart.
     pub fn set_key(&self, provider: &str, key: String) -> bool {
+        let _one_at_a_time = self.one_writer();
+        self.save_key(provider, key)
+    }
+
+    /// Saves `key` only where the provider has none: not in memory, in the
+    /// system's key store or in the environment. `None` when one is there.
+    /// An error when the key store could not be read; nothing is saved then.
+    /// Otherwise what `set_key` says.
+    pub fn set_key_if_absent(&self, provider: &str, key: String) -> Result<Option<bool>> {
+        let _one_at_a_time = self.one_writer();
+        if self.keys.read().unwrap().contains_key(provider) || environment_key(provider).is_some() {
+            return Ok(None);
+        }
+        let stored = self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider)?;
+        if stored.is_some_and(|k| !k.trim().is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(self.save_key(provider, key)))
+    }
+
+    fn one_writer(&self) -> MutexGuard<'_, ()> {
+        // Nothing is behind the lock that a panic could leave half done.
+        self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn save_key(&self, provider: &str, key: String) -> bool {
         // Before it goes anywhere.
         crate::sandbox::register_secret_value(key.trim());
         let mut map = self.keys.write().unwrap();
+        self.changes.fetch_add(1, SeqCst);
         if key.trim().is_empty() {
             map.remove(provider);
             if let Err(e) = self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider) {
@@ -361,80 +400,98 @@ impl SecretVault {
     /// The key the owner stored (in memory or the keychain), never one from
     /// the environment.
     pub fn stored_key(&self, provider: &str) -> Option<String> {
-        if let Some(k) = self.keys.read().unwrap().get(provider).cloned() {
-            return Some(k);
-        }
-        if let Ok(Some(k)) = self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
-            if !k.trim().is_empty() {
+        // The store is read with no lock held, so that a slow one holds up
+        // nobody else.
+        for _ in 0..READ_ATTEMPTS {
+            // Noted while no writer is at work.
+            let before = {
+                let map = self.keys.read().unwrap();
+                if let Some(k) = map.get(provider) {
+                    return Some(k.clone());
+                }
+                self.changes.load(SeqCst)
+            };
+            let read = match self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
+                Ok(Some(k)) if !k.trim().is_empty() => Some(k),
+                _ => None,
+            };
+            if let Some(k) = &read {
                 // Known from its first use on. Nothing is read at start, since
                 // a read can make the system ask the owner.
                 crate::sandbox::register_secret_value(k.trim());
-                self.keys.write().unwrap().insert(provider.to_string(), k.clone());
-                return Some(k);
+            }
+            let mut map = self.keys.write().unwrap();
+            if self.changes.load(SeqCst) == before {
+                if let Some(k) = &read {
+                    map.insert(provider.to_string(), k.clone());
+                }
+                return read;
             }
         }
-        None
+        // What was read may have been removed meanwhile, so it is not used.
+        self.keys.read().unwrap().get(provider).cloned()
     }
-
     pub fn get_key(&self, provider: &str) -> Option<String> {
-        if let Some(k) = self.stored_key(provider) {
-            return Some(k);
-        }
-        match provider {
-            "claude" => std::env::var("ANTHROPIC_API_KEY").ok(),
-            "gemini" => std::env::var("GEMINI_API_KEY_V2")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("GEMINI_API_KEY").ok())
-                .or_else(|| std::env::var("GOOGLE_API_KEY").ok()),
-            "openai" => std::env::var("OPENAI_API_KEY").ok(),
-            "openrouter" => std::env::var("OPENROUTER_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("OPENCODE_API_KEY_RAW")
-                        .ok()
-                        .filter(|s| s.trim().starts_with("sk-or-v1-"))
-                }),
-            "opencode" => std::env::var("OPENCODE_API_KEY_RAW")
-                .ok()
-                .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
-                .or_else(|| {
-                    std::env::var("OPENCODE_API_KEY_V3")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
-                })
-                .or_else(|| {
-                    std::env::var("OPENCODE_API_KEY_V2")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
-                })
-                .or_else(|| {
-                    std::env::var("OPENCODE_API_KEY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
-                }),
-            "deepseek" => std::env::var("DEEPSEEK_API_KEY").ok(),
-            "minimax" => std::env::var("MINIMAX_API_KEY").ok(),
-            "qwen" => std::env::var("DASHSCOPE_API_KEY")
-                .ok()
-                .or_else(|| std::env::var("QWEN_API_KEY").ok()),
-            "bedrock" => std::env::var("AWS_BEARER_TOKEN_BEDROCK")
-                .ok()
-                .or_else(|| std::env::var("BEDROCK_API_KEY").ok()),
-            "azure_foundry" => std::env::var("AZURE_AI_FOUNDRY_API_KEY")
-                .ok()
-                .or_else(|| std::env::var("AZURE_OPENAI_API_KEY").ok()),
-            "databricks" => std::env::var("DATABRICKS_TOKEN").ok(),
-            "openai_compat" => std::env::var("CUSTOM_OPENAI_API_KEY").ok(),
-            _ => None,
-        }
-        .filter(|s| !s.trim().is_empty())
+        self.stored_key(provider).or_else(|| environment_key(provider))
     }
 
     pub fn configured_providers(&self) -> Vec<String> {
         self.keys.read().unwrap().keys().cloned().collect()
     }
+}
+
+/// The provider's key from the environment.
+fn environment_key(provider: &str) -> Option<String> {
+    match provider {
+        "claude" => std::env::var("ANTHROPIC_API_KEY").ok(),
+        "gemini" => std::env::var("GEMINI_API_KEY_V2")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("GEMINI_API_KEY").ok())
+            .or_else(|| std::env::var("GOOGLE_API_KEY").ok()),
+        "openai" => std::env::var("OPENAI_API_KEY").ok(),
+        "openrouter" => std::env::var("OPENROUTER_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OPENCODE_API_KEY_RAW")
+                    .ok()
+                    .filter(|s| s.trim().starts_with("sk-or-v1-"))
+            }),
+        "opencode" => std::env::var("OPENCODE_API_KEY_RAW")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
+            .or_else(|| {
+                std::env::var("OPENCODE_API_KEY_V3")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
+            })
+            .or_else(|| {
+                std::env::var("OPENCODE_API_KEY_V2")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
+            })
+            .or_else(|| {
+                std::env::var("OPENCODE_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("sk-or-v1-"))
+            }),
+        "deepseek" => std::env::var("DEEPSEEK_API_KEY").ok(),
+        "minimax" => std::env::var("MINIMAX_API_KEY").ok(),
+        "qwen" => std::env::var("DASHSCOPE_API_KEY")
+            .ok()
+            .or_else(|| std::env::var("QWEN_API_KEY").ok()),
+        "bedrock" => std::env::var("AWS_BEARER_TOKEN_BEDROCK")
+            .ok()
+            .or_else(|| std::env::var("BEDROCK_API_KEY").ok()),
+        "azure_foundry" => std::env::var("AZURE_AI_FOUNDRY_API_KEY")
+            .ok()
+            .or_else(|| std::env::var("AZURE_OPENAI_API_KEY").ok()),
+        "databricks" => std::env::var("DATABRICKS_TOKEN").ok(),
+        "openai_compat" => std::env::var("CUSTOM_OPENAI_API_KEY").ok(),
+        _ => None,
+    }
+    .filter(|s| !s.trim().is_empty())
 }
 
 pub fn is_third_party_api(provider: &str) -> bool {

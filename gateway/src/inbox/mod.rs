@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// Logs why, and hands on an error whose words are only `said`. A database
-/// error names no card text: the values are never part of the statements.
+/// error names no card text: the values are never part of the statements. A
+/// key store error names no key.
 fn logged(cause: anyhow::Error, said: &'static str) -> anyhow::Error {
     tracing::warn!(cause = %format!("{cause:#}"), "{said}");
     cause.context(said)
@@ -380,27 +381,37 @@ impl InboxState {
             .filter(|p| Self::is_allowed_secret_provider(p))
             .ok_or_else(|| anyhow!("Secret request card has invalid or unallowlisted provider."))?;
 
-        if vault.get_key(&provider).is_some() {
-            return Err(anyhow!(
-                "Provider '{}' already has a configured key; refusing overwrite via inbox card.",
-                provider
-            ));
+        // The key goes only to the vault, never to SQLite, logs or transcripts.
+        // It is saved before the card is closed: a stop in between leaves an
+        // open card and a saved key, not a closed card without one.
+        let kept = vault
+            .set_key_if_absent(&provider, secret_value.to_string())
+            .map_err(|e| {
+                logged(e, "Could not check for an existing key. Nothing was saved. You can save it in Settings.")
+            })?
+            .ok_or_else(|| {
+                anyhow!(
+                    "Provider '{}' already has a configured key; refusing overwrite via inbox card.",
+                    provider
+                )
+            })?;
+
+        // From here on the key is saved, so nothing below is an error.
+        let closed = self.conn.lock().unwrap().execute(
+            "UPDATE inbox_cards SET status = 'resolved' WHERE id = ?1 AND status = 'open'",
+            params![card.id],
+        );
+        if matches!(closed, Ok(1)) {
+            card.status = "resolved".to_string();
+            card.bucket = InboxBucket::Unread;
+        } else {
+            let error = closed.err().map_or_else(|| "the card was no longer open".to_string(), |e| e.to_string());
+            tracing::warn!(card_id = %card.id, provider = %provider, error = %error, "The key is saved; its card was not closed.");
+            // Answered with the card as it is now, where that can be read.
+            card = self.load_card(&card.id).ok().flatten().unwrap_or(card);
         }
 
-        // Route secret strictly to OS-keychain-backed SecretVault (never persisted to SQLite/logs/transcripts).
-        let kept = vault.set_key(&provider, secret_value.to_string());
-
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE inbox_cards SET status = 'resolved' WHERE id = ?1",
-                params![card.id],
-            )?;
-        }
-        card.status = "resolved".to_string();
-        card.bucket = InboxBucket::Unread;
-
-        let _ = db.record_audit(
+        let audited = db.record_audit(
             &card.session_id,
             "owner",
             "inbox_secret_submit",
@@ -408,9 +419,12 @@ impl InboxState {
             "keychain_vault",
             None,
             Some("owner"),
-            "resolved",
+            &card.status,
             "Secret stored in SecretVault via keyed-hash inbox card; raw secret omitted from DB, logs, and transcripts.",
         );
+        if let Err(e) = audited {
+            tracing::warn!(card_id = %card.id, provider = %provider, error = %e, "The key is saved; the audit log could not be written.");
+        }
 
         Ok((card, kept))
     }
@@ -689,6 +703,9 @@ impl InboxState {
         })
     }
 }
+
+#[cfg(test)]
+mod secret_tests;
 
 #[cfg(test)]
 mod tests {
