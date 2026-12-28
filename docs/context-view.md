@@ -25,7 +25,7 @@ For each of your messages, TOOL lists the tool runs, approvals, refusals and too
 
 ## Tucked away
 
-The difference compares the full text of the tucked-away messages (for a large tool output stored outside the prompt, its pointer) with the summary. Chats with a small window send shortened versions of long messages, so the real saving can be smaller. It can show that the prompt grew. The size of the stored copy on disk includes metadata and is shown separately. "Intact" means the stored copies match their recorded hashes; putting them back runs further checks.
+The difference compares the full text of the tucked-away messages (for a large tool output stored outside the prompt, its pointer) with the summary. Chats with a small window send shortened versions of long messages, so the real saving can be smaller. It can show that the prompt grew. The size of the stored copy on disk includes metadata and is shown separately. "Intact" means the stored copies match their recorded hashes; putting them back runs further checks. A reply says so when what was sent for it had been shortened: how many earlier messages or tool results, or that your own message is over the size TOOL shortens at and was sent whole. That size follows the window the request names. TOOL's own pages name none, and then, for a model on this computer, 16384 tokens is assumed, whatever window the engine reports. Shortened notes, skills and summaries are not counted. A reply kept after you press Stop and a copy of a chat do not say it.
 
 ## What is stored
 

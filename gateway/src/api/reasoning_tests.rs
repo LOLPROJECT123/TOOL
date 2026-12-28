@@ -267,7 +267,7 @@ async fn claude_second_turn_replay_from_store_and_drop_rules() {
         model_used: "claude-opus-5-5".into(),
         provider_used: "claude".into(),
     };
-    append_assistant_event(&db, &sid, &resp, Some(&rec)).unwrap();
+    append_assistant_event(&db, &sid, &resp, Some(&rec), None).unwrap();
     db.append_event(&sid, "user", "owner", "message", serde_json::json!({ "text": "and 3+3?" }), false).unwrap();
 
     // Exact match: blocks go back exactly as returned.

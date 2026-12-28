@@ -2,6 +2,7 @@ import type { Key } from '../../components/ModelPicker';
 import { problemText } from '../shell/reach.ts';
 import { airplaneHolds } from '../../components/airplane.ts';
 import { lockNotTurned, lockUnconfirmed, shortName } from '../../components/privacyLevel.ts';
+import { shortenedMarks } from '../../components/shortened.ts';
 import type { DetectedLocalModel, EventRecord, SessionRecord, SystemDiscoveryReport } from '../../types';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -190,13 +191,14 @@ export function privacyShortLabel(privacyClass: unknown): string {
 }
 
 /**
- * The words under a reply that did not end by itself, the same as in the full
- * layout. A copied reply says `cut_off` itself, another one in its metrics.
+ * The words under a reply about how it ended and what was sent for it, the same
+ * as in the full layout. A copied reply says `cut_off` itself, another one in
+ * its metrics.
  */
 export function replyMarks(payload: unknown): string[] {
   if (!isRecord(payload)) return [];
   const marks: string[] = [];
   if (payload.stopped_early) marks.push('Stopped early · tokens and cost not reported');
   if ((isRecord(payload.metrics) && payload.metrics.cut_off) || payload.cut_off) marks.push('Cut off · reached the length limit');
-  return marks;
+  return [...marks, ...shortenedMarks(payload)];
 }

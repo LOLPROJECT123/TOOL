@@ -34,6 +34,7 @@ import { AIRPLANE_BADGE, AIRPLANE_WORDS, TREATED_AS_ON, airplaneOf, type Airplan
 import { AirplaneSwitch } from './components/AirplaneSwitch';
 import { DesktopMeter } from './components/DesktopMeter';
 import { replyCost } from './components/meterText';
+import { shortenedMarks } from './components/shortened';
 import { EngineList, HardwareFacts } from './components/HardwareFacts';
 import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
@@ -1915,6 +1916,7 @@ export default function App() {
                         <span className="metrics-chip">Stopped early · tokens and cost not reported</span>
                       )}
                       {((ev.payload?.metrics as { cut_off?: boolean } | undefined)?.cut_off || (ev.payload as { cut_off?: boolean } | undefined)?.cut_off) && <span className="metrics-chip">Cut off · reached the length limit</span>}
+                      {shortenedMarks(ev.payload).map((mark) => <span key={mark} className="metrics-chip">{mark}</span>)}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
                           {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source)} · {firstTokenLabel(ev.payload.metrics.ttft_ms, ev.payload.metrics.ttft_source)}
