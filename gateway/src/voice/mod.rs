@@ -13,6 +13,8 @@
 //!   fails if the target exists).
 //! - Measured latency (`metric_source: "measured"`) only on real runs.
 
+pub mod recording;
+
 use crate::sandbox::resolve_confined_path;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -102,6 +104,8 @@ pub struct BoundedOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// `false` when the output was still not read after the program ended.
+    pub stdout_read: bool,
 }
 
 fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -147,16 +151,18 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<BoundedOutput>
             std::thread::sleep(Duration::from_millis(10));
         }
         if h.is_finished() {
-            h.join().unwrap_or_default()
+            h.join().ok()
         } else {
-            Vec::new()
+            None
         }
     };
+    let stdout = join(out_h);
     Ok(BoundedOutput {
         success: status.success(),
         code: status.code(),
-        stdout: join(out_h),
-        stderr: join(err_h),
+        stdout_read: stdout.is_some(),
+        stdout: stdout.unwrap_or_default(),
+        stderr: join(err_h).unwrap_or_default(),
     })
 }
 
@@ -168,10 +174,22 @@ fn probe_bin(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The Whisper program found on this computer. Blocking.
+fn whisper_program() -> Option<&'static str> {
+    ["whisper-cli", "whisper"].into_iter().find(|bin| probe_bin(bin))
+}
+
+/// The one way Whisper is started. Blocking.
+fn run_whisper(bin: &str, model_path: &Path, wav_path: &Path) -> Result<BoundedOutput> {
+    let mut cmd = crate::sandbox::scrubbed_host_command(bin);
+    cmd.arg("-m").arg(model_path).arg("-f").arg(wav_path).arg("-nt");
+    run_bounded(cmd, STT_TIMEOUT)
+}
+
 pub struct WhisperCppStt;
 impl VoiceSttProvider for WhisperCppStt {
     fn info(&self) -> VoiceProviderInfo {
-        let installed = probe_bin("whisper-cli") || probe_bin("whisper");
+        let installed = whisper_program().is_some();
         VoiceProviderInfo {
             id: "whisper_cpp".into(),
             display_name: "Whisper.cpp (Local STT)".into(),
@@ -344,20 +362,14 @@ fn transcribe_audio_wav(
 ) -> Result<VoiceSttResult> {
     let wav_path = resolve_confined_path(workspace, wav_rel_path).map_err(|e| anyhow!(e))?;
     let model_path = resolve_confined_path(workspace, model_rel_path).map_err(|e| anyhow!(e))?;
-    let bin = if probe_bin("whisper-cli") {
-        "whisper-cli"
-    } else if probe_bin("whisper") {
-        "whisper"
-    } else {
+    let Some(bin) = whisper_program() else {
         return Err(anyhow!(
             "Local Whisper STT binary ('whisper-cli' / 'whisper') is not installed on PATH; refusing to fabricate transcript."
         ));
     };
 
     let start = Instant::now();
-    let mut cmd = crate::sandbox::scrubbed_host_command(bin);
-    cmd.arg("-m").arg(&model_path).arg("-f").arg(&wav_path).arg("-nt");
-    let out = run_bounded(cmd, STT_TIMEOUT).map_err(|e| anyhow!("{}: {}", bin, e))?;
+    let out = run_whisper(bin, &model_path, &wav_path).map_err(|e| anyhow!("{}: {}", bin, e))?;
     if !out.success {
         return Err(anyhow!(
             "Whisper STT exited with status {:?}: {}",
