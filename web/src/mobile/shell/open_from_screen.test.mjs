@@ -16,7 +16,7 @@ const STUBS = {
     'export const useSessions = () => ({ sessions: [], problem: null, refresh: async () => { globalThis.listReads += 1; } });',
   './device':
     'export const storageWorks = () => true; export const useHeight = () => "enough"; export const useKeyboard = () => false;' +
-    'export const useSignInNotice = () => null; export const useTheme = () => ["dark", () => {}]; export const useWholeScreenViewport = () => {};',
+    'export const useSignInNotice = () => globalThis.signInWords ?? null;export const useTheme = () => ["dark", () => {}]; export const useWholeScreenViewport = () => {};',
   './layout': 'export const NOT_SWITCHED = "x"; export const switchLayout = () => {};',
   './offline': 'export const keepShellFiles = () => {}; export const useReachable = () => true;',
   './icons': named('Icon'),
@@ -24,6 +24,9 @@ const STUBS = {
   './ProfilesSheet': named('ProfilesSheet'),
   './RecentsSheet': named('RecentsSheet', 'EntryRecents'),
   './TabBar': named('TabBar'),
+  './waiting':
+    'export const useWaitingBadge = (reachable, signedOut) => (signedOut ? null : (globalThis.badge ?? null));' +
+    'export const waiting = { signedIn() { globalThis.askedAgain += 1; } };',
   './registry':
     'export const useRegistry = () => ({ loaded: true, problems: [], entries: [{ id: "library", title: "Library", place: "tile", Component: () => null }, { id: "images", title: "Images", place: "tab", Component: () => null }] });',
 };
@@ -39,6 +42,7 @@ registerHooks({
 });
 
 globalThis.listReads = 0;
+globalThis.askedAgain = 0;
 globalThis.document.documentElement = { dataset: {} };
 globalThis.document.querySelector = () => null;
 const saved = JSON.stringify({
@@ -77,6 +81,24 @@ test('opening a chat shows it on Home, with a way back to the screen', async () 
   assert.equal(main().props.hidden, true);
   assert.ok(host());
   assert.ok(!elements(view.tree).some((e) => e.props.children === 'Back to Library'));
+});
+
+test('what waits for the owner reaches the tabs and the grid, and is read again after sign-in', async () => {
+  globalThis.localStorage.getItem = () => saved.replace('"screen":"library"', '"screen":null');
+  globalThis.badge = { text: '2', said: '2 waiting on you' };
+  globalThis.signInWords = 'Sign in';
+  const view = mount(MobileShell);
+  await view.settle();
+  globalThis.localStorage.getItem = () => saved;
+  assert.equal(shown(view.tree, 'TabBar').props.badge, null);
+  globalThis.signInWords = null;
+  const before = globalThis.askedAgain;
+  shown(view.tree, 'HomeScreen').props.setModelsOpen(true);
+  await view.settle();
+  assert.equal(globalThis.askedAgain, before + 1);
+  assert.equal(shown(view.tree, 'TabBar').props.badge, globalThis.badge);
+  assert.equal(shown(view.tree, 'MoreScreen').props.badge, globalThis.badge);
+  globalThis.badge = null;
 });
 
 test('a tab screen is not given a way to open chats, as it would have no way back', async () => {

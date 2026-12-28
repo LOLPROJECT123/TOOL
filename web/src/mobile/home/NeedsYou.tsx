@@ -1,11 +1,9 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
-import { getJson, messageOf } from '../shell/reach';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { getJson } from '../shell/reach';
 import { switchLayout } from '../shell/layout';
+import { waiting } from '../shell/waiting';
 import { ApprovalCardsSheet } from './ApprovalCardsSheet';
 import { outcome, parsePhoneApprovals } from './approvalCards';
-import { parseInboxLanes } from './normalize';
-
-const EVERY_MS = 20000;
 
 /** How many approvals wait, or null when that cannot be read. */
 const approvalsWaiting = () =>
@@ -15,40 +13,35 @@ const approvalsWaiting = () =>
 
 /** What needs the owner. A count that could not be read is never shown as 0. */
 export function NeedsYou({ active, reachable }: { active: boolean; reachable: boolean }) {
-  const [state, setState] = useState<{ waiting: number; working: number; approvals: number | null } | { problem: string } | null>(null);
+  // Read by one reader with the badges of the shell.
+  const state = useSyncExternalStore(waiting.subscribe, waiting.get);
+  /** Approvals among `of` waiting requests; `n` is null when that cannot be read. */
+  const [read, setRead] = useState<{ of: number; n: number | null } | null>(null);
+  const count = state && 'waiting' in state ? state.waiting : 0;
+  // Nothing waits, or that is not known: what was read no longer holds.
+  if (read && count === 0) setRead(null);
+  // While the same count is read again, the last answer stands.
+  const review = read !== null && read.of === count && read.n !== 0;
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [refreshTick, setRefreshTick] = useState(0);
   const said = useSyncExternalStore(outcome.subscribe, outcome.get);
 
-  const handleDecided = useCallback(() => {
-    setRefreshTick((t) => t + 1);
-  }, []);
-
   useEffect(() => {
-    if (!active) return;
-    if (!reachable) return;
+    waiting.reach(reachable);
+    if (active) waiting.ask();
+  }, [active, reachable]);
+
+  // Waiting also counts questions and key requests, which are not reviewed here.
+  useEffect(() => {
+    if (!active || !reachable || !state || !('waiting' in state) || state.waiting === 0) return;
     let stale = false;
-    let seq = 0;
-    const look = async () => {
-      const mine = ++seq;
-      try {
-        const data = await getJson<unknown>('/api/inbox/lanes', 'Could not check what needs you.');
-        const parsed = parseInboxLanes(data);
-        if (!parsed) throw new Error('lanes');
-        // Waiting also counts questions and key requests, which are not reviewed here.
-        const approvals = parsed.waiting > 0 ? await approvalsWaiting() : 0;
-        if (!stale && mine === seq) setState({ ...parsed, approvals });
-      } catch (e) {
-        if (!stale && mine === seq) setState({ problem: messageOf(e, 'Could not check what needs you.') });
-      }
-    };
-    void look();
-    const timer = window.setInterval(look, EVERY_MS);
+    const of = state.waiting;
+    void approvalsWaiting().then((n) => {
+      if (!stale) setRead({ of, n });
+    });
     return () => {
       stale = true;
-      window.clearInterval(timer);
     };
-  }, [active, reachable, refreshTick]);
+  }, [active, reachable, state]);
 
   return (
     <section className="m-strip" aria-label="What needs you">
@@ -65,7 +58,7 @@ export function NeedsYou({ active, reachable }: { active: boolean; reachable: bo
           </span>
           {state.waiting > 0 && (
             <span style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
-              {state.approvals !== 0 && (
+              {review && (
                 <button type="button" className="m-pill m-strong" onClick={() => setSheetOpen(true)}>
                   Review approvals
                 </button>
@@ -89,7 +82,7 @@ export function NeedsYou({ active, reachable }: { active: boolean; reachable: bo
         ))}
       </div>
       {sheetOpen && active && reachable && (
-        <ApprovalCardsSheet onClose={() => setSheetOpen(false)} onDecided={handleDecided} />
+        <ApprovalCardsSheet onClose={() => setSheetOpen(false)} onDecided={waiting.askAgain} />
       )}
     </section>
   );

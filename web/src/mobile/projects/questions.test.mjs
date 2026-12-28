@@ -9,6 +9,7 @@ import { answer, button, elements, find, gateway, held, mount, words } from '../
 const { default: Projects } = await import('./ProjectsScreen.tsx');
 const { default: QuestionAnswer } = await import('./QuestionAnswer.tsx');
 const { paired, signedOut } = await import('../shell/reach.ts');
+const { waiting } = await import('../shell/waiting.ts');
 const { ANSWER_MS, MAY_NOT_ANSWER, answerBoard, answerState, sendAnswer, typeAnswer } = await import('./projects.ts');
 
 const question = (id, extra = {}) => ({
@@ -58,6 +59,31 @@ test('an answer goes to the card shown, with its hash and the words trimmed', as
   assert.match(answerState.get().saved, /^Answer saved/);
   assert.doesNotMatch(answerState.get().saved, /received|delivered|chat/i);
   assert.equal(failures(), '');
+  view.unmount();
+});
+
+test('an answered question and a new chat have the number on the More tab read again', async (t) => {
+  const again = t.mock.method(waiting, 'askAgain', () => {});
+  gateway({
+    'GET /api/sessions': () => [chat],
+    'GET /api/inbox': () => ({ needs_you: [question('a')] }),
+    [POST('a')]: () => saved('a'),
+    'POST /api/sessions': () => chat,
+  });
+  const view = mount(Projects);
+  await view.settle();
+  assert.equal(again.mock.callCount(), 0, 'not for opening the screen');
+  typeAnswer('a', 'Yes');
+  await sendAnswer(question('a'));
+  await view.settle();
+  assert.equal(again.mock.callCount(), 1);
+  button(view.tree, 'New chat').props.onClick();
+  await view.settle();
+  input(view.tree).props.onChange({ target: { value: 'Launch' } });
+  await view.settle();
+  send(view.tree);
+  await view.settle();
+  assert.equal(again.mock.callCount(), 2);
   view.unmount();
 });
 

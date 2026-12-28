@@ -6,6 +6,8 @@ import { MAX_PINS, arrangeTiles, movePin, togglePin } from './profiles';
 import { Sheet } from './Sheet';
 import { useLongPress } from './useLongPress';
 import { switchLayout } from './layout';
+import type { Badge } from './waiting';
+import './waiting.css';
 
 export type ThemeChoice = 'system' | 'light' | 'dark';
 
@@ -20,9 +22,11 @@ interface Props {
   setTheme: (theme: ThemeChoice) => void;
   /** Screens left out, and anything else worth saying. */
   problems: string[];
+  /** What waits for the owner, shown on Projects, which lists the requests. */
+  badge?: Badge | null;
 }
 
-export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProfiles, theme, setTheme, problems }: Props) {
+export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProfiles, theme, setTheme, problems, badge }: Props) {
   const press = useLongPress();
   const [menu, setMenu] = useState<MobileEntry | null>(null);
   const [notice, setNotice] = useState('');
@@ -51,6 +55,7 @@ export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProf
             type="button"
             className="m-tile"
             data-tile={t.id}
+            aria-label={t.id === 'projects' && badge ? `${t.title}, ${badge.said}` : undefined}
             {...press(
               () => pin(t.id),
               () => onOpen(t.id),
@@ -58,6 +63,11 @@ export function MoreScreen({ tiles, pins, setPins, onOpen, profileName, showProf
           >
             <Icon path={t.icon} size={28} />
             <span>{t.title}</span>
+            {t.id === 'projects' && badge && (
+              <span className="m-badge" aria-hidden={true}>
+                {badge.text}
+              </span>
+            )}
           </button>
           <button type="button" className="m-icon m-tile-menu" aria-label={`Options for ${t.title}`} onClick={() => setMenu(t)}>
             <Icon path={ICONS.dots} size={18} />

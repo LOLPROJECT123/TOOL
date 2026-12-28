@@ -69,12 +69,11 @@ export function normalizeEvents(raw: unknown): EventRecord[] | null {
   return raw.filter((e): e is EventRecord => isRecord(e) && typeof e.id === 'string') as EventRecord[];
 }
 
-const isFiniteNonNegative = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
 /**
- * Parses `GET /api/inbox/lanes`, requiring finite non-negative `waiting` and
- * `working` counts.
+ * Parses `GET /api/inbox/lanes`, requiring `waiting` and `working` counts that
+ * are whole numbers, 0 or more.
  */
 export function parseInboxLanes(data: unknown): { waiting: number; working: number } | null {
   if (!isRecord(data) || !Array.isArray(data.lanes)) return null;
@@ -84,7 +83,7 @@ export function parseInboxLanes(data: unknown): { waiting: number; working: numb
   };
   const waiting = count('waiting');
   const working = count('working');
-  if (!isFiniteNonNegative(waiting) || !isFiniteNonNegative(working)) return null;
+  if (!isCount(waiting) || !isCount(working)) return null;
   return { waiting, working };
 }
 

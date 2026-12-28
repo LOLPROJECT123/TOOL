@@ -5,6 +5,7 @@ import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { afterDismiss, changeBoard, chatCheck, getJson, messageOf, openKept, postJson, shortName, statusText, stillRunning } from '../shell/reach';
 import { Sheet } from '../shell/Sheet';
+import { waiting } from '../shell/waiting';
 import QuestionAnswer from './QuestionAnswer';
 import {
   MAY_NOT_ANSWER,
@@ -180,22 +181,28 @@ export default function ProjectsScreen() {
     setVisibleThreads(THREAD_PAGE_SIZE);
   };
 
+  /** After a change here: the number on the More tab is read again too. */
+  const readAfterChange = useCallback(() => {
+    waiting.askAgain();
+    return refresh();
+  }, [refresh]);
+
   useEffect(() => {
-    const unwatch = newChats.watch(() => void refresh());
+    const unwatch = newChats.watch(() => void readAfterChange());
     return () => {
       unwatch();
       newChats.leaveScreen();
     };
-  }, [refresh]);
+  }, [readAfterChange]);
 
   useEffect(() => {
-    const stop = onAnswerSettled(() => refresh());
+    const stop = onAnswerSettled(() => readAfterChange());
     return () => {
       stop();
       answerBoard.leaveScreen();
       clearSavedAnswer();
     };
-  }, [refresh]);
+  }, [readAfterChange]);
 
   const openNewSheet = () => {
     createGenRef.current += 1;
@@ -266,7 +273,7 @@ export default function ProjectsScreen() {
     // Only the words that were sent are cleared.
     setNewTitle((now) => (now.trim() === trimmed ? '' : now));
     if (createGenRef.current === gen) setShowNew(false);
-    await refresh();
+    await readAfterChange();
   };
 
   const failures = Object.entries(changes.failed).map(([key, message]) => (
