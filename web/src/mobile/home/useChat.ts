@@ -194,6 +194,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** New chat presses: a new chat has no id to tell one from the next. */
   const [visit, setVisit] = useState(0);
   const visits = useRef(0);
+  /** The chat that the newest first message made. */
+  const madeRef = useRef<string | null>(null);
   /** Set while a send's request has not left: stopping it ends only the wait. */
   const notLeft = useRef<AbortController | null>(null);
   /** The send that has not reached the gateway yet. */
@@ -985,6 +987,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         void autos.bind(sid);
         activeRef.current = sid;
         runSessionRef.current = sid;
+        madeRef.current = sid;
         setChatId(sid);
         // The new chat's choice is saved now; read it as for any chat.
         if ('automatic' in target) target = await modelForSend(sid, level, from);
@@ -1240,6 +1243,23 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
 
   // Only if the owner turned loading while typing on.
   const typingLoads = useTypingLoads();
+  // For dictation (#46): which chat's box this is, so that text arriving later
+  // does not land in another one. A new chat stays itself when its first message
+  // gives it an id.
+  const draftMark = () => ({ id: activeRef.current, visit: visits.current, made: madeRef.current });
+  const sameDraft = (mark: { id: string | null; visit: number; made: string | null }) =>
+    mark.visit === visits.current &&
+    (mark.id === activeRef.current ||
+      (mark.id === null && madeRef.current !== mark.made && activeRef.current === madeRef.current));
+  /** Adds `text` behind what the box holds now. */
+  const addToDraft = (text: string) => {
+    setKept(null);
+    setPrompt((draft) => {
+      const gap = !draft || /\s$/.test(draft) ? '' : draft.includes('\n') ? '\n' : ' ';
+      return `${draft}${gap}${text}`;
+    });
+  };
+
   const changePrompt = (value: string) => {
     setPrompt(value);
     setKept(null);
@@ -1340,6 +1360,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     events,
     prompt,
     changePrompt,
+    draftMark,
+    sameDraft,
+    addToDraft,
     privacy: shownPrivacy,
     /** The owner's choice, which a switch that is not known does not change. */
     chosen: privacy,
