@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { isStoppedReply, Run, STOP_FAILED, stoppedNote } from '../stops';
+import { readImproved, wordDiff } from './improvePrompt';
 
 // Improve prompt (#71): asks the local "improve" utility model for a clearer
 // version of the draft. It never replaces or sends anything by itself: the
@@ -10,48 +11,6 @@ interface Props {
   text: string;
   sessionId?: string | null;
   onAccept: (improved: string) => void;
-}
-
-type Piece = { kind: 'same' | 'add' | 'del'; text: string };
-
-/** Word-level diff (longest common subsequence). */
-export function wordDiff(a: string, b: string): Piece[] {
-  const A = a.split(/(\s+)/).filter((s) => s !== '');
-  const B = b.split(/(\s+)/).filter((s) => s !== '');
-  if (A.length * B.length > 4_000_000) {
-    return [
-      { kind: 'del', text: a },
-      { kind: 'add', text: b },
-    ];
-  }
-  const dp: number[][] = Array.from({ length: A.length + 1 }, () => new Array(B.length + 1).fill(0));
-  for (let i = A.length - 1; i >= 0; i--) {
-    for (let j = B.length - 1; j >= 0; j--) {
-      dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-  const out: Piece[] = [];
-  const push = (kind: Piece['kind'], text: string) => {
-    const last = out[out.length - 1];
-    if (last && last.kind === kind) last.text += text;
-    else out.push({ kind, text });
-  };
-  let i = 0;
-  let j = 0;
-  while (i < A.length && j < B.length) {
-    if (A[i] === B[j]) {
-      push('same', A[i]);
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      push('del', A[i++]);
-    } else {
-      push('add', B[j++]);
-    }
-  }
-  while (i < A.length) push('del', A[i++]);
-  while (j < B.length) push('add', B[j++]);
-  return out;
 }
 
 export const ImprovePromptButton: React.FC<Props> = ({ text, sessionId, onAccept }) => {
@@ -113,13 +72,14 @@ export const ImprovePromptButton: React.FC<Props> = ({ text, sessionId, onAccept
         setNotice(stoppedNote(false));
       } else if (!res.ok) {
         setNotice(d?.error || `Improve prompt failed (HTTP ${res.status}).`);
-      } else if (typeof d?.changed !== 'boolean' || (d.changed && typeof d.improved !== 'string')) {
-        setNotice('Improve prompt got an answer it could not read.');
-      } else if (!d.changed) {
-        setNotice('No changes suggested.');
       } else {
-        setNotice(null);
-        setSuggestion({ original: asked, improved: d.improved, model: d.model, contextUsed: !!d.context_used });
+        const read = readImproved(d);
+        if (!read) setNotice('Improve prompt got an answer it could not read.');
+        else if (read === 'unchanged') setNotice('No changes suggested.');
+        else {
+          setNotice(null);
+          setSuggestion({ original: asked, ...read });
+        }
       }
     } catch {
       if (!run.over) setNotice('The connection was lost. Improve prompt got no answer.');
@@ -189,7 +149,7 @@ export const ImprovePromptButton: React.FC<Props> = ({ text, sessionId, onAccept
           {suggestion && (
             <>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                Suggestion from {suggestion.model} (local){suggestion.contextUsed ? ', using recent chat' : ''}. Mentions, commands, code,
+                Suggestion from {suggestion.model || 'a model'} (local){suggestion.contextUsed ? ', using recent chat' : ''}. Mentions, commands, code,
                 links and files were kept exactly.
               </div>
               <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.5 }}>

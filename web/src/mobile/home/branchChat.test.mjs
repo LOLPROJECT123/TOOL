@@ -255,7 +255,7 @@ const home = (chat, sessions, chatId = 'b') => {
         ready: true, lockUnknown: false, gatewayLock: 'off', airplane: 'off', effective: { level: 'api_ok', name: 'API allowed' },
         privacy: 'api_ok', lockWarn: false, auto: { mode: 'fixed', effort: 'auto', unknown: false }, autoOn: false, picked: null,
         pinModel: null, pinUnread: false, selected: { provider: 'ollama', model_id: 'small', label: 'Small' }, error: null,
-        readLock: nothing, ...chat,
+        readLock: nothing, prompt: '', ...chat,
       },
       chatId, sessions, sessionsProblem: null, openChat: nothing, showList: nothing, showRecents: nothing,
       modelsOpen: true, setModelsOpen: nothing, openTask: null, active: true, homeVisit: 0, reachable: true, signedOut: false,
