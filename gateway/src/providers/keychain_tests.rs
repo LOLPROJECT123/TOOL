@@ -65,6 +65,23 @@ fn an_egress_rule_key_has_a_name_in_the_shape_the_rules_take() {
     }
 }
 
+/// The rules' own check and the name that is passed on agree.
+#[test]
+fn every_name_an_egress_rule_takes_is_passed_on() {
+    let both = |rule: &str| {
+        let name = format!("egress:{rule}");
+        let taken = crate::egress::cred_proxy::secret_name_ok(rule);
+        let passed = name_to_pass(&name);
+        assert_eq!(passed.as_deref(), taken.then_some(&*name), "{rule:?}");
+    };
+    for character in '\0'..=char::MAX {
+        both(&character.to_string());
+    }
+    for length in [0, 1, 64, 65] {
+        both(&"a".repeat(length));
+    }
+}
+
 #[test]
 fn only_a_silent_no_counts_as_an_answer() {
     assert!(answers_no_such_key(false, Some(1), b""));
@@ -463,6 +480,40 @@ exit 0
             .set_secret(NAME, "egress:github", SECRET)
             .unwrap();
         assert!(stand.got("args").ends_with("account\negress:github\n"));
+    }
+
+    #[test]
+    fn the_macos_program_gets_only_names_tool_saves_under() {
+        let stand = Stand::new();
+        let program = stand.service.program.to_str().unwrap().to_string();
+        let store = MacosKeychain {
+            program: Box::leak(program.into_boxed_str()),
+        };
+        for (service, account) in [(NAME, "made-up-provider"), (NAME, "-x"), ("-x", "openai")] {
+            assert!(store.set_secret(service, account, SECRET).is_err());
+            assert_eq!(store.get_secret(service, account).unwrap(), None);
+            assert!(store.delete_secret(service, account).is_ok());
+        }
+        assert!(!stand.dir.path().join("calls").exists(), "it was run");
+
+        store.set_secret(NAME, "egress:github", SECRET).unwrap();
+        assert_eq!(stand.got("args"), "-i\n");
+        assert_eq!(
+            stand.got("stdin"),
+            format_macos_security_stdin_add(NAME, "egress:github", SECRET).unwrap()
+        );
+        stand.says("out", SECRET);
+        let read = store.get_secret(NAME, "openai").unwrap();
+        assert_eq!(read.as_deref(), Some(SECRET));
+        assert_eq!(
+            stand.got("args"),
+            "find-generic-password\n-s\nharness-byok\n-a\nopenai\n-w\n"
+        );
+        store.delete_secret(NAME, "openai").unwrap();
+        assert_eq!(
+            stand.got("args"),
+            "delete-generic-password\n-s\nharness-byok\n-a\nopenai\n"
+        );
     }
 
     /// The program would keep the first 8192 bytes and report success.
