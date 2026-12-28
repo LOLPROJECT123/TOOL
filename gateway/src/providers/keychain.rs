@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(not(target_os = "windows"))]
 use std::process::Stdio;
@@ -329,70 +330,360 @@ impl KeychainBackend for MacosKeychain {
     }
 }
 
-/// Linux Secret Service backend using `secret-tool` with `env_clear()`.
-#[cfg(target_os = "linux")]
-pub struct LinuxSecretService;
+/// The folders `secret-tool` is looked for in: the PATH of
+/// [`sanitized_command`] outside Windows.
+#[allow(dead_code)] // Used on Linux; tested on all systems.
+const PROGRAM_FOLDERS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
 
-#[cfg(target_os = "linux")]
-impl KeychainBackend for LinuxSecretService {
-    fn label(&self) -> &'static str {
-        "linux_secret_service"
+#[allow(dead_code)]
+fn find_secret_tool(is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    PROGRAM_FOLDERS
+        .iter()
+        .map(|folder| Path::new(folder).join("secret-tool"))
+        .find(|path| is_file(path))
+}
+
+/// A D-Bus address that names local sockets only: `unix:path=…` or
+/// `unix:abstract=…`, each with an optional guid, alone or in a list.
+#[allow(dead_code)]
+fn local_bus_address(address: &str) -> bool {
+    let one = |entry: &str| {
+        let Some(pairs) = entry.strip_prefix("unix:") else {
+            return false;
+        };
+        let (mut socket, mut guid) = (false, false);
+        for pair in pairs.split(',') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return false;
+            };
+            let seen = match key {
+                "path" if value.starts_with('/') => &mut socket,
+                "abstract" if !value.is_empty() => &mut socket,
+                "guid" if !value.is_empty() => &mut guid,
+                _ => return false,
+            };
+            if std::mem::replace(seen, true) {
+                return false;
+            }
+        }
+        socket
+    };
+    address.split(';').all(one)
+}
+
+/// What `secret-tool` is given besides the PATH. `folder` is what is at
+/// `runtime`: whether it is a folder, and whose. `me` is this user.
+#[allow(dead_code)]
+fn session_variables(
+    bus: Option<&str>,
+    runtime: Option<&str>,
+    folder: Option<(bool, u32)>,
+    me: u32,
+) -> Vec<(&'static str, String)> {
+    let mut passed = Vec::new();
+    if let Some(bus) = bus.filter(|b| local_bus_address(b)) {
+        passed.push(("DBUS_SESSION_BUS_ADDRESS", bus.to_string()));
+    }
+    if let Some(runtime) = runtime.filter(|r| r.starts_with('/') && folder == Some((true, me))) {
+        passed.push(("XDG_RUNTIME_DIR", runtime.to_string()));
+    }
+    passed
+}
+
+/// Whether a lookup of a name that nothing is saved under ended as a Secret
+/// Service that answers ends it: unsuccessful and without a word.
+#[allow(dead_code)]
+fn answers_no_such_key(success: bool, code: Option<i32>, stderr: &[u8]) -> bool {
+    !success && matches!(failed_read(KeyProgram::SecretTool, code, stderr), Ok(None))
+}
+
+/// The names TOOL saves keys under, apart from those of egress rules.
+#[cfg(any(target_os = "linux", test))]
+const KEY_NAMES: &[&str] = &[
+    "claude",
+    "gemini",
+    "openai",
+    "openrouter",
+    "opencode",
+    "deepseek",
+    "minimax",
+    "qwen",
+    "bedrock",
+    "azure_foundry",
+    "databricks",
+    "openai_compat",
+    "ollama_cloud",
+];
+
+/// What the name in an egress rule's `egress:<name>` key is made of.
+#[cfg(any(target_os = "linux", test))]
+const RULE_NAME_CHARACTERS: &str = "abcdefghijklmnopqrstuvwxyz0123456789-_.";
+
+/// The name of an entry as it is passed to another program, in TOOL's own
+/// text: one off `KEY_NAMES`, or for an egress rule's key the prefix and then
+/// the rule's characters, each taken from `RULE_NAME_CHARACTERS`. `None` for
+/// any other name. It is built from our own text so that anyone, also a code
+/// scanner, can see that no text from a request reaches the command line.
+#[cfg(any(target_os = "linux", test))]
+fn name_to_pass(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
+    if let Some(&known) = KEY_NAMES.iter().find(|&&known| known == name) {
+        return Some(Cow::Borrowed(known));
+    }
+    let prefix = crate::egress::cred_proxy::SECRET_PREFIX;
+    let rule = name.strip_prefix(prefix)?;
+    if rule.is_empty() || rule.len() > 64 {
+        return None;
+    }
+    let mut own = prefix.to_string();
+    for character in rule.chars() {
+        let at = RULE_NAME_CHARACTERS.find(character)?;
+        own.push(char::from(RULE_NAME_CHARACTERS.as_bytes()[at]));
+    }
+    Some(Cow::Owned(own))
+}
+
+/// The Linux Secret Service, through `secret-tool`. Built for the tests on
+/// every Unix, with a stand-in program.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod secret_service {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::process::ExitStatus;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// For the look at start.
+    #[cfg(target_os = "linux")]
+    const PROBE_LIMIT: Duration = Duration::from_secs(5);
+    /// For a save, a read or a removal. A locked key ring asks the owner for
+    /// its password meanwhile.
+    #[cfg(target_os = "linux")]
+    const CALL_LIMIT: Duration = Duration::from_secs(30);
+
+    /// `secret-tool` cuts its input here and still reports success.
+    const MAX_KEY_BYTES: usize = 8192;
+
+    pub struct LinuxSecretService {
+        pub(super) program: PathBuf,
+        pub(super) variables: Vec<(&'static str, String)>,
+        pub(super) limit: Duration,
     }
 
-    fn is_persistent(&self) -> bool {
-        true
+    pub(super) struct Ran {
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
     }
 
-    fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
-        use std::io::Write;
-        let mut child = sanitized_command("secret-tool")
-            .args([
-                "store",
-                "--label",
-                &format!("{} ({})", service, account),
-                "service",
-                service,
-                "account",
-                account,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(secret.as_bytes())?;
-        }
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(anyhow!("secret-tool store failed"));
-        }
-        Ok(())
+    /// The name to pass for an entry of TOOL's own, under its one service.
+    fn entry_name(service: &str, account: &str) -> Option<std::borrow::Cow<'static, str>> {
+        name_to_pass(account).filter(|_| service == KEYCHAIN_SERVICE_NAME)
     }
 
-    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
-        let out = sanitized_command("secret-tool")
-            .args(["lookup", "service", service, "account", account])
-            .stdin(Stdio::null())
-            .output()?;
-        if !out.status.success() {
-            return failed_read(KeyProgram::SecretTool, out.status.code(), &out.stderr);
+    fn read_aside(mut from: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if from.read_to_end(&mut bytes).is_ok() {
+                let _ = send.send(bytes);
+            }
+        });
+        receive
+    }
+
+    impl LinuxSecretService {
+        /// `None` if the program could not be run or was not done within
+        /// `limit`; it is ended then.
+        pub(super) fn run(
+            &self,
+            args: &[&str],
+            input: Option<&[u8]>,
+            limit: Duration,
+        ) -> Option<Ran> {
+            let mut command = sanitized_command(self.program.to_str()?);
+            command.envs(self.variables.iter().map(|(name, value)| (name, value)));
+            let stdin = if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            };
+            let mut child = command
+                .args(args)
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok()?;
+            let deadline = Instant::now() + limit;
+            let stdout = read_aside(child.stdout.take()?);
+            let stderr = read_aside(child.stderr.take()?);
+            // Written aside, so that a program that does not read holds up
+            // nothing past the limit. Closed once written, so that the program
+            // sees the end of it.
+            let written = match input {
+                Some(input) => {
+                    let (mut pipe, input) = (child.stdin.take()?, input.to_vec());
+                    let (send, receive) = mpsc::channel();
+                    std::thread::spawn(move || send.send(pipe.write_all(&input).is_ok()));
+                    Some(receive)
+                }
+                None => None,
+            };
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => break None,
+                }
+            };
+            let Some(status) = status else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            };
+            let rest = || {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(1))
+            };
+            // Nothing counts that ended without taking the input.
+            if let Some(written) = written {
+                if !written.recv_timeout(rest()).unwrap_or(false) {
+                    return None;
+                }
+            }
+            Some(Ran {
+                status,
+                stdout: stdout.recv_timeout(rest()).ok()?,
+                stderr: stderr.recv_timeout(rest()).ok()?,
+            })
         }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(s))
+
+        /// Looks a name up that nothing can be saved under. Writes nothing.
+        pub(super) fn answers(&self, limit: Duration) -> bool {
+            let name = uuid::Uuid::new_v4().to_string();
+            self.run(
+                &["lookup", "service", "harness-byok-probe", "account", &name],
+                None,
+                limit,
+            )
+            .is_some_and(|ran| {
+                answers_no_such_key(ran.status.success(), ran.status.code(), &ran.stderr)
+            })
         }
     }
 
-    fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
-        let _ = sanitized_command("secret-tool")
-            .args(["clear", "service", service, "account", account])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        Ok(())
+    impl KeychainBackend for LinuxSecretService {
+        fn label(&self) -> &'static str {
+            "linux_secret_service"
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+
+        fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+            if secret.len() > MAX_KEY_BYTES {
+                return Err(anyhow!("The Secret Service cannot keep a key this long."));
+            }
+            let name = entry_name(service, account)
+                .ok_or_else(|| anyhow!("TOOL saves no key under this name."))?;
+            let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
+            let label = format!("{} ({})", service, account);
+            let args = [
+                "store", "--label", &label, "service", service, "account", account,
+            ];
+            match self.run(&args, Some(secret.as_bytes()), self.limit) {
+                Some(ran) if ran.status.success() => Ok(()),
+                _ => Err(anyhow!("The Secret Service did not save the key.")),
+            }
+        }
+
+        fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+            // Nothing is saved under any other name.
+            let Some(name) = entry_name(service, account) else {
+                return Ok(None);
+            };
+            let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
+            let ran = self
+                .run(
+                    &["lookup", "service", service, "account", account],
+                    None,
+                    self.limit,
+                )
+                .ok_or_else(|| anyhow!("The Secret Service could not be read."))?;
+            if !ran.status.success() {
+                return failed_read(KeyProgram::SecretTool, ran.status.code(), &ran.stderr);
+            }
+            let s = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+            Ok(Some(s).filter(|s| !s.is_empty()))
+        }
+
+        fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
+            let not_removed = || anyhow!("The Secret Service did not remove the key.");
+            // Nothing is saved under any other name, so none is to be removed.
+            let Some(name) = entry_name(service, account) else {
+                return Ok(());
+            };
+            let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
+            // `clear` sees unlocked entries only, shows no dialog and ends
+            // well on a locked key ring. So the key is looked up first, which
+            // asks for the unlock. A closed dialog reads as "no such key",
+            // which cannot be told apart here.
+            let found = {
+                let ran = self
+                    .run(
+                        &["lookup", "service", service, "account", account],
+                        None,
+                        self.limit,
+                    )
+                    .ok_or_else(not_removed)?;
+                let none =
+                    answers_no_such_key(ran.status.success(), ran.status.code(), &ran.stderr);
+                if !ran.status.success() && !none {
+                    return Err(not_removed());
+                }
+                // What was read is dropped here.
+                !none
+            };
+            if !found {
+                return Ok(());
+            }
+            match self.run(
+                &["clear", "service", service, "account", account],
+                None,
+                self.limit,
+            ) {
+                Some(ran) if ran.status.success() => Ok(()),
+                _ => Err(not_removed()),
+            }
+        }
+    }
+
+    /// The Secret Service of this user, if it answers.
+    #[cfg(target_os = "linux")]
+    pub(super) fn found() -> Option<LinuxSecretService> {
+        use std::os::unix::fs::MetadataExt;
+        let program = find_secret_tool(|path| path.is_file())?;
+        let variable = |name| std::env::var(name).ok();
+        let runtime = variable("XDG_RUNTIME_DIR");
+        let folder = runtime
+            .as_deref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|m| (m.is_dir(), m.uid()));
+        // SAFETY: reads this process's user number.
+        let me = unsafe { libc::geteuid() };
+        let bus = variable("DBUS_SESSION_BUS_ADDRESS");
+        let variables = session_variables(bus.as_deref(), runtime.as_deref(), folder, me);
+        let service = LinuxSecretService {
+            program,
+            variables,
+            limit: CALL_LIMIT,
+        };
+        service.answers(PROBE_LIMIT).then_some(service)
     }
 }
 
@@ -425,18 +716,9 @@ fn system_keychain_backend() -> Arc<dyn KeychainBackend> {
 
     #[cfg(target_os = "linux")]
     {
-        let has_secret_tool = sanitized_command("secret-tool")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if has_secret_tool {
-            Arc::new(LinuxSecretService)
-        } else {
-            Arc::new(MemoryFallbackKeychain::default())
+        match secret_service::found() {
+            Some(service) => Arc::new(service),
+            None => Arc::new(MemoryFallbackKeychain::default()),
         }
     }
 
@@ -445,6 +727,10 @@ fn system_keychain_backend() -> Arc<dyn KeychainBackend> {
         Arc::new(MemoryFallbackKeychain::default())
     }
 }
+
+#[cfg(test)]
+#[path = "keychain_tests.rs"]
+mod secret_service_tests;
 
 #[cfg(test)]
 mod tests {
