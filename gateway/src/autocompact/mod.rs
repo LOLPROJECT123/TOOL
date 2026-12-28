@@ -16,10 +16,13 @@ use crate::api::AppState;
 use crate::context_view::store as context;
 use crate::model_picker::gather::Engines;
 use crate::db::Database;
+use crate::memory::curated::{reference_block, OWNER_ID, PROMPT_MAX_BYTES, PROMPT_MAX_NOTES};
 use crate::providers::replay::ReplayHistory;
 use crate::providers::{approx_tokens, ChatMessage};
-use crate::runtime::small_window::{profile_for_request, TruncationContract};
+use crate::runtime::offload::{OFFLOAD_THRESHOLD_BYTES, POINTER_MAX_BYTES};
+use crate::runtime::small_window::{is_local_provider, profile_for_request, SmallWindowProfile, TruncationContract};
 use crate::runtime::{compile_capped, CompactOptions, CompactionResult, History, SummaryLimit};
+use crate::skill_packs::prompt::PROMPT_MAX_BYTES as SKILLS_MAX_BYTES;
 use crate::usage_meter::window::{catalogue_window, engine_window};
 use crate::usage_meter::{Source, Value, TOKENS};
 use serde::Serialize;
@@ -210,8 +213,9 @@ pub struct Outlook {
 /// What would happen to this chat if a short message were sent to `target` now.
 pub async fn outlook(state: &AppState, sid: &str, target: &Target<'_>) -> anyhow::Result<Outlook> {
     let window = window(state, target).await;
-    // The same cut as a send makes, with the send's fallback for no window.
-    let profile = profile_for_request(target.stated, target.provider, target.stated.unwrap_or(16384));
+    // The same cut as a send makes.
+    // The settings are the owner's alone, as is the send they answer for.
+    let profile = cut_profile(state, sid, target, Some(&window), "", true);
     assess(state, sid, window, profile.as_ref().filter(|p| p.active).map(|p| &p.truncation), false)
 }
 
@@ -348,19 +352,159 @@ fn worth_asking(state: &AppState, sid: &str, new_text: &str) -> anyhow::Result<b
     Ok(used >= threshold(SMALLEST_WINDOW, setting.limit_tokens))
 }
 
-/// The window, when the decision will need it. This is the only wait of the
-/// whole decision and belongs BEFORE the run is reserved and the message is
-/// stored: a client that leaves meanwhile leaves nothing half done.
-pub async fn ask(state: &AppState, sid: &str, target: &Target<'_>, new_text: &str) -> Option<Value> {
-    // A short chat is under any window's threshold: no engine is asked for it.
-    match worth_asking(state, sid, new_text) {
-        Ok(true) => Some(window(state, target).await),
-        Ok(false) => None,
-        Err(e) => {
-            tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged");
-            None
+/// What a send learned about the window before it stored anything.
+pub struct Asked {
+    pub window: Value,
+    /// Compaction needs it. Otherwise it was asked for the cut alone.
+    compaction: bool,
+}
+
+/// The window, when compaction or the small-window cut will need it. This is
+/// the only wait of the whole decision and belongs BEFORE the run is reserved
+/// and the message is stored: a client that leaves meanwhile leaves nothing
+/// half done. `owner_privacy`: the privacy class of an owner's send, whose
+/// notes and skills are put in front.
+pub async fn ask(
+    state: &AppState,
+    sid: &str,
+    target: &Target<'_>,
+    new_text: &str,
+    owner_privacy: Option<&str>,
+) -> Option<Asked> {
+    // A short chat is under any window's threshold and has nothing to cut: no
+    // engine is asked for it.
+    let compaction = worth_asking(state, sid, new_text).unwrap_or_else(|e| {
+        tracing::warn!(session_id = sid, error = %e, "auto-compaction: not decided; history left unchanged");
+        false
+    });
+    let cut = || {
+        cut_needs_window(state, sid, target, new_text, owner_privacy).unwrap_or_else(|e| {
+            tracing::warn!(session_id = sid, error = %e, "small window: not asked; 16384 tokens are counted with");
+            false
+        })
+    };
+    if !compaction && !cut() {
+        return None;
+    }
+    Some(Asked { window: window(state, target).await, compaction })
+}
+
+/// Whether the window of a local engine could change what a send without a
+/// stated limit is cut to: something is over what the smallest window takes, or
+/// could be. Any summary and any skill of the chat count, as their room depends
+/// on the window.
+fn cut_needs_window(
+    state: &AppState,
+    sid: &str,
+    target: &Target<'_>,
+    new_text: &str,
+    owner_privacy: Option<&str>,
+) -> anyhow::Result<bool> {
+    if target.stated.is_some() || !is_local_provider(target.provider) {
+        return Ok(false);
+    }
+    let smallest = SmallWindowProfile::for_context_limit(0);
+    let (bytes, lines) = (smallest.truncation.max_bytes, smallest.truncation.max_lines);
+    let over = |text: &str| text.len() > bytes || text.lines().count() > lines;
+    let history_over = state.db.list_events_since(sid, 0)?.iter().filter(|e| !e.compacted || e.pinned).any(|e| {
+        let text = e.payload["text"].as_str().unwrap_or("");
+        match e.event_type.as_str() {
+            "message" => over(text),
+            // A large one goes out as a short pointer, unless it is pinned.
+            "tool_output" if !e.pinned && text.len() > OFFLOAD_THRESHOLD_BYTES => false,
+            "tool_output" => over(&format!("[Tool output: {}]\n{text}", e.payload["tool"].as_str().unwrap_or("tool"))),
+            "compaction_summary" => true,
+            _ => false,
+        }
+    });
+    if history_over || over(new_text) {
+        return Ok(true);
+    }
+    // Notes and skills are put in front of the owner's sends only.
+    let Some(privacy) = owner_privacy else { return Ok(false) };
+    if crate::skill_packs::store::session_skills(&state.db, sid).is_ok_and(|all| all.iter().any(|s| s.on)) {
+        return Ok(true);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let notes = state
+        .durable
+        .memory_store()
+        .approved_for_prompt(OWNER_ID, sid, privacy, now, PROMPT_MAX_NOTES)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    // Notes that the smallest window has no room for beside its preamble.
+    Ok(reference_block(&notes, PROMPT_MAX_BYTES, PROMPT_MAX_NOTES + 1)
+        .is_some_and(|block| block.len() + smallest.preamble.len() + 2 > bytes))
+}
+
+/// The window counted with for a local provider when none is named or reported.
+const FALLBACK_WINDOW: i64 = 16384;
+
+/// The small-window profile of a request to `target`: made for the window the
+/// request names, else for the one a local engine reports (see `may_use`), else
+/// for 16384 tokens. `window` is what `window` answered, if it was asked;
+/// `new_text` is the message being sent, not yet stored; `owner`: the owner
+/// sends it, so notes and skills may be put in front.
+pub fn cut_profile(
+    state: &AppState,
+    sid: &str,
+    target: &Target<'_>,
+    window: Option<&Value>,
+    new_text: &str,
+    owner: bool,
+) -> Option<SmallWindowProfile> {
+    let reported = window.filter(|w| w.source == Some(Source::EngineReported)).and_then(|w| w.value).map(|n| n as i64);
+    let size = target.stated.or_else(|| {
+        reported.filter(|n| {
+            may_use(state, sid, *n, new_text, owner).unwrap_or_else(|e| {
+                tracing::warn!(session_id = sid, error = %e, "small window: 16384 tokens are counted with");
+                false
+            })
+        })
+    });
+    profile_for_request(target.stated, target.provider, size.unwrap_or(FALLBACK_WINDOW))
+}
+
+/// Whether the cut may be made for the `reported` window. A window larger than
+/// the fallback is used only if what would then be sent, nothing cut, stays
+/// under its threshold: the history, less what compaction would free for this
+/// send, and the most that can be put in front. A smaller one is always used.
+fn may_use(state: &AppState, sid: &str, reported: i64, new_text: &str, owner: bool) -> anyhow::Result<bool> {
+    if reported <= FALLBACK_WINDOW {
+        return Ok(true);
+    }
+    let setting = state.db.with_conn(|c| Ok(store::effective(c, sid)?))?;
+    let summary = SummaryLimit::of(Some(reported), None);
+    let history = crate::runtime::history_with_expected_message(&state.db, sid, summary, None)?;
+    let mut used = next_tokens(state, sid, &history)?.saturating_add(approx_tokens(new_text) - approx_tokens(""));
+    // As `assess` decides it.
+    let at = threshold(reported, setting.limit_tokens);
+    // Nor does `decide` compact while a reply to this chat is being written.
+    let replying = state.db.get_session(sid)?.is_none_or(|s| s.status == "running");
+    let compacts = !replying && setting.enabled && !setting.paused;
+    if compacts && used >= at && history.compaction_helps(used, at, reported) {
+        used -= history.gain().max(0);
+    }
+    // By the maximum of each, whether or not as much is there.
+    let mut front = 0;
+    if owner {
+        front += PROMPT_MAX_BYTES;
+        // A list that cannot be read counts as a skill being on.
+        let skills = crate::skill_packs::store::session_skills(&state.db, sid);
+        if skills.map_or(true, |all| all.iter().any(|s| s.on)) {
+            front += SKILLS_MAX_BYTES;
         }
     }
+    // A pinned large tool result is counted above as a pointer and sent whole.
+    let pinned: usize = state
+        .db
+        .list_events_since(sid, 0)?
+        .iter()
+        .filter(|e| e.pinned && e.event_type == "tool_output")
+        .filter_map(|e| e.payload["text"].as_str())
+        .filter(|text| text.len() > OFFLOAD_THRESHOLD_BYTES)
+        .map(|text| text.len() - POINTER_MAX_BYTES)
+        .sum();
+    Ok(used.saturating_add(tokens_of_bytes((front + pinned) as i64)) < threshold(reported, None))
 }
 
 /// Decided after the new message is stored and before it is sent, without
@@ -370,12 +514,12 @@ pub async fn ask(state: &AppState, sid: &str, target: &Target<'_>, new_text: &st
 pub fn decide(
     state: &AppState,
     sid: &str,
-    asked: Option<Value>,
+    asked: Option<Asked>,
     stated: Option<i64>,
     cut: Option<&TruncationContract>,
     running: bool,
 ) -> Plan {
-    let size = asked.as_ref().and_then(|w| w.value).map(|w| w as i64).or(stated.filter(|n| *n > 0));
+    let size = asked.as_ref().and_then(|a| a.window.value).map(|w| w as i64).or(stated.filter(|n| *n > 0));
     let mut plan = Plan {
         chat: (state.config.db_path.clone(), sid.to_string()),
         compact: false,
@@ -384,7 +528,8 @@ pub fn decide(
         limit: None,
         summary: SummaryLimit::of(size, cut),
     };
-    let Some(window) = asked.filter(|_| !running) else {
+    // An answer asked for the cut alone is no reason to act.
+    let Some(window) = asked.filter(|a| a.compaction && !running).map(|a| a.window) else {
         return plan;
     };
     let decided = state.db.with_conn(|c| Ok(store::effective(c, sid)?)).and_then(|setting| {

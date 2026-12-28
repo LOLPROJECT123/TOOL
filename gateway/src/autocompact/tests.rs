@@ -17,10 +17,11 @@ use tower::ServiceExt;
 const ROOT: &str = "test-token-0123456789abcdef0123456789";
 
 struct Env {
-    _dir: tempfile::TempDir,
     db: Database,
     state: AppState,
     app: Router,
+    /// Last, so it is dropped after the databases in it are closed.
+    _dir: tempfile::TempDir,
 }
 
 fn env() -> Env {
@@ -50,6 +51,15 @@ fn env() -> Env {
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
     Env { _dir: dir, db: state.db.clone(), app: crate::api::build_router(state.clone()), state }
+}
+
+/// Windows refuses to delete a folder whose database is still open.
+#[test]
+fn the_test_folder_goes_with_its_environment() {
+    let e = env();
+    let folder = e._dir.path().to_path_buf();
+    drop(e);
+    assert!(!folder.exists(), "{}", folder.display());
 }
 
 async fn call_as(e: &Env, token: &str, method: &str, uri: &str, body: Option<Json>) -> (StatusCode, String) {
@@ -754,7 +764,7 @@ async fn a_small_window_compacts_seldom_and_keeps_the_newest_lines() {
         let (turns, mut compactions) = (200, 0);
         for turn in 0..turns {
             say(&e, &sid, turn * 2, tokens);
-            let asked = super::ask(&e.state, &sid, &target, "").await;
+            let asked = super::ask(&e.state, &sid, &target, "", None).await;
             let plan = super::decide(&e.state, &sid, asked, target.stated, Some(cut), false);
             let (messages, done, used, _) = plan.compile(&e.db, &sid, window).unwrap();
             compactions += usize::from(done.is_some());
@@ -786,7 +796,7 @@ async fn a_small_window_compacts_seldom_and_keeps_the_newest_lines() {
 async fn decided(e: &Env, sid: &str, window: i64, cut: bool) -> (i64, bool, String) {
     let target = Target { provider: "local_builtin", model: "m", stated: Some(window), endpoint: None };
     let profile = crate::runtime::small_window::profile_for_request(Some(window), "ollama", window).unwrap();
-    let asked = super::ask(&e.state, sid, &target, "").await;
+    let asked = super::ask(&e.state, sid, &target, "", None).await;
     let plan = super::decide(&e.state, sid, asked, target.stated, cut.then_some(&profile.truncation), false);
     let (_, done, used, _) = plan.compile(&e.db, sid, window).unwrap();
     // The answer reaches the owner.
@@ -1076,6 +1086,540 @@ async fn the_settings_answer_names_the_window_the_send_would_use() {
     let said = answer(&e, &sid, away).await;
     assert_eq!(said["window"]["value"].as_f64(), Some(32_000.0), "{said}");
     assert!(!said.to_string().contains("192.0.2.1"), "{said}");
+}
+
+/// The bodies of the chat requests a stand-in engine received.
+type Heard = Arc<std::sync::Mutex<Vec<Json>>>;
+
+/// Ollama's stand-in for the cut, with a model no other stand-in has, so no
+/// test sees what another one's engine reported.
+struct CutEngine {
+    address: String,
+    model: String,
+    probes: Arc<AtomicUsize>,
+    heard: Heard,
+    loaded: Arc<AtomicBool>,
+}
+
+impl CutEngine {
+    /// A chat on this engine with `earlier` as its first message.
+    fn chat(&self, e: &Env, earlier: &str) -> String {
+        let sid = chat_with(e, "ollama", &self.model, "local_only");
+        said_before(e, &sid, "user", "message", earlier);
+        said_before(e, &sid, "assistant", "message", "Sure.");
+        sid
+    }
+
+    /// A send to this engine that names no window.
+    fn target(&self) -> Target<'_> {
+        Target { provider: "ollama", model: &self.model, stated: None, endpoint: Some(&self.address) }
+    }
+
+    fn query(&self) -> String {
+        format!("?provider=ollama&model_id={}&endpoint={}", self.model, self.address)
+    }
+
+    fn probes(&self) -> usize {
+        self.probes.load(SeqCst)
+    }
+}
+
+/// `/api/ps` reports `window` (`None`: nothing is loaded) while `loaded`, and
+/// counts the questions; chat requests are answered and kept.
+async fn cut_engine(window: Option<i64>) -> CutEngine {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let model = format!("cut-{}", NEXT.fetch_add(1, SeqCst));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let heard = Heard::default();
+    let loaded = Arc::new(AtomicBool::new(true));
+    let (count, keep, name, held) = (probes.clone(), heard.clone(), model.clone(), loaded.clone());
+    let app = Router::new()
+        .route(
+            "/api/ps",
+            axum::routing::get(move || {
+                count.fetch_add(1, SeqCst);
+                let models = match window.filter(|_| held.load(SeqCst)) {
+                    Some(n) => json!([{ "name": name, "context_length": n }]),
+                    None => json!([]),
+                };
+                async move { axum::Json(json!({ "models": models })) }
+            }),
+        )
+        .fallback(move |uri: axum::http::Uri, body: String| {
+            let keep = keep.clone();
+            async move {
+                if !uri.path().ends_with("/chat/completions") {
+                    return (StatusCode::OK, "{}".to_string());
+                }
+                let body: Json = serde_json::from_str(&body).unwrap_or_default();
+                let reply = if body["stream"] == true {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
+                };
+                keep.lock().unwrap().push(body);
+                (StatusCode::OK, reply.to_string())
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    CutEngine { address, model, probes, heard, loaded }
+}
+
+/// `n` short lines: over 80 lines from 81 on, over 140 from 141, and few tokens.
+fn lines(n: usize) -> String {
+    (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")
+}
+
+fn said_before(e: &Env, sid: &str, actor: &str, event: &str, text: &str) {
+    e.db.append_event(sid, actor, "x", event, json!({ "text": text, "tool": "t" }), false).unwrap();
+}
+
+/// Sends `text` and gives the stored reply's payload.
+async fn sent_to(e: &Env, sid: &str, address: &str, path: &str, text: &str, limit: Option<i64>) -> Json {
+    let body = json!({ "text": text, "endpoint": address, "context_limit": limit });
+    let (status, v) = call_as(e, ROOT, "POST", &format!("/sessions/{sid}/{path}"), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {v}");
+    events(e, sid).into_iter().rev().find(|ev| ev.actor_kind == "assistant").unwrap().payload
+}
+
+/// The earlier message as the engine received it.
+fn first_said(heard: &Heard) -> String {
+    let bodies = heard.lock().unwrap();
+    let messages = bodies[0]["messages"].as_array().unwrap();
+    messages.iter().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string()
+}
+
+/// `text` as a window of `window` tokens sends it.
+fn cut_for(window: usize, text: &str) -> String {
+    let profile = crate::runtime::small_window::SmallWindowProfile::for_context_limit(window);
+    if !profile.active {
+        return text.to_string();
+    }
+    crate::runtime::small_window::truncate_for_small_window(text, &profile.truncation).content
+}
+
+#[tokio::test]
+async fn the_cut_follows_the_window_the_engine_reports() {
+    let long = lines(200);
+    // What the engine reports, what the request names, the window cut for.
+    let cases = [
+        (Some(131_072), None, 131_072),
+        (Some(4_096), None, 4_096),
+        (None, None, 16_384),
+        (Some(131_072), Some(16_384), 16_384),
+        (Some(4_096), Some(200_000), 200_000),
+    ];
+    for (reported, stated, window) in cases {
+        for path in ["messages", "messages/stream"] {
+            let e = env();
+            let engine = cut_engine(reported).await;
+            let sid = engine.chat(&e, &long);
+            let reply = sent_to(&e, &sid, &engine.address, path, "hi", stated).await;
+            let case = format!("{path}: {reported:?} {stated:?}");
+            assert_eq!(first_said(&engine.heard), cut_for(window, &long), "{case}");
+            assert_eq!(reply.get("shortened").is_some(), window < 100_000, "{case}: {reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_cut_uses_the_report_while_compaction_is_off_or_paused() {
+    let long = lines(200);
+    for paused in [false, true] {
+        for path in ["messages", "messages/stream"] {
+            let e = env();
+            let engine = cut_engine(Some(4_096)).await;
+            let sid = engine.chat(&e, &long);
+            seed(&e, &sid, 12, 600);
+            switch_off(&e, &sid, paused).await;
+            sent_to(&e, &sid, &engine.address, path, "hi", None).await;
+            assert_eq!(first_said(&engine.heard), cut_for(4_096, &long), "{path} paused {paused}");
+            assert!(summaries(&e, &sid).is_empty(), "{path} paused {paused}");
+            assert_eq!(engine.probes(), 1, "{path} paused {paused}");
+        }
+    }
+}
+
+/// Turns automatic compaction off for a chat, or pauses it.
+async fn switch_off(e: &Env, sid: &str, paused: bool) {
+    if paused {
+        e.db.with_conn(|c| Ok(super::store::pause(c, sid)?)).unwrap();
+        return;
+    }
+    let (st, v) = call(e, "PUT", &format!("/sessions/{sid}/autocompact"), Some(json!({ "enabled": false }))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+}
+
+#[tokio::test]
+async fn a_large_window_is_used_without_compaction_only_while_the_chat_fits_it() {
+    let long = lines(200);
+    // Compaction on, off or paused; whether the chat fits 131072 tokens uncut.
+    for (on, paused) in [(true, false), (false, false), (false, true)] {
+        for fits in [true, false] {
+            for path in ["messages", "messages/stream"] {
+                let e = env();
+                let engine = cut_engine(Some(131_072)).await;
+                let sid = engine.chat(&e, &long);
+                if !fits {
+                    seed(&e, &sid, 30, 4_000);
+                }
+                if !on {
+                    switch_off(&e, &sid, paused).await;
+                }
+                // The settings answer counts what the send will cut.
+                let counted = answer(&e, &sid, &engine.query()).await["next_message_tokens"].clone();
+                let other = cut_engine(None).await;
+                let fallback = answer(&e, &sid, &other.query()).await["next_message_tokens"].clone();
+                let large = on || fits;
+                let case = format!("{path}: on {on} paused {paused} fits {fits}");
+                assert_eq!(counted == fallback, !large, "{case}: {counted} {fallback}");
+
+                let reply = sent_to(&e, &sid, &engine.address, path, "hi", None).await;
+                assert_eq!(reply.get("shortened").is_none(), large, "{case}: {reply}");
+                // With compaction on the first message is tucked away.
+                if !on || fits {
+                    let window = if large { 131_072 } else { 16_384 };
+                    assert_eq!(first_said(&engine.heard), cut_for(window, &long), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Whether the settings answer counts `sid` as a 16384 token window cuts it.
+async fn counted_as_fallback(e: &Env, engine: &CutEngine, sid: &str) -> bool {
+    let silent = cut_engine(None).await;
+    let counted = answer(e, sid, &engine.query()).await["next_message_tokens"].clone();
+    counted == answer(e, sid, &silent.query()).await["next_message_tokens"]
+}
+
+#[tokio::test]
+async fn with_compaction_on_a_large_window_needs_compaction_to_help() {
+    // Two large messages that stay: among the latest four, or pinned. Or a
+    // chat that compaction can bring under the window's threshold.
+    for case in ["recent", "pinned", "foldable"] {
+        for path in ["messages", "messages/stream"] {
+            let e = env();
+            let engine = cut_engine(Some(40_000)).await;
+            let sid = engine.chat(&e, "hello");
+            if case == "foldable" {
+                seed(&e, &sid, 12, 4_000);
+            } else {
+                let pinned = case == "pinned";
+                // With the message being sent they are among the latest four.
+                add(&e, &sid, "user", 26_000, pinned);
+                add(&e, &sid, "assistant", 26_000, pinned);
+                if pinned {
+                    seed(&e, &sid, 4, 10);
+                }
+            }
+            let fits = case == "foldable";
+            assert_eq!(counted_as_fallback(&e, &engine, &sid).await, !fits, "{case} {path}");
+            let reply = sent_to(&e, &sid, &engine.address, path, "hi", None).await;
+            assert_eq!(reply.get("shortened").is_none(), fits, "{case} {path}: {reply}");
+            assert_eq!(summaries(&e, &sid).len(), usize::from(fits), "{case} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_a_skill_may_put_in_front_counts_toward_a_large_window() {
+    // 28,000 tokens of history under a threshold of 34,000: room for the notes,
+    // not for a skill as well.
+    for skill in [false, true] {
+        for path in ["messages", "messages/stream"] {
+            let e = env();
+            let engine = cut_engine(Some(40_000)).await;
+            let sid = engine.chat(&e, "hello");
+            seed(&e, &sid, 7, 4_000);
+            switch_off(&e, &sid, false).await;
+            if skill {
+                turn_a_skill_on(&e, &sid);
+            }
+            assert_eq!(counted_as_fallback(&e, &engine, &sid).await, skill, "{skill} {path}");
+            let reply = sent_to(&e, &sid, &engine.address, path, "hi", None).await;
+            assert_eq!(reply.get("shortened").is_some(), skill, "{skill} {path}: {reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_room_for_notes_counts_toward_a_large_window() {
+    // Under a threshold of 34,000: 32,400 tokens of history leave room for the
+    // notes, 33,400 do not.
+    for (more, fallback) in [(400, false), (1_400, true)] {
+        let e = env();
+        let engine = cut_engine(Some(40_000)).await;
+        let sid = engine.chat(&e, "hello");
+        seed(&e, &sid, 8, 4_000);
+        add(&e, &sid, "user", more, false);
+        switch_off(&e, &sid, false).await;
+        assert_eq!(counted_as_fallback(&e, &engine, &sid).await, fallback, "{more}");
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_large_tool_result_counts_whole_toward_a_large_window() {
+    // 40,000 tokens as sent, over a threshold of 34,000; a pointer is far less.
+    for pinned in [false, true] {
+        let e = env();
+        let engine = cut_engine(Some(40_000)).await;
+        let sid = engine.chat(&e, &lines(200));
+        let payload = json!({ "text": text(40_000), "tool": "t" });
+        e.db.append_event(&sid, "tool", "x", "tool_output", payload, pinned).unwrap();
+        switch_off(&e, &sid, false).await;
+        assert_eq!(counted_as_fallback(&e, &engine, &sid).await, pinned, "pinned {pinned}");
+    }
+}
+
+/// A skill on for this chat, with no stored files: nothing of it is sent.
+fn turn_a_skill_on(e: &Env, sid: &str) {
+    e.db.with_conn(|c| {
+        c.execute("INSERT INTO skill_packs (name, active_version_id) VALUES ('s', 'v')", [])?;
+        c.execute("INSERT INTO skill_pack_sessions (session_id, name) VALUES (?1, 's')", [sid])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The window the cut is made for when the engine reports 40,000 tokens.
+fn cut_for_40_000(e: &Env, engine: &CutEngine, sid: &str, owner: bool) -> usize {
+    let report = crate::usage_meter::Value::estimated(
+        40_000.0,
+        crate::usage_meter::Source::EngineReported,
+        "now",
+        crate::usage_meter::TOKENS,
+    );
+    super::cut_profile(&e.state, sid, &engine.target(), Some(&report), "hi", owner).unwrap().window_tokens
+}
+
+#[tokio::test]
+async fn room_for_notes_and_skills_is_kept_for_the_owner_only() {
+    let e = env();
+    let engine = cut_engine(Some(40_000)).await;
+    let sid = engine.chat(&e, "hello");
+    seed(&e, &sid, 8, 4_000);
+    add(&e, &sid, "user", 1_400, false);
+    switch_off(&e, &sid, false).await;
+    turn_a_skill_on(&e, &sid);
+    assert_eq!(cut_for_40_000(&e, &engine, &sid, true), 16_384);
+    assert_eq!(cut_for_40_000(&e, &engine, &sid, false), 40_000);
+}
+
+#[tokio::test]
+async fn a_skill_list_that_cannot_be_read_counts_as_a_skill_on() {
+    let e = env();
+    let engine = cut_engine(Some(40_000)).await;
+    let sid = engine.chat(&e, "hello");
+    // Room for the notes under a threshold of 34,000, not for a skill as well.
+    seed(&e, &sid, 7, 4_000);
+    switch_off(&e, &sid, false).await;
+    assert_eq!(cut_for_40_000(&e, &engine, &sid, true), 40_000);
+    e.db.with_conn(|c| Ok(c.execute("DROP TABLE skill_pack_sessions", [])?)).unwrap();
+    assert_eq!(cut_for_40_000(&e, &engine, &sid, true), 16_384);
+}
+
+#[tokio::test]
+async fn nothing_is_counted_as_compacted_while_a_reply_is_being_written() {
+    let e = env();
+    let engine = cut_engine(Some(40_000)).await;
+    let sid = engine.chat(&e, "hello");
+    // Over the threshold, and under it once compacted.
+    seed(&e, &sid, 12, 4_000);
+    assert_eq!(cut_for_40_000(&e, &engine, &sid, true), 40_000);
+    e.db.update_session_status(&sid, "running").unwrap();
+    assert_eq!(cut_for_40_000(&e, &engine, &sid, true), 16_384);
+}
+
+#[tokio::test]
+async fn a_stated_limit_comes_before_the_engines_report() {
+    let e = env();
+    let engine = cut_engine(Some(4_096)).await;
+    let sid = engine.chat(&e, "hello");
+    let report = crate::usage_meter::Value::estimated(
+        4_096.0,
+        crate::usage_meter::Source::EngineReported,
+        "now",
+        crate::usage_meter::TOKENS,
+    );
+    for stated in [16_384, 200_000] {
+        let target = Target { stated: Some(stated), ..engine.target() };
+        let profile = super::cut_profile(&e.state, &sid, &target, Some(&report), "hi", true).unwrap();
+        assert_eq!(profile.window_tokens, stated as usize);
+    }
+}
+
+#[tokio::test]
+async fn the_new_message_counts_toward_what_fits_a_large_window() {
+    let e = env();
+    let engine = cut_engine(Some(131_072)).await;
+    let sid = engine.chat(&e, "hello");
+    switch_off(&e, &sid, false).await;
+    let window = crate::usage_meter::Value::estimated(
+        131_072.0,
+        crate::usage_meter::Source::EngineReported,
+        "now",
+        crate::usage_meter::TOKENS,
+    );
+    for (tokens, cut_for) in [(10, 131_072), (120_000, 16_384)] {
+        let new_text = text(tokens);
+        let profile = super::cut_profile(&e.state, &sid, &engine.target(), Some(&window), &new_text, true).unwrap();
+        assert_eq!(profile.window_tokens, cut_for, "{tokens}");
+    }
+}
+
+#[tokio::test]
+async fn the_last_report_is_cut_for_while_the_model_is_unloaded() {
+    let long = lines(200);
+    let e = env();
+    let engine = cut_engine(Some(4_096)).await;
+    for loaded in [true, false] {
+        engine.loaded.store(loaded, SeqCst);
+        engine.heard.lock().unwrap().clear();
+        let sid = engine.chat(&e, &long);
+        sent_to(&e, &sid, &engine.address, "messages", "hi", None).await;
+        assert_eq!(first_said(&engine.heard), cut_for(4_096, &long), "loaded {loaded}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_for_the_cut_alone_compacts_nothing() {
+    for compaction in [false, true] {
+        let e = env();
+        let sid = chat(&e);
+        seed(&e, &sid, 12, 600);
+        let window = crate::usage_meter::Value::estimated(
+            8_000.0,
+            crate::usage_meter::Source::EngineReported,
+            "now",
+            crate::usage_meter::TOKENS,
+        );
+        let asked = super::Asked { window, compaction };
+        let plan = super::decide(&e.state, &sid, Some(asked), None, None, false);
+        let (_, done, ..) = plan.compile(&e.db, &sid, 16_384).unwrap();
+        assert_eq!(done.is_some(), compaction);
+    }
+}
+
+#[tokio::test]
+async fn one_send_asks_the_engine_once_at_most() {
+    for path in ["messages", "messages/stream"] {
+        // Compaction and the cut both need the window.
+        let e = env();
+        let engine = cut_engine(Some(8_000)).await;
+        let sid = engine.chat(&e, &lines(200));
+        seed(&e, &sid, 12, 600);
+        sent_to(&e, &sid, &engine.address, path, "hi", None).await;
+        assert_eq!((engine.probes(), summaries(&e, &sid).len()), (1, 1), "{path}");
+
+        // A short chat: nothing could be cut.
+        let e = env();
+        let engine = cut_engine(Some(4_096)).await;
+        let sid = engine.chat(&e, &lines(70));
+        sent_to(&e, &sid, &engine.address, path, "hi", None).await;
+        assert_eq!(engine.probes(), 0, "{path}: a short chat");
+
+        // Nor is it asked when the request names the window.
+        let sid = engine.chat(&e, &lines(200));
+        sent_to(&e, &sid, &engine.address, path, "hi", Some(16_384)).await;
+        assert_eq!(engine.probes(), 0, "{path}: the window is named");
+
+        // The new message alone can be over a small window's budget.
+        let e = env();
+        let engine = cut_engine(Some(131_072)).await;
+        let sid = engine.chat(&e, "hello");
+        let reply = sent_to(&e, &sid, &engine.address, path, &lines(200), None).await;
+        assert_eq!(engine.probes(), 1, "{path}: a long new message");
+        assert!(reply.get("shortened").is_none(), "{path}: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn what_is_put_in_front_or_stored_can_be_a_reason_to_ask() {
+    // Every question goes to the stand-in, never to a default address.
+    async fn asks(e: &Env, engine: &CutEngine, sid: &str) -> bool {
+        super::ask(&e.state, sid, &engine.target(), "hi", Some("local_only")).await.is_some()
+    }
+    let engine = cut_engine(Some(4_096)).await;
+    async fn note(e: &Env, content: String) {
+        let (st, v) = call(e, "POST", "/memory/curated/propose", Some(json!({ "content": content }))).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        let id = v["id"].as_str().unwrap();
+        let (st, v) = call(e, "POST", &format!("/memory/curated/{id}/decide"), Some(json!({ "approve": true }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    // A long tool result, and a summary of any size.
+    for (actor, event, text) in [("tool", "tool_output", lines(90)), ("system", "compaction_summary", lines(3))] {
+        let e = env();
+        let sid = engine.chat(&e, "hello");
+        assert!(!asks(&e, &engine, &sid).await);
+        said_before(&e, &sid, actor, event, &text);
+        assert!(asks(&e, &engine, &sid).await, "{event}");
+    }
+    // One line over the bytes alone. Compaction would ask for it by its length.
+    let e = env();
+    let sid = engine.chat(&e, &"y".repeat(5_000));
+    switch_off(&e, &sid, false).await;
+    assert!(asks(&e, &engine, &sid).await, "one long line");
+    // A message that was tucked away is not sent.
+    let e = env();
+    let sid = engine.chat(&e, &lines(200));
+    let first = events(&e, &sid)[0].id.clone();
+    e.db.set_event_compacted(&first, true).unwrap();
+    assert!(!asks(&e, &engine, &sid).await, "a tucked-away message");
+    // A large tool result goes out as a pointer, which no window cuts; a pinned
+    // one goes out as it is.
+    for pinned in [false, true] {
+        let e = env();
+        let sid = engine.chat(&e, "hello");
+        let payload = json!({ "text": lines(2_000), "tool": "t" });
+        e.db.append_event(&sid, "tool", "x", "tool_output", payload, pinned).unwrap();
+        assert_eq!(asks(&e, &engine, &sid).await, pinned, "a large tool result, pinned {pinned}");
+    }
+    // Notes that fit any window ask nothing; notes a small one would trim do.
+    let e = env();
+    let sid = engine.chat(&e, "hello");
+    note(&e, "The build runs on fridays.".into()).await;
+    assert!(!asks(&e, &engine, &sid).await, "a small note");
+    note(&e, "tea ".repeat(475)).await;
+    note(&e, "rye ".repeat(475)).await;
+    assert!(asks(&e, &engine, &sid).await, "large notes");
+    // A skill turned on for this chat.
+    let e = env();
+    let sid = engine.chat(&e, "hello");
+    turn_a_skill_on(&e, &sid);
+    assert!(asks(&e, &engine, &sid).await, "a skill");
+    // Only the owner is sent notes and skills.
+    assert!(super::ask(&e.state, &sid, &engine.target(), "hi", None).await.is_none());
+}
+
+#[tokio::test]
+async fn a_cloud_model_or_an_address_elsewhere_is_not_asked_for_the_cut() {
+    let e = env();
+    let engine = cut_engine(Some(131_072)).await;
+    let sid = engine.chat(&e, &lines(200));
+    let cloud = Target { provider: "openai_compat", ..engine.target() };
+    assert!(super::ask(&e.state, &sid, &cloud, "hi", None).await.is_none());
+    assert!(super::cut_profile(&e.state, &sid, &cloud, None, "hi", true).is_none());
+    assert_eq!(engine.probes(), 0);
+    let away = Target { endpoint: Some("http://192.0.2.1:11434"), ..engine.target() };
+    let asked = super::ask(&e.state, &sid, &away, "hi", None).await.unwrap();
+    let profile = super::cut_profile(&e.state, &sid, &away, Some(&asked.window), "hi", true).unwrap();
+    assert_eq!(profile.window_tokens, 16_384);
+}
+
+#[tokio::test]
+async fn the_settings_answer_cuts_as_the_send_does() {
+    let mut counted = Vec::new();
+    for reported in [Some(131_072), None, Some(4_096)] {
+        let e = env();
+        let engine = cut_engine(reported).await;
+        let sid = engine.chat(&e, &lines(200));
+        counted.push(answer(&e, &sid, &engine.query()).await["next_message_tokens"].as_i64().unwrap());
+    }
+    assert!(counted[0] > counted[1] && counted[1] > counted[2], "{counted:?}");
 }
 
 /// A reported size loses the share of the request that is no longer sent.
