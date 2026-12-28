@@ -2909,6 +2909,12 @@ mod security_tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_credential_manager_roundtrip() {
+        // The one test of the real store: it writes to it, so it runs on CI's
+        // own machines and nowhere else.
+        if std::env::var_os("CI").is_none() {
+            println!("windows_credential_manager_roundtrip: not run here, it writes to the computer's key store.");
+            return;
+        }
         let backend = Arc::new(keychain::WindowsCredentialManager);
         assert_eq!(backend.label(), "windows_credential_manager");
         assert!(backend.is_persistent());
