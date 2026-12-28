@@ -4,11 +4,8 @@
 //! as well.
 
 /// The rules, in the order they stand in the profile (later rules win).
-pub(crate) const RULES: [&str; 15] = [
+pub(crate) const RULES: [&str; 14] = [
     "(deny mach-lookup)",
-    // The system service that prepares programs for the graphics processor, so
-    // a command can use it for calculations.
-    "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))",
     // Names of users and groups (git's author, `whoami`, `id`, `~user`), and
     // the notification and log services the C library asks for in nearly
     // every program. A further name is one line here, with its reason.
