@@ -492,20 +492,31 @@ async fn an_address_elsewhere_is_not_asked_for_its_window() {
 /// Ollama's stand-in: `/api/ps` answers after `slow` ms, and lists the model
 /// only while `loaded`; it counts the messages sent to it.
 async fn ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
-    slow_ollama(window, slow, loaded, 0).await
+    slow_ollama(window, slow, loaded, 0, Arc::default()).await
 }
 
-/// `ollama`, whose replies take `reply` ms.
-async fn slow_ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>, reply: u64) -> (String, Arc<AtomicUsize>) {
+/// `ollama`, whose replies take `reply` ms and which counts in `asked` the
+/// questions about its window.
+async fn slow_ollama(
+    window: i64,
+    slow: u64,
+    loaded: Arc<AtomicBool>,
+    reply: u64,
+    asked: Arc<AtomicUsize>,
+) -> (String, Arc<AtomicUsize>) {
     let sent = Arc::new(AtomicUsize::new(0));
     let count = sent.clone();
     let app = Router::new()
         .route(
             "/api/ps",
-            axum::routing::get(move || async move {
-                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
-                let models = if loaded.load(SeqCst) { json!([{ "name": "m", "context_length": window }]) } else { json!([]) };
-                axum::Json(json!({ "models": models }))
+            axum::routing::get(move || {
+                let (loaded, asked) = (loaded.clone(), asked.clone());
+                async move {
+                    asked.fetch_add(1, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+                    let models = if loaded.load(SeqCst) { json!([{ "name": "m", "context_length": window }]) } else { json!([]) };
+                    axum::Json(json!({ "models": models }))
+                }
             }),
         )
         .fallback(move |uri: axum::http::Uri, body: String| {
@@ -531,17 +542,28 @@ async fn slow_ollama(window: i64, slow: u64, loaded: Arc<AtomicBool>, reply: u64
 }
 
 /// A chat long enough for the engine to be asked, on an engine that takes
-/// `slow` ms to answer that and `reply` ms to answer a message.
-async fn waiting_chat(slow: u64, reply: u64) -> (Env, String, Arc<AtomicUsize>, Json) {
+/// `slow` ms to answer that and `reply` ms to answer a message. The counts are
+/// of the messages sent to the engine and of the questions about its window.
+async fn waiting_chat(slow: u64, reply: u64) -> (Env, String, Arc<AtomicUsize>, Json, Arc<AtomicUsize>) {
     let e = env();
-    let (address, sent) = slow_ollama(8_000, slow, Arc::new(AtomicBool::new(true)), reply).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (address, sent) = slow_ollama(8_000, slow, Arc::new(AtomicBool::new(true)), reply, asked.clone()).await;
     let sid = chat_with(&e, "ollama", "m", "local_only");
     seed(&e, &sid, 12, 600);
-    (e, sid, sent, json!({ "text": "please answer", "endpoint": address }))
+    (e, sid, sent, json!({ "text": "please answer", "endpoint": address }), asked)
 }
 
 async fn pause(ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+/// Waits until `done`, however slow the machine is, and fails after 30 s.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let began = std::time::Instant::now();
+    while !done() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(30), "not after 30 s: {what}");
+        pause(10).await;
+    }
 }
 
 fn said(e: &Env, sid: &str, text: &str) -> usize {
@@ -556,15 +578,20 @@ fn free(e: &Env, sid: &str, path: &str) {
 #[tokio::test]
 async fn leaving_while_the_window_is_asked_loses_nothing() {
     for path in ["messages/stream", "messages"] {
-        let (e, sid, sent, body) = waiting_chat(500, 0).await;
+        let (e, sid, sent, body, asked) = waiting_chat(500, 0).await;
         let uri = format!("/sessions/{sid}/{path}");
-        let gone = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
-            call_as(&e, ROOT, "POST", &uri, Some(body)),
-        )
+        // The client leaves once the engine is asked, and before the answer.
+        tokio::select! {
+            biased;
+            _ = until("the engine is asked for its window", || asked.load(SeqCst) > 0) => {}
+            v = call_as(&e, ROOT, "POST", &uri, Some(body)) => panic!("{path}: the client was to leave: {v:?}"),
+        }
+        // The turn goes on without the client: first the reply, then the end.
+        until(&format!("{path}: the reply is kept"), || said(&e, &sid, "ok") > 0).await;
+        until(&format!("{path}: the chat is free"), || {
+            !e.state.agents.runs.is_working(&sid) && e.db.get_session(&sid).unwrap().unwrap().status != "running"
+        })
         .await;
-        assert!(gone.is_err(), "{path}: the client was to leave before the answer");
-        pause(1_500).await;
         free(&e, &sid, path);
         assert_eq!((said(&e, &sid, "please answer"), said(&e, &sid, "ok"), sent.load(SeqCst)), (1, 1, 1), "{path}");
     }
@@ -573,11 +600,11 @@ async fn leaving_while_the_window_is_asked_loses_nothing() {
 #[tokio::test]
 async fn stop_while_the_window_is_asked_sends_nothing() {
     for path in ["messages/stream", "messages"] {
-        let (e, sid, sent, body) = waiting_chat(500, 0).await;
+        let (e, sid, sent, body, asked) = waiting_chat(500, 0).await;
         let uri = format!("/sessions/{sid}/{path}");
         let stop = format!("/sessions/{sid}/cancel");
         let (_, (st, v)) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body.clone())), async {
-            pause(150).await;
+            until("the engine is asked for its window", || asked.load(SeqCst) > 0).await;
             call(&e, "POST", &stop, None).await
         });
         assert_eq!((st, v["cancelled"].as_bool()), (StatusCode::OK, Some(true)), "{path}: {v}");
@@ -594,11 +621,11 @@ async fn stop_while_the_window_is_asked_sends_nothing() {
 
 #[tokio::test]
 async fn stop_does_not_wait_for_a_long_reply() {
-    let (e, sid, _, body) = waiting_chat(0, 4_000).await;
+    let (e, sid, sent, body, _) = waiting_chat(0, 4_000).await;
     let uri = format!("/sessions/{sid}/messages");
     let stop = format!("/sessions/{sid}/cancel");
     let (_, waited) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body)), async {
-        pause(1_000).await;
+        until("the message is sent to the engine", || sent.load(SeqCst) > 0).await;
         let began = std::time::Instant::now();
         call(&e, "POST", &stop, None).await;
         began.elapsed()
@@ -609,13 +636,16 @@ async fn stop_does_not_wait_for_a_long_reply() {
 #[tokio::test]
 async fn two_sends_at_once_keep_their_order() {
     for path in ["messages", "messages/stream"] {
-        // The second send's own question takes 500 ms: the reply lasts longer.
-        let (e, sid, sent, body) = waiting_chat(500, 2_000).await;
+        // The second send's own question takes 500 ms: the reply lasts longer. A
+        // streamed one must still be running then, also on a slow machine.
+        let reply = if path == "messages" { 2_000 } else { 10_000 };
+        let (e, sid, sent, body, asked) = waiting_chat(500, reply).await;
         let uri = format!("/sessions/{sid}/{path}");
         let mut second = body.clone();
         second["text"] = json!("and this");
         let ((first, _), (next, v)) = tokio::join!(call_as(&e, ROOT, "POST", &uri, Some(body)), async {
-            pause(100).await;
+            // While the first is still waiting for the engine's window.
+            until("the engine is asked for its window", || asked.load(SeqCst) > 0).await;
             call_as(&e, ROOT, "POST", &uri, Some(second)).await
         });
         assert_eq!(first, StatusCode::OK, "{path}");
