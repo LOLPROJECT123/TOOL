@@ -32,6 +32,33 @@ can edit and copy it. Nothing is sent to a model or a chat.
 - If the answer is lost on the way back, or Whisper cannot write it down, the
   page keeps the recording for one more try.
 
+## Dictate into the message box
+
+On the phone's Home, the microphone button next to the message box records the
+same way. The text is added behind what is already typed. It is never sent by
+itself; you read it and press **Send**.
+
+- If Voice is off or Whisper is not set up, the button says "Speech to text
+  isn’t ready" and offers the Voice screen. If this address or browser cannot
+  record, it says that. The microphone is not asked for in either case.
+- With several model files, the first press lets you pick one; press the
+  microphone again to record. The choice is not saved.
+- You can keep typing and sending while the text is being written. If you opened
+  another chat meanwhile, the text is shown above the box with **Add it here**.
+- Arriving text does not take the focus from another field or an open sheet,
+  and your cursor stays where it is. For half a second after it arrives, **Send**,
+  Enter, the queue buttons and **Send it again** do nothing, so that text you
+  have not seen is not sent. **Stop** still stops the reply.
+- A recording that waits (**Write it down** or **Try again**) stays while you
+  press **Check again** after a set-up problem.
+- Leaving Home discards a recording. A hidden page or a call keeps it, unsent,
+  as on the Voice screen. Signing out or pairing again discards it and any text
+  not yet added.
+- One recording at a time: the Voice screen and the message box share the
+  microphone.
+- Temporary chats have no microphone button: writing speech down puts the
+  recording into a file on the computer for a moment.
+
 ## Set up Whisper
 
 1. Install `whisper-cli` (whisper.cpp) and put it on the PATH of the computer

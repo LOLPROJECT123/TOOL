@@ -199,7 +199,13 @@ export function HomeScreen(props: Props) {
               </p>
             )}
           </div>
-          <Composer chat={chat} chatId={chatId} onSettings={() => setSettingsOpen(true)} />
+          <Composer
+            chat={chat}
+            chatId={chatId}
+            onSettings={() => setSettingsOpen(true)}
+            active={props.active}
+            openVoice={() => props.openScreen('voice')}
+          />
         </>
       )}
 

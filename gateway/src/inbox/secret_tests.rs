@@ -6,9 +6,11 @@ use super::*;
 use crate::providers::keychain::KeychainBackend;
 use crate::trace_log::capture::capture;
 use anyhow::anyhow;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::Barrier;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::Condvar;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// A provider whose environment variable is not likely to be set here.
@@ -19,20 +21,70 @@ const SECOND: &str = "made-up-key-second-0002";
 const SETTINGS: &str = "made-up-key-settings-0003";
 const FROM_ENV: &str = "made-up-key-env-0004";
 const ALL_KEYS: [&str; 4] = [FIRST, SECOND, SETTINGS, FROM_ENV];
+/// How long a wait goes on before the test fails.
+const LIMIT: Duration = Duration::from_secs(10);
+/// How long something that has to wait is given to show that it does not.
+const CHANCE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Store {
     keys: Mutex<HashMap<String, String>>,
-    /// A read answers with what was there, and only after a while.
-    slow_reads: AtomicBool,
-    reading: AtomicBool,
     fail_reads: AtomicBool,
     fail_writes: AtomicBool,
-    /// Reads of `PROVIDER` wait until this is taken back.
-    held: AtomicBool,
     /// Every read finds another key saved meanwhile.
     changing: Mutex<Option<SecretVault>>,
-    reads: AtomicUsize,
+    /// The reads of `PROVIDER`.
+    reads: Mutex<Reads>,
+    reads_changed: Condvar,
+}
+
+#[derive(Default)]
+struct Reads {
+    /// How many have started. They are numbered from 1.
+    started: usize,
+    /// Each one waits until the test lets it go.
+    holding: bool,
+    let_go: HashSet<usize>,
+}
+
+impl Store {
+    /// Holds the reads from here on, and numbers them from 1 again.
+    fn hold_reads(&self) {
+        *self.reads.lock().unwrap() = Reads { holding: true, ..Reads::default() };
+    }
+
+    fn let_go(&self, read: usize) {
+        self.reads.lock().unwrap().let_go.insert(read);
+        self.reads_changed.notify_all();
+    }
+
+    fn let_all_go(&self) {
+        self.reads.lock().unwrap().holding = false;
+        self.reads_changed.notify_all();
+    }
+
+    /// Whether this read starts within `wait`.
+    fn read_starts(&self, read: usize, wait: Duration) -> bool {
+        let reads = self.reads.lock().unwrap();
+        let (reads, _) = self.reads_changed.wait_timeout_while(reads, wait, |r| r.started < read).unwrap();
+        reads.started >= read
+    }
+
+    fn wait_for_read(&self, read: usize) {
+        assert!(self.read_starts(read, LIMIT), "read {read} of the stand-in store did not start");
+    }
+
+    /// Counts a read, and keeps it while it is held.
+    fn read_of_provider(&self) {
+        let mut reads = self.reads.lock().unwrap();
+        reads.started += 1;
+        let read = reads.started;
+        self.reads_changed.notify_all();
+        let (reads, waited) =
+            self.reads_changed.wait_timeout_while(reads, LIMIT, |r| r.holding && !r.let_go.contains(&read)).unwrap();
+        drop(reads);
+        assert!(!waited.timed_out(), "read {read} of the stand-in store was held and never let go");
+    }
 }
 
 impl KeychainBackend for Store {
@@ -55,23 +107,11 @@ impl KeychainBackend for Store {
         }
         let found = self.keys.lock().unwrap().get(account).cloned();
         if account == PROVIDER {
-            self.reads.fetch_add(1, SeqCst);
             let vault = self.changing.lock().unwrap().clone();
             if let Some(vault) = vault {
                 vault.set_key(OTHER, SECOND.into());
             }
-            // Gives up after a while, so that a failing test ends.
-            for _ in 0..2000 {
-                if !self.held.load(SeqCst) {
-                    break;
-                }
-                self.reading.store(true, SeqCst);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        if self.slow_reads.load(SeqCst) {
-            self.reading.store(true, SeqCst);
-            std::thread::sleep(Duration::from_millis(300));
+            self.read_of_provider();
         }
         Ok(found)
     }
@@ -137,33 +177,28 @@ impl Env {
         answer
     }
 
-    /// Both are sent at the same moment.
-    fn submit_both(&self, a: (&InboxCard, &'static str), b: (&InboxCard, &'static str)) -> Vec<(&'static str, Answer)> {
-        let start = Arc::new(Barrier::new(2));
-        [a, b]
-            .map(|(card, key)| {
-                let (e, card, start) = (self.clone(), card.clone(), start.clone());
-                std::thread::spawn(move || {
-                    start.wait();
-                    (key, e.submit(&card, key))
-                })
-            })
-            .into_iter()
-            .map(|t| t.join().unwrap())
-            .collect()
+    /// Submits on a thread of its own.
+    fn send(&self, card: &InboxCard, key: &'static str) -> JoinHandle<Answer> {
+        let (e, card) = (self.clone(), card.clone());
+        std::thread::spawn(move || e.submit(&card, key))
     }
 
-    /// Starts a submit and returns once it is reading the store.
-    fn submit_slowly(&self, card: &InboxCard, key: &'static str) -> std::thread::JoinHandle<Answer> {
-        self.store.slow_reads.store(true, SeqCst);
-        self.store.reading.store(false, SeqCst);
-        let (e, card) = (self.clone(), card.clone());
-        let sent = std::thread::spawn(move || e.submit(&card, key));
-        while !self.store.reading.load(SeqCst) {
-            assert!(!sent.is_finished(), "the store was not read");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    /// Starts a submit and returns once its read of the store is held.
+    fn submit_held(&self, card: &InboxCard, key: &'static str) -> JoinHandle<Answer> {
+        self.store.hold_reads();
+        let sent = self.send(card, key);
+        self.store.wait_for_read(1);
         sent
+    }
+
+    /// `b` is sent while `a`, past its look for a key, has not saved yet.
+    fn submit_both(&self, a: (&InboxCard, &'static str), b: (&InboxCard, &'static str)) -> Vec<(&'static str, Answer)> {
+        let first = self.submit_held(a.0, a.1);
+        let second = self.send(b.0, b.1);
+        // Time for the second to read the store too, which it must not do yet.
+        self.store.read_starts(2, CHANCE);
+        self.store.let_all_go();
+        vec![(a.1, first.join().unwrap()), (b.1, second.join().unwrap())]
     }
 
     fn stored(&self) -> Option<String> {
@@ -219,7 +254,6 @@ fn one_was_saved(e: &Env, answers: &[(&'static str, Answer)]) {
 fn two_submits_on_one_card_save_one_key() {
     let e = Env::new();
     let card = e.card();
-    e.store.slow_reads.store(true, SeqCst);
     let answers = e.submit_both((&card, FIRST), (&card, SECOND));
     one_was_saved(&e, &answers);
     assert_eq!(e.status(&card), "resolved");
@@ -229,7 +263,6 @@ fn two_submits_on_one_card_save_one_key() {
 fn two_cards_of_one_provider_save_one_key() {
     let e = Env::new();
     let (one, two) = (e.card(), e.card());
-    e.store.slow_reads.store(true, SeqCst);
     let answers = e.submit_both((&one, FIRST), (&two, SECOND));
     one_was_saved(&e, &answers);
     let mut statuses = [e.status(&one), e.status(&two)];
@@ -325,16 +358,14 @@ fn a_slow_read_does_not_bring_back_a_key_that_was_changed() {
     for changed_to in ["", SECOND] {
         let e = Env::new();
         e.store.keys.lock().unwrap().insert(PROVIDER.into(), FIRST.into());
-        e.store.slow_reads.store(true, SeqCst);
+        e.store.hold_reads();
         let vault = e.vault.clone();
         let read = std::thread::spawn(move || vault.stored_key(PROVIDER));
-        while !e.store.reading.load(SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        e.store.wait_for_read(1);
         e.vault.set_key(PROVIDER, changed_to.into());
+        e.store.let_all_go();
         let now = (!changed_to.is_empty()).then(|| changed_to.to_string());
         assert_eq!(read.join().unwrap(), now);
-        e.store.slow_reads.store(false, SeqCst);
         assert_eq!(e.vault.stored_key(PROVIDER), now);
     }
 }
@@ -346,9 +377,16 @@ fn a_read_beside_a_save_finds_the_key_in_memory() {
     let e = Env::new();
     let card = e.card();
     e.store.fail_writes.store(true, SeqCst);
-    let sent = e.submit_slowly(&card, FIRST);
-    assert_eq!(e.vault.stored_key(PROVIDER).as_deref(), Some(FIRST));
-    assert!(sent.join().unwrap().is_ok());
+    let sent = e.submit_held(&card, FIRST);
+    // This read starts before the save and ends after it.
+    let vault = e.vault.clone();
+    let read = std::thread::spawn(move || vault.stored_key(PROVIDER));
+    e.store.wait_for_read(2);
+    e.store.let_go(1);
+    let saved = sent.join().unwrap();
+    e.store.let_all_go();
+    assert_eq!(read.join().unwrap().as_deref(), Some(FIRST));
+    assert!(saved.is_ok(), "{saved:?}");
 }
 
 #[test]
@@ -374,8 +412,9 @@ fn a_card_that_cannot_be_closed_still_says_the_key_is_saved() {
 fn a_card_that_expired_in_between_stays_expired() {
     let e = Env::new();
     let card = e.card();
-    let sent = e.submit_slowly(&card, FIRST);
+    let sent = e.submit_held(&card, FIRST);
     e.sql("UPDATE inbox_cards SET status = 'expired'");
+    e.store.let_all_go();
     let saved = sent.join().unwrap();
     let (after, kept) = saved.as_ref().unwrap();
     assert!(*kept && after.status == "expired", "{saved:?}");
@@ -389,9 +428,17 @@ fn a_card_that_expired_in_between_stays_expired() {
 fn a_save_from_settings_at_the_same_moment_is_not_overwritten() {
     let e = Env::new();
     let card = e.card();
-    let sent = e.submit_slowly(&card, FIRST);
-    e.vault.set_key(PROVIDER, SETTINGS.into());
+    let sent = e.submit_held(&card, FIRST);
+    let (vault, (done, returned)) = (e.vault.clone(), channel());
+    let settings = std::thread::spawn(move || {
+        vault.set_key(PROVIDER, SETTINGS.into());
+        done.send(())
+    });
+    let early = returned.recv_timeout(CHANCE);
+    e.store.let_all_go();
     let saved = sent.join().unwrap();
+    settings.join().unwrap().unwrap();
+    assert_eq!(early, Err(RecvTimeoutError::Timeout), "the save from Settings did not wait");
     assert!(saved.is_ok(), "{saved:?}");
     assert_eq!(e.stored().as_deref(), Some(SETTINGS));
     assert_eq!(e.vault.get_key(PROVIDER).as_deref(), Some(SETTINGS));
@@ -416,16 +463,14 @@ fn an_audit_log_that_cannot_be_written_does_not_undo_the_save() {
 fn a_slow_read_holds_up_no_other_provider() {
     let e = Env::new();
     e.store.keys.lock().unwrap().insert(OTHER.into(), SECOND.into());
-    e.store.held.store(true, SeqCst);
+    e.store.hold_reads();
     let vault = e.vault.clone();
     let slow = std::thread::spawn(move || vault.get_key(PROVIDER));
-    while !e.store.reading.load(SeqCst) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let (vault, (answer, answered)) = (e.vault.clone(), std::sync::mpsc::channel());
+    e.store.wait_for_read(1);
+    let (vault, (answer, answered)) = (e.vault.clone(), channel());
     std::thread::spawn(move || answer.send(vault.get_key(OTHER)));
     let other = answered.recv_timeout(Duration::from_secs(5));
-    e.store.held.store(false, SeqCst);
+    e.store.let_all_go();
     slow.join().unwrap();
     assert_eq!(other.expect("the other key came back").as_deref(), Some(SECOND));
 }
@@ -437,9 +482,9 @@ fn a_read_that_is_overtaken_every_time_gives_no_key() {
     let e = Env::new();
     e.store.keys.lock().unwrap().insert(PROVIDER.into(), FIRST.into());
     *e.store.changing.lock().unwrap() = Some(e.vault.clone());
-    let (vault, (answer, answered)) = (e.vault.clone(), std::sync::mpsc::channel());
+    let (vault, (answer, answered)) = (e.vault.clone(), channel());
     std::thread::spawn(move || answer.send(vault.stored_key(PROVIDER)));
     assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(None));
-    assert_eq!(e.store.reads.load(SeqCst), 3);
+    assert_eq!(e.store.reads.lock().unwrap().started, 3);
     assert!(!e.vault.configured_providers().contains(&PROVIDER.to_string()));
 }
