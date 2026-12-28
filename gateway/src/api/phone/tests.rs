@@ -589,6 +589,94 @@ async fn openspec_approvals_are_approved_only_on_this_computer() {
     assert_eq!(status_of(&e, &id).0, "denied");
 }
 
+/// Guard: an inbox that cannot be read is an error on every route that reads
+/// it, and no count of 0 is sent.
+#[tokio::test]
+async fn an_unreadable_inbox_is_not_answered_as_empty() {
+    let e = env();
+    let chat = e
+        .state
+        .db
+        .create_session("Chat", "local_only", "local-echo", "local_builtin", "Auto", "Simple", "native")
+        .unwrap();
+    e.state
+        .db
+        .with_conn(|c| Ok(c.execute_batch("ALTER TABLE inbox_cards RENAME TO inbox_cards_away")?))
+        .unwrap();
+
+    let run = format!("/api/sessions/{}/run", chat.id);
+    let attach = format!("/api/sessions/{}/attach", chat.id);
+    for uri in ["/api/inbox", "/api/inbox/lanes", run.as_str(), attach.as_str()] {
+        let (st, body) = call(&e.app, "GET", uri, Some(ROOT), None).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{uri} {body}");
+        assert!(j(&body)["error"].as_str().is_some(), "{uri} {body}");
+        assert!(!body.contains("inbox_cards"), "{uri} {body}");
+    }
+
+    // The counts stream stays open and says the counts are unknown.
+    use tower::ServiceExt;
+    let req = axum::http::Request::get("/api/inbox/stream")
+        .header("authorization", format!("Bearer {ROOT}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = e.app.clone().oneshot(req).await.unwrap();
+    use futures_util::StreamExt;
+    let first = res.into_body().into_data_stream().next().await.unwrap().unwrap();
+    let first = String::from_utf8_lossy(&first).to_string();
+    assert!(first.contains("event: counts-unknown"), "{first}");
+    assert!(!first.contains("needs_you"), "{first}");
+}
+
+/// Guard: a reply that is being written is still answered with, so that it can
+/// be shown and stopped; and one that ended is not marked as seen by a look
+/// that failed.
+#[tokio::test]
+async fn a_reply_under_way_is_answered_when_the_inbox_cannot_be_read() {
+    use crate::agents::sessions::RunState;
+    use futures_util::StreamExt;
+    use tower::ServiceExt;
+    let e = env();
+    let chat = e
+        .state
+        .db
+        .create_session("Chat", "local_only", "local-echo", "local_builtin", "Auto", "Simple", "native")
+        .unwrap();
+    let epoch = e.state.agents.runs.begin(&chat.id).ok().unwrap();
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        e.state.db.with_conn(|c| Ok(c.execute_batch(&sql)?)).unwrap();
+    };
+    rename("inbox_cards", "inbox_cards_away");
+    let run = format!("/api/sessions/{}/run", chat.id);
+    let attach = format!("/api/sessions/{}/attach", chat.id);
+
+    let (st, body) = call(&e.app, "GET", &run, Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(j(&body)["status"], "working", "{body}");
+    assert_eq!(j(&body)["needs_you_unknown"], true, "{body}");
+    assert!(j(&body)["run"].is_object(), "{body}");
+
+    let req = axum::http::Request::get(attach.as_str())
+        .header("authorization", format!("Bearer {ROOT}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = e.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut frames = res.into_body().into_data_stream();
+    let first = String::from_utf8_lossy(&frames.next().await.unwrap().unwrap()).to_string();
+    assert!(first.contains("\"status\":\"working\""), "{first}");
+    assert!(first.contains("\"needs_you_unknown\":true"), "{first}");
+    drop(frames);
+
+    e.state.agents.runs.finish(&chat.id, &epoch, RunState::Done, "done", json!({}));
+    let (st, body) = call(&e.app, "GET", &attach, Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    rename("inbox_cards_away", "inbox_cards");
+    let (_, body) = call(&e.app, "GET", &run, Some(ROOT), None).await;
+    assert_eq!(j(&body)["status"], "done", "{body}");
+    assert_eq!(j(&body)["needs_you_unknown"], false, "{body}");
+}
+
 /// Lanes: every waiting card once, expired ones not at all, and a chat with
 /// something waiting is not also listed as Working or Idle.
 #[tokio::test]
@@ -848,7 +936,7 @@ async fn an_older_pending_approval_is_never_hidden() {
     for i in 0..55 {
         approval(&e, "s1", &format!("shell_exec: echo more {i}"), "low", 10);
     }
-    assert!(e.state.inbox.snapshot(&e.state.db).needs_you.iter().any(|c| c.id == oldest2));
+    assert!(e.state.inbox.snapshot(&e.state.db).unwrap().needs_you.iter().any(|c| c.id == oldest2));
 }
 
 /// The card shows the chat (id and title) and, for sandbox commands, the

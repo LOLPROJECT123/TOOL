@@ -219,7 +219,8 @@ fn next(db: &Database, session_id: &str) -> anyhow::Result<Option<Item>> {
 }
 
 fn waiting_for_owner(state: &AppState, session_id: &str) -> bool {
-    state.inbox.snapshot(&state.db).needs_you.iter().any(|c| c.session_id == session_id)
+    // A read that failed counts as waiting, never as nothing waiting.
+    state.inbox.snapshot(&state.db).map_or(true, |s| s.needs_you.iter().any(|c| c.session_id == session_id))
 }
 
 /// Is the owner sign-in still good? The root token has no session to revoke.

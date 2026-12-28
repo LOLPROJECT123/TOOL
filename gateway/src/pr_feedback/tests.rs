@@ -117,7 +117,7 @@ fn all_text(e: &Env) -> String {
     format!(
         "{}\n{}\n{}\n{}",
         rows.join("\n"),
-        serde_json::to_string(&e.state.inbox.snapshot(db)).unwrap(),
+        serde_json::to_string(&e.state.inbox.snapshot(db).unwrap()).unwrap(),
         serde_json::to_string(&db.list_audit_log().unwrap()).unwrap(),
         serde_json::to_string(&db.list_approvals().unwrap()).unwrap()
     )
@@ -480,7 +480,7 @@ async fn routes_bound_pr_to_its_agent_and_unbound_to_owner() {
     let ci = item_by(&list, |i| i["class"] == "ci_failure");
     assert_eq!(ci["route_to"], format!("agent:{}", pid));
     let card = ci["card_id"].as_str().unwrap();
-    let snapshot = e.state.inbox.snapshot(&e.state.db);
+    let snapshot = e.state.inbox.snapshot(&e.state.db).unwrap();
     assert_eq!(snapshot.needs_you.iter().find(|c| c.id == card).unwrap().session_id, sid);
     assert_eq!(item_by(&list, |i| i["class"] == "unactionable_or_suspicious")["route_to"], "owner");
     assert_eq!(list["bindings"][0]["owner_principal_id"], pid.as_str());

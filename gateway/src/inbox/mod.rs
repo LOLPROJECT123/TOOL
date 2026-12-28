@@ -564,34 +564,27 @@ impl InboxState {
         }
     }
 
-    pub fn snapshot(&self, db: &Database) -> InboxSnapshot {
+    /// An error when any part cannot be read: a part left out would read as
+    /// nothing waiting.
+    pub fn snapshot(&self, db: &Database) -> Result<InboxSnapshot> {
         let mut needs_you = Vec::new();
         let mut working = Vec::new();
         let mut unread = Vec::new();
 
         // 1. Every pending, unexpired approval (no row cap) -> Needs-you
         //    Approval cards with keyed hash + expiry.
-        if let Ok(approvals) = db.list_open_approvals() {
-            needs_you.extend(approvals.iter().map(|a| self.approval_card(a)));
-        }
+        let approvals = db.list_open_approvals()?;
+        needs_you.extend(approvals.iter().map(|a| self.approval_card(a)));
 
         // 2. Persisted Question & SecretRequest cards from SQLite
         let now = Utc::now();
         let persisted_cards: Vec<InboxCard> = {
             let conn = self.conn.lock().unwrap();
-            let mut stmt = match conn.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT id, session_id, kind, title, summary, provider, payload_hash, expires_at, status, answer, created_at
                  FROM inbox_cards ORDER BY created_at DESC LIMIT 200",
-            ) {
-                Ok(s) => s,
-                Err(_) => return InboxSnapshot {
-                    counts: InboxCounts { needs_you: needs_you.len(), working: 0, unread: 0 },
-                    needs_you,
-                    working,
-                    unread,
-                },
-            };
-            stmt.query_map([], |r| {
+            )?;
+            let rows = stmt.query_map([], |r| {
                 let kind_str: String = r.get(2)?;
                 let status: String = r.get(8)?;
                 Ok(InboxCard {
@@ -609,10 +602,8 @@ impl InboxState {
                     created_at: r.get(10)?,
                     binding_note: None,
                 })
-            })
-            .ok()
-            .map(|iter| iter.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default()
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
         };
 
         for c in persisted_cards {
@@ -627,8 +618,8 @@ impl InboxState {
         }
 
         // 3. Running / idle sessions -> Working & Unread buckets
-        if let Ok(sessions) = db.list_sessions() {
-            for s in sessions {
+        {
+            for s in db.list_sessions()? {
                 if s.status == "running" {
                     let id = format!("sess-work-{}", s.id);
                     let summary = format!("Running on {} / {}", s.provider, s.model_id);
@@ -690,12 +681,12 @@ impl InboxState {
             working: working.len(),
             unread: unread.len(),
         };
-        InboxSnapshot {
+        Ok(InboxSnapshot {
             counts,
             needs_you,
             working,
             unread,
-        }
+        })
     }
 }
 
@@ -777,7 +768,7 @@ mod tests {
         assert!(!audits_json.contains(sentinel_secret), "secret leaked into audit log!");
         let events_json = serde_json::to_string(&db.list_events_since(&sess.id, 0).unwrap()).unwrap();
         assert!(!events_json.contains(sentinel_secret), "secret leaked into transcript!");
-        let snap_json = serde_json::to_string(&inbox_restarted.snapshot(&db)).unwrap();
+        let snap_json = serde_json::to_string(&inbox_restarted.snapshot(&db).unwrap()).unwrap();
         assert!(!snap_json.contains(sentinel_secret), "secret leaked into inbox snapshot!");
         assert!(!format!("{:?}", inbox_restarted).contains(sentinel_secret));
     }
@@ -804,7 +795,7 @@ mod tests {
 
         // Verify persisted across restart AND routed into session events
         let inbox2 = InboxState::open(&db_path, key).unwrap();
-        let snap = inbox2.snapshot(&db);
+        let snap = inbox2.snapshot(&db).unwrap();
         assert!(snap.unread.iter().any(|c| c.id == q.id && c.answer.as_deref() == Some("Yes, ship it")));
         let events = db.list_events_since(&sess.id, 0).unwrap();
         assert!(events.iter().any(|e| e.event_type == "inbox_answer" && e.payload["answer"] == "Yes, ship it"));
@@ -813,7 +804,7 @@ mod tests {
         let exp = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
         let ap = db.create_approval(&sess.id, "shell_exec: echo hi", "low", "ABCD1234", &exp).unwrap();
         let ap_id = ap["id"].as_str().unwrap();
-        let snap_ap = inbox2.snapshot(&db);
+        let snap_ap = inbox2.snapshot(&db).unwrap();
         let ap_card = snap_ap.needs_you.iter().find(|c| c.id == ap_id).unwrap();
 
         assert!(inbox2.decide_approval_card(ap_id, "wrong-hash", "ABCD1234", "approved", "owner", &db).is_err());
@@ -912,6 +903,22 @@ mod tests {
         db.with_conn(|c| Ok(c.execute_batch("ALTER TABLE inbox_cards RENAME TO inbox_cards_away")?)).unwrap();
         let failed = inbox.resolve_question(&card.id, &card.payload_hash, "Yes", &db).unwrap_err();
         assert_eq!(failed.to_string(), "The card could not be read.");
+    }
+
+    /// Guard: a part that cannot be read is an error, never an empty inbox.
+    #[test]
+    fn a_failed_read_is_not_an_empty_inbox() {
+        for broken in [
+            "ALTER TABLE approvals RENAME TO approvals_away",
+            "ALTER TABLE inbox_cards RENAME TO inbox_cards_away",
+            "UPDATE inbox_cards SET title = x'00'",
+            "ALTER TABLE sessions RENAME TO sessions_away",
+        ] {
+            let (_dir, db, inbox, _card) = open_question();
+            assert!(inbox.snapshot(&db).is_ok(), "{broken}");
+            db.with_conn(|c| Ok(c.execute_batch(broken)?)).unwrap();
+            assert!(inbox.snapshot(&db).is_err(), "{broken}");
+        }
     }
 
     /// A card may name a session that is no chat: there is nowhere to add the

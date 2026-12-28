@@ -574,6 +574,18 @@ async fn the_queue_waits_while_the_chat_waits_for_an_approval() {
     assert_eq!(m.asked(), ["yes approve it"]);
 }
 
+/// Guard: when the inbox cannot be read, a queued message waits.
+#[tokio::test]
+async fn the_queue_waits_when_the_inbox_cannot_be_read() {
+    let (e, m) = (env(), model().await);
+    let sid = chat(&e, "local_only");
+    e.db.with_conn(|c| Ok(c.execute_batch("ALTER TABLE inbox_cards RENAME TO inbox_cards_away")?)).unwrap();
+    add(&e, &m, &sid, "hello", MODE_QUEUE).await;
+    settle_down().await;
+    assert_eq!(m.hits(), 0);
+    assert_eq!(view_of(&e, &sid).await["waiting_for_you"], true);
+}
+
 #[tokio::test]
 async fn only_the_owner_can_use_the_queue() {
     let e = env();
