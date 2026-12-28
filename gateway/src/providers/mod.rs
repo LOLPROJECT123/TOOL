@@ -394,9 +394,12 @@ impl SecretVault {
     }
 
     fn save_key(&self, provider: &str, key: String) -> bool {
+        // A pasted space or line end is no part of a key, and a store reads a
+        // key back without it.
+        let key = key.trim().to_string();
         // Before it goes anywhere.
-        crate::sandbox::register_secret_value(key.trim());
-        if key.trim().is_empty() {
+        crate::sandbox::register_secret_value(&key);
+        if key.is_empty() {
             // Forgotten here either way. A refusal is logged; `remove_key`
             // is for a caller that answers to it.
             let _ = self.delete_from_store(provider);

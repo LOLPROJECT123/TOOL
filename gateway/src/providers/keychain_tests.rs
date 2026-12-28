@@ -82,6 +82,41 @@ fn every_name_an_egress_rule_takes_is_passed_on() {
     }
 }
 
+/// The line `security` would be given for `key`, or `None` where it is not.
+fn mac_line(key: &str) -> Option<String> {
+    format_macos_security_stdin_add("harness-byok", "openai", key).ok()
+}
+
+#[test]
+fn the_line_for_the_macos_program_is_4000_bytes_at_most() {
+    let around_the_key = mac_line("").unwrap().len();
+    let line_of = |length: usize| mac_line(&"k".repeat(length - around_the_key));
+    assert_eq!(line_of(3999).map(|l| l.len()), Some(3999));
+    assert_eq!(line_of(4000).map(|l| l.len()), Some(4000));
+    assert_eq!(line_of(4001), None);
+    // An escaped character counts twice.
+    let quotes = "\"".repeat((4000 - around_the_key) / 2 + 1);
+    assert_eq!(mac_line(&quotes), None);
+}
+
+#[test]
+fn the_macos_program_gets_only_a_key_it_gives_back_as_it_was() {
+    for key in [
+        "made\tup",
+        "made-\u{e9}",
+        "made-up\u{7f}",
+        " made-up",
+        "made-up ",
+        "made\nup",
+    ] {
+        assert_eq!(mac_line(key), None, "{key:?}");
+    }
+    assert_eq!(
+        mac_line(r#"a "quoted" \ key~"#).unwrap(),
+        "add-generic-password -U -s \"harness-byok\" -a \"openai\" -w \"a \\\"quoted\\\" \\\\ key~\"\n"
+    );
+}
+
 #[test]
 fn only_a_silent_no_counts_as_an_answer() {
     assert!(answers_no_such_key(false, Some(1), b""));
@@ -247,6 +282,51 @@ mod vault {
     fn write_aside(vault: &SecretVault, key: &'static str) -> thread::JoinHandle<bool> {
         let vault = vault.clone();
         thread::spawn(move || vault.set_key(ONE, key.into()))
+    }
+
+    /// Keeps what `security` would be given, and refuses what it would not.
+    #[derive(Default)]
+    struct AsForMacos(MemoryFallbackKeychain);
+
+    impl KeychainBackend for AsForMacos {
+        fn label(&self) -> &'static str {
+            "as_for_macos"
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+            super::super::format_macos_security_stdin_add(service, account, secret)?;
+            self.0.set_secret(service, account, secret)
+        }
+        fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+            self.0.get_secret(service, account)
+        }
+        fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
+            self.0.delete_secret(service, account)
+        }
+    }
+
+    #[test]
+    fn a_pasted_space_or_line_end_is_taken_off_before_the_key_is_kept() {
+        let store = Arc::new(MemoryFallbackKeychain::default());
+        let vault = SecretVault::with_backend(store.clone());
+        vault.set_key("openai", " sk-made-up \r\n".into());
+        let asked = vault.set_key_if_absent("deepseek", "\tsk-made-up-2\n".into());
+        assert_eq!(asked.unwrap(), Some(false));
+        for (name, key) in [("openai", "sk-made-up"), ("deepseek", "sk-made-up-2")] {
+            assert_eq!(vault.stored_key(name).as_deref(), Some(key));
+            let kept = store.get_secret(KEYCHAIN_SERVICE_NAME, name).unwrap();
+            assert_eq!(kept.as_deref(), Some(key));
+        }
+    }
+
+    #[test]
+    fn what_a_store_will_not_keep_is_judged_after_the_trimming() {
+        let vault = SecretVault::with_backend(Arc::new(AsForMacos::default()));
+        assert!(vault.set_key("openai", " sk-made-up \n".into()));
+        assert!(!vault.set_key("openai", "sk-made\tup \n".into()));
+        assert_eq!(vault.stored_key("openai").as_deref(), Some("sk-made\tup"));
     }
 
     #[test]
@@ -514,6 +594,37 @@ exit 0
             stand.got("args"),
             "delete-generic-password\n-s\nharness-byok\n-a\nopenai\n"
         );
+    }
+
+    #[test]
+    fn a_removal_the_macos_program_did_not_do_is_an_error() {
+        let stand = Stand::new();
+        let program = stand.service.program.to_str().unwrap().to_string();
+        let store = MacosKeychain {
+            program: Box::leak(program.into_boxed_str()),
+        };
+        let ends_with = |code: &str| {
+            stand.says("delete-generic-password.code", code);
+            store
+                .delete_secret(NAME, "openai")
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ends_with("0"), Ok(()));
+        // There was no such item.
+        assert_eq!(ends_with("44"), Ok(()));
+        let refused = Err("The macOS keychain did not remove the key.".to_string());
+        assert_eq!(ends_with("1"), refused);
+        let not_there = MacosKeychain {
+            program: "/made-up/not-there",
+        };
+        assert!(not_there.delete_secret(NAME, "openai").is_err());
+
+        // The vault says so where the key can still be read.
+        stand.says("find-generic-password.out", SECRET);
+        let vault = crate::providers::SecretVault::with_backend(std::sync::Arc::new(store));
+        let why = vault.remove_key("openai").unwrap_err().to_string();
+        assert_eq!(why, crate::providers::KEY_NOT_REMOVED);
+        vault.remove_key("made-up-provider").unwrap();
     }
 
     /// The program would keep the first 8192 bytes and report success.

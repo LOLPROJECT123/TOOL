@@ -38,6 +38,10 @@ pub trait KeychainBackend: Send + Sync {
     fn delete_secret(&self, service: &str, account: &str) -> Result<()>;
 }
 
+/// What `security` ends with where there is no such item: the low byte of
+/// errSecItemNotFound (-25300).
+const MAC_NO_SUCH_ITEM: i32 = 44;
+
 /// The programs some systems' key stores are read with.
 #[allow(dead_code)] // Each system runs its own; every one is tested on all.
 #[derive(Clone, Copy)]
@@ -52,8 +56,7 @@ enum KeyProgram {
 #[allow(dead_code)]
 fn failed_read(program: KeyProgram, code: Option<i32>, stderr: &[u8]) -> Result<Option<String>> {
     let no_such_key = match program {
-        // The low byte of errSecItemNotFound (-25300).
-        KeyProgram::MacSecurity => code == Some(44),
+        KeyProgram::MacSecurity => code == Some(MAC_NO_SUCH_ITEM),
         // It ends without a word; a failure says why.
         KeyProgram::SecretTool => code.is_some() && stderr.is_empty(),
     };
@@ -247,12 +250,15 @@ mod win_cred {
 
 /// Format an interactive `/usr/bin/security -i` command line for `add-generic-password`
 /// so the secret is sent over stdin and never appears in `argv` / `ps`.
-/// Rejects newlines and NUL bytes to prevent interactive command injection.
+/// Takes only what is read back as it was given: printable ASCII with no space
+/// at either end, in a line of at most `MAC_LINE_MAX` bytes. So no newline or
+/// NUL byte can start a second interactive command.
 pub fn format_macos_security_stdin_add(service: &str, account: &str, secret: &str) -> Result<String> {
     for (name, val) in [("service", service), ("account", account), ("secret", secret)] {
-        if val.contains('\n') || val.contains('\r') || val.contains('\0') {
+        let printable = val.bytes().all(|b| (b' '..=b'~').contains(&b));
+        if !printable || val.starts_with(' ') || val.ends_with(' ') {
             return Err(anyhow!(
-                "macOS keychain {} cannot contain newline or NUL characters",
+                "macOS keychain {} must be printable ASCII with no space at either end",
                 name
             ));
         }
@@ -261,13 +267,20 @@ pub fn format_macos_security_stdin_add(service: &str, account: &str, secret: &st
         let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{}\"", escaped)
     };
-    Ok(format!(
+    let line = format!(
         "add-generic-password -U -s {} -a {} -w {}\n",
         quote(service),
         quote(account),
         quote(secret)
-    ))
+    );
+    if line.len() > MAC_LINE_MAX {
+        return Err(anyhow!("The macOS keychain cannot keep a key this long."));
+    }
+    Ok(line)
 }
+
+/// The longest line `security` is given, its newline included.
+const MAC_LINE_MAX: usize = 4000;
 
 /// macOS Keychain backend using `/usr/bin/security` with `env_clear()`. Built
 /// for the tests on every Unix, with a stand-in program.
@@ -335,13 +348,17 @@ impl KeychainBackend for MacosKeychain {
             return Ok(());
         };
         let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
-        let _ = sanitized_command(self.program)
+        let status = sanitized_command(self.program)
             .args(["delete-generic-password", "-s", service, "-a", account])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        Ok(())
+        match status {
+            // Removed, or nothing was there.
+            Ok(end) if end.success() || end.code() == Some(MAC_NO_SUCH_ITEM) => Ok(()),
+            _ => Err(anyhow!("The macOS keychain did not remove the key.")),
+        }
     }
 }
 
