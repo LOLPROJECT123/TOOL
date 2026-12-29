@@ -934,3 +934,82 @@ fn migration_is_idempotent_on_legacy_memory_items_schema() {
         .unwrap();
     assert_eq!(idx_exists, 1);
 }
+
+#[test]
+fn supersede_refuses_curated_note_and_leaves_it_approved() {
+    let dir = tempdir().unwrap();
+    let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+    let now = Utc::now().timestamp();
+    let (curated_id, _) = store
+        .propose(
+            Proposal {
+                owner_id: "owner".into(),
+                proposed_by: "owner".into(),
+                source_session_id: "s1".into(),
+                tier: CurationTier::Accepted,
+                title: "policy".into(),
+                content: "CURATEDFACT".into(),
+                rationale: String::new(),
+                supersedes: None,
+                ttl_secs: Some(30 * 86_400),
+                max_pending_for_session: None,
+                origin_privacy: "api_ok".into(),
+                supersede_own_chat_only: false,
+            },
+            now,
+        )
+        .unwrap();
+    store.decide(&curated_id, true, None, "owner", now).unwrap();
+    assert_eq!(state_of(&store, &curated_id), CurationState::Approved);
+
+    let g = allow(MemoryScope::Global);
+    let err = store
+        .supersede(
+            &g,
+            &curated_id,
+            NewMemory::note(MemoryScope::Global, "bypass attempt"),
+            MemoryProvenance::Asserted,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("propose/decide"), "{err}");
+    assert_eq!(state_of(&store, &curated_id), CurationState::Approved);
+    let listed = store.list(&g, 10).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, curated_id);
+    assert_eq!(listed[0].superseded_by, None);
+}
+
+#[test]
+fn contradiction_lint_handles_legacy_empty_hashes_and_unicode_whitespace_titles() {
+    let dir = tempdir().unwrap();
+    let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO memory_items (id, scope_kind, scope_id, category, title, content,
+                tags_json, thread_id, seq, doc_len, ts_unix, created_at, source, source_id,
+                provenance, content_sha256, superseded_by, superseded_at)
+             VALUES
+                ('l1', 'bot', 'bot_a', 'note', '\tCafé Policy ', 'legacy value one',
+                 '[]', NULL, NULL, 3, 1700000001, '2023-11-14T22:13:21+00:00', 'native', 'l1',
+                 'asserted', '', NULL, NULL),
+                ('l2', 'bot', 'bot_a', 'note', 'café policy\t', 'legacy value two',
+                 '[]', NULL, NULL, 3, 1700000002, '2023-11-14T22:13:22+00:00', 'native', 'l2',
+                 'asserted', '', NULL, NULL),
+                ('l3', 'bot', 'bot_a', 'note', 'Identical Legacy', 'same text',
+                 '[]', NULL, NULL, 2, 1700000003, '2023-11-14T22:13:23+00:00', 'native', 'l3',
+                 'asserted', '', NULL, NULL),
+                ('l4', 'bot', 'bot_a', 'note', 'identical legacy', 'same text',
+                 '[]', NULL, NULL, 2, 1700000004, '2023-11-14T22:13:24+00:00', 'native', 'l4',
+                 'asserted', '', NULL, NULL);",
+        )
+        .unwrap();
+    }
+    let pairs = store
+        .find_contradictions(&allow(bot("bot_a")), None, 10)
+        .unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].title, "café policy");
+    assert_eq!(pairs[0].first.id, "l1");
+    assert_eq!(pairs[0].second.id, "l2");
+}

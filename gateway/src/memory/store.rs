@@ -31,7 +31,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, params_from_iter, types::Value, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -455,19 +455,26 @@ impl MemoryStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (filter, mut vals) = allow.sql_filter();
         vals.insert(0, Value::Text(old_id.to_string()));
-        let existing: Option<(String, String, Option<String>)> = {
+        let existing: Option<(String, String, Option<String>, bool)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT m.scope_kind, m.scope_id, m.superseded_by FROM memory_items m \
+                "SELECT m.scope_kind, m.scope_id, m.superseded_by, \
+                 EXISTS (SELECT 1 FROM memory_curation c WHERE c.item_id = m.id) \
+                 FROM memory_items m \
                  WHERE m.id = ? AND {filter}"
             ))?;
             let mut rows = stmt.query(params_from_iter(vals))?;
             match rows.next()? {
-                Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?)),
+                Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
                 None => None,
             }
         };
-        let (old_kind, old_sid, old_superseded_by) = existing
+        let (old_kind, old_sid, old_superseded_by, is_curated) = existing
             .ok_or_else(|| anyhow!("memory item not found or not visible in allowed scopes"))?;
+        if is_curated {
+            return Err(anyhow!(
+                "curated memory items cannot be superseded directly; use propose/decide instead"
+            ));
+        }
         if old_superseded_by.is_some() {
             return Err(anyhow!("memory item is already superseded"));
         }
@@ -491,7 +498,8 @@ impl MemoryStore {
         .ok_or_else(|| anyhow!("memory id collision"))?;
         let updated = tx.execute(
             "UPDATE memory_items SET superseded_by = ?1, superseded_at = ?2 \
-             WHERE id = ?3 AND scope_kind = ?4 AND scope_id = ?5 AND superseded_by IS NULL",
+             WHERE id = ?3 AND scope_kind = ?4 AND scope_id = ?5 AND superseded_by IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM memory_curation c WHERE c.item_id = memory_items.id)",
             params![
                 new_item.id,
                 now.timestamp(),
@@ -583,7 +591,7 @@ impl MemoryStore {
                 fvals.push(Value::Integer(ts));
                 fvals.push(Value::Integer(ts));
                 format!(
-                    "{base_filter} AND m.ts_unix <= ? AND (m.superseded_at IS NULL OR m.superseded_at > ?)"
+                    "{base_filter} AND m.ts_unix <= ? AND (m.superseded_by IS NULL OR m.superseded_at > ?)"
                 )
             }
         };
@@ -723,32 +731,38 @@ impl MemoryStore {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(vals), read_row)?;
 
-        let mut grouped: Vec<(String, String, String, Vec<MemoryItem>)> = Vec::new();
+        let mut grouped: BTreeMap<(String, String, String), Vec<MemoryItem>> = BTreeMap::new();
         for r in rows {
             let item = r?.item;
             if !allow.permits(&item.scope) {
                 continue;
             }
-            let key_kind = item.scope.kind().to_string();
-            let key_sid = item.scope.id().to_string();
-            let key_title = item.title.trim().to_lowercase();
-            if let Some(last) = grouped.last_mut() {
-                if last.0 == key_kind && last.1 == key_sid && last.2 == key_title {
-                    last.3.push(item);
-                    continue;
-                }
-            }
-            grouped.push((key_kind, key_sid, key_title, vec![item]));
+            let key = (
+                item.scope.kind().to_string(),
+                item.scope.id().to_string(),
+                item.title.trim().to_lowercase(),
+            );
+            grouped.entry(key).or_default().push(item);
         }
 
         let mut pairs = Vec::new();
-        for (_, _, key_title, items) in grouped {
+        for ((_, _, key_title), items) in grouped {
             if items.len() < 2 {
                 continue;
             }
+            let hashes: Vec<String> = items
+                .iter()
+                .map(|it| {
+                    if it.content_sha256.is_empty() {
+                        sha256_hex(&it.content)
+                    } else {
+                        it.content_sha256.clone()
+                    }
+                })
+                .collect();
             for i in 0..items.len() {
                 for j in (i + 1)..items.len() {
-                    if items[i].content_sha256 != items[j].content_sha256 {
+                    if hashes[i] != hashes[j] {
                         pairs.push(ContradictionPair {
                             title: key_title.clone(),
                             first: items[i].clone(),
@@ -953,7 +967,7 @@ fn neighbour(
             format!(
                 "SELECT m.content FROM memory_items m WHERE m.scope_kind = ? AND m.scope_id = ? \
                  AND m.thread_id = ? AND m.seq = ? AND {} AND m.ts_unix <= ? \
-                 AND (m.superseded_at IS NULL OR m.superseded_at > ?) \
+                 AND (m.superseded_by IS NULL OR m.superseded_at > ?) \
                  ORDER BY m.rid DESC LIMIT 1",
                 curation::VISIBLE_SQL
             ),
