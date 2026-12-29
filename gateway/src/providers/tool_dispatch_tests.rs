@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 fn vault() -> SecretVault {
     let vault = SecretVault::with_backend(Arc::new(MemoryFallbackKeychain::default()));
-    for provider in ["openai", "openrouter", "deepseek"] {
+    for provider in ["openai", "openrouter"] {
         vault.set_key(provider, "sk-test-tool-dispatch-key-0001".into());
     }
     vault
