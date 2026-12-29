@@ -42,7 +42,7 @@ async function open(rows, more = {}, props = {}) {
   };
   const screen = mount(WaitingRequests, { every: 60_000, settle: 0, ...props });
   mounted.push(screen);
-  await screen.settle();
+  await until(screen, (tree) => !words(tree).includes('Reading the waiting requests…'));
   return Object.assign(screen, { sent });
 }
 
@@ -55,7 +55,27 @@ const items = (tree) => elements(tree).filter((e) => e.type === 'li');
 const DECIDE = 'POST /api/inbox/cards/a1/decide';
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Lets `ms` pass, drawing the screen as it goes. */
+/**
+ * Draws the screen until `there` holds for it, and returns it. For what has to
+ * happen: a busy machine takes longer, and only 5 seconds is too long.
+ */
+async function until(screen, there) {
+  for (const end = Date.now() + 5000; ; await wait(5)) {
+    const tree = await screen.settle();
+    if (there(tree)) return tree;
+    assert.ok(Date.now() < end, `not seen in 5 s. On the screen: ${words(tree)}`);
+  }
+}
+const says = (screen, pattern) => until(screen, (tree) => pattern.test(words(tree)));
+
+/** The clock the page times presses by. It stands until the test moves it on. */
+function pressClock(t) {
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  return (ms) => (now += ms);
+}
+
+/** Lets `ms` pass, drawing the screen as it goes. For what must not happen. */
 async function pass(screen, ms) {
   for (const end = Date.now() + ms; Date.now() < end; ) {
     await wait(5);
@@ -148,8 +168,8 @@ describe('a code', () => {
     const screen = await open(() => (turned ? two().reverse() : two()), {}, { every: 30 });
     await press(screen, 'Show code');
     turned = true;
-    await pass(screen, 120);
-    const [first, second] = items(await screen.settle());
+    const tree = await until(screen, (t) => /make/.test(words(items(t)[0])));
+    const [first, second] = items(tree);
     assert.match(words(first), /make/);
     assert.doesNotMatch(words(first), /ABCD1234|ZZZZ9999/);
     assert.match(words(second), /rm -rf build.*ABCD1234/s);
@@ -188,17 +208,18 @@ describe('a code', () => {
     }
   });
 
-  it('goes with its request when the time is over, and is never stored', async () => {
+  it('goes with its request when the time is over, and is never stored', async (t) => {
     const kept = [];
     const was = globalThis.localStorage.setItem;
     globalThis.localStorage.setItem = (...a) => kept.push(a);
     try {
-      const screen = await open([row({ expires_at: later(1) })]);
+      const screen = await open([row()]);
       assert.match(words(await press(screen, 'Show code')), /ABCD1234/);
-      await wait(1300);
-      const tree = await screen.settle();
+      // The request's time is over when the test says so.
+      const now = Date.now;
+      t.mock.method(Date, 'now', () => now() + 301_000);
+      const tree = await says(screen, /Nothing is waiting\./);
       assert.doesNotMatch(words(tree), /ABCD1234|rm -rf/);
-      assert.match(words(tree), /Nothing is waiting\./);
       assert.deepEqual(kept, []);
     } finally {
       globalThis.localStorage.setItem = was;
@@ -209,8 +230,8 @@ describe('a code', () => {
 describe('a decision', () => {
   it('takes a second press that names the request, and is sent once', async () => {
     const answerLater = held();
-    let reads = 0;
-    const screen = await open(() => (reads++ ? [] : [row()]), { [DECIDE]: () => answerLater.promise });
+    let decided = false;
+    const screen = await open(() => (decided ? [] : [row()]), { [DECIDE]: () => ((decided = true), answerLater.promise) });
     assert.ok(elements(screen.tree).every((e) => !e.props.autoFocus && !e.props.onKeyDown));
     let tree = await press(screen, 'Approve…');
     assert.deepEqual(screen.sent, []);
@@ -230,7 +251,8 @@ describe('a decision', () => {
     assert.doesNotMatch(words(tree), /no longer waits|Sending/);
   });
 
-  it('is not answered by a double click, nor by a press just after the question opens', async () => {
+  it('is not answered by a double click, nor by a press just after the question opens', async (t) => {
+    const moveOn = pressClock(t);
     const screen = await open([row()], {}, { settle: 60 });
     let tree = await press(screen, 'Approve…');
     // The opening button stays, so the question can't take its place.
@@ -238,31 +260,32 @@ describe('a decision', () => {
     const all = elements(tree).filter((e) => e.type === 'button').map((e) => words(e).trim());
     assert.ok(all.indexOf('Approve…') < all.indexOf('Yes, approve it'));
     await press(screen, 'Yes, approve it', { detail: 1 });
-    await wait(80);
+    moveOn(80);
     await press(screen, 'Yes, approve it', { detail: 2 });
     assert.deepEqual(screen.sent, []);
     await press(screen, 'Yes, approve it', { detail: 1 });
     assert.equal(screen.sent.length, 1);
   });
 
-  it('waits again after the list changed under an open question', async () => {
+  it('waits again after the list changed under an open question', async (t) => {
+    const moveOn = pressClock(t);
     let more = false;
     const screen = await open(() => (more ? two() : [row()]), {}, { every: 30, settle: 200 });
     await press(screen, 'Approve…');
-    await pass(screen, 260);
+    moveOn(260);
     more = true;
-    while (items(await screen.settle()).length < 2) await wait(5);
+    await until(screen, (tree) => items(tree).length === 2);
     await press(screen, 'Yes, approve it', { detail: 1 });
     assert.deepEqual(screen.sent, []);
-    await pass(screen, 260);
+    moveOn(260);
     await press(screen, 'Yes, approve it', { detail: 1 });
     assert.equal(screen.sent.length, 1);
   });
 
   it('stops saying “Sending…” as soon as the result is there', async () => {
     const next = held();
-    let reads = 0;
-    const screen = await open(() => (++reads === 1 ? [row()] : next.promise), { [DECIDE]: () => ended('denied') });
+    let decided = false;
+    const screen = await open(() => (decided ? next.promise : [row()]), { [DECIDE]: () => ((decided = true), ended('denied')) });
     await press(screen, 'Deny…');
     const text = words(await press(screen, 'Yes, deny it'));
     assert.match(text, /rm -rf build: Denied\./);
@@ -274,8 +297,7 @@ describe('a decision', () => {
     let gone = false;
     const screen = await open(() => (gone ? [] : two()), {}, { every: 30 });
     gone = true;
-    await pass(screen, 120);
-    let tree = await screen.settle();
+    let tree = await says(screen, /make: no longer waits/);
     const live = elements(tree).filter((e) => e.props.role === 'status').map((e) => words(e));
     assert.equal(live.filter((t) => /no longer waits/.test(t)).length, 1);
     assert.equal(live.filter((t) => /rm -rf build/.test(t)).length, 0);
@@ -306,8 +328,7 @@ describe('a decision', () => {
     neverAnswer('/api/inbox/cards/a1/decide');
     await press(screen, 'Deny…');
     await press(screen, 'Yes, deny it');
-    await pass(screen, 120);
-    assert.match(words(await screen.settle()), /Could not confirm that it was denied\./);
+    await says(screen, /Could not confirm that it was denied\./);
   });
 
   it('that is refused says why in this page’s words', async () => {
@@ -330,22 +351,23 @@ describe('a decision', () => {
     const screen = await open(() => (gone ? [] : two()), { [DECIDE]: lost }, { every: 30 });
     await press(screen, 'Deny…');
     button(items(await screen.settle())[0], 'Yes, deny it').props.onClick();
-    await screen.settle();
+    // The list is read after the answer; only then can another request be decided.
+    await until(screen, (tree) => !button(items(tree)[0], 'Deny…').props.disabled);
     gone = true;
-    await pass(screen, 120);
-    const text = words(await screen.settle());
+    const text = words(await says(screen, /make: no longer waits here/));
     assert.match(text, /rm -rf build: Could not confirm/);
     assert.match(text, /rm -rf build: no longer waits here/);
     assert.match(text, /make: no longer waits here/);
   });
 
   it('is not offered for a request that changed while it was being confirmed', async () => {
-    const screen = await open((n) => [row(n ? { action_summary: 'shell_exec (WorkspaceWrite): other' } : {})], {}, { every: 40 });
+    let changed = false;
+    const screen = await open(() => [row(changed ? { action_summary: 'shell_exec (WorkspaceWrite): other' } : {})], {}, { every: 40 });
     await press(screen, 'Approve…');
-    await pass(screen, 120);
-    const tree = await screen.settle();
+    await until(screen, (tree) => has(tree, 'Yes, approve it'));
+    changed = true;
+    const tree = await says(screen, /This request has changed\. Nothing was decided\./);
     assert.ok(!has(tree, 'Yes, approve it'));
-    assert.match(words(tree), /This request has changed\. Nothing was decided\./);
   });
 });
 
@@ -381,9 +403,10 @@ describe('the keyboard', () => {
 
 describe('the list', () => {
   it('says that a listed request is gone, and which', async () => {
-    const screen = await open((n) => (n ? [row({ status: 'denied' })] : [row()]), {}, { every: 40 });
-    await pass(screen, 120);
-    assert.match(words(await screen.settle()), /rm -rf build: no longer waits here/);
+    let denied = false;
+    const screen = await open(() => [row(denied ? { status: 'denied' } : {})], {}, { every: 40 });
+    denied = true;
+    await says(screen, /rm -rf build: no longer waits here/);
   });
 
   it('is never called empty when it cannot be read', async () => {
@@ -403,30 +426,31 @@ describe('the list', () => {
 
   it('says it may be old when a later read fails', async () => {
     for (const first of [[row()], []]) {
-      const screen = await open((n) => (n ? answer(500, {}) : first), {}, { every: 40 });
-      await pass(screen, 120);
-      const text = words(await screen.settle());
-      assert.match(text, /This list may be old/);
+      let failing = false;
+      const screen = await open(() => (failing ? answer(500, {}) : first), {}, { every: 40 });
+      failing = true;
+      const text = words(await says(screen, /This list may be old/));
       assert.doesNotMatch(text, /Nothing is waiting/);
     }
   });
 
   it('says it may be old while a read is slow, and starts no other', async () => {
     const slow = held();
-    let reads = 0;
-    const screen = await open(() => (++reads === 1 ? [row()] : slow.promise), {}, { every: 20, slowAfter: 30, limit: 60_000 });
+    let holding = false;
+    let held_reads = 0;
+    const screen = await open(() => (holding ? (held_reads++, slow.promise) : [row()]), {}, { every: 20, slowAfter: 30, limit: 60_000 });
+    holding = true;
+    await until(screen, (tree) => held_reads > 0 && /Reading is slow\. This list may be old\./.test(words(tree)));
     await pass(screen, 150);
-    assert.equal(reads, 2);
-    assert.match(words(await screen.settle()), /Reading is slow\. This list may be old\./);
+    assert.equal(held_reads, 1);
     slow.give([row()]);
-    assert.doesNotMatch(words(await screen.settle()), /may be old/);
+    await until(screen, (tree) => !/may be old/.test(words(tree)));
   });
 
   it('counts a read over its time as failed', async () => {
     const screen = await open([row()], {}, { every: 30, limit: 30 });
     neverAnswer('/api/approvals');
-    await pass(screen, 200);
-    assert.match(words(await screen.settle()), /Could not read the requests\. This list may be old/);
+    await says(screen, /Could not read the requests\. This list may be old/);
   });
 
   it('says when the page may not read the codes', async () => {
