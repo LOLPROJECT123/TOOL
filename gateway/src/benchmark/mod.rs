@@ -9,10 +9,12 @@
 //! * `grade.rs`: strict graders.
 //! * `plan.rs`: what a request asks for, and every reason to refuse it.
 //! * `runner.rs`: the background job, the token cap and the gates.
+//! * `budget.rs`: the money budget of a whole run.
 //! * `stats.rs`: summaries and the paired bootstrap.
 //! * `store.rs`: runs and trials in SQLite.
 //! * `routes.rs`: owner-only HTTP routes.
 
+pub mod budget;
 pub mod grade;
 pub mod plan;
 pub mod routes;

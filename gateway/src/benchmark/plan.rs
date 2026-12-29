@@ -44,6 +44,8 @@ pub struct RunRequest {
     pub b: Option<ArmRequest>,
     pub trials: Option<u32>,
     pub token_cap: Option<i64>,
+    /// Money for the whole run; needed when it calls a paid model.
+    pub budget_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -101,6 +103,9 @@ pub struct Plan {
     pub privacy_class: String,
     pub trials: u32,
     pub token_cap: i64,
+    /// As asked for. Checked when the run starts (`budget::check`), so that
+    /// an estimate needs none.
+    pub budget_usd: Option<f64>,
     pub arms: [Arm; 2],
     /// The one setting arm B changes.
     pub changed: &'static str,
@@ -309,5 +314,6 @@ pub fn build(db: &Database, vault: &SecretVault, req: &RunRequest) -> Result<Pla
         Ok(Arm { label, settings, model_id, skill, adapter })
     };
     let arms = [arm("A", a)?, arm("B", b)?];
-    Ok(Plan { provider, model_id, endpoint, privacy_class: requested, trials, token_cap, arms, changed })
+    let budget_usd = req.budget_usd;
+    Ok(Plan { provider, model_id, endpoint, privacy_class: requested, trials, token_cap, budget_usd, arms, changed })
 }

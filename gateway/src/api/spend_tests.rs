@@ -265,7 +265,7 @@ async fn every_caller_at_cap_sends_nothing() {
         "/api/benchmark/run",
         ROOT,
         Some(json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok",
-                     "a": {}, "b": { "temperature": 0.9 }, "trials": 1 })),
+                     "a": {}, "b": { "temperature": 0.9 }, "trials": 1, "budget_usd": 1.0 })),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "benchmark: {body}");

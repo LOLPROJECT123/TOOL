@@ -132,6 +132,7 @@ const RUN_STATUS: Record<string, string> = {
   cancelled: 'Cancelled',
   stopped_token_limit: 'Stopped at the token limit',
   stopped_spend: 'Stopped by a spending limit',
+  stopped_budget: 'Stopped: the budget was reached',
   stopped_privacy: 'Stopped by your privacy setting',
   stopped_integrity: 'Stopped: a model file failed its check',
   stopped_changed: 'Stopped: a skill or adapter changed',

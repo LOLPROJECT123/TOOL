@@ -2,6 +2,7 @@
 //! pinned skill and adapter, token cap, spend) and every trial is stored as
 //! it finishes. One run at a time per database.
 
+use super::budget::{self, TrialUse};
 use super::grade::{answer_key, format_ok, grade, Outcome, MAX_REPLY_BYTES};
 use super::plan::{load_skill, privacy_refusal, Arm, Plan, Refused, Strategy};
 use super::store::{self, Trial, MAX_EXCERPT_BYTES, TRIAL_FORMAT};
@@ -210,7 +211,10 @@ struct Job {
     verifier: Verifier,
     run_id: String,
     actor: String,
+    /// The caps of one trial.
     limits: RunLimits,
+    /// The spend gate's run for all calls; its cap is the budget.
+    money: crate::spend::Run,
     cancel: watch::Receiver<bool>,
     tokens_used: i64,
     served: BTreeSet<String>,
@@ -219,7 +223,10 @@ struct Job {
 /// What one trial has used so far.
 struct Acc {
     t: Trial,
-    spend: crate::spend::Run,
+    /// Reservations made, sent or not.
+    reserved: u32,
+    /// What the ledger held for the run when the trial started.
+    held_before: Option<f64>,
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -282,8 +289,20 @@ impl Job {
                 ),
             )));
         }
-        let permit = crate::spend::reserve(&self.db, &acc.spend, &req)
-            .map_err(|e| CallFail::Stop(Stop::new("stopped_spend", e.to_string())))?;
+        // The trial's cap counts what the ledger counts, which can be more
+        // than the cost shown: an unconfirmed cost keeps the whole
+        // reservation.
+        let held = acc.held_before.zip(store::spent_usd(&self.db, self.money.id()).ok());
+        let Some((before, now)) = held else {
+            return Err(CallFail::Stop(Stop::new(
+                "stopped_spend",
+                "The spending ledger could not be read, so the call was not sent.",
+            )));
+        };
+        let used = TrialUse { calls: acc.reserved, usd: now - before };
+        let permit = budget::reserve(&self.db, &self.money, used, self.limits, &req)
+            .map_err(|r| CallFail::Stop(Stop::new(r.status, r.message)))?;
+        acc.reserved += 1;
         let mut cancel = self.cancel.clone();
         let result = tokio::select! {
             r = crate::providers::net::with_stop(generate_completion(&req, &permit, &self.vault, true, 0.0)) => Some(r),
@@ -403,7 +422,8 @@ impl Job {
             cache_reported: true,
             ..Trial::default()
         };
-        let mut acc = Acc { t, spend: crate::spend::Run::start(&self.actor, self.limits) };
+        let held_before = store::spent_usd(&self.db, self.money.id()).ok();
+        let mut acc = Acc { t, reserved: 0, held_before };
         let started = Instant::now();
         let reply = self.reply(arm, &mut acc, task).await;
         let mut t = acc.t;
@@ -503,7 +523,10 @@ pub fn launch(
     verifier: Verifier,
 ) -> Result<(String, JoinHandle<()>), Refused> {
     let internal = |e: anyhow::Error| Refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    // Before anything is stored or sent.
+    let budget = budget::check(plan.budget_usd, plan.destination().is_paid())?;
     let limits = RunLimits::from_env().map_err(|e| Refused(e.status(), e.to_string()))?;
+    let money = budget::whole_run(actor, budget);
     let key = db_key(db);
     let run_id = format!("eval_{}", uuid::Uuid::new_v4().simple());
     let (tx, rx) = watch::channel(false);
@@ -517,6 +540,9 @@ pub fn launch(
         "arms": plan.arms,
         "trials": plan.trials,
         "token_cap": plan.token_cap,
+        "budget_usd": budget,
+        // The spending ledger's rows of this run carry this id.
+        "spend_run_id": money.id(),
         "app_version": env!("CARGO_PKG_VERSION"),
         "suite": tasks::SUITE_NAME,
         "suite_version": tasks::SUITE_VERSION,
@@ -544,6 +570,7 @@ pub fn launch(
         run_id: run_id.clone(),
         actor: actor.to_string(),
         limits,
+        money,
         cancel: rx,
         tokens_used: 0,
         served: BTreeSet::new(),

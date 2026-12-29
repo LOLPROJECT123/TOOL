@@ -55,7 +55,15 @@ async fn start_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>, J
 
 /// A run's state, with an unfinished run nobody is running shown as
 /// interrupted. Progress only: no reply text.
-fn summary(row: &store::RunRow, active: Option<&str>, done_trials: i64) -> Value {
+fn summary(db: &Database, row: &store::RunRow, active: Option<&str>, done_trials: i64) -> Value {
+    // Both null for a run without a budget; spent is null, never 0, when the
+    // ledger cannot be read.
+    let budget = row.provenance["budget_usd"].as_f64();
+    // A damaged record does not say that there was none.
+    let budget_unknown = !row.provenance.is_object() || (budget.is_none() && !row.provenance["budget_usd"].is_null());
+    let spent = budget
+        .and(row.provenance["spend_run_id"].as_str())
+        .and_then(|id| store::spent_usd(db, id).ok());
     let going = active == Some(row.id.as_str());
     let (status, message) = match row.status.as_str() {
         "running" if !going => ("interrupted", Some(INTERRUPTED.to_string())),
@@ -67,6 +75,7 @@ fn summary(row: &store::RunRow, active: Option<&str>, done_trials: i64) -> Value
         "done_trials": done_trials, "total_trials": row.total_trials, "tokens_used": row.tokens_used,
         "provider": row.provenance["provider"], "model_id": row.provenance["model_id"],
         "changed": row.provenance["changed"],
+        "budget_usd": budget, "spent_usd": spent, "budget_unknown": budget_unknown,
     })
 }
 
@@ -75,7 +84,7 @@ fn read_run(state: &AppState, id: &str) -> Result<Option<(store::RunRow, Value)>
     runner::with_active(&state.db, |active| {
         let Some(row) = store::get_run(&state.db, id)? else { return Ok(None) };
         let done = store::trial_count(&state.db, id)?;
-        let s = summary(&row, active, done);
+        let s = summary(&state.db, &row, active, done);
         Ok(Some((row, s)))
     })
 }
@@ -88,7 +97,7 @@ async fn list_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response 
     let runs = runner::with_active(&state.db, |active| -> anyhow::Result<Vec<Value>> {
         let mut out = Vec::new();
         for row in store::list_runs(&state.db)? {
-            out.push(summary(&row, active, store::trial_count(&state.db, &row.id)?));
+            out.push(summary(&state.db, &row, active, store::trial_count(&state.db, &row.id)?));
         }
         out.extend(store::legacy_runs(&state.db)?);
         Ok(out)
@@ -184,7 +193,7 @@ pub fn runs_using_skill(db: &Database, name: &str, version_id: &str, content_sha
                     more = true;
                     break 'steps;
                 }
-                let state = summary(&row, active, store::trial_count(db, &row.id)?);
+                let state = summary(db, &row, active, store::trial_count(db, &row.id)?);
                 found.push((row, state));
             }
             if last {

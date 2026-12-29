@@ -192,6 +192,20 @@ pub fn trial_count(db: &Database, run_id: &str) -> Result<i64> {
     db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM eval_trials WHERE run_id = ?1", params![run_id], |r| r.get(0))?))
 }
 
+/// What a run has spent or holds reserved, from the spending ledger: the same
+/// sum the spend gate compares with a cap. Reservations of calls that were in
+/// flight when the gateway stopped stay counted.
+pub fn spent_usd(db: &Database, spend_run_id: &str) -> Result<f64> {
+    db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN status = 'settled' THEN COALESCE(actual_usd, reserved_usd) ELSE reserved_usd END), 0.0)
+             FROM spend_ledger WHERE run_id = ?1 AND paid = 1",
+            params![spend_run_id],
+            |r| r.get(0),
+        )?)
+    })
+}
+
 /// Rows saved by the old benchmark. Their scores were not measured, so only
 /// what identifies them is returned. The rows are never changed.
 pub fn legacy_runs(db: &Database) -> Result<Vec<Value>> {

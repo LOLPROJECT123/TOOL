@@ -104,8 +104,32 @@ keeps its reserved amount in that provider's spending limit.
   fool the verifier.
 - One run at a time, at most 250,000 tokens (you can lower it). The usual
   spend limits, Local Only and model file checks apply before every call.
-- The $0.50 run cap applies to each trial, not to a whole run. What limits a
-  whole run is the provider's spend cap ($5 by default) and the token limit.
+
+## What limits the money of a whole run
+
+A run that calls a paid model needs a **budget in US dollars for the whole
+run**, given when you start it: more than 0, at most $100. No amount is filled
+in. A run on a local model, or on your own server, needs none.
+
+Free or paid goes by the address. A server on this computer or your network
+that passes requests on to a paid service counts as free: TOOL can't see that,
+so no budget or spending limit covers it.
+
+- Before each paid call, what the run has spent or holds reserved, plus the
+  highest estimate of this call, must fit in the budget. Otherwise the call is
+  not sent and the run ends as **Stopped: the budget of $X was reached**.
+- A call that was sent and failed, was cancelled or reported no usage keeps
+  its whole reservation. A run interrupted by a restart still shows what it
+  had spent or reserved.
+- The check uses the highest estimate. What the provider then reports or bills
+  is recorded as it is, also if it is more than was reserved.
+- The other limits still apply and the lowest wins: the provider's spend cap
+  ($5 by default), the run cap for one trial ($0.50 by default, not for the
+  whole run), the calls of one trial and the token limit.
+- Without a price on file for the model, a paid call cannot be checked and is
+  not sent.
+- A run that stopped early has **partial results**: its numbers cover only
+  what ran, and no winner is named.
 
 ## Outside claims, not reproduced yet
 

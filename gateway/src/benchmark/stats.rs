@@ -290,7 +290,7 @@ pub fn results(tasks: &[Task], trials: &[Trial], info: &RunInfo) -> Value {
     let compare = if info.unreadable > 0 {
         no_verdict(format!("No verdict: {} trials could not be read.", info.unreadable))
     } else if !info.complete {
-        no_verdict("No verdict: the run did not finish. These numbers cover only what ran.".into())
+        no_verdict("Partial results: the run did not finish, so there is no verdict. These numbers cover only what ran.".into())
     } else {
         comparison(&by_task, info.trials_per_arm, &a, &b)
     };
@@ -320,6 +320,7 @@ pub fn results(tasks: &[Task], trials: &[Trial], info: &RunInfo) -> Value {
         "arms": [arm_summary(ARMS[0], &a, info.paid), arm_summary(ARMS[1], &b, info.paid)],
         "cost_note": cost_note,
         "unreadable": info.unreadable,
+        "partial": !info.complete,
         "comparison": compare,
         "skill_overhead_tokens": overhead,
         "per_task": per_task,

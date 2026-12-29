@@ -127,8 +127,8 @@ pub const TYPES: &[FailureType] = &[
     failure(
         "stopped_at_limit",
         "Stopped at a limit",
-        "Eval run with status stopped_token_limit.",
-        "The run reached its token cap.",
+        "Eval run with status stopped_token_limit or stopped_budget.",
+        "The run reached its token cap or its money budget.",
         "The run finishes inside its limit.",
     ),
     failure(
@@ -313,7 +313,7 @@ pub fn audit_type(tool: &str, outcome: &str) -> Option<&'static str> {
 pub fn run_type(status: &str) -> Option<&'static str> {
     Some(match status {
         "done" | "cancelled" | "running" | "stopped_errors" => return None,
-        "stopped_token_limit" => "stopped_at_limit",
+        "stopped_token_limit" | "stopped_budget" => "stopped_at_limit",
         "stopped_spend" => "gate_spend",
         "stopped_privacy" => "gate_privacy",
         "stopped_integrity" => "gate_model_integrity",
