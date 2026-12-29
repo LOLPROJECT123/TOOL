@@ -8,6 +8,20 @@ git also needs two Windows devices:
 
 Some Windows systems let sandboxed programs use both, and some do not.
 
+## Limits on a command
+
+Each command and everything it starts share these limits:
+
+- at most 8 processes at a time;
+- together at most three quarters of the computer's memory (at least 2 GB; 8 GB
+  if the computer's memory size cannot be read). This counts the memory Windows
+  has promised to the processes (committed), not only what they have touched.
+  A program that asks for more is refused by Windows, and usually fails with its
+  own "out of memory" error; TOOL does not add a message of its own;
+- they all end when the command ends or is stopped.
+
+If Windows does not accept the limits, the command is not run.
+
 ## What was tested
 
 The check decides on your computer. This is only what has been seen.
