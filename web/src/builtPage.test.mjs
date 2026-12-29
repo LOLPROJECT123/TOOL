@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
+import { readTags } from './htmlTags.test-helper.mjs';
 
 const web = fileURLToPath(new URL('..', import.meta.url));
 const out = mkdtempSync(join(tmpdir(), 'tool-built-page-'));
@@ -22,12 +23,9 @@ try {
 }
 
 const built = (name) => readFileSync(join(out, name), 'utf8');
-const page = built('index.html').replace(/<!--[\s\S]*?-->/g, '');
-const scripts = [...page.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].map(([, tag, body]) => ({
-  tag,
-  body,
-  src: /\ssrc="([^"]*)"/.exec(tag)?.[1],
-}));
+const page = built('index.html');
+const tags = readTags(page);
+const scripts = tags.filter((t) => t.name === 'script').map((t) => ({ ...t, src: t.attrs.src }));
 /** An address on the gateway that serves the page. */
 const own = (address) => address.startsWith('/') && !address.startsWith('//');
 
@@ -37,18 +35,47 @@ const sources = (dir) =>
     .map((name) => ({ name: name.replaceAll('\\', '/'), text: readFileSync(join(dir, name), 'utf8') }));
 const source = sources(join(web, 'src'));
 
+describe('the reader of the page', () => {
+  const names = (html) => readTags(html).map((t) => t.name);
+  const attrs = (html) => readTags(html)[0].attrs;
+
+  it('reads names in any case, and values however they are quoted', () => {
+    assert.deepEqual(names('<SCRIPT SRC="/a.js"></Script >'), ['script', '/script']);
+    assert.deepEqual(attrs(`<A HREF='/A' id=b hidden>`), { href: '/A', id: 'b', hidden: '' });
+    assert.deepEqual(attrs('<a title="x > y" href="/z">'), { title: 'x > y', href: '/z' });
+  });
+
+  it('counts nothing inside a comment', () => {
+    assert.deepEqual(names('<!-- <script></script> --><p>'), ['p']);
+    assert.deepEqual(names('<!-- <!-- --><p>'), ['p']);
+    assert.throws(() => readTags('<p><!-- <script>'), /no -->/);
+  });
+
+  it('keeps what a script holds as its own', () => {
+    const [script, ...rest] = readTags(`<script>a = '<b></scripts>'</script>`);
+    assert.equal(script.body, `a = '<b></scripts>'`);
+    assert.deepEqual(rest.map((t) => t.name), ['/script']);
+  });
+});
+
 describe('the built page', () => {
   it('has no script, style or handler written into it', () => {
     assert.ok(scripts.length >= 3, page);
-    for (const { tag, body, src } of scripts) {
-      assert.ok(src, `a script without a file: ${tag} ${body}`);
+    for (const { body, src, attrs } of scripts) {
+      assert.ok(src, `a script without a file: ${JSON.stringify(attrs)} ${body}`);
       assert.equal(body.trim(), '');
     }
-    assert.doesNotMatch(page, /<style\b|\sstyle=|\son[a-z]+=|javascript:/i);
+    for (const { name, attrs } of tags) {
+      assert.notEqual(name, 'style', page);
+      for (const [key, value] of Object.entries(attrs)) {
+        assert.ok(key !== 'style' && !key.startsWith('on'), `${name} has ${key}`);
+        if (['src', 'href', 'action', 'formaction'].includes(key)) assert.doesNotMatch(value, /javascript:/i);
+      }
+    }
   });
 
   it('names only addresses on the gateway, and files that are there', () => {
-    const named = [...page.matchAll(/\s(?:src|href)="([^"]*)"/g)].map((m) => m[1]);
+    const named = tags.flatMap((t) => [t.attrs.src, t.attrs.href]).filter((a) => a !== undefined);
     assert.ok(named.length >= 5, page);
     for (const address of named) {
       assert.ok(own(address), address);
@@ -58,8 +85,9 @@ describe('the built page', () => {
 
   it('runs the look script in the head before anything is painted', () => {
     const look = scripts.find((s) => s.src === '/look.js');
-    assert.ok(page.indexOf('/look.js') < page.indexOf('</head>'), page);
-    assert.doesNotMatch(look.tag, /defer|async|type=/);
+    const at = tags.findIndex((t) => t.name === 'script' && t.attrs.src === '/look.js');
+    assert.ok(at >= 0 && at < tags.findIndex((t) => t.name === '/head'), page);
+    for (const key of ['defer', 'async', 'type']) assert.ok(!Object.hasOwn(look.attrs, key), key);
   });
 
   it('can open without the server: the worker keeps every script it names outside assets', () => {
