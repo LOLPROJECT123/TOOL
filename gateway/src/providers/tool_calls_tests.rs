@@ -133,7 +133,7 @@ fn arguments_with_a_hit_anywhere_are_replaced_whole() {
     let line = "MIIEvQ1aZ";
     let deep = |inside: &str| format!("{}\"{inside}\"{}", "[".repeat(200), "]".repeat(200));
     let escaped = format!(r#"\u006d{}"#, &HIDDEN[1..]);
-    for arguments in [
+    for (i, arguments) in [
         format!(r#"{{"path":"a {HIDDEN}","n":1}}"#),
         format!(r#"{{"pin":{digits}}}"#),
         format!(r#"{{"n":{long}}}"#),
@@ -152,8 +152,15 @@ fn arguments_with_a_hit_anywhere_are_replaced_whole() {
         deep(&escaped),
         // A stray quote: the value stands outside every string.
         format!(r#"{{"a": "x", "b: "{escaped}"}}"#),
-    ] {
-        assert_eq!(sent(&arguments, &known), HIDDEN_ARGUMENTS, "{arguments}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The case by its number: what stands for a secret is not printed.
+        assert!(
+            sent(&arguments, &known) == HIDDEN_ARGUMENTS,
+            "case {i} was not replaced"
+        );
     }
 }
 
