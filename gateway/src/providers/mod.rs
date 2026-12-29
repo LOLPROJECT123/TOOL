@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -390,7 +391,7 @@ impl SecretVault {
         if self.keys.read().unwrap().contains_key(provider) || environment_key(provider).is_some() {
             return Ok(None);
         }
-        let stored = self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider)?;
+        let stored = self.read_store(provider)?;
         if stored.is_some_and(|k| !k.trim().is_empty()) {
             return Ok(None);
         }
@@ -411,8 +412,22 @@ impl SecretVault {
     }
 
     fn one_writer(&self) -> MutexGuard<'_, ()> {
-        // Nothing is behind the lock that a panic could leave half done.
-        self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        // The writer before may be waiting for the key store. Nothing is
+        // behind the lock that a panic could leave half done.
+        at_the_key_store(|| self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// Every call to the key store goes through these three.
+    fn read_store(&self, provider: &str) -> Result<Option<String>> {
+        at_the_key_store(|| self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider))
+    }
+
+    fn write_store(&self, provider: &str, key: &str) -> Result<()> {
+        at_the_key_store(|| self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, key))
+    }
+
+    fn remove_from_store(&self, provider: &str) -> Result<()> {
+        at_the_key_store(|| self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider))
     }
 
     fn save_key(&self, provider: &str, key: String, may_replace: bool) -> Saved {
@@ -430,7 +445,7 @@ impl SecretVault {
         }
         // `keys` is not held while the store works: it can take long, and
         // other keys are read meanwhile. The caller is the one writer.
-        let stored = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key);
+        let stored = self.write_store(provider, &key);
         let mut saved = Saved {
             kept: stored.is_ok() && self.backend.is_persistent(),
             earlier: None,
@@ -453,7 +468,7 @@ impl SecretVault {
 
     /// Removes the key `new` replaces from the store, which did not take `new`.
     fn remove_replaced(&self, provider: &str, new: &str) -> Saved {
-        let (kept, earlier) = match self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
+        let (kept, earlier) = match self.read_store(provider) {
             // The same key saved again is there already.
             Ok(Some(old)) if old.trim() == new => (true, None),
             Ok(Some(old)) if !old.trim().is_empty() => match self.delete_from_store(provider) {
@@ -467,10 +482,10 @@ impl SecretVault {
     }
 
     fn delete_from_store(&self, provider: &str) -> Result<()> {
-        if let Err(e) = self.backend.delete_secret(KEYCHAIN_SERVICE_NAME, provider) {
+        if let Err(e) = self.remove_from_store(provider) {
             tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to delete key from keychain backend");
             // Where the store says it has none, none can be read from it again.
-            if !matches!(self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider), Ok(None)) {
+            if !matches!(self.read_store(provider), Ok(None)) {
                 return Err(anyhow!(KEY_NOT_REMOVED));
             }
         }
@@ -497,7 +512,7 @@ impl SecretVault {
                 }
                 self.changes.load(SeqCst)
             };
-            let read = match self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
+            let read = match self.read_store(provider) {
                 Ok(Some(k)) if !k.trim().is_empty() => Some(k),
                 _ => None,
             };
@@ -523,6 +538,18 @@ impl SecretVault {
 
     pub fn configured_providers(&self) -> Vec<String> {
         self.keys.read().unwrap().keys().cloned().collect()
+    }
+}
+
+/// Runs a call to the key store, or a wait for the one that is at it, either of
+/// which can take long, a password dialog for one. On a runtime with more
+/// threads than this one, the other work of this thread is handed on first, so
+/// that other requests are answered meanwhile.
+fn at_the_key_store<T>(call: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(call),
+        // `block_in_place` panics on a runtime of one thread.
+        _ => call(),
     }
 }
 
