@@ -61,6 +61,14 @@ const LOST = 'Lost the connection to the reply. It may still be running.';
 const LOST_SEND = 'Lost the connection. The reply may still be running.';
 const NOT_ARRIVED = 'That message did not arrive. It is back in the box.';
 
+/** A reply as read from its stream. */
+interface Live {
+  chat: string | null;
+  run?: string;
+  question?: { id?: string; text?: unknown };
+  text: string;
+}
+
 export interface LiveMetrics {
   tokPerSec: number | null;
   tokSource: 'measured' | 'reported' | 'estimated';
@@ -175,6 +183,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   /** Replies of the open chat that could not be saved, until closed or the chat is left. */
   const [unsaved, setUnsaved] = useState<UnsavedReply[]>([]);
   const unsavedCount = useRef(0);
+  /** The reply last read from a stream, as far as it got. */
+  const liveRef = useRef<Live | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Apart from `error`, so that neither takes the other off the screen.
   const [runNote, setRunNote] = useState<{ sid: string; why: string } | null>(null);
@@ -638,7 +648,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     [setDoubt],
   );
 
+  /** Keeps a reply the screen has the only copy of, apart from the next one. */
+  const keepUnsaved = (live: Live, how: 'finished' | 'stopped' | 'unconfirmed') => {
+    const kept = { n: ++unsavedCount.current, chat: live.chat, run: live.run ?? live.question?.id, text: live.text, why: unsavedWhy(how, live.question?.text) };
+    setUnsaved((list) => addUnsaved(list, kept));
+    setStreamingText(null);
+    setMetrics(null);
+  };
+
   const clearLive = () => {
+    liveRef.current = null;
     lost.current = false;
     setStreamingText(null);
     setMetrics(null);
@@ -648,39 +667,30 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const consume = async (res: Response, started: number, reattached: boolean) => {
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
-    let text = '';
+    const live: Live = { chat: runSessionRef.current, text: '' };
+    liveRef.current = live;
     let chunks = 0;
     let firstAt: number | null = null;
     let outcome: 'done' | 'cancelled' | 'error' | null = null;
-    const chat = runSessionRef.current;
-    let runId: string | undefined;
-    let question: { id?: string; text?: unknown } = {};
-    // The screen has the only copy: it stays apart from the next reply.
-    const keepUnsaved = (how: 'finished' | 'stopped') => {
-      const kept = { n: ++unsavedCount.current, chat, run: runId ?? question.id, text, why: unsavedWhy(how, question.text) };
-      setUnsaved((list) => addUnsaved(list, kept));
-      setStreamingText(null);
-      setMetrics(null);
-    };
     const onFrame = ({ event, data }: Frame) => {
       if (!data || typeof data !== 'object') return;
       const payload = data as Record<string, any>;
       if (event === 'snapshot') {
-        runId = payload.run?.epoch;
+        live.run = payload.run?.epoch;
       } else if (event === 'meta') {
-        question = { id: payload.user_event?.id, text: payload.user_event?.payload?.text };
+        live.question = { id: payload.user_event?.id, text: payload.user_event?.payload?.text };
       } else if (event === 'reset') {
         // Missed frames are gone: show what the gateway has so far instead.
         const partial = payload.run && typeof payload.run === 'object' ? payload.run.partial_text : undefined;
-        text = typeof partial === 'string' ? partial : '';
-        setStreamingText(text);
+        live.text = typeof partial === 'string' ? partial : '';
+        setStreamingText(live.text);
       } else if (event === 'delta') {
         const delta = typeof payload.delta === 'string' ? payload.delta : '';
         if (!delta) return;
         if (firstAt === null) firstAt = performance.now();
         chunks += 1;
-        text += delta;
-        setStreamingText(text);
+        live.text += delta;
+        setStreamingText(live.text);
         const elapsed = Math.max((performance.now() - started) / 1000, 0.05);
         const ttftSource = typeof payload.ttft_source === 'string' ? payload.ttft_source : undefined;
         const tokSource =
@@ -707,11 +717,11 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         outcome = 'cancelled';
         if (payload.saved === false) {
           outcome = 'error';
-          keepUnsaved('stopped');
+          keepUnsaved(live, 'stopped');
         }
       } else if (event === 'done') {
         outcome = 'done';
-        if (payload.assistant_event === null) keepUnsaved('finished');
+        if (payload.assistant_event === null) keepUnsaved(live, 'finished');
       }
     };
     const read = frameReader(onFrame);
@@ -753,13 +763,21 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const st = await state.json().catch(() => null);
     setRunNote((note) => (note?.sid === sid ? null : note));
     if (sid !== activeRef.current) return;
-    if (st?.status !== 'working') {
-      // It ended while nobody was watching: the chat holds it now.
-      if (lost.current && (await loadEvents(sid))) {
-        clearLive();
-        setError(null);
+    if (!st) return;
+    const ended = st.status !== 'working';
+    if (ended) {
+      if (!lost.current) return;
+      // It ended while nobody was watching. Only the closing frame of the run
+      // that was lost says whether it was saved.
+      const live = liveRef.current;
+      if (!live || live.chat !== sid || !live.run || st.run?.epoch !== live.run) {
+        if (await loadEvents(sid)) {
+          if (live && live.chat === sid && live.text) keepUnsaved(live, 'unconfirmed');
+          clearLive();
+          setError(null);
+        }
+        return;
       }
-      return;
     }
     if (controllerRef.current && !controllerRef.current.signal.aborted) return;
     const controller = new AbortController();
@@ -767,14 +785,20 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     runSessionRef.current = sid;
     setError(null);
     lost.current = false;
-    setStreamingText('');
+    // What was lost stays on screen until the replay takes its place.
+    if (!ended) {
+      liveRef.current = null;
+      setStreamingText('');
+    }
     setMetrics(null);
     setSending(true);
     try {
       const res = await fetch(`/api/sessions/${encoded}/attach`, { headers: { Accept: 'text/event-stream' }, signal: controller.signal });
       if (!res.ok || !res.body) {
         setError(problemText(res.status, await res.json().catch(() => ({})), 'Could not pick the reply up.'));
-        setStreamingText(null);
+        // Look again later for how the lost run ended.
+        if (ended) lost.current = true;
+        else setStreamingText(null);
         return;
       }
       await finishRun(sid, await consume(res, performance.now(), true), controller);
@@ -934,6 +958,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     setRunNote(null);
     runLooks.current++;
     lost.current = false;
+    liveRef.current = null;
     setStreamingText('');
     setMetrics(null);
     setSending(true);

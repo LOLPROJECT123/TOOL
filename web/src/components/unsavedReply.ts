@@ -15,8 +15,9 @@ function firstWords(question: string): string {
   return head === whole ? head : `${head}…`;
 }
 
-export function unsavedWhy(how: 'finished' | 'stopped', question?: unknown): string {
+export function unsavedWhy(how: 'finished' | 'stopped' | 'unconfirmed', question?: unknown): string {
   const to = typeof question === 'string' && question.trim() ? ` to “${firstWords(question)}”` : '';
+  if (how === 'unconfirmed') return `Could not confirm that the reply${to} was saved. Copy it now if you need it.`;
   return how === 'stopped'
     ? `The reply${to} was stopped, but what was written could not be saved. Copy it now if you need it.`
     : `The reply${to} could not be saved. Copy it now if you need it.`;
