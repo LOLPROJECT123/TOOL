@@ -36,6 +36,8 @@ import { DesktopMeter } from './components/DesktopMeter';
 import { replyCost } from './components/meterText';
 import { shortenedMarks } from './components/shortened';
 import { EngineList, HardwareFacts } from './components/HardwareFacts';
+import { SavedKeysCheck } from './components/SavedKeysCheck';
+import { keyWords, useSavedKeys } from './components/savedKeys';
 import { TracePanel } from './components/TracePanel';
 import { FailuresPanel } from './components/FailuresPanel';
 import { TerminalAndSecurityView } from './components/Phase3Views';
@@ -143,9 +145,6 @@ async function readPin(sessionId: string, signal?: AbortSignal): Promise<Key | n
   if (pin === undefined) throw new Error('pin');
   return pin;
 }
-
-/** A key that is there, not one that was tried. */
-const keyBadge = (source: string) => (source === 'env_var' ? 'Key from environment' : 'Key saved');
 
 export default function App() {
   const [theme, setTheme] = useState<Theme>(() => savedTheme());
@@ -747,6 +746,8 @@ export default function App() {
       setScanning(false);
     }
   };
+
+  const savedKeys = useSavedKeys(() => void handleRescan());
 
   const handleSaveKey = async () => {
     setKeyStatus(null);
@@ -1782,6 +1783,7 @@ export default function App() {
                       automatic={{ ...auto, pinned: Boolean(pinModel), choose: chooseAuto }}
                       onChoose={chooseFromPicker}
                       onPinChange={() => setPinVersion((v) => v + 1)}
+                      reread={savedKeys.done}
                     />
 
                     <div className="card">
@@ -1797,11 +1799,12 @@ export default function App() {
                           <div className="kv-row" key={ap.provider}>
                             <span>{ap.display_name}</span>
                             <span className={`badge ${ap.configured ? 'local' : ''}`}>
-                              {ap.configured ? keyBadge(ap.auth_source) : 'Not configured'}
+                              {keyWords(ap, savedKeys.missing)}
                             </span>
                           </div>
                         ))}
                       </div>
+                      <SavedKeysCheck providers={discovery.api_providers} keys={savedKeys} />
                       <div className="input-row">
                         <select
                           id="provider-key-select"
@@ -2408,8 +2411,9 @@ export default function App() {
                 <div className="chip-wrap">{['Gemini','Claude','OpenAI','OpenRouter','DeepSeek','MiniMax','Xiaomi MiMo','Qwen','AWS Bedrock','Azure Foundry','Databricks','OpenCode','Custom OpenAI-compatible'].map(n=><span className="chip" key={n}>{n}</span>)}</div>
                 <div className="kv-list" style={{marginTop:12}}>
                   {(discovery?.api_providers ?? []).map(ap=>(
-                    <div className="kv-row" key={ap.provider}><span>{ap.display_name}</span><span className={`badge ${ap.configured?'local':''}`}>{ap.configured?keyBadge(ap.auth_source):'Not configured'}</span></div>))}
+                    <div className="kv-row" key={ap.provider}><span>{ap.display_name}</span><span className={`badge ${ap.configured?'local':''}`}>{keyWords(ap, savedKeys.missing)}</span></div>))}
                 </div>
+                <SavedKeysCheck providers={discovery?.api_providers ?? []} keys={savedKeys} />
                 <div className="input-row">
                   <select className="select-pill" aria-label="Choose API provider" value={keyProvider} onChange={(e)=>setKeyProvider(e.target.value)}>
                     <option value="gemini">Google Gemini</option><option value="openrouter">OpenRouter</option><option value="claude">Anthropic Claude</option><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="minimax">MiniMax</option><option value="qwen">Alibaba Qwen</option><option value="bedrock">Amazon Bedrock</option><option value="azure_foundry">Azure AI Foundry</option><option value="databricks">Databricks Mosaic AI</option><option value="opencode">OpenCode</option><option value="openai_compat">Custom OpenAI-compat</option>
