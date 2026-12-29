@@ -556,11 +556,12 @@ async fn a_finished_chat_reply_reminds_and_a_failed_or_stopped_one_does_not() {
     wait_for(&db, &id, ", 4 times since ");
     db.with_conn(|c| Ok(c.execute_batch("DROP TRIGGER unsaved")?)).unwrap();
 
-    // Saved, though what it used could not be counted.
+    // Saved, though what it used could not be counted: answered as saved.
     db.with_conn(|c| {
         Ok(c.execute_batch("CREATE TRIGGER stuck BEFORE INSERT ON usage_ledger BEGIN SELECT RAISE(ABORT, 'no'); END")?)
     })
     .unwrap();
-    assert!(!say(&app, &db, "messages", &whole).await.0);
+    let (ok, said) = say(&app, &db, "messages", &whole).await;
+    assert!(ok && said.contains("\"actor_kind\":\"assistant\""), "{said}");
     wait_for(&db, &id, ", 5 times since ");
 }
