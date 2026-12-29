@@ -1487,3 +1487,53 @@ describe('what was not read on the desktop', () => {
     });
   });
 });
+
+/** `/autocompact` through the command reader, with a window of 16,000 tokens. */
+const compaction = (r) => {
+  if (r.path === '/api/commands/parse') {
+    return reply(200, { kind: 'command', name: 'autocompact', args: r.body.text.slice('/autocompact'.length).trim(), available: true });
+  }
+  if (!r.path.endsWith('/autocompact')) return undefined;
+  const none = { enabled: null, limit_tokens: null };
+  const outlook = { state: 'ok', message: 'm', window: { kind: 'exact', value: 16000 }, threshold: 12000 };
+  return reply(200, { enabled: true, paused: false, limit_tokens: null, chat: none, global: none, outlook });
+};
+
+describe('/autocompact on the desktop', () => {
+  it('is told the model picked last under Automatic, and of none before that', async () => {
+    await withApp({ settings: { a: AUTO }, route: compaction }, async (app) => {
+      await app.type('/autocompact');
+      await app.enter();
+      assert.match(app.text(), /Automatic has not picked a model for this chat yet/);
+      await app.type('Hi');
+      await app.enter();
+      await app.type('/autocompact');
+      await app.enter();
+      assert.match(app.text(), /of the window of small:latest/);
+    });
+  });
+
+  it('drops its answer when words are queued past the command reader', async () => {
+    const { SendChoices } = await import('./ChatQueue.tsx');
+    const stream = held();
+    const route = (r) => (r.path.endsWith('/messages/stream') ? stream.promise : compaction(r));
+    await withApp({ route }, async (app) => {
+      await app.type('one');
+      await app.send();
+      const queue = [
+        () => app.press(() => find(app.view.tree, (e) => e.type === SendChoices).props.onSend('queue')),
+        () => app.press(() => app.byId('chat-composer').props.onKeyDown({ key: 'Enter', ctrlKey: true, preventDefault: nothing, nativeEvent: {} })),
+      ];
+      for (const press of queue) {
+        await app.type('/autocompact');
+        await app.enter();
+        assert.match(app.text(), /Automatic compaction is on for this chat/);
+        await app.type('more');
+        await press();
+        assert.doesNotMatch(app.text(), /Automatic compaction is on for this chat/);
+      }
+      stream.give(reply(200, 'event: done\ndata: {}\n\n'));
+      await app.view.settle();
+    });
+  });
+});
