@@ -365,7 +365,7 @@ mod vault {
         fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
             let noted = self.note("set", &self.refuses_save);
             if self.silent_on_save.load(SeqCst) {
-                return Err(super::super::SaveNotAnswered.into());
+                return Err(super::super::SaveNotAnswered("made-up silence").into());
             }
             noted?;
             self.inner.set_secret(service, account, secret)
@@ -625,6 +625,15 @@ exit 0
             // SAFETY: signal 0 sends nothing; it only asks.
             unsafe { libc::kill(pid, 0) != 0 }
         }
+
+        /// The macOS store, on this stand-in.
+        fn mac(&self, limit: Duration) -> MacosKeychain {
+            let program = self.service.program.to_str().unwrap().to_string();
+            MacosKeychain {
+                program: Box::leak(program.into_boxed_str()),
+                limit,
+            }
+        }
     }
 
     #[test]
@@ -710,10 +719,7 @@ exit 0
     #[test]
     fn the_macos_program_gets_only_names_tool_saves_under() {
         let stand = Stand::new();
-        let program = stand.service.program.to_str().unwrap().to_string();
-        let store = MacosKeychain {
-            program: Box::leak(program.into_boxed_str()),
-        };
+        let store = stand.mac(Duration::from_secs(30));
         for (service, account) in [(NAME, "made-up-provider"), (NAME, "-x"), ("-x", "openai")] {
             assert!(store.set_secret(service, account, SECRET).is_err());
             assert_eq!(store.get_secret(service, account).unwrap(), None);
@@ -744,10 +750,7 @@ exit 0
     #[test]
     fn a_removal_the_macos_program_did_not_do_is_an_error() {
         let stand = Stand::new();
-        let program = stand.service.program.to_str().unwrap().to_string();
-        let store = MacosKeychain {
-            program: Box::leak(program.into_boxed_str()),
-        };
+        let store = stand.mac(Duration::from_secs(30));
         let ends_with = |code: &str| {
             stand.says("delete-generic-password.code", code);
             store
@@ -761,6 +764,7 @@ exit 0
         assert_eq!(ends_with("1"), refused);
         let not_there = MacosKeychain {
             program: "/made-up/not-there",
+            limit: Duration::from_secs(30),
         };
         assert!(not_there.delete_secret(NAME, "openai").is_err());
 
@@ -770,6 +774,52 @@ exit 0
         let why = vault.remove_key("openai").unwrap_err().to_string();
         assert_eq!(why, crate::providers::KEY_NOT_REMOVED);
         vault.remove_key("made-up-provider").unwrap();
+    }
+
+    /// A program that stays, as with a password dialog left open. Without a
+    /// limit on each call these would wait the 60 seconds it stays.
+    #[test]
+    fn every_call_to_the_macos_program_ends_at_its_limit() {
+        let stand = Stand::new();
+        stand.says("sleep", "");
+        stand.says("out", SECRET);
+        let store = stand.mac(Duration::from_secs(5));
+        let start = Instant::now();
+
+        let save = store.set_secret(NAME, "openai", SECRET).unwrap_err();
+        assert!(save.is::<SaveNotAnswered>(), "{save}");
+        assert!(!save.to_string().contains(SECRET));
+        assert!(stand.child_is_gone());
+
+        // Not "no key", although the program said one before it stayed.
+        let read = store.get_secret(NAME, "openai").unwrap_err().to_string();
+        assert_eq!(read, "The macOS keychain could not be read.");
+        assert!(stand.child_is_gone());
+
+        let removal = store.delete_secret(NAME, "openai").unwrap_err().to_string();
+        assert_eq!(removal, "The macOS keychain did not remove the key.");
+        assert!(stand.child_is_gone());
+        assert!(
+            start.elapsed() < Duration::from_secs(50),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_removal_that_took_too_long_is_said_to_be_done_only_where_a_read_shows_it() {
+        let stand = Stand::new();
+        stand.says("delete-generic-password.sleep", "");
+        let store = std::sync::Arc::new(stand.mac(Duration::from_secs(5)));
+        let vault = crate::providers::SecretVault::with_backend(store);
+
+        stand.says("find-generic-password.out", SECRET);
+        let why = vault.remove_key("openai").unwrap_err().to_string();
+        assert_eq!(why, crate::providers::KEY_NOT_REMOVED);
+
+        std::fs::remove_file(stand.dir.path().join("find-generic-password.out")).unwrap();
+        stand.says("find-generic-password.code", "44");
+        vault.remove_key("openai").unwrap();
     }
 
     /// The program would keep the first 8192 bytes and report success.
