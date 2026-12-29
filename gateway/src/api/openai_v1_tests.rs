@@ -205,7 +205,7 @@ async fn a_field_tool_cannot_honour_is_refused_before_anything_happens() {
     let to = stand_in(&e, model).await;
     let function = json!({ "name": MARK, "parameters": { "type": "object" } });
     let fields = [
-        ("tools", json!([ { "type": "function", "function": function } ])),
+        // `tools` is accepted now: see openai_v1_tool_tests.rs.
         ("functions", json!([ function ])),
         ("tool_choice", json!("required")),
         ("tool_choice", json!({ "type": "function", "function": { "name": MARK } })),
@@ -248,9 +248,7 @@ async fn a_message_tool_cannot_honour_is_refused_before_anything_happens() {
         ("messages.content.file", part("file")),
         ("messages.images", json!({ "role": "user", "content": "see", "images": [ MARK ] })),
         ("messages.audio", json!({ "role": "assistant", "content": "a", "audio": { "id": MARK } })),
-        ("messages.role=tool", json!({ "role": "tool", "content": MARK, "tool_call_id": "c1" })),
         ("messages.role=function", json!({ "role": "function", "name": "f", "content": MARK })),
-        ("messages.tool_calls", json!({ "role": "assistant", "content": null, "tool_calls": [ call ] })),
         ("messages.function_call", json!({ "role": "assistant", "content": MARK, "function_call": { "name": MARK } })),
     ];
     for (field, message) in messages {
@@ -260,6 +258,25 @@ async fn a_message_tool_cannot_honour_is_refused_before_anything_happens() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{field}: {answer}");
         assert_eq!(answer, refusal(field), "{field}");
         untouched(&e, &to, field);
+    }
+
+    // A result or a call is read now, and without `tools` asks for them.
+    let without_tools = json!({ "error": {
+        "message": "`messages` holds tool calls or results. Send the same `tools` again with them.",
+        "type": "invalid_request_error",
+        "param": "tools",
+        "code": "invalid_value"
+    }});
+    for message in [
+        json!({ "role": "tool", "content": MARK, "tool_call_id": "c1" }),
+        json!({ "role": "assistant", "content": null, "tool_calls": [ call ] }),
+    ] {
+        let mut body = request(model, json!({}));
+        body["messages"] = json!([ { "role": "user", "content": "hi" }, message ]);
+        let (st, answer) = chat(&e, &body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{message}: {answer}");
+        assert_eq!(answer, without_tools, "{message}");
+        untouched(&e, &to, "history without tools");
     }
 
     let mut body = request(model, json!({}));
@@ -363,7 +380,7 @@ async fn null_and_values_that_change_nothing_pass_and_are_not_named() {
         json!({ "tool_choice": "auto", "function_call": "none", "response_format": { "type": "text" } }),
         json!({ "stream": false, "logprobs": false, "n": 1, "stop": "" }),
         json!({ "top_logprobs": 0, "response_format": { "type": "text", "json_schema": null } }),
-        json!({ "tool_choice": "none", "top_p": 1, "presence_penalty": 0, "frequency_penalty": 0.0, "store": false }),
+        json!({ "tool_choice": "none", "presence_penalty": 0, "frequency_penalty": 0.0, "store": false }),
         json!({ "user": MARK, "metadata": { "k": MARK }, "parallel_tool_calls": true, "stream_options": { "include_usage": true } }),
     ];
     for (i, extra) in harmless.into_iter().enumerate() {
@@ -373,6 +390,10 @@ async fn null_and_values_that_change_nothing_pass_and_are_not_named() {
         assert!(answer["harness_telemetry"].get("diagnostic").is_none(), "{answer}");
         assert_eq!(to.connections(), i + 1);
     }
+    // `top_p` is not passed on, so at 1 too it is named.
+    let (st, answer) = chat(&e, &request(model, json!({ "top_p": 1 }))).await;
+    assert_eq!(st, StatusCode::OK, "{answer}");
+    assert_eq!(answer["harness_telemetry"]["ignored_fields"], json!(["top_p"]));
     // A reply sent back as it came, and empty or null values on a message.
     let before = turns(&e);
     let mut body = request(model, json!({}));

@@ -1,11 +1,13 @@
 //! The OpenAI-compatible routes (#118): `/v1/models` and `/v1/chat/completions`.
 //!
 //! A chat request that asks for something TOOL does not do is answered with
-//! 400. A field that is only left unused is named in the reply.
+//! 400. A field that is only left unused is named in the reply. Tools are
+//! passed on to the model and its calls handed back: TOOL runs none here.
 
 use super::{v1_provider, AppState};
 use crate::db::UsageRecord;
-use crate::providers::{generate_completion, is_local_engine, is_third_party_api, ChatMessage, Declined, GenerationRequest};
+use crate::providers::tool_calls::{self, CallState, Extra, Finish, ToolCall, ToolChoice, ToolContext, ToolDef};
+use crate::providers::{generate_completion, generate_completion_with_tools, is_local_engine, is_third_party_api, ChatMessage, Declined, GenerationRequest};
 use axum::{
     extract::{rejection::JsonRejection, State},
     http::StatusCode,
@@ -98,6 +100,8 @@ struct Understood {
     limit_fields: Vec<&'static str>,
     /// Names of the fields left unused, whichever provider answers.
     ignored: BTreeSet<String>,
+    /// Empty for a request without tools, calls or results.
+    tools: ToolContext,
 }
 
 /// An answer that refuses the request. Its sentence repeats nothing the caller
@@ -227,9 +231,10 @@ fn asks_for(field: &str, value: &Value) -> bool {
 /// Whether leaving this field unused loses nothing, so it is not named.
 fn loses_nothing(field: &str, value: &Value) -> bool {
     match field {
-        "user" | "metadata" | "parallel_tool_calls" | "stream_options" => true,
+        "user" | "metadata" | "stream_options" => true,
+        // `false` asks for one call at a time, which is not passed on.
+        "parallel_tool_calls" => *value == Value::Bool(true),
         "store" => *value == Value::Bool(false),
-        "top_p" => value.as_f64() == Some(1.0),
         "presence_penalty" | "frequency_penalty" => value.as_f64() == Some(0.0),
         "n" => value.as_f64() == Some(1.0),
         // The other checked fields passed [`asks_for`]: their harmless values.
@@ -281,20 +286,154 @@ fn ignored_names(req: &OpenAiV1ChatReq) -> BTreeSet<String> {
 /// Ollama's own spelling), with the field a refusal names.
 const MEDIA_KEYS: [(&str, &str); 2] = [("images", "messages.images"), ("audio", "messages.audio")];
 
-fn chat_message(m: OpenAiV1Message) -> Result<ChatMessage, Refused> {
+/// The keys of `object` that are not read, named under `under`.
+fn unread(object: &serde_json::Map<String, Value>, read: &[&str], under: &str, ignored: &mut BTreeSet<String>) {
+    let unread = object.iter().filter(|(name, value)| !value.is_null() && !read.contains(&name.as_str()));
+    ignored.extend(unread.map(|(name, _)| shown(&format!("{under}.{name}"))));
+}
+
+/// One entry of `tools`. `at` counts from 1: a refusal gives no name.
+fn tool_def(entry: &Value, at: usize, ignored: &mut BTreeSet<String>) -> Result<ToolDef, Refused> {
+    let bad = |message: String| Refused::bad(message, Some("tools"), "invalid_value");
+    let shape = || bad(format!("TOOL could not read entry {at} of `tools`. It needs a `function` with a `name`; `description` is text and `parameters` is a JSON object."));
+    let entry = entry.as_object().ok_or_else(shape)?;
+    if entry.get("type").and_then(Value::as_str) != Some("function") {
+        let message = format!("Entry {at} of `tools` is not of type `function`, the only type TOOL passes on.");
+        return Err(Refused::bad(message, Some("tools"), "unsupported_parameter"));
+    }
+    let function = entry.get("function").and_then(Value::as_object).ok_or_else(shape)?;
+    match function.get("strict") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(_) => {
+            let message = format!("TOOL does not support `strict` yet (entry {at} of `tools`). Leave it out and send the request again.");
+            return Err(Refused::bad(message, Some("tools"), "unsupported_parameter"));
+        }
+    }
+    let name = function.get("name").and_then(Value::as_str).ok_or_else(shape)?.to_string();
+    let description = match function.get("description") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(shape()),
+    };
+    // Left out: the function takes no arguments.
+    let parameters = match function.get("parameters") {
+        None | Some(Value::Null) => json!({ "type": "object", "properties": {} }),
+        Some(schema) if schema.is_object() => schema.clone(),
+        Some(_) => return Err(shape()),
+    };
+    unread(entry, &["type", "function"], "tools", ignored);
+    unread(function, &["name", "description", "parameters", "strict"], "tools.function", ignored);
+    Ok(ToolDef { name, description, parameters })
+}
+
+/// `tools` and `tool_choice`. Without a tool there is nothing to choose from,
+/// so only the values that ask for nothing pass.
+fn tool_fields(
+    rest: &BTreeMap<String, Value>,
+    ignored: &mut BTreeSet<String>,
+) -> Result<(Vec<ToolDef>, Option<ToolChoice>), Refused> {
+    let given = |field: &str| rest.get(field).filter(|v| !v.is_null());
+    let tools = match given("tools") {
+        Some(Value::Array(entries)) => {
+            entries.iter().enumerate().map(|(i, entry)| tool_def(entry, i + 1, ignored)).collect::<Result<Vec<_>, _>>()?
+        }
+        Some(other) if !is_empty(other) => {
+            return Err(Refused::bad("`tools` is not a list.".into(), Some("tools"), "invalid_value"))
+        }
+        _ => Vec::new(),
+    };
+    let choice = given("tool_choice");
+    if tools.is_empty() {
+        return match choice {
+            Some(v) if asks_for("tool_choice", v) => Err(unsupported("tool_choice")),
+            _ => Ok((tools, None)),
+        };
+    }
+    let unread_choice = || {
+        let message = "TOOL reads `tool_choice` as `auto`, `none`, `required` or one named function.";
+        Refused::bad(message.into(), Some("tool_choice"), "invalid_value")
+    };
+    let choice = match choice {
+        None => None,
+        Some(Value::String(word)) => Some(match word.as_str() {
+            "auto" => ToolChoice::Auto,
+            "none" => ToolChoice::None,
+            "required" => ToolChoice::Required,
+            _ => return Err(unread_choice()),
+        }),
+        Some(named) => {
+            let name = (named["type"] == "function").then(|| named["function"]["name"].as_str()).flatten();
+            Some(ToolChoice::Named(name.ok_or_else(unread_choice)?.to_string()))
+        }
+    };
+    Ok((tools, choice))
+}
+
+/// The calls of the assistant message at `at` (from 1).
+fn earlier_calls(value: &Value, at: usize, ignored: &mut BTreeSet<String>) -> Result<Vec<ToolCall>, Refused> {
+    let shape = |n: usize| {
+        let message = format!("TOOL could not read call {n} of message {at}. It needs an `id` and a `function` with a `name` and its `arguments` as a string; a `type` must be `function`.");
+        Refused::bad(message, Some("messages.tool_calls"), "invalid_value")
+    };
+    let calls = value.as_array().ok_or_else(|| shape(1))?;
+    calls
+        .iter()
+        .enumerate()
+        .map(|(j, call)| {
+            let n = j + 1;
+            // A call without `type` is read as a function.
+            let call = call
+                .as_object()
+                .filter(|c| c.get("type").map_or(true, |t| t.is_null() || t == "function"))
+                .ok_or_else(|| shape(n))?;
+            let function = call.get("function").and_then(Value::as_object).ok_or_else(|| shape(n))?;
+            let text = |from: &serde_json::Map<String, Value>, key: &str| {
+                from.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(|| shape(n))
+            };
+            unread(call, &["id", "type", "function"], "messages.tool_calls", ignored);
+            unread(function, &["name", "arguments"], "messages.tool_calls.function", ignored);
+            Ok(ToolCall {
+                id: text(call, "id")?,
+                name: text(function, "name")?,
+                arguments: text(function, "arguments")?,
+                // Only a reply's calls are judged.
+                state: CallState::Good,
+            })
+        })
+        .collect()
+}
+
+/// A message, with the calls it made or the call it answers. `at` counts from 1.
+fn chat_message(
+    m: OpenAiV1Message,
+    at: usize,
+    ignored: &mut BTreeSet<String>,
+) -> Result<(ChatMessage, Option<Extra>), Refused> {
     let role = match m.role.as_str() {
         "system" | "developer" => "system",
         "user" => "user",
         "assistant" => "assistant",
-        "tool" => return Err(unsupported("messages.role=tool")),
+        "tool" => "tool",
         "function" => return Err(unsupported("messages.role=function")),
         _ => {
-            let message = "TOOL understands the message roles system, developer, user and assistant. Change the role and send the request again.";
+            let message = "TOOL understands the message roles system, developer, user, assistant and tool. Change the role and send the request again.";
             return Err(Refused::bad(message.into(), Some("messages.role"), "invalid_value"));
         }
     };
-    if m.tool_calls.is_some_and(|v| !is_empty(&v)) {
-        return Err(unsupported("messages.tool_calls"));
+    let mut extra = None;
+    if let Some(calls) = m.tool_calls.as_ref().filter(|v| !is_empty(v)) {
+        if role != "assistant" {
+            return Err(unsupported("messages.tool_calls"));
+        }
+        extra = Some(Extra::Calls(earlier_calls(calls, at, ignored)?));
+    }
+    if role == "tool" {
+        let call_id = m.rest.get("tool_call_id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        let Some(call_id) = call_id else {
+            let message = format!("Message {at} has the role `tool` and needs a `tool_call_id`.");
+            return Err(Refused::bad(message, Some("messages.tool_call_id"), "invalid_value"));
+        };
+        extra = Some(Extra::ResultFor { call_id: call_id.to_string() });
     }
     if m.function_call.is_some_and(|v| !is_empty(&v)) {
         return Err(unsupported("messages.function_call"));
@@ -322,13 +461,63 @@ fn chat_message(m: OpenAiV1Message) -> Result<ChatMessage, Refused> {
             }
             texts.join("\n")
         }
+        // A message that only makes calls need not say anything.
+        None if matches!(extra, Some(Extra::Calls(_))) => String::new(),
         None => return Err(unreadable()),
     };
-    Ok(ChatMessage { role: role.to_string(), content })
+    Ok((ChatMessage { role: role.to_string(), content }, extra))
+}
+
+/// Everything about tools that is refused before anything is sent or counted.
+/// The call path asks again.
+fn check_tools(provider: &str, tools: &ToolContext, messages: &[ChatMessage]) -> Result<(), Refused> {
+    if tools.is_empty() {
+        return Ok(());
+    }
+    let cannot = |param: &'static str| move |why: String| Refused::bad(why, Some(param), "unsupported_parameter");
+    tool_calls::support(provider).map_err(cannot("tools"))?;
+    tool_calls::choice_support(provider, tools.choice.as_ref()).map_err(cannot("tool_choice"))?;
+    let mut probe = GenerationRequest {
+        provider: provider.to_string(),
+        model_id: String::new(),
+        endpoint: None,
+        privacy_class: String::new(),
+        explanation_level: String::new(),
+        messages: Vec::new(),
+        temperature: 0.0,
+        max_tokens: 0,
+        context_limit: 0,
+    };
+    let invalid = |param: &'static str| move |why: String| Refused::bad(why, Some(param), "invalid_value");
+    if tools.tools.is_empty() {
+        let message = "`messages` holds tool calls or results. Send the same `tools` again with them.";
+        return Err(invalid("tools")(message.into()));
+    }
+    // The definitions by themselves first, to name the field at fault.
+    let definitions = ToolContext { extras: BTreeMap::new(), ..tools.clone() };
+    definitions.check(&probe).map_err(invalid("tools"))?;
+    probe.messages = messages.to_vec();
+    tools.check(&probe).map_err(invalid("messages"))
+}
+
+/// A hidden value where nothing can be cleaned refuses here, so that nothing is
+/// reserved for it. What is sent is cleaned by the call path. Asked only for a
+/// request the privacy level lets out, after the key is read.
+fn check_hidden_values(tools: &ToolContext) -> Result<(), Refused> {
+    let invalid = |param: &'static str| move |why: String| Refused::bad(why, Some(param), "invalid_value");
+    // The definitions by themselves first, to name the field at fault.
+    let definitions = ToolContext { extras: BTreeMap::new(), ..tools.clone() };
+    definitions.redacted().map_err(invalid("tools"))?;
+    tools.redacted().map_err(invalid("messages"))?;
+    Ok(())
 }
 
 fn understood(req: OpenAiV1ChatReq) -> Result<Understood, Refused> {
     for field in CHECKED {
+        // `tool_fields` reads these two.
+        if matches!(field, "tools" | "tool_choice") {
+            continue;
+        }
         if req.rest.get(field).is_some_and(|v| !v.is_null() && asks_for(field, v)) {
             return Err(unsupported(field));
         }
@@ -340,20 +529,29 @@ fn understood(req: OpenAiV1ChatReq) -> Result<Understood, Refused> {
         }
         (a, b) => a.or(b),
     };
-    let ignored = ignored_names(&req);
+    let mut ignored = ignored_names(&req);
+    let (tools, choice) = tool_fields(&req.rest, &mut ignored)?;
     let limit_fields = [("max_tokens", req.max_tokens), ("max_completion_tokens", req.max_completion_tokens)]
         .into_iter()
         .filter_map(|(name, given)| given.map(|_| name))
         .collect();
+    let mut tools = ToolContext { tools, choice, extras: BTreeMap::new() };
+    let mut messages = Vec::with_capacity(req.messages.len());
+    for (i, message) in req.messages.into_iter().enumerate() {
+        let (message, extra) = chat_message(message, i + 1, &mut ignored)?;
+        messages.push(message);
+        tools.extras.extend(extra.map(|extra| (i, extra)));
+    }
     Ok(Understood {
         model: req.model,
-        messages: req.messages.into_iter().map(chat_message).collect::<Result<_, _>>()?,
+        messages,
         temperature: req.temperature,
         max_tokens,
         provider: req.provider,
         privacy_class: req.privacy_class,
         limit_fields,
         ignored,
+        tools,
     })
 }
 
@@ -377,7 +575,7 @@ pub(super) async fn openai_v1_chat_completions(
         Ok(p) => p,
         Err(refused) => return refused.into_response(),
     };
-    if let Err(refused) = check_provider(&provider) {
+    if let Err(refused) = check_provider(&provider).and_then(|()| check_tools(&provider, &req.tools, &req.messages)) {
         return refused.into_response();
     }
 
@@ -446,10 +644,34 @@ async fn v1_call(
         context_limit: 128_000,
     };
 
+    // A request the privacy level keeps in reads no key: a read can make the
+    // system ask the owner.
+    let may_leave = crate::providers::privacy_refusal_for(&gen_req.privacy_class, &provider, None).is_none();
+    if !req.tools.is_empty() && may_leave {
+        // The hidden-value check knows a key once it has been read. A read that
+        // gave none is not tried again: the answer is the call path's own.
+        if is_third_party_api(&provider) && state.vault.get_key(&provider).is_none() {
+            let message = format!("{provider} API key not configured. Add your BYOK key in Settings -> Providers.");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": { "message": message, "type": "upstream_error" } })),
+            )
+                .into_response();
+        }
+        if let Err(refused) = check_hidden_values(&req.tools) {
+            return refused.into_response();
+        }
+    }
+
     // Spend gate (#71) for proxied external apps too.
-    let permit = match crate::spend::RunLimits::from_env()
-        .and_then(|l| crate::spend::reserve(&state.db, &crate::spend::Run::start(&principal.label(), l), &gen_req))
-    {
+    let permit = match crate::spend::RunLimits::from_env().and_then(|l| {
+        let run = crate::spend::Run::start(&principal.label(), l);
+        if req.tools.is_empty() {
+            crate::spend::reserve(&state.db, &run, &gen_req)
+        } else {
+            crate::spend::reserve_with_tools(&state.db, &run, &gen_req, &req.tools)
+        }
+    }) {
         Ok(p) => p,
         Err(e) => {
             crate::trace_log::spend_refused();
@@ -463,8 +685,16 @@ async fn v1_call(
         }
     };
 
-    match generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_load_ms).await {
-        Ok(mut gen_resp) => {
+    // A request without tools goes the way it always has.
+    let answered = if req.tools.is_empty() {
+        generate_completion(&gen_req, &permit, &state.vault, was_warm, cold_load_ms).await.map(|r| (r, None))
+    } else {
+        generate_completion_with_tools(&gen_req, &req.tools, &permit, &state.vault, was_warm, cold_load_ms)
+            .await
+            .map(|t| (t.outcome.response, Some((t.calls, t.finish))))
+    };
+    match answered {
+        Ok((mut gen_resp, called)) => {
             // Cost from the same price row the reservation used (or
             // OpenRouter's billed figure).
             permit.settle(&mut gen_resp.metrics);
@@ -510,6 +740,33 @@ async fn v1_call(
                 telemetry["diagnostic"] = Value::Bool(true);
             }
 
+            let mut message = json!({ "role": "assistant", "content": gen_resp.text });
+            let mut finish = if gen_resp.metrics.cut_off { "length" } else { "stop" };
+            if let Some((calls, ended)) = called {
+                if gen_resp.text.is_empty() {
+                    message["content"] = Value::Null;
+                }
+                finish = match ended {
+                    Finish::Stop => "stop",
+                    Finish::ToolCalls => "tool_calls",
+                    Finish::Length => "length",
+                };
+                let flagged: Vec<Value> = calls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, call)| flag(call.state).map(|reason| json!({ "index": i, "reason": reason })))
+                    .collect();
+                if !flagged.is_empty() {
+                    telemetry["tool_calls_flagged"] = Value::Array(flagged);
+                }
+                if !calls.is_empty() {
+                    message["tool_calls"] = calls
+                        .into_iter()
+                        .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
+                        .collect();
+                }
+            }
+
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -519,11 +776,8 @@ async fn v1_call(
                     "model": gen_resp.model_used,
                     "choices": [{
                         "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": gen_resp.text
-                        },
-                        "finish_reason": if gen_resp.metrics.cut_off { "length" } else { "stop" }
+                        "message": message,
+                        "finish_reason": finish
                     }],
                     "usage": {
                         "prompt_tokens": gen_resp.metrics.input_tokens,
@@ -562,6 +816,22 @@ async fn v1_call(
     }
 }
 
+/// Why a reply's call is not one to act on. `None`: it is.
+fn flag(state: CallState) -> Option<&'static str> {
+    match state {
+        CallState::Good => None,
+        CallState::NotJson => Some("not_json"),
+        CallState::NotAnObject => Some("not_an_object"),
+        CallState::RepeatedKey => Some("repeated_key"),
+        CallState::UnknownName => Some("unknown_name"),
+        CallState::NotAskedFor => Some("not_asked_for"),
+    }
+}
+
 #[cfg(test)]
 #[path = "openai_v1_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "openai_v1_tool_tests.rs"]
+mod tool_tests;

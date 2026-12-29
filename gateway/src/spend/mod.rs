@@ -372,8 +372,6 @@ impl<'a> Ask<'a> {
 
     /// Same as `for_request`, with what `tools` adds to the body, measured on
     /// what the functions that write it produce, after the same egress walk.
-    // For `/v1/chat/completions`, which follows.
-    #[allow(dead_code)]
     pub fn for_request_with_tools(req: &'a GenerationRequest, tools: &ToolContext) -> Self {
         let mut ask = Self::for_request(req);
         ask.est_input_tokens = ask.est_input_tokens.saturating_add(tool_token_bound(req, tools));
@@ -474,8 +472,6 @@ pub fn reserve_with_history(
 }
 
 /// `reserve` for a call that sends tools, calls or results with `req`.
-// For `/v1/chat/completions`, which follows.
-#[allow(dead_code)]
 pub fn reserve_with_tools(
     db: &Database,
     run: &Run,

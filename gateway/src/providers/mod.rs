@@ -1388,8 +1388,6 @@ struct ToolSlot<'a> {
 /// a provider that takes no tools, is refused and nothing is sent: never a
 /// call without the tools. The permit is one reserved with the tools
 /// (`spend::reserve_with_tools`).
-// No caller yet: `/v1/chat/completions` follows.
-#[allow(dead_code)]
 pub async fn generate_completion_with_tools(
     req: &GenerationRequest,
     tools: &tool_calls::ToolContext,
