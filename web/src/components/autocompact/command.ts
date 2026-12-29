@@ -11,19 +11,19 @@ const MOST = 85;
 const USAGE = `Use /autocompact, /autocompact on, /autocompact off, or /autocompact and a percent from 1 to ${MOST}. Nothing was changed.`;
 
 /** Where the next message goes, or why that is not known. */
-export type NextModel = { provider: string; model_id: string } | { unknown: string };
+export type NextModel = { provider: string; model_id: string; endpoint?: string } | { unknown: string };
 
 /** As the panel is told it: the pin or the picked model, or what Automatic picked. */
 export function nextModel(
   chat: { autoUnknown: boolean; pinUnread: boolean; autoOn: boolean },
-  picked: { provider: string; model_id: string } | null | undefined,
-  selected: { provider: string; model_id: string },
+  picked: { provider: string; model_id: string; endpoint?: string } | null | undefined,
+  selected: { provider: string; model_id: string; endpoint?: string },
 ): NextModel {
   if (chat.pinUnread) return { unknown: "the chat's pinned model could not be read" };
   if (chat.autoUnknown) return { unknown: 'it could not be read whether this chat is on Automatic' };
   const model = chat.autoOn ? picked : selected;
   if (!model) return { unknown: 'Automatic has not picked a model for this chat yet' };
-  return { provider: model.provider, model_id: model.model_id };
+  return { provider: model.provider, model_id: model.model_id, endpoint: model.endpoint };
 }
 
 /** What to tell the owner; `failed` when the command is worth typing again. */

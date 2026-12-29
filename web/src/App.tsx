@@ -257,7 +257,7 @@ export default function App() {
   const [, setAutoSeen] = useState(0);
   const [autos] = useState(() => autoChats((input, init) => fetch(input, init), () => setAutoSeen((n) => n + 1)));
   /** What Automatic picked for the last message sent from here. */
-  const [autoPick, setAutoPick] = useState<{ sid: string; line: string; provider: string; model_id: string } | null>(null);
+  const [autoPick, setAutoPick] = useState<{ sid: string; line: string; provider: string; model_id: string; endpoint?: string } | null>(null);
   /** The send that has not left yet, so Stop ends it here and nothing follows. */
   const unsent = useRef<AbortController | null>(null);
   const stops = useRef(0);
@@ -1327,7 +1327,7 @@ export default function App() {
         return;
       }
       if ('model' in target && target.line) {
-        setAutoPick({ sid, line: target.line, provider: target.model.provider, model_id: target.model.model_id });
+        setAutoPick({ sid, line: target.line, provider: target.model.provider, model_id: target.model.model_id, endpoint: target.model.endpoint });
       }
 
       let streamError: string | null = null;
@@ -2091,6 +2091,7 @@ export default function App() {
                     chatName={sessions.find((s) => s.id === activeSessionId)?.title ?? 'This chat'}
                     provider={(auto.unknown && !pinModel) || pinUnread ? undefined : autoOn ? pickHere?.provider : selectedModel.provider}
                     modelId={(auto.unknown && !pinModel) || pinUnread ? undefined : autoOn ? pickHere?.model_id : selectedModel.model_id}
+                    endpoint={autoOn ? pickHere?.endpoint : selectedModel.endpoint}
                   />
                 </div>
               )}

@@ -285,6 +285,7 @@ export function HomeScreen(props: Props) {
               chatName={chatName}
               provider={(auto.unknown && !chat.pinModel) || chat.pinUnread ? undefined : autoOn ? picked?.provider : chat.selected.provider}
               modelId={(auto.unknown && !chat.pinModel) || chat.pinUnread ? undefined : autoOn ? picked?.model_id : chat.selected.model_id}
+              endpoint={autoOn ? picked?.endpoint : chat.selected.endpoint}
             />
           </div>
         </Sheet>
