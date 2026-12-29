@@ -1,0 +1,5 @@
+/* The Agents page's fields in its own colours, so they can be read in the light
+   and the dark look. `:where` adds no weight: a field with its own class or
+   background keeps it. */
+:where(.bot-page) input, :where(.bot-page) select, :where(.bot-page) textarea, :where(.bot-page) option { color: var(--text-primary); background-color: var(--bg-surface); }
+:where(.bot-page) ::placeholder { color: color-mix(in srgb, var(--text-muted) 75%, var(--text-primary)); }

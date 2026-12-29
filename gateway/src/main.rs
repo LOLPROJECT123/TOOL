@@ -39,6 +39,7 @@ mod model_picker;
 mod notices;
 mod offline;
 mod packages;
+mod page_rules;
 mod plan_usage;
 mod policy;
 mod pr_feedback;

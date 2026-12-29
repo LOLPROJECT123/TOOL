@@ -2,6 +2,7 @@
 
 ## 1. Zero-Fee PWA (iOS / iPadOS / Android / Desktop)
 `web/public/manifest.webmanifest` and `web/public/sw.js` are bundled into `web/dist` and served by `harnessd`.
+The page loads only TOOL's own files: `harnessd` says so to the browser with each of them, so scripts and styles go in files, not into the page.
 - **iPhone / iPad:** Open the Harness URL in Safari → **Share → Add to Home Screen** (no $99/yr Apple Developer Program fee required).
 - **Android / Desktop:** Click **Install App** in the browser address bar.
 

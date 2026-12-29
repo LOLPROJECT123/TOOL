@@ -114,8 +114,10 @@ test('an answer that comes late leaves a dialog opened again as it is', async ()
 });
 
 test('the fields on the page take its colours', () => {
-  const source = readFileSync(new URL('./AgentHubView.tsx', import.meta.url), 'utf8');
-  assert.match(source, /className="bot-page"[^\n]*\n\s*<style>\{FIELD_COLOURS\}<\/style>/);
+  const view = readFileSync(new URL('./AgentHubView.tsx', import.meta.url), 'utf8');
+  assert.match(view, /^import '\.\/botFields\.css';/m);
+  assert.match(view, /className="bot-page"/);
+  const source = readFileSync(new URL('./botFields.css', import.meta.url), 'utf8');
   assert.match(source, /:where\(\.bot-page\) input, :where\(\.bot-page\) select, :where\(\.bot-page\) textarea, :where\(\.bot-page\) option \{ color: var\(--text-primary\); background-color: var\(--bg-surface\); \}/);
   assert.match(source, /:where\(\.bot-page\) ::placeholder \{ color:/);
   // A rule that names the class outright would outweigh a field's own.

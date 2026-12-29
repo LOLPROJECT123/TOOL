@@ -1,5 +1,5 @@
-const CACHE_NAME = 'harness-pwa-v2';
-const SHELL_ASSETS = ['/', '/index.html', '/manifest.webmanifest'];
+const CACHE_NAME = 'harness-pwa-v3';
+const SHELL_ASSETS = ['/', '/index.html', '/manifest.webmanifest', '/look.js', '/register-worker.js'];
 
 const fresh = (urls) => urls.map((u) => new Request(u, { cache: 'reload' }));
 
@@ -37,8 +37,10 @@ self.addEventListener('fetch', (event) => {
   if (/^\/(api|v1)(\/|$)/.test(url.pathname)) {
     return;
   }
-  // A page load asks the server again, so an update shows up by itself.
-  const options = event.request.mode === 'navigate' ? { cache: 'no-cache' } : undefined;
+  // A page load asks the server again, so an update shows up by itself, and so
+  // do the files whose names an update does not change.
+  const again = event.request.mode === 'navigate' || SHELL_ASSETS.includes(url.pathname);
+  const options = again ? { cache: 'no-cache' } : undefined;
   event.respondWith(
     fetch(event.request, options)
       .then((resp) => {
