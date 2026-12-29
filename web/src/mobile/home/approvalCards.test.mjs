@@ -373,8 +373,7 @@ describe('the approvals sheet', () => {
     assert.ok(words(view.tree).includes(`Expires: ${expiryText('2026-12-27T08:00:00Z')}`));
     assert.doesNotMatch(expiryText('2026-12-27T08:00:00Z'), /T08/);
     assert.equal(expiryText('soon'), 'soon');
-    assert.match(words(view.tree), /only the owner can read it.*GET \/api\/approvals.*no screen of TOOL shows it/i);
-    assert.match(words(view.tree), /owner's token \(see README\)/);
+    assert.match(words(view.tree), /only the owner can read it.*Terminal tab.*under Needs you, in “Requests and codes”, choose Show code/i);
     assert.match(words(view.tree), /only the newest 50 requests/);
     view.unmount();
   });

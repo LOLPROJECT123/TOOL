@@ -39,7 +39,7 @@ export const TerminalApprovalRow: React.FC<{
   const noteId = note ? `term-note-${entryId}` : undefined;
   return (
     <div className="term-approval-row">
-      <label htmlFor={inputId}>Enter the single-use code from your approvals inbox / daemon log:</label>
+      <label htmlFor={inputId}>Enter the single-use code (Terminal tab, under Needs you, in “Requests and codes”: Show code):</label>
       {note ? (
         <span id={noteId} style={{ flexBasis: '100%', color: '#94a3b8' }}>
           {note}
@@ -121,10 +121,10 @@ export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
             id,
             command: cmd,
             status: 'approval_required',
-            stdout: data.reason || 'This command needs your one-time 4-character approval code before running.',
+            stdout: data.reason || 'This command needs your one-time 8-character approval code before running.',
             approvalId: data.approval?.id,
             bindingNote: typeof data.approval?.binding_note === 'string' ? data.approval.binding_note : undefined,
-            summary: 'Waiting for owner approval code (see approvals inbox / daemon log)', 
+            summary: 'Waiting for owner approval code (see “Requests and codes” under Needs you)',
             ts: new Date().toLocaleTimeString(),
           },
         ]);
@@ -175,8 +175,8 @@ export const CodexTerminalDrawer: React.FC<CodexTerminalDrawerProps> = ({
     const code = (approvalInput[entry.id] || '').trim();
     if (!code) return;
     try {
-      // Approval separation: the code comes from the owner's approvals
-      // inbox / daemon log (never from the exec response). Re-run the
+      // Approval separation: the code comes from the owner's list of waiting
+      // requests (never from the exec response). Re-run the
       // original command presenting the single-use code.
       const res = await fetch('/api/sandbox/exec', {
         method: 'POST',

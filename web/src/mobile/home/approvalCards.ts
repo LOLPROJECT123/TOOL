@@ -40,9 +40,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 export const UNKNOWN_OUTCOME = 'It is not known whether the decision went through. Look at the list before you try again.';
 
-/** Each request has its own code, and no screen shows it. */
+/** Each request has its own code; the owner reads it on the computer. */
 export const CODE_WHERE =
-  "Each request has its own code, used once. Only the owner can read it, in the approvals list of the computer that runs TOOL (GET /api/approvals). That address needs the owner's token (see README) and lists only the newest 50 requests; no screen of TOOL shows it yet.";
+  'Each request has its own code, used once. Only the owner can read it, on the computer that runs TOOL: in the full layout, open the Terminal tab and, under Needs you, in “Requests and codes”, choose Show code. It lists only the newest 50 requests.';
 
 export const NO_LONGER_WAITS =
   'This request no longer waits: it was decided, used or has expired. This says nothing about an earlier press.';
