@@ -224,7 +224,8 @@ mod vault {
             };
             if let Some((_, arrive, wait)) = taken {
                 arrive.send(()).unwrap();
-                wait.recv_timeout(PATIENCE).expect("never let go");
+                // Longer than a test waits for anything else meanwhile.
+                wait.recv_timeout(3 * PATIENCE).expect("never let go");
             }
         }
 
@@ -454,6 +455,92 @@ mod vault {
         store.silent_on_save.store(true, SeqCst);
         assert_eq!(vault.save(ONE, NEW.into()).earlier, unchecked);
         assert_eq!(asked(&store), ["set"]);
+    }
+
+    fn one_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    /// Whether the runtime's one worker gets to something else.
+    fn answers(runtime: &tokio::runtime::Runtime) -> bool {
+        let (answer, answered) = channel();
+        runtime.spawn(async move { answer.send(()) });
+        answered.recv_timeout(PATIENCE).is_ok()
+    }
+
+    #[test]
+    fn other_work_goes_on_while_the_store_is_at_a_call() {
+        for (call, removing) in [("get", false), ("set", false), ("delete", true)] {
+            let (vault, store) = setup();
+            if call != "set" {
+                store.put(ONE, OLD);
+            }
+            let runtime = one_worker();
+            let (arrived, go) = store.hold(call);
+            let held = runtime.spawn(async move {
+                match call {
+                    "get" => assert_eq!(vault.stored_key(ONE).as_deref(), Some(OLD)),
+                    _ if removing => vault.remove_key(ONE).unwrap(),
+                    _ => assert!(vault.set_key(ONE, NEW.into())),
+                }
+            });
+            arrived.recv_timeout(PATIENCE).unwrap();
+            let other = answers(&runtime);
+            go.send(()).unwrap();
+            runtime.block_on(held).unwrap();
+            assert!(other, "{call} held up other work");
+        }
+    }
+
+    #[test]
+    fn other_work_goes_on_while_a_second_save_waits_for_the_first() {
+        let (vault, store) = setup();
+        let runtime = one_worker();
+        let (arrived, go) = store.hold("set");
+        let one = vault.clone();
+        let first = runtime.spawn(async move { one.set_key(ONE, OLD.into()) });
+        arrived.recv_timeout(PATIENCE).unwrap();
+        let (started, has_started) = channel();
+        let two = vault.clone();
+        // Nothing is awaited between the word and the save.
+        let second = runtime.spawn(async move {
+            started.send(()).unwrap();
+            two.set_key(ONE, NEW.into())
+        });
+        let reached = has_started.recv_timeout(PATIENCE).is_ok();
+        let other = reached && answers(&runtime);
+        go.send(()).unwrap();
+        assert!(runtime.block_on(first).unwrap());
+        assert!(runtime.block_on(second).unwrap());
+        assert!(other, "the waiting save held up other work");
+        assert_eq!(vault.stored_key(ONE).as_deref(), Some(NEW));
+    }
+
+    #[test]
+    fn the_store_is_used_as_before_off_a_runtime_of_many_threads() {
+        let each_call = || {
+            let (vault, store) = setup();
+            assert!(vault.set_key(ONE, NEW.into()));
+            vault.remove_key(ONE).unwrap();
+            store.put(ONE, OLD);
+            assert_eq!(vault.stored_key(ONE).as_deref(), Some(OLD));
+        };
+        // No runtime.
+        each_call();
+        let one_thread = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        one_thread.block_on(async { each_call() });
+        // A thread for blocking work, of either kind of runtime.
+        one_thread
+            .block_on(one_thread.spawn_blocking(each_call))
+            .unwrap();
+        let many = one_worker();
+        many.block_on(many.spawn_blocking(each_call)).unwrap();
+        many.block_on(async { each_call() });
     }
 
     #[test]
