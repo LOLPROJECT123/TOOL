@@ -142,9 +142,9 @@ fn a_failed_reading_task_gives_a_fixed_sentence() {
     assert_eq!(failed["can_tell"], false);
 }
 
-const OWNER: &str = "owner-test-token-0123456789abcdef01234567";
+pub(super) const OWNER: &str = "owner-test-token-0123456789abcdef01234567";
 
-fn app_state(data: &std::path::Path) -> crate::api::AppState {
+pub(super) fn app_state(data: &std::path::Path) -> crate::api::AppState {
     let mut cfg = crate::config::GatewayConfig::default();
     cfg.data_dir = data.to_path_buf();
     cfg.db_path = data.join("harness.db");

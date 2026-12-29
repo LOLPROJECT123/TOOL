@@ -279,6 +279,14 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS pairing_codes_id ON pairing_codes(code_id);")?;
+    // The one address a phone's token may be used from over a private network.
+    // Tokens made on this computer have none.
+    let has: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name = 'bound_address'")?
+        .exists([])?;
+    if !has {
+        conn.execute_batch("ALTER TABLE device_tokens ADD COLUMN bound_address TEXT")?;
+    }
     delegation::migrate(conn)
 }
 
@@ -404,6 +412,27 @@ fn resolve_device(db: &Database, hash: &str, now: i64) -> Option<Principal> {
     }
     let scopes: Vec<DeviceScope> = serde_json::from_str(&scopes_json).ok()?;
     Some(Principal::Device(DevicePrincipal { id, name, scopes, expires_at }))
+}
+
+/// The address a phone's token is bound to. `None`: bound to none, or it could
+/// not be read. Only the phone's router asks, and only tests build that so far.
+#[cfg(test)]
+pub fn device_address(db: &Database, id: &str) -> Option<std::net::IpAddr> {
+    let text: Option<String> = db
+        .with_conn(|c| {
+            Ok(c.query_row("SELECT bound_address FROM device_tokens WHERE id = ?1", params![id], |r| r.get(0))?)
+        })
+        .ok()?;
+    text?.parse().ok()
+}
+
+/// Stands in for pairing, which does not exist yet.
+#[cfg(test)]
+pub fn bind_device(db: &Database, id: &str, address: std::net::IpAddr) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute("UPDATE device_tokens SET bound_address = ?1 WHERE id = ?2", params![address.to_string(), id])?;
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -49,6 +49,8 @@ mod context;
 mod context_tests;
 mod phone;
 #[cfg(test)]
+pub(crate) use phone::device_routes as phone_device_routes;
+#[cfg(test)]
 mod reply_wait_tests;
 #[cfg(test)]
 mod shortened_tests;

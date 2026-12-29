@@ -56,3 +56,5 @@ hands-ci-screen-tests = ["windows/Win32_Security", "windows/Win32_System_Threadi
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# A paused clock, for tests of time limits.
+tokio = { version = "1", features = ["test-util"] }

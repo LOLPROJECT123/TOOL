@@ -4,6 +4,11 @@
 pub mod checks;
 pub mod interfaces;
 mod routes;
+// Nothing listens for a phone yet, so only tests build the router.
+#[cfg(test)]
+mod router;
+#[cfg(test)]
+mod router_tests;
 #[cfg(test)]
 mod routes_tests;
 #[cfg(test)]
