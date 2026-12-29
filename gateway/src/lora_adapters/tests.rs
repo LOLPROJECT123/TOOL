@@ -830,3 +830,39 @@ async fn chats_reach_the_engine_only_for_a_usable_adapter() {
     let audits = e.db.list_audit_log().unwrap();
     assert!(audits.iter().any(|a| a["outcome"] == "blocked_lora_adapter"));
 }
+
+#[test]
+fn manifest_rejects_entity_exclusion_licenseref_mitnc_and_revenue_capped_spdx() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = dir.path().join("adapter.gguf");
+    for spdx in [
+        "MITNC-1.0",
+        "LicenseRef-Custom",
+        "licenseref-proprietary",
+        "FSL-1.1-MIT",
+        "PolyForm-Noncommercial-1.0.0",
+        "BSL-1.0",
+        "SSPL-1.0",
+        "CC-BY-NC-4.0",
+        "CC-BY-ND-4.0",
+        "MIT-Excluded-Party",
+        "No-Anthropic-1.0",
+        "Custom-Revenue-Cap",
+    ] {
+        let mut m = manifest("bad-lic", &adapter, "bad-lic-id");
+        m.license_chain[1].spdx = spdx.into();
+        let err = m.validate().expect_err(&format!("expected rejection for {spdx}"));
+        assert!(err.contains("not allowed"), "{spdx}: {err}");
+    }
+
+    // Valid SPDX IDs and SHA-256 hex formats still pass manifest validation.
+    let mut ok = manifest("good-lic", &adapter, "good-lic-id");
+    ok.expected_sha256 = Some("a".repeat(64));
+    assert!(ok.validate().is_ok());
+
+    ok.expected_sha256 = Some("z".repeat(64));
+    assert!(ok.validate().is_err());
+
+    ok.expected_sha256 = Some("a".repeat(63));
+    assert!(ok.validate().is_err());
+}
