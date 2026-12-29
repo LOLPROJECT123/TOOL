@@ -110,7 +110,7 @@ pub(crate) struct Rig {
     model: PathBuf,
     checker: Checker,
     app: Router,
-    _dir: tempfile::TempDir,
+    _dir: crate::test_folders::Folder,
 }
 
 fn app_for(state: &AppState, checker: Checker) -> Router {
@@ -120,7 +120,7 @@ fn app_for(state: &AppState, checker: Checker) -> Router {
 
 impl Rig {
     pub(crate) async fn with_limits(limits: Limits) -> Rig {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let state = app_state(&data);
@@ -737,7 +737,7 @@ async fn no_key_and_no_text_of_the_model_is_kept_shown_or_logged() {
 
 #[tokio::test]
 async fn only_the_owner_can_use_the_routes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = app_state(dir.path());
     let app = crate::api::build_router(state.clone());
     assert_eq!(call(&app, "GET", "/api/engine-check", ROOT, None).await.0, StatusCode::OK);

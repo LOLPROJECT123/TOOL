@@ -97,12 +97,12 @@ struct T {
     state: AppState,
     host: Host,
     app: Router,
-    dir: tempfile::TempDir,
+    dir: crate::test_folders::Folder,
 }
 
 /// A running, ready server with `change` applied to a plain start.
 async fn setup_with(change: impl FnOnce(&mut StartRequest)) -> T {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let state = app_state(&data);
@@ -860,7 +860,7 @@ async fn only_one_changed_setting_and_known_fields_are_taken() {
 
 #[tokio::test]
 async fn only_the_owner_can_use_the_routes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = app_state(dir.path());
     let app = crate::api::build_router(state.clone());
     assert_eq!(call(&app, "GET", "/api/engine-measure", ROOT, None).await.0, StatusCode::OK);

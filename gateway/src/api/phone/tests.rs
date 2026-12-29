@@ -19,7 +19,7 @@ const ROOT: &str = "rootPHONEtestdatadirtoken0123456789abcdef";
 struct Env {
     state: AppState,
     app: Router,
-    _dir: tempfile::TempDir,
+    _dir: crate::test_folders::Folder,
 }
 
 fn env() -> Env {
@@ -50,7 +50,7 @@ fn env() -> Env {
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
     let app = crate::api::build_router(state.clone());
-    Env { _dir: dir, state, app }
+    Env { _dir: dir.into(), state, app }
 }
 
 async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, String) {
