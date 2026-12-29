@@ -41,12 +41,17 @@ export type ActionName =
   | 'skills'
   | 'memory'
   | 'agents'
-  | 'eval';
+  | 'eval'
+  | 'tasks'
+  | 'context'
+  | 'voice';
 
 /** What came of copying the chat: why it wasn't, or what to tell the owner. */
 export type BranchResult = { problem: string } | { note: string };
 
-export type SlashActions = Record<ActionName, () => void> & {
+export type SlashActions = Record<Exclude<ActionName, 'tasks'>, () => void> & {
+  /** Left out where there is no tasks page; the command then says where it is. */
+  tasks?: () => void;
   btw: (question: string) => void;
   /** Left out where the app can't open the copy; the command then isn't listed. */
   branch?: (name: string) => Promise<BranchResult>;
@@ -211,6 +216,10 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
     }
     if (name === 'autocompact') {
       void autoCompact(args);
+      return;
+    }
+    if (name === 'tasks' && !actions.tasks) {
+      setNotice({ for: textRef.current, message: '/tasks works in the phone layout, on its Agent tab. This layout has no tasks page.' });
       return;
     }
     setText('');

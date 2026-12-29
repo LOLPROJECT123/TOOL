@@ -34,6 +34,11 @@ fn double_slash_and_paths_are_ordinary_messages() {
 fn near_matches_and_no_name_is_used_twice() {
     assert_eq!(near("aprovals"), vec!["approvals"]);
     assert!(near("sett").contains(&"settings"));
+    for name in ["tasks", "context", "voice"] {
+        let found = lookup(name).unwrap_or_else(|| panic!("/{name} is missing"));
+        assert!(!found.takes_args, "/{name}");
+        assert_eq!(found.group, "Go to", "/{name}");
+    }
     assert!(near("zzzzzzzz").is_empty());
     let mut names: Vec<&str> =
         COMMANDS.iter().flat_map(|c| std::iter::once(c.name).chain(c.aliases.iter().copied())).collect();

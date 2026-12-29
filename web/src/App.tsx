@@ -1616,6 +1616,8 @@ export default function App() {
       memory: () => setTab('terminal'),
       agents: () => setTab('agents'),
       eval: () => setTab('benchmark'),
+      context: () => setTab('context'),
+      voice: () => setTab('settings'),
       btw: (question) => {
         if (!activeSessionId) return;
         setPassage(null);

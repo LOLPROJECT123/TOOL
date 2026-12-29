@@ -21,11 +21,16 @@ one with the arrow keys or the mouse.
 | `/btw`, `/side` | Ask a side question |
 | `/branch [name]`, `/fork` | Copy this chat and go on in the copy |
 | `/model` | Jump to the model picker |
-| `/settings`, `/config` | Open Settings |
-| `/usage` | Open usage and cost figures |
-| `/approvals`, `/skills`, `/memory` | Open Terminal & Sandbox |
-| `/agents` | Open the agents page |
-| `/eval` | Open the Eval Arena |
+| `/settings`, `/config` | Open Settings (on the phone, the phone's own settings screen) |
+| `/usage` | Open usage and cost figures: Metrics & Usage, or Usage and limits on the phone |
+| `/approvals` | Full layout: open Terminal & Sandbox. The phone layout says where waiting approvals are |
+| `/skills` | Full layout: open Terminal & Sandbox. Phone layout: open Plugins |
+| `/memory` | Full layout: open Terminal & Sandbox. Phone layout: open the memory notes in Settings |
+| `/agents` | Full layout: open the agents page. The phone layout says it is not there |
+| `/eval` | Full layout: open the Eval Arena. The phone layout says it is not there |
+| `/tasks` | Phone layout: open the Agent tab. The full layout says it has no tasks page |
+| `/context` | Full layout: open the Context page. The phone layout says it is not there |
+| `/voice` | Phone layout: open Voice. Full layout: open Settings, where voice is set up |
 | `/queue` | Show messages waiting to be sent in this chat |
 
 Approved skills also appear as `$name`. Choosing one turns it on for this chat.
