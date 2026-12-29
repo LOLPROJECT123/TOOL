@@ -329,6 +329,151 @@ mod vault {
         assert_eq!(vault.stored_key("openai").as_deref(), Some("sk-made\tup"));
     }
 
+    /// A store that fails where it is told to and notes what it was asked.
+    #[derive(Default)]
+    struct Failing {
+        inner: MemoryFallbackKeychain,
+        refuses_save: AtomicBool,
+        silent_on_save: AtomicBool,
+        refuses_read: AtomicBool,
+        refuses_removal: AtomicBool,
+        forgets_at_restart: AtomicBool,
+        asked: Mutex<Vec<&'static str>>,
+    }
+
+    impl Failing {
+        fn note(&self, call: &'static str, fails: &AtomicBool) -> Result<()> {
+            self.asked.lock().unwrap().push(call);
+            match fails.load(SeqCst) {
+                true => Err(anyhow!("made-up failure")),
+                false => Ok(()),
+            }
+        }
+
+        fn has(&self) -> Option<String> {
+            self.inner.get_secret(KEYCHAIN_SERVICE_NAME, ONE).unwrap()
+        }
+    }
+
+    impl KeychainBackend for Failing {
+        fn label(&self) -> &'static str {
+            "failing"
+        }
+        fn is_persistent(&self) -> bool {
+            !self.forgets_at_restart.load(SeqCst)
+        }
+        fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+            let noted = self.note("set", &self.refuses_save);
+            if self.silent_on_save.load(SeqCst) {
+                return Err(super::super::SaveNotAnswered.into());
+            }
+            noted?;
+            self.inner.set_secret(service, account, secret)
+        }
+        fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+            self.note("get", &self.refuses_read)?;
+            self.inner.get_secret(service, account)
+        }
+        fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
+            self.note("delete", &self.refuses_removal)?;
+            self.inner.delete_secret(service, account)
+        }
+    }
+
+    /// A vault on a store with `earlier` saved, which refuses the next save.
+    fn refusing(earlier: Option<&str>) -> (SecretVault, Arc<Failing>) {
+        let store = Arc::new(Failing::default());
+        if let Some(key) = earlier {
+            store
+                .inner
+                .set_secret(KEYCHAIN_SERVICE_NAME, ONE, key)
+                .unwrap();
+        }
+        store.refuses_save.store(true, SeqCst);
+        (SecretVault::with_backend(store.clone()), store)
+    }
+
+    fn asked(store: &Failing) -> Vec<&'static str> {
+        std::mem::take(&mut *store.asked.lock().unwrap())
+    }
+
+    #[test]
+    fn a_key_that_is_replaced_by_one_the_store_will_not_take_is_removed() {
+        let (vault, store) = refusing(Some(OLD));
+        let saved = vault.save(ONE, NEW.into());
+        assert!(!saved.kept);
+        assert_eq!(saved.earlier, Some(crate::providers::EARLIER_KEY_REMOVED));
+        assert_eq!(store.has(), None);
+        assert_eq!(asked(&store), ["set", "get", "delete"]);
+        assert_eq!(vault.stored_key(ONE).as_deref(), Some(NEW));
+
+        // With none saved there is none to remove.
+        let (vault, store) = refusing(None);
+        assert_eq!(vault.save(ONE, NEW.into()).earlier, None);
+        assert_eq!(asked(&store), ["set", "get"]);
+
+        // The same key again is there already, so it is kept.
+        let (vault, store) = refusing(Some(NEW));
+        let saved = vault.save(ONE, NEW.into());
+        assert!(saved.kept);
+        assert_eq!(saved.earlier, None);
+        assert_eq!(store.has().as_deref(), Some(NEW));
+        assert_eq!(asked(&store), ["set", "get"]);
+    }
+
+    #[test]
+    fn a_store_that_forgets_at_a_restart_is_not_asked_about_an_earlier_key() {
+        let (vault, store) = refusing(Some(OLD));
+        store.forgets_at_restart.store(true, SeqCst);
+        let saved = vault.save(ONE, NEW.into());
+        assert!(!saved.kept);
+        assert_eq!(saved.earlier, None);
+        assert_eq!(asked(&store), ["set"]);
+        assert_eq!(store.has().as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn an_earlier_key_that_may_still_be_there_is_told() {
+        let (vault, store) = refusing(Some(OLD));
+        store.refuses_removal.store(true, SeqCst);
+        let saved = vault.save(ONE, NEW.into());
+        assert_eq!(saved.earlier, Some(crate::providers::EARLIER_KEY_STAYS));
+        assert_eq!(store.has().as_deref(), Some(OLD));
+        assert_eq!(vault.stored_key(ONE).as_deref(), Some(NEW));
+        // The removal is checked with a read before anything is said.
+        assert_eq!(asked(&store), ["set", "get", "delete", "get"]);
+
+        let unchecked = Some(crate::providers::EARLIER_KEY_UNCHECKED);
+        let (vault, store) = refusing(Some(OLD));
+        store.refuses_read.store(true, SeqCst);
+        assert_eq!(vault.save(ONE, NEW.into()).earlier, unchecked);
+        assert_eq!(asked(&store), ["set", "get"]);
+
+        // A store that did not answer is not asked again.
+        let (vault, store) = refusing(Some(OLD));
+        store.silent_on_save.store(true, SeqCst);
+        assert_eq!(vault.save(ONE, NEW.into()).earlier, unchecked);
+        assert_eq!(asked(&store), ["set"]);
+    }
+
+    #[test]
+    fn a_save_that_replaces_nothing_asks_the_store_as_before() {
+        let (vault, store) = refusing(Some(OLD));
+        store.refuses_save.store(false, SeqCst);
+        let saved = vault.save(ONE, NEW.into());
+        assert!(saved.kept);
+        assert_eq!(saved.earlier, None);
+        assert_eq!(asked(&store), ["set"]);
+
+        // Where a key is saved only if none is there.
+        let (vault, store) = refusing(None);
+        assert_eq!(
+            vault.set_key_if_absent(ONE, NEW.into()).unwrap(),
+            Some(false)
+        );
+        assert_eq!(asked(&store), ["get", "set"]);
+    }
+
     #[test]
     fn another_key_is_read_while_a_save_or_a_removal_waits_in_the_store() {
         for (call, key) in [("set", NEW), ("delete", "")] {
@@ -736,7 +881,11 @@ exit 0
         stand.says("sleep", "");
         stand.service.limit = Duration::from_secs(2);
         let start = Instant::now();
-        assert!(stand.service.set_secret(NAME, "openai", SECRET).is_err());
+        let late = stand
+            .service
+            .set_secret(NAME, "openai", SECRET)
+            .unwrap_err();
+        assert!(late.is::<SaveNotAnswered>(), "{late}");
         assert!(stand.child_is_gone());
         assert!(stand.service.get_secret(NAME, "openai").is_err());
         assert!(stand.child_is_gone());

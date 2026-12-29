@@ -19,7 +19,7 @@ mod prefix_tests;
 mod privacy_gate_tests;
 
 use anyhow::{anyhow, Result};
-use keychain::{default_keychain_backend, KeychainBackend, KEYCHAIN_SERVICE_NAME};
+use keychain::{default_keychain_backend, KeychainBackend, SaveNotAnswered, KEYCHAIN_SERVICE_NAME};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -307,6 +307,21 @@ pub struct SecretVault {
 const KEY_NOT_REMOVED: &str =
     "The key could not be removed from this computer's key store. It is still saved there.";
 
+/// What the owner is told when a new key was not stored: what became of the one
+/// it replaces.
+const EARLIER_KEY_REMOVED: &str = "The earlier key was removed from this computer's key store.";
+const EARLIER_KEY_STAYS: &str =
+    "The earlier key is still saved in this computer's key store, and will be used after a restart.";
+const EARLIER_KEY_UNCHECKED: &str = "The key store could not be checked for an earlier key. If one is saved there, it will be used after a restart.";
+
+/// What came of saving a key.
+pub struct Saved {
+    /// The system's key store kept it, so that it is there after a restart.
+    pub kept: bool,
+    /// What to tell the owner of a key saved earlier.
+    pub earlier: Option<&'static str>,
+}
+
 /// How often a read of the key store starts over when keys changed during it.
 const READ_ATTEMPTS: usize = 3;
 
@@ -353,11 +368,17 @@ impl SecretVault {
     /// model is sent. It stays known until the gateway restarts, also after it
     /// is changed or removed, since copies of it may still be around.
     ///
-    /// Says whether the system's key store kept the key, so that it is there
-    /// after a restart.
-    pub fn set_key(&self, provider: &str, key: String) -> bool {
+    /// Where the system's key store does not keep the key, one saved there
+    /// earlier is removed, so that it does not come back after a restart.
+    pub fn save(&self, provider: &str, key: String) -> Saved {
         let _one_at_a_time = self.one_writer();
-        self.save_key(provider, key)
+        self.save_key(provider, key, true)
+    }
+
+    /// `save`, for a test that only asks whether the key was kept.
+    #[cfg(test)]
+    pub fn set_key(&self, provider: &str, key: String) -> bool {
+        self.save(provider, key).kept
     }
 
     /// Saves `key` only where the provider has none: not in memory, in the
@@ -373,7 +394,8 @@ impl SecretVault {
         if stored.is_some_and(|k| !k.trim().is_empty()) {
             return Ok(None);
         }
-        Ok(Some(self.save_key(provider, key)))
+        // None is there to be replaced, so the store is not asked about one.
+        Ok(Some(self.save_key(provider, key, false).kept))
     }
 
     /// Removes a saved key. An error, and the key stays as it was, where the
@@ -393,7 +415,7 @@ impl SecretVault {
         self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn save_key(&self, provider: &str, key: String) -> bool {
+    fn save_key(&self, provider: &str, key: String, may_replace: bool) -> Saved {
         // A pasted space or line end is no part of a key, and a store reads a
         // key back without it.
         let key = key.trim().to_string();
@@ -404,18 +426,44 @@ impl SecretVault {
             // is for a caller that answers to it.
             let _ = self.delete_from_store(provider);
             self.forget(provider);
-            return false;
+            return Saved { kept: false, earlier: None };
         }
         // `keys` is not held while the store works: it can take long, and
         // other keys are read meanwhile. The caller is the one writer.
         let stored = self.backend.set_secret(KEYCHAIN_SERVICE_NAME, provider, &key);
+        let mut saved = Saved {
+            kept: stored.is_ok() && self.backend.is_persistent(),
+            earlier: None,
+        };
         if let Err(e) = &stored {
             tracing::warn!(provider = %provider, backend = %self.backend.label(), error = %e, "Failed to persist key in keychain backend; keeping in memory only");
+            if may_replace && self.backend.is_persistent() {
+                if e.is::<SaveNotAnswered>() {
+                    saved.earlier = Some(EARLIER_KEY_UNCHECKED);
+                } else {
+                    saved = self.remove_replaced(provider, &key);
+                }
+            }
         }
         let mut map = self.keys.write().unwrap();
         self.changes.fetch_add(1, SeqCst);
         map.insert(provider.to_string(), key);
-        stored.is_ok() && self.backend.is_persistent()
+        saved
+    }
+
+    /// Removes the key `new` replaces from the store, which did not take `new`.
+    fn remove_replaced(&self, provider: &str, new: &str) -> Saved {
+        let (kept, earlier) = match self.backend.get_secret(KEYCHAIN_SERVICE_NAME, provider) {
+            // The same key saved again is there already.
+            Ok(Some(old)) if old.trim() == new => (true, None),
+            Ok(Some(old)) if !old.trim().is_empty() => match self.delete_from_store(provider) {
+                Ok(()) => (false, Some(EARLIER_KEY_REMOVED)),
+                Err(_) => (false, Some(EARLIER_KEY_STAYS)),
+            },
+            Ok(_) => (false, None),
+            Err(_) => (false, Some(EARLIER_KEY_UNCHECKED)),
+        };
+        Saved { kept, earlier }
     }
 
     fn delete_from_store(&self, provider: &str) -> Result<()> {

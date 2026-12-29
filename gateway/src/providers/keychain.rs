@@ -38,6 +38,19 @@ pub trait KeychainBackend: Send + Sync {
     fn delete_secret(&self, service: &str, account: &str) -> Result<()>;
 }
 
+/// A save the key store did not answer to. Asking it again would wait as long.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The Linux store's.
+pub struct SaveNotAnswered;
+
+impl std::fmt::Display for SaveNotAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The Secret Service did not save the key.")
+    }
+}
+
+impl std::error::Error for SaveNotAnswered {}
+
 /// What `security` ends with where there is no such item: the low byte of
 /// errSecItemNotFound (-25300).
 const MAC_NO_SUCH_ITEM: i32 = 44;
@@ -628,7 +641,8 @@ mod secret_service {
             ];
             match self.run(&args, Some(secret.as_bytes()), self.limit) {
                 Some(ran) if ran.status.success() => Ok(()),
-                _ => Err(anyhow!("The Secret Service did not save the key.")),
+                Some(_) => Err(anyhow!("The Secret Service did not save the key.")),
+                None => Err(SaveNotAnswered.into()),
             }
         }
 
