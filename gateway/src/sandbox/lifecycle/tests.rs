@@ -1029,8 +1029,8 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// A program that creates `name` in its process working folder. (Inside the
-/// AppContainer, PowerShell's own location starts at `C:\` rather than the
-/// process folder, so the file is written relative to the process folder.)
+/// AppContainer, PowerShell's own location is not the process folder, so the
+/// file is written relative to the process folder.)
 fn touch_argv(name: &str) -> Vec<String> {
     if cfg!(target_os = "windows") {
         vec![
@@ -1100,6 +1100,10 @@ async fn leased_agent_background_command_runs_in_its_fork() {
         let done = wait_state(&e, &tok, &id, &["exited", "failed"], 90).await;
         assert_eq!(done["state"], "exited", "{done}");
         assert!(fork.join(&name).exists(), "the command did not run in the fork: {done}");
+        if cfg!(target_os = "windows") {
+            let said = done["stderr"].as_str().unwrap();
+            assert_eq!(said.matches("PowerShell in the sandbox doesn't start in the project folder").count(), 1, "{done}");
+        }
         assert!(!ws.join(&name).exists(), "the command ran in the main workspace");
     }
 

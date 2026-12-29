@@ -2,13 +2,16 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// What the `bash` tool does, the same words on every computer and request.
+const BASH_ABOUT: &str = "Run one program with its arguments in the sandbox, with credentials stripped from its environment. It is not a shell: pipes, && and redirections are not understood, and quotes do not group words (they are passed on as typed). On Windows, .cmd and .bat programs such as npm are not found.";
+
 /// Minimal 4-tool core schema inspired by Pi (keeps system prompt lean for faster TTFT & higher cache hits).
 pub fn minimal_core_tools_schema() -> serde_json::Value {
     serde_json::json!([
         { "name": "read", "description": "Read a file with 2-char content-hash line anchors (line:hash| text)." },
         { "name": "edit_hashline", "description": "Edit lines by exact line:hash anchor; rejects stale edits automatically." },
         { "name": "write", "description": "Create or overwrite a file atomically inside the workspace sandbox." },
-        { "name": "bash", "description": "Execute a shell command in the sandbox with credential env stripping." }
+        { "name": "bash", "description": BASH_ABOUT }
     ])
 }
 
@@ -637,7 +640,7 @@ pub fn tools_schema_for_role(is_leaf_worker: bool) -> serde_json::Value {
         { "name": "read", "description": "Read a file with 2-char content-hash line anchors (line:hash| text)." },
         { "name": "edit_hashline", "description": "Edit lines by exact line:hash anchor; rejects stale edits automatically." },
         { "name": "write", "description": "Create or overwrite a file atomically inside the workspace sandbox." },
-        { "name": "bash", "description": "Execute a shell command in the sandbox with credential env stripping." },
+        { "name": "bash", "description": BASH_ABOUT },
         { "name": "fast_search", "description": "In-process Rust code search returning file:line:hash| anchors." },
         { "name": "diagnostics", "description": "Run post-edit compiler/type diagnostics (cargo/tsc/go/python)." },
         { "name": "worktree_create", "description": "Create an isolated git worktree branch for a parallel worker." },
