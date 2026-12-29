@@ -197,6 +197,8 @@ interface Props {
   onPinChange?: () => void;
   /** Automatic for this chat, where the screen offers it. */
   automatic?: AutomaticControl;
+  /** Raised when the list is to be asked for again. */
+  reread?: number;
 }
 
 export interface AutomaticControl {
@@ -769,7 +771,7 @@ async function errorText(res: Response): Promise<string> {
   return `Request failed (HTTP ${res.status}).`;
 }
 
-export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose, onPinChange, automatic }: Props) {
+export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose, onPinChange, automatic, reread }: Props) {
   // A list belongs to the chat it was asked for.
   const [loaded, setLoaded] = useState<{ chat: string | null; list: PickerList } | null>(null);
   const data = loaded && loaded.chat === sessionId ? loaded.list : null;
@@ -856,6 +858,10 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
     setLoaded(null);
     load();
   }, [load, sessionId]);
+
+  useEffect(() => {
+    if (reread) void latestLoad.current();
+  }, [reread]);
 
   const loading = useLoads();
   const working = !!(loading.view?.ollama.busy || loading.view?.llamacpp.busy || loading.view?.llamacpp.server.state === 'starting');
