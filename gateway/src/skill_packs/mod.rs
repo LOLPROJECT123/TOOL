@@ -16,6 +16,8 @@
 //!
 //! Every route is owner only; identity comes from the principal.
 
+#[cfg(test)]
+mod eval_tests;
 pub mod prompt;
 pub mod scan;
 pub mod source;
@@ -35,7 +37,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// There is no skill eval yet (#42), so no score is ever shown.
+/// There is no skill eval yet (#42), so no score or verdict is ever shown.
+/// The benchmark runs that used a version are listed as they were measured.
 pub const EVAL_STATUS: &str = "not evaluated";
 
 /// Why a request was refused.
@@ -81,6 +84,7 @@ pub fn routes() -> Router<AppState> {
         .route("/skill-packs/import", post(import_handler))
         .route("/skill-packs/versions/{id}", get(version_handler))
         .route("/skill-packs/versions/{id}/decide", post(decide_handler))
+        .route("/skill-packs/versions/{id}/benchmark-runs", get(runs_handler))
         .route("/skill-packs/by-name/{name}/activate", post(activate_handler))
         .route("/skill-packs/by-name/{name}/disable", post(disable_handler))
         .route("/skill-packs/lock", get(lock_handler))
@@ -179,6 +183,21 @@ async fn list_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response 
 
 async fn version_handler(_o: OwnerOnly, State(state): State<AppState>, Path(id): Path<String>) -> Response {
     respond(store::detail(&state.db, &id))
+}
+
+/// The benchmark runs that sent exactly this version's text. Reads the
+/// database only; starts and changes nothing.
+async fn runs_handler(_o: OwnerOnly, State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let version = store::detail(&db, &id)?;
+        let name = version["name"].as_str().unwrap_or_default();
+        let sha = version["content_sha256"].as_str().unwrap_or_default();
+        crate::benchmark::routes::runs_using_skill(&db, name, &id, sha).map_err(Refusal::from)
+    })
+    .await
+    .unwrap_or_else(|e| Err(Refusal::Internal(e.to_string())));
+    respond(result)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

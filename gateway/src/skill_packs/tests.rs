@@ -973,6 +973,7 @@ async fn agents_helpers_and_phones_are_refused_everywhere() {
         ("POST", "/api/skill-packs/import", Some(json!({ "repo_path": ".", "commit": "a", "path": "" }))),
         ("GET", "/api/skill-packs", None),
         ("GET", "/api/skill-packs/versions/x", None),
+        ("GET", "/api/skill-packs/versions/x/benchmark-runs", None),
         ("POST", "/api/skill-packs/versions/x/decide", Some(json!({ "decision": "approve", "content_sha256": "a", "findings_sha256": "b" }))),
         ("POST", "/api/skill-packs/by-name/x/activate", Some(json!({ "version_id": "x" }))),
         ("POST", "/api/skill-packs/by-name/x/disable", None),

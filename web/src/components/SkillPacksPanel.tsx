@@ -95,6 +95,129 @@ const post = (url: string, body?: unknown, method = 'POST') =>
 const danger = { color: 'var(--danger, #b42318)' };
 const small = { fontSize: 12, opacity: 0.8 };
 
+interface RunArm {
+  arm: string;
+  model_id: string;
+  this_version: boolean;
+  solved?: number;
+  graded?: number;
+}
+
+/** A benchmark run that sent this version's text; the gateway picks them. */
+interface VersionRun {
+  id: string;
+  created_at: string;
+  status: string;
+  provider: string;
+  trials: number;
+  tasks: number | null;
+  arms: RunArm[];
+  listed: boolean;
+  comparison?: string;
+  unreadable_trials?: number;
+  /** The setting arm B changes; missing from a record that did not keep it. */
+  changed?: string | null;
+}
+
+interface VersionRuns {
+  runs: VersionRun[];
+  unreadable: number;
+  more: boolean;
+}
+
+// The words of the Eval arena page.
+const RUN_STATUS: Record<string, string> = {
+  running: 'Running',
+  done: 'Finished',
+  cancelled: 'Cancelled',
+  stopped_token_limit: 'Stopped at the token limit',
+  stopped_spend: 'Stopped by a spending limit',
+  stopped_privacy: 'Stopped by your privacy setting',
+  stopped_integrity: 'Stopped: a model file failed its check',
+  stopped_changed: 'Stopped: a skill or adapter changed',
+  stopped_errors: 'Stopped: 5 trials in a row failed',
+  failed: 'Failed',
+  interrupted: 'Interrupted',
+};
+
+const fitsRuns = (body: unknown) => {
+  const b = body as VersionRuns | null;
+  return (
+    lists(body, 'runs') &&
+    typeof b?.unreadable === 'number' &&
+    typeof b.more === 'boolean' &&
+    b.runs.every((r) => Array.isArray(r?.arms))
+  );
+};
+
+const solved = (a: RunArm) => {
+  if (a.solved === undefined || a.graded === undefined) return 'not recorded';
+  const share = a.graded === 0 ? 'none graded' : `${Math.round((a.solved / a.graded) * 100)}%`;
+  return `${a.solved} / ${a.graded} (${share})`;
+};
+
+const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+function versionRun(r: VersionRun) {
+  const models = [...new Set(r.arms.map((a) => a.model_id))];
+  const done = r.status === 'done';
+  return (
+    <li key={r.id} style={{ marginBottom: 6 }}>
+      <div>
+        {new Date(r.created_at).toLocaleString()} · {r.provider}: {models.join(', ')}
+        {r.tasks === null ? '' : ` · ${many(r.tasks, 'case')}, ${many(r.trials, 'trial')} each`}
+      </div>
+      <div>{r.changed ? `B changes: ${r.changed}.` : 'What B changes was not recorded.'}</div>
+      {done ? (
+        <>
+          {r.arms.map((a) => (
+            <div key={a.arm}>
+              {a.arm}, {a.this_version ? 'with this version' : 'without it'}
+              {models.length > 1 ? ` (${a.model_id})` : ''}: solved / graded {solved(a)}
+            </div>
+          ))}
+          {r.comparison && <div>{r.comparison}</div>}
+          {!!r.unreadable_trials && <div>{many(r.unreadable_trials, 'trial')} could not be read.</div>}
+        </>
+      ) : (
+        <div>{RUN_STATUS[r.status] ?? r.status}. No result{r.status === 'running' ? ' yet' : ''}.</div>
+      )}
+      {!r.listed && <div style={small}>Too old for the Earlier runs list, which shows the newest 20.</div>}
+    </li>
+  );
+}
+
+/** The benchmark runs that used exactly this version. Shows, decides nothing. */
+export function SkillVersionRuns({ versionId }: { versionId: string }) {
+  const read = useRead<VersionRuns>(`/api/skill-packs/versions/${encodeURIComponent(versionId)}/benchmark-runs`, fitsRuns);
+  const found = read.problem ? null : read.data;
+  return (
+    <div style={{ margin: '8px 0' }}>
+      <strong>Benchmark runs that used this version</strong>{' '}
+      <button className="btn sm" disabled={read.reading} onClick={() => void read.again()}>
+        Read again
+      </button>
+      {readNote([['the benchmark runs of this version', read]])}
+      {!read.problem && !found && <p>Reading benchmark runs…</p>}
+      {found && found.runs.length === 0 && found.unreadable === 0 && <p>No benchmark run has used this version.</p>}
+      {found && found.unreadable > 0 && (
+        <p>
+          {many(found.unreadable, 'run record')} naming this version could not be read, so this list may be incomplete.
+        </p>
+      )}
+      {found && found.runs.length > 0 && (
+        <>
+          <ul style={{ margin: '4px 0', paddingLeft: 18 }}>{found.runs.map(versionRun)}</ul>
+          {found.more && <p>Only the newest {found.runs.length} are shown.</p>}
+          {found.runs.some((r) => r.listed) && (
+            <p style={small}>To see a run in full, open Eval arena and find it under Earlier runs by its date.</p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string | null }) {
   const listed = useRead<{ skills: Skill[] }>('/api/skill-packs', (b) => lists(b, 'skills'));
   const forChat = useRead<{ skills: ChatSkill[] }>(
@@ -240,6 +363,7 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
           <br />
           About {d.approx_tokens} tokens per message (approximate). Not evaluated yet.
         </div>
+        <SkillVersionRuns key={d.id} versionId={d.id} />
         {d.changes.against_version_id && !d.active && (
           <p>
             Compared with the version in use: added {d.changes.added.join(', ') || 'none'}; removed{' '}

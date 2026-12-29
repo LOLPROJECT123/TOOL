@@ -44,6 +44,19 @@ because this app does not send one to them.
 
 A and B trials alternate, and take turns going first.
 
+## Runs shown under a skill version
+
+In Skills, an opened version lists the benchmark runs that sent exactly its
+text: the same skill, version and content hash, newest first, at most 50.
+
+- A finished run shows its model, cases, solved / graded for each arm, and the
+  same comparison sentence as this page. A stopped, failed or interrupted run
+  is named as such and shows no result.
+- It is a record, not a verdict. The version still says "not evaluated", and
+  nothing is approved, chosen or switched on because of a run.
+- Only the computer's browser shows the list. The phone layout does not yet.
+- Reading it starts nothing and sends nothing over the network.
+
 ## When a run stops early
 
 If 5 trials in a row fail in one arm (the provider answers with an error, or
