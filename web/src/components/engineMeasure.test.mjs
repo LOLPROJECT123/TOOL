@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { answer, button, elements, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 
 const { EngineMeasurePanel } = await import('./EngineMeasurePanel.tsx');
-const { change, rowText, NOT_CONFIRMED_START } = await import('./engineMeasure.ts');
+const { change, rowText, settingsText, NOT_CONFIRMED_START } =await import('./engineMeasure.ts');
 
 const row = (more) => ({
   key: 'long_write', label: 'Long prompt: writing speed', unit: 'tok_per_sec', median: 102, min: 100, max: 104, runs: 3,
@@ -144,6 +144,14 @@ test('Use B saves B’s settings with the file’s hash, and only when pressed',
   assert.deepEqual(saved, [{ sha256: 'abc', settings: { parallel: 2 } }]);
   assert.ok(words(tree).includes('saved for tiny.gguf'));
   s.unmount();
+});
+
+test('the settings Use B saves include the sampling ones', () => {
+  const words = settingsText({ context: 8192, top_k: 40, top_p: 0.9, min_p: 0, repeat_penalty: 1.1 });
+  for (const said of ['Top-k: 40', 'Top-p: 0.9', 'Min-p: 0', 'Repeat penalty: 1.1']) {
+    assert.ok(words.includes(said), words);
+  }
+  assert.ok(settingsText({}).includes('Top-k: not set'));
 });
 
 test('the end of a measurement is said in the status line, with how it ended', async () => {

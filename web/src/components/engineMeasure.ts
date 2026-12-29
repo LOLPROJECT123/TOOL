@@ -2,6 +2,8 @@
 // words the page puts them in. Every figure the engine did not report reads
 // "unknown", never 0.
 
+import { SAMPLING } from './engineSettings';
+
 export interface Row {
   key: string;
   label: string;
@@ -144,5 +146,5 @@ export function usable(result: Result): Side | null {
 
 /** Every setting "Use B" saves, in words. */
 export function settingsText(settings: Side['settings']): string {
-  return SETTINGS.map((s) => `${s.label}: ${settings[s.key] ?? 'not set'}`).join('; ');
+  return [...SETTINGS, ...SAMPLING].map((s) => `${s.label}: ${settings[s.key] ?? 'not set'}`).join('; ');
 }

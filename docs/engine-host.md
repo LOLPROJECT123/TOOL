@@ -22,6 +22,15 @@ Models screen, for the owner only.
 | Flash attention | auto, on, off | the engine's default | `--flash-attn` |
 | KV cache type, K and V separately | f16, q8_0, q4_0 | the engine's default | `--cache-type-k`, `--cache-type-v` |
 | Prompt cache in RAM | 0 to 32,768 MiB | 1024 MiB | `--cache-ram` |
+| Top-k | 0 to 1000 | as the server has it | `--top-k` |
+| Top-p | 0 to 1 | as the server has it | `--top-p` |
+| Min-p | 0 to 1 | as the server has it | `--min-p` |
+| Repeat penalty | 0.5 to 2 | as the server has it | `--repeat-penalty` |
+
+The last four are sampling defaults of the server. A change counts from the next
+start of the server. TOOL sends its own temperature with each message, so
+temperature isn't offered here. If the picked program's help does not list one
+of them, the page says so.
 
 The context per slot is the total divided by the slots, so 64K with 4 slots is
 16K for each chat. The page shows both. The engine may shrink values that were
@@ -49,7 +58,8 @@ include it yet.
 "Save for this model" keeps the settings for one model file, by the file's
 SHA-256. A file with other contents, under the same name or not, does not get
 them. The page lists what saving would change, and each value says whether you
-set it, it is TOOL's default or it comes from the model file. The panel fills
+set it, it is TOOL's default, it comes from the model file or it is as the
+server has it. The panel fills
 its fields from the saved settings. Save, Remove, Start and Restart are refused
 if the file is no longer the one that was opened; settings that cannot be used
 can always be removed. Restart uses the choices of the last

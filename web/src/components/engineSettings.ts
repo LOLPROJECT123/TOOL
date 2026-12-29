@@ -9,7 +9,25 @@ export interface Settings {
   kv_type_k: string | null;
   kv_type_v: string | null;
   cache_ram_mib: number | null;
+  top_k: number | null;
+  top_p: number | null;
+  min_p: number | null;
+  repeat_penalty: number | null;
 }
+
+/**
+ * Sampling defaults of the server, each with its allowed range. There is no
+ * temperature: TOOL sends its own with each message.
+ */
+export const SAMPLING = [
+  { key: 'top_k', label: 'Top-k', flag: '--top-k', min: 0, max: 1000, step: 1 },
+  { key: 'top_p', label: 'Top-p', flag: '--top-p', min: 0, max: 1, step: 'any' },
+  { key: 'min_p', label: 'Min-p', flag: '--min-p', min: 0, max: 1, step: 'any' },
+  { key: 'repeat_penalty', label: 'Repeat penalty', flag: '--repeat-penalty', min: 0.5, max: 2, step: 'any' },
+] as const;
+
+const AS_SERVER = 'as the server has it';
+const NOT_KNOWN = 'not known';
 
 /** The same as the form holds them: an empty text is "not set". */
 export type SettingsForm = Record<keyof Settings, string>;
@@ -22,6 +40,10 @@ export const EMPTY_SETTINGS: SettingsForm = {
   kv_type_k: '',
   kv_type_v: '',
   cache_ram_mib: '',
+  top_k: '',
+  top_p: '',
+  min_p: '',
+  repeat_penalty: '',
 };
 
 /** What a model has when nothing is saved for it. */
@@ -30,6 +52,8 @@ export interface Defaults {
   default_cache_ram_mib: number | null;
   /** The picked program has no `--cache-ram`, so TOOL passes no default. */
   no_cache_ram?: boolean;
+  /** A model is picked and what is saved for it has not been read. */
+  unread?: boolean;
 }
 
 const NO_CACHE_FLAG = "the engine's own (this build has no --cache-ram)";
@@ -48,6 +72,10 @@ export function toSettings(f: SettingsForm): Settings {
     kv_type_k: f.kv_type_k || null,
     kv_type_v: f.kv_type_v || null,
     cache_ram_mib: number(f.cache_ram_mib),
+    top_k: number(f.top_k),
+    top_p: number(f.top_p),
+    min_p: number(f.min_p),
+    repeat_penalty: number(f.repeat_penalty),
   };
 }
 
@@ -91,6 +119,7 @@ export function settingTexts(s: Settings, d: Defaults): [string, string][] {
     ['KV cache type K', s.kv_type_k ?? 'engine default'],
     ['KV cache type V', s.kv_type_v ?? 'engine default'],
     ['Prompt cache in RAM', cache != null ? `${cache} MiB` : d.no_cache_ram ? NO_CACHE_FLAG : "TOOL's default"],
+    ...SAMPLING.map((p): [string, string] => [p.label, d.unread ? NOT_KNOWN : String(s[p.key] ?? AS_SERVER)]),
   ];
 }
 
@@ -101,6 +130,8 @@ export function sourceText(label: string, s: Settings, d: Defaults): string {
     if ((s.context ?? d.file_context) == null) return 'unknown';
     return s.context == null && s.parallel == null ? 'from the model file' : 'you set it';
   }
+  const sampling = SAMPLING.find((p) => p.label === label);
+  if (sampling) return d.unread ? NOT_KNOWN : s[sampling.key] != null ? 'you set it' : AS_SERVER;
   const set: Record<string, unknown> = {
     Context: s.context,
     'Parallel slots': s.parallel,
@@ -131,6 +162,7 @@ const KEYS: Record<string, keyof Settings> = {
   'KV cache type K': 'kv_type_k',
   'KV cache type V': 'kv_type_v',
   'Prompt cache in RAM': 'cache_ram_mib',
+  ...Object.fromEntries(SAMPLING.map((p) => [p.label, p.key])),
 };
 
 /**

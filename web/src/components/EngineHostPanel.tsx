@@ -11,6 +11,7 @@ import {
   modelSettingsStore,
   READ_FAILED,
   processorWarning,
+  SAMPLING,
   settingTexts,
   sizeText,
   toSettings,
@@ -50,7 +51,7 @@ interface Status {
 }
 
 interface Options {
-  programs: { path: string; version: string | null; cache_ram: boolean | null }[];
+  programs: { path: string; version: string | null; cache_ram: boolean | null; sampling?: string[] | null }[];
   models: { id: string; name: string; status: string; usable: boolean; note: string | null }[];
   hidden_programs: number;
 }
@@ -278,7 +279,10 @@ export function EngineHostPanel() {
     file_context: stored?.file_context ?? null,
     default_cache_ram_mib: stored?.default_cache_ram_mib ?? null,
     no_cache_ram: options.programs.find((p) => p.path === program)?.cache_ram === false,
+    unread: model !== '' && !stored,
   };
+  // What the picked program's help lists; null or missing: not known.
+  const listed = options.programs.find((p) => p.path === program)?.sampling;
   const next = toSettings(typed);
   const changed = stored ? changes(stored.saved ?? toSettings(EMPTY_SETTINGS), next, defaults) : [];
   const metrics = status?.metrics;
@@ -416,6 +420,30 @@ export function EngineHostPanel() {
           32768,
         )}
         <div style={small}>{CACHE_NOT_COUNTED}</div>
+        <div style={small}>
+          Sampling defaults of the server. A change counts from the next start of the server. TOOL sends its own temperature
+          with each message, so temperature isn't offered here.
+        </div>
+        {SAMPLING.map((p) => {
+          const missing = listed != null && !listed.includes(p.key);
+          return (
+            <label key={p.key}>
+              {p.label}, {p.min} to {p.max} (empty: as the server has it)
+              {missing && ` - this program's help does not list ${p.flag}`}
+              <input
+                type="number"
+                // A value already there can still be cleared.
+                disabled={!ready || (missing && typed[p.key] === '')}
+                min={p.min}
+                max={p.max}
+                step={p.step}
+                style={select}
+                value={typed[p.key]}
+                onChange={(e) => store.type(p.key, e.target.value)}
+              />
+            </label>
+          );
+        })}
         <ul ref={valueList} tabIndex={-1} style={{ ...small, margin: 0, paddingLeft: 18 }} aria-label="What a start would use">
           {settingTexts(next, defaults).map(([label, text]) => (
             <li key={label}>{valueLine(label, text, next, defaults)}</li>
