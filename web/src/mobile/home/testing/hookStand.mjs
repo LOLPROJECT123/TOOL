@@ -25,7 +25,7 @@ const STUBS = {
     export const hostedModelEntries = () => [];
     export const modelKey = (m) => m.provider + ':' + m.model_id;
     export const useHostedModel = () => null;`,
-  '/ChatQueue': `export const useChatQueue = () => ({ add: async (...a) => (globalThis.standInQueued.push(a), null), show() {}, panel: null });`,
+  '/ChatQueue': `export const useChatQueue = (o) => ((globalThis.standInQueueSent = o.onSent), { add: async (...a) => (globalThis.standInQueued.push(a), null), show() {}, panel: null });`,
   '/CommandMenu': `export const useSlashCommands = (o) => ({ submit: async () => { await globalThis.standInParsing; o.send(); } });`,
 };
 const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;

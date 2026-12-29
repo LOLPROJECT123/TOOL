@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
+import { CopyButton } from '../../components/CopyButton';
 import { ContextTuckChip } from '../../components/ContextTuckChip';
 import { cacheLabel, firstTokenLabel, prefixLabel, speedLabel } from '../../components/cacheMetrics';
 import type { EventRecord } from '../../types';
@@ -8,7 +9,6 @@ import { replyMarks } from './normalize';
 import { replyCost } from '../../components/meterText';
 
 function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: string) => Promise<void> }) {
-  const [copied, setCopied] = useState(false);
   const p = event.payload;
   const text = typeof p?.text === 'string' ? p.text : '';
   const tucked = event.event_type === 'compaction_summary' && p?.snapshot_id && !event.compacted;
@@ -42,20 +42,7 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
               {replyCost(metrics)}
             </span>
           )}
-          <button
-            type="button"
-            className="m-text-button"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(text);
-                setCopied(true);
-              } catch {
-                /* clipboard unavailable */
-              }
-            }}
-          >
-            {copied ? 'Copied' : 'Copy'}
-          </button>
+          <CopyButton text={text} className="m-text-button" />
         </div>
       )}
     </li>
@@ -65,7 +52,7 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
 export function Messages({ chat }: { chat: Chat }) {
   const end = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const { events, streamingText, metrics, sending } = chat;
+  const { events, streamingText, metrics, sending, unsaved = [] } = chat;
 
   // What Automatic picked, said once the reply is complete.
   const picked = sending ? undefined : chat.picked?.line;
@@ -73,7 +60,7 @@ export function Messages({ chat }: { chat: Chat }) {
   // Follow new text only while the reader is at the bottom.
   useEffect(() => {
     if (follow.current) end.current?.scrollIntoView({ block: 'end' });
-  }, [events.length, streamingText, picked]);
+  }, [events.length, streamingText, picked, unsaved.length]);
 
   return (
     <div
@@ -91,6 +78,20 @@ export function Messages({ chat }: { chat: Chat }) {
       <ol className="m-messages">
         {events.map((ev) => (
           <Message key={ev.id} event={ev} onPutBack={chat.undoCompact} />
+        ))}
+        {unsaved.map((reply) => (
+          <li key={reply.n} className="m-msg">
+            <span className="m-meta" role="alert">{reply.why}</span>
+            <div className="m-bubble">
+              <MarkdownRenderer content={reply.text || '…'} />
+            </div>
+            <div className="m-meta">
+              <CopyButton text={reply.text} className="m-text-button" />
+              <button type="button" className="m-text-button" aria-label="Close this unsaved reply" onClick={() => chat.closeUnsaved(reply.n)}>
+                Close
+              </button>
+            </div>
+          </li>
         ))}
         {streamingText !== null && (
           <li className="m-msg">

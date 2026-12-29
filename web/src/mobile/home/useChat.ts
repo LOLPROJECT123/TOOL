@@ -4,6 +4,7 @@ import type { ChatOption, Key, PickedModel, Selected } from '../../components/Mo
 import { HOSTED_STOPPED_MESSAGE, hostedModelEntries, modelKey, useHostedModel } from '../../components/EngineHostPanel';
 import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { UNCONFIRMED_ADD } from '../../components/coreHelpers';
+import { addUnsaved, unsavedWhy, type UnsavedReply } from '../../components/unsavedReply';
 import { useSlashCommands, type BranchResult } from '../../components/CommandMenu';
 import { PIN_FOUND, NOW_AUTOMATIC, NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
 import { levelName, refusalHint } from '../../components/privacyLevel';
@@ -171,6 +172,9 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const [sending, setSending] = useState(false);
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<LiveMetrics | null>(null);
+  /** Replies of the open chat that could not be saved, until closed or the chat is left. */
+  const [unsaved, setUnsaved] = useState<UnsavedReply[]>([]);
+  const unsavedCount = useRef(0);
   const [error, setError] = useState<string | null>(null);
   // Apart from `error`, so that neither takes the other off the screen.
   const [runNote, setRunNote] = useState<{ sid: string; why: string } | null>(null);
@@ -648,10 +652,24 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     let chunks = 0;
     let firstAt: number | null = null;
     let outcome: 'done' | 'cancelled' | 'error' | null = null;
+    const chat = runSessionRef.current;
+    let runId: string | undefined;
+    let question: { id?: string; text?: unknown } = {};
+    // The screen has the only copy: it stays apart from the next reply.
+    const keepUnsaved = (how: 'finished' | 'stopped') => {
+      const kept = { n: ++unsavedCount.current, chat, run: runId ?? question.id, text, why: unsavedWhy(how, question.text) };
+      setUnsaved((list) => addUnsaved(list, kept));
+      setStreamingText(null);
+      setMetrics(null);
+    };
     const onFrame = ({ event, data }: Frame) => {
       if (!data || typeof data !== 'object') return;
       const payload = data as Record<string, any>;
-      if (event === 'reset') {
+      if (event === 'snapshot') {
+        runId = payload.run?.epoch;
+      } else if (event === 'meta') {
+        question = { id: payload.user_event?.id, text: payload.user_event?.payload?.text };
+      } else if (event === 'reset') {
         // Missed frames are gone: show what the gateway has so far instead.
         const partial = payload.run && typeof payload.run === 'object' ? payload.run.partial_text : undefined;
         text = typeof partial === 'string' ? partial : '';
@@ -688,12 +706,12 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       } else if (event === 'cancelled') {
         outcome = 'cancelled';
         if (payload.saved === false) {
-          // Keep the text on screen: it is the only copy.
           outcome = 'error';
-          setError('The reply was stopped, but what was written could not be saved. Copy it now if you need it.');
+          keepUnsaved('stopped');
         }
       } else if (event === 'done') {
         outcome = 'done';
+        if (payload.assistant_event === null) keepUnsaved('finished');
       }
     };
     const read = frameReader(onFrame);
@@ -1177,6 +1195,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       // Leaving this chat only stops watching; its reply keeps going on the gateway.
       if (runSessionRef.current === sid) letGo();
       clearLive();
+      setUnsaved([]);
       setError(null);
     };
     // attach reads refs only; re-run just when the open chat changes.
@@ -1407,6 +1426,8 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     sending,
     streamingText,
     metrics,
+    unsaved: unsaved.filter((reply) => reply.chat === chatId),
+    closeUnsaved: (n: number) => setUnsaved((list) => list.filter((reply) => reply.n !== n)),
     error,
     errorHint: hint && hint.error === error ? hint.line : null,
     closeError: () => setError(null),
