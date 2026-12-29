@@ -34,6 +34,17 @@ describe('the memory notes entry in phone Settings', () => {
     screen.unmount();
   });
 
+  it('are open at once for who asked for them by /memory', async () => {
+    gateway({});
+    const screen = mount(() => SettingsScreen({ itemId: 'memory' }));
+    let tree = await screen.settle();
+    assert.ok(notesSheet(tree));
+    notesSheet(tree).props.onClose();
+    tree = await screen.settle();
+    assert.equal(notesSheet(tree), undefined);
+    screen.unmount();
+  });
+
   it('brings the focus back to the entry when the notes are closed', async () => {
     const { screen, sheet } = await opened();
     sheet.props.onClose();

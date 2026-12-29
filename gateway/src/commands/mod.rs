@@ -90,12 +90,15 @@ pub const COMMANDS: &[Command] = &[
     },
     cmd("model", &[], "Settings", "Jump to the model picker.", Needs::Nothing),
     cmd("settings", &["config"], "Settings", "Open Settings.", Needs::Nothing),
-    cmd("usage", &[], "Go to", "Open usage and cost figures.", Needs::Nothing),
+    cmd("usage", &[], "Go to", "Open usage and cost figures, in either layout.", Needs::Nothing),
     cmd("approvals", &[], "Go to", "Open Terminal & Sandbox, where approvals are listed.", Needs::Nothing),
-    cmd("skills", &[], "Go to", "Open Terminal & Sandbox, where skills are managed.", Needs::Nothing),
-    cmd("memory", &[], "Go to", "Open Terminal & Sandbox, where memory notes are reviewed.", Needs::Nothing),
+    cmd("skills", &[], "Go to", "Open where skills are managed: Terminal & Sandbox, or Plugins on the phone.", Needs::Nothing),
+    cmd("memory", &[], "Go to", "Open the memory notes: in Terminal & Sandbox, or in Settings on the phone.", Needs::Nothing),
     cmd("agents", &[], "Go to", "Open the agents page.", Needs::Nothing),
     cmd("eval", &[], "Go to", "Open the Eval Arena.", Needs::Nothing),
+    cmd("tasks", &[], "Go to", "Open your tasks, in the phone layout.", Needs::Nothing),
+    cmd("context", &[], "Go to", "Open the Context page, in the full layout.", Needs::Nothing),
+    cmd("voice", &[], "Go to", "Open voice, or its settings in the full layout.", Needs::Nothing),
     cmd("queue", &[], "Chat", "Show the messages waiting to be sent in this chat.", Needs::Nothing),
 ];
 

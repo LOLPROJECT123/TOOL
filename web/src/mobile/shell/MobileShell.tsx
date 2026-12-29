@@ -100,6 +100,8 @@ export default function MobileShell() {
     showList: () => setListOpen(true),
     showModels: () => setModelsOpen(true),
     notHere: (name) => setNotice({ text: `${name} is not in the phone layout yet. It is in the full layout.`, openFull: true }),
+    showTasks: () => showTab('agent'),
+    openScreen: (id, item) => openScreen(id, item),
   });
 
   const showTab = (next: TabId) => {
@@ -124,9 +126,10 @@ export default function MobileShell() {
     if (!signIn && wasSignedOut.current) readAgain.current();
     wasSignedOut.current = !!signIn;
   }, [signIn]);
-  const openScreen = (id: string) => {
+  /** `item` is the place on that screen to start at. */
+  const openScreen = (id: string, item?: string) => {
     setCameFrom(null);
-    setItemId(null);
+    setItemId(item ?? null);
     focusNext.current = 'heading';
     change((p) => ({ ...p, recent: opened(p.recent, id), last: { ...p.last, tab: 'more', screen: id } }));
   };

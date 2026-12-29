@@ -42,7 +42,7 @@ interface SectionState<T> {
 
 const initial = <T,>(): SectionState<T> => ({ loading: true, data: null, error: null });
 
-export default function SettingsScreen(_props: ScreenProps) {
+export default function SettingsScreen({ itemId }: ScreenProps) {
   const [localOnly, setLocalOnly] = useState<SectionState<LocalOnlyStatus>>(initial);
   const [trace, setTrace] = useState<SectionState<TraceStatus>>(initial);
   const [traceBusy, setTraceBusy] = useState(false);
@@ -52,7 +52,8 @@ export default function SettingsScreen(_props: ScreenProps) {
   const [principals, setPrincipals] = useState<SectionState<PrincipalItem[]>>(initial);
   const [principalsOpen, setPrincipalsOpen] = useState(false);
   const [ownCommandsOpen, setOwnCommandsOpen] = useState(false);
-  const [memoryOpen, setMemoryOpen] = useState(false);
+  // `/memory` comes in with the notes already asked for.
+  const [memoryOpen, setMemoryOpen] = useState(itemId === 'memory');
   const commandsRef = useRef<HTMLDivElement>(null);
   /** Said in the sheet while a save is on its way, and on the screen after leaving one. */
   const [commandsNote, setCommandsNote] = useState<'saving' | 'left' | null>(null);

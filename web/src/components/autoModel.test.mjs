@@ -1499,6 +1499,38 @@ const compaction = (r) => {
   return reply(200, { enabled: true, paused: false, limit_tokens: null, chat: none, global: none, outlook });
 };
 
+/** A command without words, as the gateway reads it. */
+const named = (r) =>
+  r.path === '/api/commands/parse' ? reply(200, { kind: 'command', name: r.body.text.slice(1), args: '', available: true }) : undefined;
+
+describe('commands that open something, on the desktop', () => {
+  for (const [name, page] of [
+    ['context', 'ContextPanel'],
+    ['voice', 'VoiceSettingsPanel'],
+  ]) {
+    it(`/${name}`, async () => {
+      const panel = (await import(`./${page}.tsx`))[page];
+      await withApp({ route: named }, async (app) => {
+        const shown = () => elements(app.view.tree).some((e) => e.type === panel);
+        assert.equal(shown(), false);
+        await app.type(`/${name}`);
+        await app.enter();
+        assert.equal(shown(), true);
+        assert.equal(app.messages().length, 0);
+      });
+    });
+  }
+
+  it('/tasks says where it is, and sends nothing', async () => {
+    await withApp({ route: named }, async (app) => {
+      await app.type('/tasks');
+      await app.enter();
+      assert.match(app.text(), /\/tasks works in the phone layout, on its Agent tab\./);
+      assert.equal(app.messages().length, 0);
+    });
+  });
+});
+
 describe('/autocompact on the desktop', () => {
   it('is told the model picked last under Automatic, and of none before that', async () => {
     await withApp({ settings: { a: AUTO }, route: compaction }, async (app) => {

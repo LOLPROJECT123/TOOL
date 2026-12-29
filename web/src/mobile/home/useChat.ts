@@ -110,9 +110,13 @@ export interface ChatOptions {
   showModels: () => void;
   /** A command whose screen the phone layout does not have. */
   notHere: (name: string) => void;
+  /** Goes to the Agent screen. */
+  showTasks: () => void;
+  /** Opens a screen under More, at `item` if it has that place. */
+  openScreen: (id: string, item?: string) => void;
 }
 
-export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChanged, showList, showModels, notHere }: ChatOptions) {
+export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChanged, showList, showModels, notHere, showTasks, openScreen }: ChatOptions) {
   const [loadedEvents, setLoadedEvents] = useState<{ sid: string; list: EventRecord[] } | null>(null);
   const events = loadedEvents && loadedEvents.sid === chatId ? loadedEvents.list : [];
   const [prompt, setPrompt] = useState('');
@@ -1373,13 +1377,16 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
       branch,
       stop: () => void stop(),
       model: showModels,
-      settings: () => notHere('Settings'),
-      usage: () => notHere('Usage'),
+      settings: () => openScreen('settings'),
+      usage: () => openScreen('usage'),
       approvals: () => setError('Waiting approvals are on Home: start a new chat and press "Review approvals". The button is there only while a request waits.'),
-      skills: () => notHere('Skills'),
-      memory: () => notHere('Memory'),
+      skills: () => openScreen('plugins'),
+      memory: () => openScreen('settings', 'memory'),
       agents: () => notHere('Agents'),
       eval: () => notHere('Eval'),
+      tasks: showTasks,
+      context: () => notHere('Context'),
+      voice: () => openScreen('voice'),
       btw: (question) => {
         if (chatId) setBtw({ sid: chatId, question, n: Date.now() });
       },

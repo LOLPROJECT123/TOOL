@@ -103,6 +103,8 @@ async function open({ chatId = 'a', ...options } = {}) {
   const real = globalThis.fetch;
   globalThis.fetch = gate.fetch;
   const at = {};
+  /** What the screen asked the app around it to open. */
+  const opened = [];
   const Phone = () => {
     const [id, setChatId] = useState(chatId);
     const [modelsOpen, setModelsOpen] = useState(false);
@@ -114,7 +116,9 @@ async function open({ chatId = 'a', ...options } = {}) {
       onListChanged: nothing,
       showList: nothing,
       showModels: nothing,
-      notHere: nothing,
+      notHere: (name) => opened.push(`not here: ${name}`),
+      showTasks: () => opened.push('tasks'),
+      openScreen: (screen, item) => opened.push(item ? `screen: ${screen} at ${item}` : `screen: ${screen}`),
     });
     Object.assign(at, { chat, setChatId });
     const home = HomeScreen({
@@ -145,8 +149,9 @@ async function open({ chatId = 'a', ...options } = {}) {
     ...gate,
     view,
     at,
+    opened,
     press,
-    pill: () => words(pill()),
+    pill:() => words(pill()),
     status: () => words(find(view.tree, (e) => e.props.className === 'm-autoline')),
     text: () => words(view.tree),
     /** What stands under the last reply. */
@@ -816,6 +821,39 @@ const compaction = (r) => {
   const outlook = { state: 'ok', message: 'm', window: { kind: 'exact', value: 16000 }, threshold: 12000 };
   return reply(200, { enabled: true, paused: false, limit_tokens: null, chat: none, global: none, outlook });
 };
+
+/** A command without words, as the gateway reads it. */
+const named = (r) =>
+  r.path === '/api/commands/parse' ? reply(200, { kind: 'command', name: r.body.text.slice(1), args: '', available: true }) : undefined;
+
+describe('commands that open something, on the phone', () => {
+  for (const [name, opens] of [
+    ['tasks', 'tasks'],
+    ['voice', 'screen: voice'],
+    ['context', 'not here: Context'],
+    ['memory', 'screen: settings at memory'],
+    ['skills', 'screen: plugins'],
+    ['agents', 'not here: Agents'],
+    ['eval', 'not here: Eval'],
+    ['settings', 'screen: settings'],
+    ['usage', 'screen: usage'],
+  ]) {
+    it(`/${name}`, () =>
+      withPhone({ route: named }, async (phone) => {
+        await phone.say(`/${name}`);
+        assert.deepEqual(phone.opened, [opens]);
+        assert.equal(phone.box(), '');
+        assert.equal(phone.messages().length, 0);
+      }));
+  }
+
+  it('are handed to the app by the phone shell', () => {
+    const shell = readFileSync(new URL('../shell/MobileShell.tsx', import.meta.url), 'utf8');
+    assert.match(shell, /showTasks: \(\) => showTab\('agent'\),/);
+    assert.match(shell, /openScreen: \(id, item\) => openScreen\(id, item\),/);
+    assert.match(shell, /setItemId\(item \?\? null\);/);
+  });
+});
 
 describe('/autocompact on the phone', () => {
   it('is told the model picked last under Automatic, and of none before that', async () => {
