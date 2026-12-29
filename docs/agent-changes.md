@@ -1,8 +1,9 @@
 # Applying an agent's changes
 
 An agent with its own copy of the project (a git worktree) works in that copy.
-Its changes reach your files only when you apply them. There is no page for this
-yet; the gateway has two routes, for the owner only:
+Its changes reach your files only when you apply them: on the agent copies card,
+"Show changes" lists them and offers to apply them. The page uses two routes of
+the gateway, for the owner only:
 
 - `GET /api/worktrees/agents/{task_id}/changes` shows what the copy changed
   since it was made, new files included, with a `hash`. A file whose changed
