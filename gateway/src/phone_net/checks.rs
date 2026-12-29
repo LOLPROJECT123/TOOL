@@ -6,7 +6,8 @@ use std::net::IpAddr;
 /// What the system says an interface is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-#[cfg_attr(not(windows), allow(dead_code))] // The list is only read on Windows.
+// Other systems don't read the list.
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub enum Kind {
     Tunnel,
     Wifi,
@@ -20,7 +21,7 @@ pub type Route = (IpAddr, u8);
 
 /// One interface as the system reports it.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(windows), allow(dead_code))] // The list is only read on Windows.
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub struct Interface {
     pub name: String,
     pub kind: Kind,
@@ -86,7 +87,7 @@ pub fn carries_other_traffic(interface: &Interface) -> Option<bool> {
 
 /// The routes through the interface numbered by `indexes` (0: no number).
 /// `None` when the table was not read or the interface has no number.
-#[cfg_attr(not(windows), allow(dead_code))] // The list is only read on Windows.
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub fn routes_of(table: Option<&[(u32, IpAddr, u8)]>, indexes: &[u32]) -> Option<Vec<Route>> {
     if indexes.iter().all(|i| *i == 0) {
         return None;

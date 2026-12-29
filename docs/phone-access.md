@@ -14,5 +14,7 @@ An interface is accepted only when all of these are true:
   goes through it;
 - it has a private address (`10/8`, `172.16/12`, `192.168/16`, `100.64/10` or `fc00::/7`).
 
-Wi-Fi and Ethernet are refused. So is anything TOOL can't tell. The list is read on Windows.
-Other systems answer that TOOL can't tell.
+Wi-Fi and Ethernet are refused. So is anything TOOL can't tell. The list is read on Windows,
+Linux and macOS; other systems answer that TOOL can't tell. On macOS only a `utun` tunnel is
+recognised, so Wi-Fi and Ethernet show there as an unknown kind. A Mac has `utun` tunnels of its
+own, and they can appear in the list and can be accepted too.
