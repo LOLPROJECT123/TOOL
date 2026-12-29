@@ -57,6 +57,8 @@ mod shortened_tests;
 mod airplane_tests;
 #[cfg(test)]
 mod spend_tests;
+#[cfg(test)]
+mod turn_status_tests;
 mod openai_v1;
 mod v1_provider;
 use openai_v1::{openai_v1_chat_completions, openai_v1_models};
@@ -1011,7 +1013,69 @@ impl Drop for EndOnPanic {
     }
 }
 
-/// Chats whose next streamed send panics at the named step.
+/// A number per chat, by database and chat id.
+type Turns = std::collections::HashMap<(std::path::PathBuf, String), u64>;
+
+/// The number of the newest send of each chat that marked it "running".
+static TURNS: std::sync::LazyLock<std::sync::Mutex<Turns>> = std::sync::LazyLock::new(Default::default);
+
+fn turns() -> std::sync::MutexGuard<'static, Turns> {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Call before a send marks its chat "running". Returns the send's number.
+fn next_turn(state: &AppState, session_id: &str) -> u64 {
+    let mut all = turns();
+    let turn = all.entry((state.config.db_path.clone(), session_id.to_string())).or_default();
+    *turn += 1;
+    *turn
+}
+
+/// Gives a chat its final status when a send without streaming ends, however it
+/// ends. A status set since by Stop, and a newer send's, are left as they are.
+struct TurnStatus {
+    db: Database,
+    chat: (std::path::PathBuf, String),
+    turn: u64,
+    /// "error" until the reply is saved.
+    status: &'static str,
+}
+
+impl Drop for TurnStatus {
+    fn drop(&mut self) {
+        // Held over the write: a newer send marks the chat after it.
+        let all = turns();
+        if all.get(&self.chat) != Some(&self.turn) {
+            return;
+        }
+        // As in `EndOnPanic`: a second panic here would end the gateway.
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.db.with_conn(|c| {
+                Ok(c.execute(
+                    "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
+                    rusqlite::params![self.status, Utc::now().to_rfc3339(), self.chat.1],
+                )?)
+            })
+        }));
+        if !matches!(written, Ok(Ok(_))) {
+            tracing::warn!(session_id = %self.chat.1, "the chat's status could not be saved");
+        }
+    }
+}
+
+/// The model replied and the chat could not take the reply.
+#[derive(Debug)]
+struct ReplyNotSaved;
+
+impl std::fmt::Display for ReplyNotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The model replied, but the reply could not be saved.")
+    }
+}
+
+impl std::error::Error for ReplyNotSaved {}
+
+/// Chats whose next send panics at the named step.
 #[cfg(test)]
 pub(crate) static PANIC_AT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>> =
     std::sync::LazyLock::new(Default::default);
@@ -1136,6 +1200,12 @@ async fn answer_message(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     };
 
+    let turn = TurnStatus {
+        db: state.db.clone(),
+        chat: (state.config.db_path.clone(), session_id.clone()),
+        turn: next_turn(&state, &session_id),
+        status: "error",
+    };
     let _ = state.db.update_session_status(&session_id, "running");
     if crate::chat_queue::hold_back(&state, &session_id, stops) {
         let _ = state.db.update_session_status(&session_id, "cancelled");
@@ -1240,6 +1310,10 @@ async fn answer_message(
     let sid_bg = session_id.clone();
 
     let handle = tokio::spawn(trace.clone().scope(async move {
+        // Writes the chat's final status when the task ends, by any way out.
+        let mut turn = turn;
+        #[cfg(test)]
+        panic_at(&sid_bg, "answering");
         let res = crate::providers::generate_session_completion(
             &sid_bg, &gen_req, &permit, &replay_history, &vault_bg, was_warm, cold_load_ms,
         )
@@ -1252,15 +1326,26 @@ async fn answer_message(
         }
         // Already settled; no reply is stored (#48).
         if let Some(d) = &declined {
-            db_bg.record_usage(&d.usage_record(&sid_bg))?;
+            if let Err(e) = db_bg.record_usage(&d.usage_record(&sid_bg)) {
+                tracing::warn!(session_id = %sid_bg, error = %e, "usage could not be recorded");
+            }
         }
         match res {
             Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
                 permit.settle(&mut gen_resp.metrics);
                 let assistant_ev =
-                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened())
-                        .inspect_err(|_| trace.not_saved())?;
-                crate::scheduled::events::happened(&db_bg, crate::scheduled::events::Event::ChatReply);
+                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened());
+                match &assistant_ev {
+                    Ok(_) => {
+                        turn.status = "idle";
+                        crate::scheduled::events::happened(&db_bg, crate::scheduled::events::Event::ChatReply);
+                    }
+                    Err(e) => {
+                        trace.not_saved();
+                        tracing::warn!(session_id = %sid_bg, error = %e, "the reply could not be saved");
+                    }
+                }
+                // The call was made: its usage is recorded, saved reply or not.
                 let usage = UsageRecord {
                     id: Uuid::new_v4().to_string(),
                     session_id: sid_bg.clone(),
@@ -1281,14 +1366,16 @@ async fn answer_message(
                     created_at: Utc::now().to_rfc3339(),
                     cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
                 };
-                db_bg.record_usage(&usage)?;
-                db_bg.update_session_status(&sid_bg, "idle")?;
-                Ok((assistant_ev, gen_resp.metrics))
+                // A saved reply is answered as such, recorded usage or not.
+                if let Err(e) = db_bg.record_usage(&usage) {
+                    tracing::warn!(session_id = %sid_bg, error = %e, "usage could not be recorded");
+                }
+                match assistant_ev {
+                    Ok(ev) => Ok((ev, gen_resp.metrics)),
+                    Err(_) => Err(anyhow::Error::new(ReplyNotSaved)),
+                }
             }
-            Err(err) => {
-                let _ = db_bg.update_session_status(&sid_bg, "error");
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }));
     // The reply is being written: Stop and the next message need not wait.
@@ -1303,6 +1390,11 @@ async fn answer_message(
             "auto_compaction_notice": auto.told(auto_notice)
         }))
         .into_response(),
+        Ok(Err(e)) if e.is::<ReplyNotSaved>() => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string(), "user_event": user_event })),
+        )
+            .into_response(),
         Ok(Err(e)) => match e.downcast_ref::<Declined>() {
             Some(d) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1408,7 +1500,11 @@ fn append_assistant_event(
     }
     let ev = db.append_event(session_id, "assistant", &resp.model_used, "message", payload, false)?;
     if let Some(r) = reasoning {
-        db.save_event_reasoning(session_id, &ev.id, &serde_json::to_value(r)?)?;
+        // The reply is stored: a failure here is not a reply that was lost.
+        let kept = serde_json::to_value(r).map_err(anyhow::Error::from);
+        if let Err(e) = kept.and_then(|r| db.save_event_reasoning(session_id, &ev.id, &r)) {
+            tracing::warn!(session_id, error = %e, "the reasoning of a reply could not be saved");
+        }
     }
     Ok(ev)
 }
@@ -1807,6 +1903,8 @@ pub(crate) async fn stream_message(
         }
     };
 
+    // An older send without streaming that ends now leaves the status alone.
+    next_turn(&state, &session_id);
     let _ = state.db.update_session_status(&session_id, "running");
 
     let cut = sw_profile.as_ref().filter(|p| p.active).map(|p| &p.truncation);
@@ -2279,7 +2377,7 @@ pub(crate) async fn stream_message(
                     cache: crate::db::UsageCacheFields::from_metrics(&gen_resp.metrics),
                 };
                 let _ = db_bg.record_usage(&usage);
-                let _ = db_bg.update_session_status(&sid_bg, "idle");
+                let _ = db_bg.update_session_status(&sid_bg, if assistant_ev.is_ok() { "idle" } else { "error" });
                 if assistant_ev.is_ok() { crate::scheduled::events::happened(&db_bg, crate::scheduled::events::Event::ChatReply); }
                 hub_bg.finish(
                     &sid_bg,
