@@ -174,6 +174,20 @@ pub fn trials(db: &Database, run_id: &str) -> Result<(Vec<Trial>, usize)> {
     })
 }
 
+/// Up to `limit` runs whose stored record holds `text`, newest first,
+/// leaving out the first `skip`. A rough filter: the caller reads the record
+/// to see where the text stands.
+pub fn runs_naming(db: &Database, text: &str, skip: usize, limit: usize) -> Result<Vec<RunRow>> {
+    db.with_conn(|c| {
+        Ok(c.prepare(&format!(
+            "SELECT {RUN_COLS} FROM eval_runs WHERE instr(provenance_json, ?1) > 0 \
+             ORDER BY created_at DESC, id LIMIT ?2 OFFSET ?3"
+        ))?
+        .query_map(params![text, limit as i64, skip as i64], run_row)?
+        .collect::<rusqlite::Result<_>>()?)
+    })
+}
+
 pub fn trial_count(db: &Database, run_id: &str) -> Result<i64> {
     db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM eval_trials WHERE run_id = ?1", params![run_id], |r| r.get(0))?))
 }

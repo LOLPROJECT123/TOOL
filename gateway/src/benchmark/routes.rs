@@ -4,6 +4,7 @@
 use super::plan::{self, Refused, RunRequest};
 use super::{runner, sandbox_verifier, stats, store, tasks};
 use crate::api::AppState;
+use crate::db::Database;
 use crate::principal::{json_error, OwnerOnly};
 use axum::{
     extract::{Path, State},
@@ -126,17 +127,111 @@ async fn detail_handler(_o: OwnerOnly, State(state): State<AppState>, Path(id): 
     if out["status"] == "running" {
         return Json(out).into_response();
     }
-    let (trials, unreadable) = match store::trials(&state.db, &id) {
-        Ok(t) => t,
+    out["results"] = match results_of(&state.db, &row, out["status"] == "done") {
+        Ok(r) => r,
         Err(e) => return internal(e),
     };
-    let complete = out["status"] == "done";
+    Json(out).into_response()
+}
+
+/// The results of a run that has ended, from its stored trials.
+fn results_of(db: &Database, row: &store::RunRow, complete: bool) -> anyhow::Result<Value> {
+    let (trials, unreadable) = store::trials(db, &row.id)?;
     let changed = row.provenance["changed"].as_str().unwrap_or_default();
     let per_arm = row.provenance["trials"].as_u64().unwrap_or(0) as u32;
     let paid = row.provenance["endpoint_kind"] == "third_party";
     let info = stats::RunInfo { changed, trials_per_arm: per_arm, complete, paid, unreadable };
-    out["results"] = stats::results(&tasks::tasks(), &trials, &info);
-    Json(out).into_response()
+    Ok(stats::results(&tasks::tasks(), &trials, &info))
+}
+
+/// The most runs [`runs_using_skill`] returns.
+pub const SKILL_RUNS_MAX: usize = 50;
+
+/// How many records naming a version are read from the database at a time.
+const SKILL_RUNS_STEP: usize = 64;
+
+/// The runs that sent exactly this skill version in at least one arm, newest
+/// first: the same skill name, version and content hash. Only a finished run
+/// carries results. `unreadable` counts records that name the version and
+/// cannot be read, among those looked at: reading stops once there is one run
+/// more than is returned. Reads the database, nothing else.
+pub fn runs_using_skill(db: &Database, name: &str, version_id: &str, content_sha256: &str) -> anyhow::Result<Value> {
+    let sent = |arm: &Value| {
+        let s = &arm["skill"];
+        s["name"] == name && s["version_id"] == version_id && s["content_sha256"] == content_sha256
+    };
+    let mut unreadable = 0usize;
+    let mut more = false;
+    // The states are read while the registry is held; the results after it,
+    // so that a long list does not hold up a run.
+    let (found, listed) = runner::with_active(db, |active| -> anyhow::Result<_> {
+        let listed: Vec<String> = store::list_runs(db)?.into_iter().map(|r| r.id).collect();
+        let mut found = Vec::new();
+        let mut skip = 0;
+        'steps: loop {
+            let step = store::runs_naming(db, version_id, skip, SKILL_RUNS_STEP)?;
+            let last = step.len() < SKILL_RUNS_STEP;
+            skip += step.len();
+            for row in step {
+                let Some(arms) = row.provenance["arms"].as_array() else {
+                    unreadable += 1;
+                    continue;
+                };
+                if !arms.iter().any(sent) {
+                    continue;
+                }
+                if found.len() == SKILL_RUNS_MAX {
+                    more = true;
+                    break 'steps;
+                }
+                let state = summary(&row, active, store::trial_count(db, &row.id)?);
+                found.push((row, state));
+            }
+            if last {
+                break;
+            }
+        }
+        Ok((found, listed))
+    })?;
+
+    let mut runs = Vec::new();
+    for (row, state) in found {
+        let results = match state["status"] == "done" {
+            true => Some(results_of(db, &row, true)?),
+            false => None,
+        };
+        let arms: Vec<Value> = row.provenance["arms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|arm| {
+                let mut out = json!({ "arm": arm["label"], "model_id": arm["model_id"], "this_version": sent(arm) });
+                if let Some(measured) = results
+                    .as_ref()
+                    .and_then(|r| r["arms"].as_array())
+                    .and_then(|all| all.iter().find(|m| m["arm"] == arm["label"]))
+                {
+                    out["solved"] = measured["solved"].clone();
+                    out["graded"] = measured["graded"].clone();
+                }
+                out
+            })
+            .collect();
+        // Both arms ask every task the same number of times.
+        let trials = row.provenance["trials"].as_i64().unwrap_or(0);
+        let mut run = json!({
+            "id": row.id, "created_at": row.created_at, "status": state["status"],
+            "provider": row.provenance["provider"], "trials": trials,
+            "tasks": (trials > 0).then(|| row.total_trials / (2 * trials)),
+            "arms": arms, "listed": listed.contains(&row.id), "changed": row.provenance["changed"],
+        });
+        if let Some(r) = &results {
+            run["comparison"] = r["comparison"]["sentence"].clone();
+            run["unreadable_trials"] = r["unreadable"].clone();
+        }
+        runs.push(run);
+    }
+    Ok(json!({ "runs": runs, "unreadable": unreadable, "more": more }))
 }
 
 async fn cancel_handler(OwnerOnly(p): OwnerOnly, State(state): State<AppState>, Path(id): Path<String>) -> Response {
