@@ -7,6 +7,7 @@ pub mod prefix;
 pub mod replay;
 pub mod saved_names;
 pub mod tool_calls;
+pub mod tool_wire_openai;
 #[cfg(test)]
 pub(crate) mod saved_names_tests;
 #[cfg(test)]
