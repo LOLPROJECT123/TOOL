@@ -59,6 +59,8 @@ import { passageFrom } from './components/quote-side/passage';
 import { sanitizeQuoteWithMeta } from './components/quote-side/logic';
 import type { QuoteItem } from './components/quote-side/types';
 import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
+import { CopyButton } from './components/CopyButton';
+import { addUnsaved, unsavedWhy, type UnsavedReply } from './components/unsavedReply';
 import { UNCONFIRMED_ADD } from './components/coreHelpers';
 import {
   BlackboardAndOfflineView,
@@ -150,7 +152,6 @@ export default function App() {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [chatSearch, setChatSearch] = useState('');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -288,6 +289,9 @@ export default function App() {
     document.querySelector<HTMLElement>('.composer-box')?.focus();
   }, [sending]);
   const [streamingText, setStreamingText] = useState<string | null>(null);
+  /** Replies of the open chat that could not be saved, until closed or the chat is left. */
+  const [unsaved, setUnsaved] = useState<UnsavedReply[]>([]);
+  const unsavedCount = useRef(0);
   const [streamMetrics, setStreamMetrics] = useState<{
     tokPerSec: number | null;
     tokSource: 'measured' | 'reported' | 'estimated';
@@ -948,6 +952,17 @@ export default function App() {
     let firstTokenAt: number | null = null;
     let outcome: 'done' | 'cancelled' | 'error' | null = null;
 
+    const chat = runSessionRef.current;
+    let runId: string | undefined;
+    let question: { id?: string; text?: unknown } = {};
+    // The screen has the only copy: it stays apart from the next reply.
+    const keepUnsaved = (how: 'finished' | 'stopped') => {
+      const kept = { n: ++unsavedCount.current, chat, run: runId ?? question.id, text: accText, why: unsavedWhy(how, question.text) };
+      setUnsaved((list) => addUnsaved(list, kept));
+      setStreamingText(null);
+      setStreamMetrics(null);
+    };
+
     const processLine = (rawLine: string) => {
       const line = rawLine.replace(/\r$/, '');
       if (line === '') {
@@ -971,7 +986,10 @@ export default function App() {
         // Missed frames are gone: show what the gateway has so far instead.
         accText = payload.run?.partial_text ?? '';
         setStreamingText(accText);
+      } else if (currentEvent === 'snapshot') {
+        runId = payload.run?.epoch;
       } else if (currentEvent === 'meta') {
+        question = { id: payload.user_event?.id, text: payload.user_event?.payload?.text };
         if (payload.compaction?.snapshot_id) setLastCompactionId(payload.compaction.snapshot_id);
       } else if (currentEvent === 'delta') {
         const delta: string = payload.delta ?? '';
@@ -1011,13 +1029,13 @@ export default function App() {
       } else if (currentEvent === 'cancelled') {
         outcome = 'cancelled';
         if (payload.saved === false) {
-          // Keep the text on screen: it is the only copy.
           outcome = 'error';
-          setChatError('The reply was stopped, but what was written could not be saved. Copy it now if you need it.');
+          keepUnsaved('stopped');
         }
       } else if (currentEvent === 'done') {
         outcome = 'done';
         if (payload.compaction?.snapshot_id) setLastCompactionId(payload.compaction.snapshot_id);
+        if (payload.assistant_event === null) keepUnsaved('finished');
       }
     };
 
@@ -1477,6 +1495,7 @@ export default function App() {
     }
     void openLines(sid);
     return () => {
+      setUnsaved([]);
       if (runSessionRef.current === sid) {
         // Leaving this chat only stops watching; its reply keeps going on the gateway.
         abortControllerRef.current?.abort();
@@ -1897,9 +1916,7 @@ export default function App() {
                         <button className="btn sm" onClick={() => handleTogglePin(ev)}>
                           {ev.pinned ? 'Unpin' : 'Pin fact'}
                         </button>
-                        <button className="btn sm" onClick={async () => { try { await navigator.clipboard.writeText(ev.payload?.text ?? ''); setCopiedId(ev.id); } catch { /* clipboard unavailable */ } }}>
-                          {copiedId === ev.id ? 'Copied' : 'Copy'}
-                        </button>
+                        <CopyButton text={ev.payload?.text ?? ''} className="btn sm" />
                         {ev.actor_kind === 'user' && (
                           <button className="btn sm" onClick={() => sendMessage(ev.payload?.text ?? '')}>Retry</button>
                         )}
@@ -1941,6 +1958,20 @@ export default function App() {
                           {' · '}{replyCost(ev.payload.metrics)}
                         </span>
                       )}
+                    </div>
+                  </div>
+                ))}
+                {unsaved.filter((reply) => reply.chat === activeSessionId).map((reply) => (
+                  <div key={reply.n} className="msg assistant">
+                    <div className="msg-head">
+                      <span role="alert">{reply.why}</span>
+                      <CopyButton text={reply.text} className="btn sm" />
+                      <button type="button" className="btn sm" aria-label="Close this unsaved reply" onClick={() => setUnsaved((list) => list.filter((other) => other.n !== reply.n))}>
+                        Close
+                      </button>
+                    </div>
+                    <div className="msg-body">
+                      <MarkdownRenderer content={reply.text || '…'} />
                     </div>
                   </div>
                 ))}
