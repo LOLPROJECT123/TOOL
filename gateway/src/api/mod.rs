@@ -596,17 +596,43 @@ async fn set_provider_key(
     } else {
         crate::sandbox::why_not_hidden(&req.api_key)
     };
-    let (kept, earlier) = if removing {
+    let key = req.api_key;
+    // A panic is answered too: how far the change got is then not known.
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let outcome = if removing {
+            state.vault.remove_key(&req.provider).map(|()| (false, None))
+        } else {
+            let saved = state.vault.save(&req.provider, key);
+            Ok((saved.kept, saved.earlier))
+        };
+        if outcome.is_ok() {
+            crate::balances::key_stored(&state.db, &req.provider);
+            // Invalidate discovery cache so api_providers reflects configured status immediately
+            *state.discovery.write().unwrap() = None;
+        }
+        outcome
+    }));
+    let failed = |words: String| {
+        let body = Json(serde_json::json!({ "error": words }));
+        (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+    };
+    let (kept, earlier) = match done {
+        Ok(Ok(done)) => done,
         // A key the store would not remove is still there, so nothing is said
         // to have changed.
-        if let Err(e) = state.vault.remove_key(&req.provider) {
-            let body = Json(serde_json::json!({ "error": e.to_string() }));
-            return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
+        Ok(Err(e)) => return failed(e.to_string()),
+        Err(_) => {
+            tracing::warn!("A change of a provider key did not finish.");
+            *state.discovery.write().unwrap_or_else(|e| e.into_inner()) = None;
+            // The new key may be stored already, so an earlier balance answer
+            // no longer counts. The owner is answered even if this stops too.
+            let forget = || crate::balances::key_stored(&state.db, &req.provider);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(forget));
+            let change = if removing { "removed" } else { "saved" };
+            return failed(format!(
+                "Could not confirm that the key was {change}. You can try again."
+            ));
         }
-        (false, None)
-    } else {
-        let saved = state.vault.save(&req.provider, req.api_key);
-        (saved.kept, saved.earlier)
     };
     // The page shows the notice after what it says of the save.
     let notice = [notice, earlier].into_iter().flatten().collect::<Vec<_>>().join(" ");
@@ -618,9 +644,6 @@ async fn set_provider_key(
     } else {
         "Kept in memory only. Never written to plaintext config or logs."
     };
-    crate::balances::key_stored(&state.db, &req.provider);
-    // Invalidate discovery cache so api_providers reflects configured status immediately
-    *state.discovery.write().unwrap() = None;
     Json(serde_json::json!({
         "ok": true,
         "provider": req.provider,
@@ -5232,6 +5255,64 @@ mod security_tests {
         assert_eq!(answer["notice"], words);
         assert_eq!(answer["kept"], false);
         assert_eq!(answer["note"], "Kept in memory only. Never written to plaintext config or logs.");
+    }
+
+    /// A store whose saves and removals stop while `stop` is set.
+    #[derive(Default)]
+    struct Stopping {
+        stop: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::providers::keychain::KeychainBackend for Stopping {
+        fn label(&self) -> &'static str {
+            "stopping"
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn set_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            assert!(!self.stop.load(std::sync::atomic::Ordering::SeqCst), "made-up stop in the store");
+            Ok(())
+        }
+        fn get_secret(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            assert!(!self.stop.load(std::sync::atomic::Ordering::SeqCst), "made-up stop in the store");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_that_did_not_finish_is_not_answered_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        let store = Arc::new(Stopping::default());
+        state.vault = SecretVault::with_backend(store.clone());
+        let ask = |key: String| {
+            let state = state.clone();
+            async move {
+                let req = ProviderKeyReq { provider: "deepseek".into(), api_key: key };
+                let res = set_provider_key(State(state), Json(req)).await;
+                let status = res.status();
+                let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&answer).unwrap())
+            }
+        };
+        let key = || ["zzmade-up-", "lost-key"].concat();
+
+        store.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (sent, change) in [(key(), "saved"), (String::new(), "removed")] {
+            let (status, answer) = ask(sent).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            let words = format!("Could not confirm that the key was {change}. You can try again.");
+            assert_eq!(answer, serde_json::json!({ "error": words }));
+        }
+
+        // The next save goes through.
+        store.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (status, answer) = ask(key()).await;
+        assert_eq!((status, &answer["kept"]), (StatusCode::OK, &true.into()));
     }
 
     #[tokio::test]

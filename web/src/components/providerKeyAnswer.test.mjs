@@ -67,7 +67,7 @@ describe('removing a key', () => {
       () => json({ ok: true }, 500),
     ]) {
       const { text, rescans } = await press('', answered);
-      assert.match(text, /Could not confirm that the openrouter key was removed\. Check the list before you try again\./);
+      assert.match(text, /Could not confirm that the openrouter key was removed\. You can try again\./);
       assert.doesNotMatch(text, /Removed the/);
       assert.equal(rescans, 1, 'the list is read again');
     }

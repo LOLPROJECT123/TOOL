@@ -768,7 +768,7 @@ export default function App() {
       setKeyStatus(
         typeof answer?.error === 'string'
           ? answer.error
-          : `Could not confirm that the ${keyProvider} key was ${change}. Check the list before you try again.`,
+          : `Could not confirm that the ${keyProvider} key was ${change}. You can try again.`,
       );
       handleRescan();
       return;
