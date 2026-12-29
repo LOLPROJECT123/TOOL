@@ -549,6 +549,7 @@ fn run_rules_match_exact_status() {
         ("cancelled", None),
         ("stopped_errors", None),
         ("stopped_token_limit", Some("stopped_at_limit")),
+        ("stopped_budget", Some("stopped_at_limit")),
         ("stopped_spend", Some("gate_spend")),
         ("stopped_privacy", Some("gate_privacy")),
         ("stopped_integrity", Some("gate_model_integrity")),

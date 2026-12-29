@@ -62,6 +62,7 @@ describe('benchmark runs of a skill version', () => {
   it('gives no result for a run that did not finish', async () => {
     for (const [status, said] of [
       ['stopped_token_limit', /Stopped at the token limit\. No result\./],
+      ['stopped_budget', /Stopped: the budget was reached\. No result\./],
       ['failed', /Failed\. No result\./],
       ['running', /Running\. No result yet\./],
       ['interrupted', /Interrupted\. No result\./],

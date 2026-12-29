@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { budgetLine, budgetProblem, money, startLabel } from './evalBudget';
 import { levelNow } from './privacyLevel';
 
 // Eval arena (#42). Owner-only screen.
@@ -80,6 +81,9 @@ interface Run {
   done_trials?: number;
   total_trials?: number;
   tokens_used?: number;
+  budget_usd?: number | null;
+  spent_usd?: number | null;
+  budget_unknown?: boolean;
   provider: string | null;
   model_id: string | null;
   changed?: string;
@@ -110,6 +114,7 @@ const STATUS: Record<string, string> = {
   cancelled: 'Cancelled',
   stopped_token_limit: 'Stopped at the token limit',
   stopped_spend: 'Stopped by a spending limit',
+  stopped_budget: 'Stopped: the budget was reached',
   stopped_privacy: 'Stopped by your privacy setting',
   stopped_integrity: 'Stopped: a model file failed its check',
   stopped_changed: 'Stopped: a skill or adapter changed',
@@ -134,7 +139,6 @@ const STRATEGIES = [
   ['cascade', 'One answer, retry if the format is wrong'],
 ];
 
-const money = (usd: number) => `$${usd < 0.01 && usd > 0 ? usd.toFixed(6) : usd.toFixed(4)}`;
 const percent = (x: number | null) => (x == null ? 'not reported' : `${Math.round(x * 100)}%`);
 /** Marks a figure that holds reservations for calls whose usage was not reported. */
 const bounded = (a: ArmSummary, shown: string) =>
@@ -192,6 +196,8 @@ export function EvalArenaPanel() {
   const [tokenCap, setTokenCap] = useState('250000');
 
   const [estimate, setEstimate] = useState<Estimate | null>(null);
+  // Typed by the owner for this run; never filled in.
+  const [budget, setBudget] = useState('');
   const [run, setRun] = useState<Run | null>(null);
   // null until they have been read.
   const [runs, setRuns] = useState<Run[] | null>(null);
@@ -312,6 +318,7 @@ export function EvalArenaPanel() {
     <T,>(set: (v: T) => void) =>
     (v: T) => {
       setEstimate(null);
+      setBudget('');
       set(v);
     };
 
@@ -329,6 +336,7 @@ export function EvalArenaPanel() {
 
   const pickChange = (c: Change) => {
     setEstimate(null);
+    setBudget('');
     setChange(c);
     setBValue({ strategy: 'vote', temperature: '0.8', max_tokens: '2048', skill: skills[0] ?? '', adapter: adapters[0] ?? '' }[c]);
   };
@@ -343,6 +351,9 @@ export function EvalArenaPanel() {
       ))}
     </>
   );
+
+  // Why a paid run cannot start yet. A run that costs nothing needs no budget.
+  const blocked = estimate?.paid ? budgetProblem(budget) : null;
 
   const bField = () => {
     const props = { className: 'text-input', value: bValue };
@@ -557,30 +568,65 @@ export function EvalArenaPanel() {
           <div role="status">{heldNote && <p className="muted-sm">{heldNote}</p>}</div>
 
           {estimate && (
-            <div role="status" style={{ marginTop: 12 }}>
-              <p>
-                Up to {estimate.max_calls} calls and {estimate.max_tokens.toLocaleString()} tokens.{' '}
-                {!estimate.paid
-                  ? '$0 API cost.'
-                  : estimate.max_usd == null
-                    ? 'Price unknown: add a price in Settings, or the run will stop at its first call.'
-                    : `At most ${money(estimate.max_usd)}.`}
-                {estimate.may_stop_early && ` It may stop early at the ${estimate.token_cap.toLocaleString()} token limit.`}
-              </p>
+            <div style={{ marginTop: 12 }}>
+              <div role="status">
+                <p>
+                  Up to {estimate.max_calls} calls and {estimate.max_tokens.toLocaleString()} tokens.{' '}
+                  {!estimate.paid
+                    ? '$0 API cost.'
+                    : estimate.max_usd == null
+                      ? 'Price unknown: add a price in Settings, or the run will stop at its first call.'
+                      : `At most ${money(estimate.max_usd)}.`}
+                  {estimate.may_stop_early && ` It may stop early at the ${estimate.token_cap.toLocaleString()} token limit.`}
+                </p>
+                {!estimate.paid && (
+                  <p>No budget is needed. TOOL can't see if a server of yours passes requests on to a paid service.</p>
+                )}
+              </div>
+              {estimate.paid && (
+                <>
+                  <div style={row}>
+                    {labelled(
+                      'Budget for the whole run (US dollars)',
+                      <input
+                        className="text-input"
+                        // Not a number field: that hands over nothing for what it cannot read.
+                        type="text"
+                        inputMode="decimal"
+                        value={budget}
+                        onChange={(e) => setBudget(e.target.value)}
+                        // Enter would check the cost again, not start.
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.preventDefault();
+                        }}
+                      />,
+                    )}
+                    <span>Highest estimate: {estimate.max_usd == null ? 'not known' : money(estimate.max_usd)}</span>
+                  </div>
+                  {!blocked && estimate.max_usd != null && Number(budget) < estimate.max_usd && (
+                    <p>The budget is below the highest estimate, so the run may stop before it finishes.</p>
+                  )}
+                </>
+              )}
               <button
                 className="btn primary"
                 type="button"
-                disabled={busy || running}
+                disabled={busy || running || blocked !== null}
                 onClick={() =>
                   void act(async () => {
-                    const started = await getJson<{ run_id: string }>('/api/benchmark/run', post(await held()));
+                    const asked = await held();
+                    const started = await getJson<{ run_id: string }>(
+                      '/api/benchmark/run',
+                      post(estimate.paid ? { ...asked, budget_usd: Number(budget) } : asked),
+                    );
                     setEstimate(null);
+                    setBudget('');
                     await show(started.run_id);
                     await loadRuns();
                   })
                 }
               >
-                Start run
+                {blocked ?? (estimate.paid ? startLabel(budget) : 'Start run')}
               </button>
             </div>
           )}
@@ -595,6 +641,7 @@ export function EvalArenaPanel() {
               <span className="badge">{run.measured ? (STATUS[run.status ?? ''] ?? run.status) : 'Not measured (older version)'}</span>
             </div>
             {run.message && <p>{run.message}</p>}
+            {run.measured && <p>{budgetLine(run)}</p>}
             {running && (
               <div role="status">
                 <progress max={run.total_trials} value={run.done_trials} style={{ width: '100%' }} aria-label="Run progress" />

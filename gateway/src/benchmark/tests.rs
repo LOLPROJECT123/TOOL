@@ -148,6 +148,10 @@ async fn mock(permits: usize, respond: Responder) -> Mock {
                 gate.acquire().await.unwrap().forget();
                 let r = respond(&body);
                 let mut out = json!({ "choices": [ { "message": { "role": "assistant", "content": r.content } } ] });
+                // A model asked for under this kind of name answers as another.
+                if let Some(asked) = body["model"].as_str().filter(|m| m.ends_with("-renamed")) {
+                    out["model"] = json!(format!("{asked}-mini"));
+                }
                 if let Some((input, output, cached)) = r.usage {
                     out["usage"] = json!({ "prompt_tokens": input, "completion_tokens": output });
                     if let Some(c) = cached {
@@ -465,7 +469,7 @@ async fn a_full_run_with_known_replies_gives_exactly_these_numbers() {
     )
     .unwrap();
     let req = json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok",
-                      "a": {}, "b": { "temperature": 0.9 }, "trials": 2 });
+                      "a": {}, "b": { "temperature": 0.9 }, "trials": 2, "budget_usd": 50.0 });
     let (st, est) = call(&e.app, "POST", "/api/benchmark/estimate", ROOT, Some(req.clone())).await;
     assert_eq!(st, StatusCode::OK, "{est}");
     assert_eq!(est["max_calls"], 100);
@@ -665,7 +669,7 @@ async fn a_spend_refusal_stops_the_run_with_its_message() {
     let model = "evaltest-noprice";
     crate::providers::set_test_base_url(model, Some(m.url.clone()));
     let req = json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok",
-                      "a": {}, "b": { "temperature": 0.9 }, "trials": 1 });
+                      "a": {}, "b": { "temperature": 0.9 }, "trials": 1, "budget_usd": 5.0 });
     let run = finished(&e, &req).await;
     assert_eq!(run["status"], "stopped_spend", "{run}");
     assert!(run["message"].as_str().unwrap().contains("No price"), "{run}");
@@ -1268,7 +1272,7 @@ async fn a_key_removed_after_the_plan_never_ends_as_done() {
     };
     crate::spend::prices::upsert(&e.db, price).unwrap();
     let req = json!({ "provider": "deepseek", "model_id": model, "privacy_class": "api_ok",
-                      "a": {}, "b": { "max_tokens": 2048 }, "trials": 1 });
+                      "a": {}, "b": { "max_tokens": 2048 }, "trials": 1, "budget_usd": 5.0 });
     let plan = build(&e, &req).unwrap_or_else(|r| panic!("refused: {}", r.1));
     e.vault.set_key("deepseek", String::new());
     let (id, job) = runner::launch(&e.db, &e.vault, plan, "owner", verifier()).unwrap();
@@ -1397,6 +1401,328 @@ fn a_server_address_is_refused_for_a_vendor_that_has_its_own() {
     let refused = build(&e, &req).unwrap_err();
     assert_eq!(refused.0, StatusCode::BAD_REQUEST);
     assert!(refused.1.contains("server address"), "{}", refused.1);
+}
+
+// ---------------------------------------------------------------------------
+// The budget of a whole run
+// ---------------------------------------------------------------------------
+
+/// A made-up price whose highest estimate of one call of 1024 output tokens is
+/// $0.1024, and a little for the prompt. A reported reply of 10 output tokens
+/// then costs $0.001.
+fn made_up_price(e: &Env, model: &str, output_per_m: f64) {
+    made_up_row(e, model, 0.000001, output_per_m);
+}
+
+fn made_up_row(e: &Env, model: &str, input_per_m: f64, output_per_m: f64) {
+    crate::spend::prices::upsert(
+        &e.db,
+        crate::spend::prices::PriceRow {
+            provider: "openai".into(),
+            model_pattern: model.into(),
+            match_kind: "exact".into(),
+            input_per_m,
+            output_per_m,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+            source: "test".into(),
+            effective_from: "2026-01-01".into(),
+            expires_on: "2099-01-01".into(),
+        },
+    )
+    .unwrap();
+}
+
+/// A paid model that is really the fake server.
+async fn paid(e: &Env, model: &str, output_per_m: f64, permits: usize, respond: Responder) -> (Mock, Value) {
+    let m = mock(permits, respond).await;
+    crate::providers::set_test_base_url(model, Some(m.url.clone()));
+    made_up_price(e, model, output_per_m);
+    let req = json!({ "provider": "openai", "model_id": model, "privacy_class": "api_ok",
+                      "a": {}, "b": { "temperature": 0.9 }, "trials": 1 });
+    (m, req)
+}
+
+fn with_budget(req: &Value, usd: f64) -> Value {
+    let mut req = req.clone();
+    req["budget_usd"] = json!(usd);
+    req
+}
+
+fn ledger_rows(e: &Env) -> i64 {
+    e.db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM spend_ledger", [], |r| r.get(0))?)).unwrap()
+}
+
+#[tokio::test]
+async fn a_paid_run_without_a_usable_budget_is_refused_and_nothing_is_sent() {
+    let e = env();
+    let (m, req) = paid(&e, "evaltest-nobudget", 100.0, OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    for given in [None, Some(0.0), Some(-1.0), Some(100.01), Some(1e12)] {
+        let body = given.map_or_else(|| req.clone(), |v| with_budget(&req, v));
+        let (st, v) = call(&e.app, "POST", "/api/benchmark/run", ROOT, Some(body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{given:?}: {v}");
+        let said = v["error"].as_str().unwrap();
+        assert!(said.contains("budget") && said.ends_with("Nothing was sent."), "{given:?}: {said}");
+    }
+    // JSON cannot say these; a plan that holds them is refused all the same.
+    for given in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut plan = build(&e, &req).unwrap_or_else(|r| panic!("refused: {}", r.1));
+        plan.budget_usd = Some(given);
+        let refused = runner::launch(&e.db, &e.vault, plan, "owner", verifier()).expect_err("refused");
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{given}");
+    }
+    assert_eq!((m.hits(), ledger_rows(&e)), (0, 0));
+    assert!(store::list_runs(&e.db).unwrap().is_empty(), "no run was recorded");
+    // An estimate needs no budget.
+    let (st, est) = call(&e.app, "POST", "/api/benchmark/estimate", ROOT, Some(req)).await;
+    assert_eq!(st, StatusCode::OK, "{est}");
+    crate::providers::set_test_base_url("evaltest-nobudget", None);
+}
+
+#[tokio::test]
+async fn a_local_run_needs_no_budget_and_says_none_was_set() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let run = finished(&e, &local(&m)).await;
+    assert_eq!(run["status"], "done", "{run}");
+    assert!(run["budget_usd"].is_null() && run["spent_usd"].is_null(), "not 0: {run}");
+    assert_eq!(run["results"]["partial"], false);
+    // Nor does a run saved before there were budgets.
+    store::insert_run(&e.db, "eval_before", 50, &json!({ "trials": 1, "endpoint_kind": "third_party" })).unwrap();
+    let old = detail(&e, "eval_before").await;
+    assert!(old["budget_usd"].is_null() && old["spent_usd"].is_null(), "{old}");
+}
+
+#[tokio::test]
+async fn the_call_that_would_go_over_the_budget_is_not_sent_and_the_results_are_partial() {
+    let e = env();
+    let model = "evaltest-overbudget";
+    let (m, req) = paid(&e, model, 100.0, OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    // $0.001 a call spent: the 12th call would need $0.011 + $0.1024.
+    let run = finished(&e, &with_budget(&req, 0.1125)).await;
+    assert_eq!(run["status"], "stopped_budget", "{run}");
+    assert!(run["message"].as_str().unwrap().starts_with("Stopped: the budget of $0.1125 was reached."), "{run}");
+    assert_eq!(m.hits(), 11);
+    assert_eq!(ledger_rows(&e), 11, "the refused call reserved nothing");
+    assert_eq!(run["budget_usd"], 0.1125);
+    assert!((run["spent_usd"].as_f64().unwrap() - 0.011).abs() < 1e-6, "{run}");
+    assert_eq!(run["results"]["partial"], true);
+    let c = &run["results"]["comparison"];
+    assert_eq!(c["verdict"], "none", "{c}");
+    assert!(c["sentence"].as_str().unwrap().starts_with("Partial results:"), "{c}");
+    assert!(c.get("difference").is_none() && c.get("pass_to_fail").is_none(), "{c}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn a_failed_call_that_was_sent_counts_against_the_budget() {
+    let e = env();
+    let model = "evaltest-failedbudget";
+    let fails: Responder = Arc::new(|_: &Value| Reply { status: 500, content: String::new(), usage: None });
+    let (m, req) = paid(&e, model, 100.0, OPEN, fails).await;
+    let run = finished(&e, &with_budget(&req, 0.25)).await;
+    assert_eq!(run["status"], "stopped_budget", "{run}");
+    assert_eq!(m.hits(), 2, "two reservations of $0.1024 are held; a third does not fit");
+    let spent = run["spent_usd"].as_f64().unwrap();
+    assert!(spent > 0.2 && spent <= 0.25, "{spent}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+fn paid_request(model: &str) -> crate::providers::GenerationRequest {
+    crate::providers::GenerationRequest {
+        provider: "openai".into(),
+        model_id: model.into(),
+        endpoint: None,
+        privacy_class: "api_ok".into(),
+        explanation_level: "Eval".into(),
+        messages: vec![crate::providers::ChatMessage { role: "user".into(), content: "hi".into() }],
+        temperature: 0.2,
+        max_tokens: 1024,
+        context_limit: 8192,
+    }
+}
+
+#[test]
+fn two_trials_at_once_cannot_both_slip_under_the_budget() {
+    let e = env();
+    made_up_price(&e, "evaltest-atonce", 100.0);
+    // Room for three reservations of $0.1024.
+    let money = super::budget::whole_run("owner", Some(0.35));
+    let limits = crate::spend::RunLimits { max_usd: 0.5, max_steps: 8 };
+    let req = paid_request("evaltest-atonce");
+    let start = std::sync::Barrier::new(8);
+    // The permits are kept: a dropped one that was not sent is released.
+    let got: Vec<_> = std::thread::scope(|s| {
+        let trials: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    super::budget::reserve(&e.db, &money, Default::default(), limits, &req)
+                })
+            })
+            .collect();
+        trials.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(got.iter().filter(|r| r.is_ok()).count(), 3);
+    assert!(got.iter().filter_map(|r| r.as_ref().err()).all(|r| r.status == super::budget::STOPPED));
+    assert!(store::spent_usd(&e.db, money.id()).unwrap() <= 0.35);
+}
+
+#[test]
+fn the_caps_of_one_trial_still_apply_under_a_budget() {
+    let e = env();
+    made_up_price(&e, "evaltest-trialcap", 100.0);
+    let money = super::budget::whole_run("owner", Some(50.0));
+    let limits = crate::spend::RunLimits { max_usd: 0.15, max_steps: 2 };
+    let req = paid_request("evaltest-trialcap");
+    let ask = |calls, usd| super::budget::reserve(&e.db, &money, super::budget::TrialUse { calls, usd }, limits, &req);
+    let refused = ask(1, 0.1).unwrap_err();
+    assert_eq!(refused.status, "stopped_spend");
+    assert!(refused.message.contains("for one trial"), "{}", refused.message);
+    assert_eq!(store::spent_usd(&e.db, money.id()).unwrap(), 0.0, "released: nothing was sent");
+    assert_eq!(ask(0, f64::NAN).unwrap_err().status, "stopped_spend", "not a number refuses");
+    let refused = ask(2, 0.0).unwrap_err();
+    assert_eq!(refused.status, "stopped_spend");
+    assert!(refused.message.contains("model calls"), "{}", refused.message);
+    assert!(ask(1, 0.0).is_ok());
+}
+
+#[tokio::test]
+async fn a_trial_dearer_than_its_own_cap_is_not_sent_whatever_the_budget() {
+    let e = env();
+    let model = "evaltest-dear";
+    // $1.024 a call, over the $0.50 of one trial and under the provider's $5.
+    let (m, req) = paid(&e, model, 1000.0, OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let run = finished(&e, &with_budget(&req, 50.0)).await;
+    assert_eq!(run["status"], "stopped_spend", "{run}");
+    assert_eq!((m.hits(), run["spent_usd"].as_f64()), (0, Some(0.0)), "{run}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn a_run_interrupted_by_a_restart_counts_what_it_had_spent() {
+    let e = env();
+    let model = "evaltest-restart";
+    let (m, req) = paid(&e, model, 100.0, 0, Arc::new(|_: &Value| ok("x"))).await;
+    let (id, job) = start(&e, &with_budget(&req, 1.0)).await;
+    until("the first call", || m.hits() == 1).await;
+    job.abort();
+    assert!(job.await.is_err());
+    // A gateway that was killed leaves the row as reserved.
+    e.db.with_conn(|c| Ok(c.execute("UPDATE spend_ledger SET status = 'reserved'", [])?)).unwrap();
+    let run = detail(&e, &id).await;
+    assert_eq!(run["status"], "interrupted", "{run}");
+    assert_eq!(run["budget_usd"], 1.0);
+    assert!((run["spent_usd"].as_f64().unwrap() - 0.1024).abs() < 1e-6, "{run}");
+    assert_eq!(run["results"]["partial"], true);
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn the_cap_of_one_trial_counts_what_the_ledger_holds_not_the_cost_shown() {
+    let e = env();
+    let model = "evaltest-trialheld-renamed";
+    // Another model answers: each call costs $0.002 as computed, and its
+    // $0.2048 stays held. A third would pass the $0.50 of one trial.
+    let (m, mut req) = paid(&e, model, 200.0, OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    req["b"] = json!({ "strategy": "vote" });
+    let run = finished(&e, &with_budget(&req, 50.0)).await;
+    assert_eq!(run["status"], "stopped_spend", "{run}");
+    assert!(run["message"].as_str().unwrap().contains("for one trial"), "{run}");
+    assert_eq!(m.hits(), 2);
+    let shown = arm(&run, 1)["total_cost_usd"].as_f64().unwrap();
+    assert!((shown - 0.004).abs() < 1e-6, "the cost shown is the computed one: {shown}");
+    assert!((run["spent_usd"].as_f64().unwrap() - 0.4096).abs() < 1e-6, "{run}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn the_budget_message_keeps_the_hint_about_a_missing_price_row() {
+    let e = env();
+    let model = "evaltest-hint-renamed";
+    let (m, req) = paid(&e, model, 100.0, OPEN, Arc::new(|_: &Value| ok("x"))).await;
+    let run = finished(&e, &with_budget(&req, 0.25)).await;
+    assert_eq!((run["status"].as_str(), m.hits()), (Some("stopped_budget"), 2), "{run}");
+    let said = run["message"].as_str().unwrap();
+    assert!(said.contains("Some answers came from 'evaltest-hint-renamed-mini'"), "{said}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn every_call_of_a_strategy_counts_against_one_budget() {
+    let e = env();
+    let model = "evaltest-votebudget";
+    let silent: Responder = Arc::new(|_: &Value| Reply { status: 200, content: "x".into(), usage: None });
+    let (m, mut req) = paid(&e, model, 100.0, OPEN, silent).await;
+    req["b"] = json!({ "strategy": "vote" });
+    // Two reservations of $0.1024 fit; the vote's third call does not.
+    let run = finished(&e, &with_budget(&req, 0.25)).await;
+    assert_eq!((run["status"].as_str(), m.hits()), (Some("stopped_budget"), 2), "{run}");
+    assert!(run["spent_usd"].as_f64().unwrap() <= 0.25, "{run}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[tokio::test]
+async fn a_price_changed_during_a_run_is_checked_at_the_new_price() {
+    let e = env();
+    let model = "evaltest-newprice";
+    let db = e.db.clone();
+    let raises: Responder = Arc::new(move |_: &Value| {
+        let row = crate::spend::prices::PriceRow {
+            provider: "openai".into(),
+            model_pattern: "evaltest-newprice".into(),
+            match_kind: "exact".into(),
+            input_per_m: 0.000001,
+            output_per_m: 400.0,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+            source: "test".into(),
+            effective_from: "2026-01-01".into(),
+            expires_on: "2099-01-01".into(),
+        };
+        crate::spend::prices::upsert(&db, row).unwrap();
+        ok("x")
+    });
+    // At the old price all 50 calls would fit; at the new one the next
+    // ($0.4096) does not.
+    let (m, req) = paid(&e, model, 100.0, OPEN, raises).await;
+    let run = finished(&e, &with_budget(&req, 0.3)).await;
+    assert_eq!((run["status"].as_str(), m.hits()), (Some("stopped_budget"), 1), "{run}");
+    crate::providers::set_test_base_url(model, None);
+}
+
+#[test]
+fn a_paid_call_in_a_run_without_a_budget_is_not_sent() {
+    let e = env();
+    let limits = crate::spend::RunLimits { max_usd: 0.5, max_steps: 8 };
+    // Also at a price of 0.000001 an answer, next to nothing, and with a price
+    // row of 0 and 0: a paid provider stays paid.
+    let rows = [("evaltest-none", 0.000001, 100.0), ("evaltest-next-to-free", 0.000001, 0.000001), ("evaltest-zero", 0.0, 0.0)];
+    for (model, input, output) in rows {
+        made_up_row(&e, model, input, output);
+        let money = super::budget::whole_run("owner", None);
+        let refused = super::budget::reserve(&e.db, &money, Default::default(), limits, &paid_request(model)).unwrap_err();
+        assert_eq!(
+            (refused.status, refused.message.as_str()),
+            ("stopped_spend", "This run has no budget, so a paid call was not sent.")
+        );
+        assert_eq!(store::spent_usd(&e.db, money.id()).unwrap(), 0.0);
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_be_read_is_not_known_rather_than_0_or_none() {
+    let e = env();
+    let provenance = json!({ "trials": 1, "budget_usd": 2.0, "spend_run_id": "run_x" });
+    store::insert_run(&e.db, "eval_money", 50, &provenance).unwrap();
+    let read = detail(&e, "eval_money").await;
+    assert_eq!((read["spent_usd"].as_f64(), read["budget_unknown"].as_bool()), (Some(0.0), Some(false)), "{read}");
+    e.db.with_conn(|c| Ok(c.execute_batch("DROP TABLE spend_ledger")?)).unwrap();
+    let lost = detail(&e, "eval_money").await;
+    assert!(lost["spent_usd"].is_null() && lost["budget_usd"] == 2.0, "{lost}");
+    e.db.with_conn(|c| Ok(c.execute("UPDATE eval_runs SET provenance_json = '{'", [])?)).unwrap();
+    let damaged = detail(&e, "eval_money").await;
+    assert_eq!(damaged["budget_unknown"], true, "{damaged}");
 }
 
 #[tokio::test]

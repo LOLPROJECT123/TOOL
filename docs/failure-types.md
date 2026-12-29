@@ -46,7 +46,7 @@ counts cover every row read.
 | Tool error | audit `error` for `file_read`, `file_write`, `file_edit`, `file_search` |
 | Timed out | audit `timed_out` |
 | Provider error | trial `error` with at least one call sent |
-| Stopped at a limit | run `stopped_token_limit` |
+| Stopped at a limit | run `stopped_token_limit` or `stopped_budget` |
 | Result changed between trials | one run, arm and task has a passed and a failed trial |
 | Empty reply | saved assistant message with blank text, or a failed trial's reply stored whole and blank |
 | Unknown | recorded as not successful, or unreadable, and no rule fits |
