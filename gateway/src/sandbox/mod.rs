@@ -1120,7 +1120,7 @@ pub(crate) fn validate_command_args_confined(workspace_dir: &Path, parts: &[&str
 }
 
 /// Windows Win32 Job Object guard: ensures spawned child processes are killed if the job handle
-/// closes and cannot spawn runaway background trees.
+/// closes, cannot spawn runaway background trees and cannot take all the memory.
 #[cfg(target_os = "windows")]
 mod win_job {
     use std::ffi::c_void;
@@ -1133,6 +1133,7 @@ mod win_job {
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+    const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_TERMINATE: u32 = 0x0001;
 
@@ -1194,6 +1195,39 @@ mod win_job {
         fn CloseHandle(h_object: Handle) -> Bool;
     }
 
+    /// The most memory all processes of one run may have committed together,
+    /// for a computer with `physical` bytes of memory (0 when that could not be
+    /// read): three quarters of it, so that a large build fits and one command
+    /// cannot take the whole computer.
+    fn memory_limit_for(physical: u64) -> usize {
+        const GIB: u64 = 1 << 30;
+        // Windows keeps the limit in whole pages.
+        const PAGE: u64 = 4096;
+        let limit = match physical {
+            0 => 8 * GIB,
+            n => (n / 4 * 3 / PAGE * PAGE).max(2 * GIB),
+        };
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// A test's own limit for the jobs made on its thread.
+        static TEST_MEMORY_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        /// A test has Windows refuse the limits of the jobs made on its thread.
+        static TEST_LIMITS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn memory_limit() -> usize {
+        #[cfg(test)]
+        if let Some(limit) = TEST_MEMORY_LIMIT.get() {
+            return limit;
+        }
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        memory_limit_for(system.total_memory())
+    }
+
     pub struct JobGuard {
         handle: Handle,
     }
@@ -1209,15 +1243,19 @@ mod win_job {
                     return None;
                 }
                 let mut info = JobObjectExtendedLimitInformation::default();
-                info.basic_limit_information.limit_flags =
-                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                    | JOB_OBJECT_LIMIT_JOB_MEMORY;
                 info.basic_limit_information.active_process_limit = 8;
+                info.job_memory_limit = memory_limit();
                 let ok = SetInformationJobObject(
                     handle,
                     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
                     &info as *const _ as *const c_void,
                     std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
                 );
+                #[cfg(test)]
+                let ok = if TEST_LIMITS_REFUSED.get() { 0 } else { ok };
                 if ok == 0 {
                     CloseHandle(handle);
                     return None;
@@ -1270,6 +1308,134 @@ mod win_job {
                     CloseHandle(self.handle);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::sandbox::win_appcontainer::new_run_name;
+        use crate::sandbox::{agent_home_dir, launch_in_appcontainer_opts, strip_verbatim_prefix, LaunchOutput, RunOptions, SandboxMode};
+        use std::time::Duration;
+
+        const GIB: u64 = 1 << 30;
+
+        #[test]
+        fn the_memory_limit_is_three_quarters_of_the_computers_memory() {
+            let gib = |n: u64| (n * GIB) as usize;
+            assert_eq!(memory_limit_for(16 * GIB), gib(12));
+            assert_eq!(memory_limit_for(GIB), gib(2), "never under 2 GB");
+            assert_eq!(memory_limit_for(0), gib(8), "when the size cannot be read");
+        }
+
+        #[test]
+        fn the_job_holds_its_limits() {
+            let job = JobGuard::new().expect("job");
+            let mut info = JobObjectExtendedLimitInformation::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    job.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "the job's limits could not be read");
+            assert_eq!(
+                info.basic_limit_information.limit_flags,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY
+            );
+            assert_eq!(info.basic_limit_information.active_process_limit, 8);
+            let mut system = sysinfo::System::new();
+            system.refresh_memory();
+            assert!(system.total_memory() > 0, "control: this computer's memory size can be read");
+            assert_eq!(info.job_memory_limit, memory_limit_for(system.total_memory()));
+        }
+
+        /// PowerShell runs `script` in the sandbox, in the folder `ws` of `dir`.
+        fn run_script(dir: &std::path::Path, script: &str) -> Result<LaunchOutput, String> {
+            let ws = dir.join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            let ws = std::fs::canonicalize(&ws).map(|p| strip_verbatim_prefix(&p)).unwrap();
+            let data = dir.join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            // PowerShell needs a home folder it can write to.
+            let mut opts = RunOptions::new(Duration::from_secs(60));
+            opts.home = Some(agent_home_dir(&data, "memory-limit").unwrap());
+            launch_in_appcontainer_opts(
+                &dir.join("journal"),
+                &new_run_name(),
+                &SandboxMode::WorkspaceWrite,
+                &ws,
+                &["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                &opts,
+            )
+        }
+
+        /// PowerShell asks for one 600 MB block and never writes to it.
+        fn allocate(limit: Option<usize>) -> LaunchOutput {
+            let dir = tempfile::tempdir().unwrap();
+            let script = "$ErrorActionPreference = 'Stop'; 'STARTED'; $null = [byte[]]::new(600MB); 'ALLOCATED'";
+            TEST_MEMORY_LIMIT.set(limit);
+            let out = run_script(dir.path(), script);
+            TEST_MEMORY_LIMIT.set(None);
+            out.expect("launch")
+        }
+
+        /// How many processes have `marker` in their command line.
+        fn processes_with(marker: &str) -> usize {
+            use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+            let mut system = System::new();
+            let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+            let with = |p: &&sysinfo::Process| p.cmd().iter().any(|a| a.to_string_lossy().contains(marker));
+            system.processes().values().filter(with).count()
+        }
+
+        #[test]
+        fn a_command_is_not_run_when_windows_refuses_the_limits() {
+            let marker = new_run_name();
+            // PowerShell's own location in the sandbox is not the workspace, so
+            // the file is written relative to the process folder.
+            let script = format!(
+                "[IO.File]::WriteAllText([IO.Path]::Combine([Environment]::CurrentDirectory,'ran.txt'),'ran') # {marker}"
+            );
+
+            // Controls: the same command leaves its file, and a waiting process
+            // is found by the marker.
+            let dir = tempfile::tempdir().unwrap();
+            run_script(dir.path(), &script).expect("launch");
+            assert!(dir.path().join("ws").join("ran.txt").exists(), "control: the command writes its file");
+            let waits = format!("Start-Sleep 60 # {marker}");
+            let mut waiting = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &waits]).spawn().unwrap();
+            let found = processes_with(&marker);
+            waiting.kill().unwrap();
+            waiting.wait().unwrap();
+            assert_eq!(found, 1, "control: a process is found by its command line");
+
+            let dir = tempfile::tempdir().unwrap();
+            TEST_LIMITS_REFUSED.set(true);
+            let out = run_script(dir.path(), &script);
+            TEST_LIMITS_REFUSED.set(false);
+            let why = out.expect_err("the command must be refused");
+            assert!(why.contains("job object") && why.contains("before running"), "{why}");
+            assert_eq!(processes_with(&marker), 0, "a process stayed behind");
+            assert!(!dir.path().join("ws").join("ran.txt").exists(), "the command ran");
+        }
+
+        #[test]
+        fn a_sandboxed_command_cannot_take_more_than_the_limit() {
+            let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
+            // Control: under the usual limit the same command gets its block.
+            let out = allocate(None);
+            assert!(text(&out.stdout).contains("ALLOCATED"), "{}", text(&out.stderr));
+
+            let out = allocate(Some(300 << 20));
+            assert!(text(&out.stdout).contains("STARTED"), "{}", text(&out.stderr));
+            assert!(!text(&out.stdout).contains("ALLOCATED"), "the limit did not hold");
+            assert!(!out.timed_out, "the command did not end by itself");
+            assert_ne!(out.exit_code, Some(0));
         }
     }
 }
