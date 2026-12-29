@@ -1960,7 +1960,7 @@ export default function App() {
                       {shortenedMarks(ev.payload).map((mark) => <span key={mark} className="metrics-chip">{mark}</span>)}
                       {ev.payload?.metrics && (
                         <span className="metrics-chip">
-                          {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source)} · {firstTokenLabel(ev.payload.metrics.ttft_ms, ev.payload.metrics.ttft_source)}
+                          {speedLabel(ev.payload.metrics.tok_per_sec, ev.payload.metrics.tok_per_sec_source, ev.payload.metrics.output_tokens)} · {firstTokenLabel(ev.payload.metrics.ttft_ms, ev.payload.metrics.ttft_source)}
                           {' · '}{cacheLabel(ev.payload.metrics)}
                           {prefixLabel(ev.payload.metrics.prefix) && <>{' · '}{prefixLabel(ev.payload.metrics.prefix)}</>}
                           {' · '}{replyCost(ev.payload.metrics)}
@@ -2384,7 +2384,7 @@ export default function App() {
                               </div>
                             )}
                           </td>
-                          <td className="mono">{u.tok_per_sec} tok/s</td>
+                          <td className="mono">{speedLabel(u.tok_per_sec, u.tok_per_sec_source, u.output_tokens)}</td>
                           <td className="mono">{firstTokenLabel(u.ttft_ms, u.ttft_source)}</td>
                           <td className="mono">{replyCost(u)}</td>
                         </tr>

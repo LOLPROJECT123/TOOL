@@ -25,9 +25,13 @@ const REASONS: Record<string, string> = {
 /**
  * A saved reply's speed, with how the number is known. `source` is
  * `tok_per_sec_source`, or `engine_reported` for an engine's own figure.
- * Older replies do not say, so they get no label.
+ * Older replies do not say, so they get no label. A speed of 0 or none, or a
+ * reply with no output tokens, was not measured.
  */
-export function speedLabel(tokPerSec: number, source?: string): string {
+export function speedLabel(tokPerSec: number | null | undefined, source?: string | null, outputTokens?: number): string {
+  if (typeof tokPerSec !== 'number' || !Number.isFinite(tokPerSec) || tokPerSec <= 0 || outputTokens === 0) {
+    return 'speed: not measured';
+  }
   const how =
     source === 'estimated'
       ? ' (estimated)'

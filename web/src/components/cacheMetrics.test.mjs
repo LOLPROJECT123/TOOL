@@ -96,6 +96,23 @@ describe('speedLabel', () => {
     assert.equal(speedLabel(42.5, ''), '42.5 tok/s');
     assert.equal(speedLabel(42.5, 'something_else'), '42.5 tok/s');
   });
+
+  it('says not measured for a speed of 0 or none, and for a reply with no output', () => {
+    for (const speed of [0, -1, NaN, Infinity, undefined, null]) {
+      assert.equal(speedLabel(speed, 'whole_reply', 12), 'speed: not measured');
+    }
+    assert.equal(speedLabel(42.5, 'estimated', 0), 'speed: not measured');
+    assert.equal(speedLabel(42.5, null, 12), '42.5 tok/s');
+  });
+
+  it('every saved speed goes through it, with the output tokens', () => {
+    const read = (name) => readFileSync(new URL(name, import.meta.url), 'utf8');
+    const app = read('../App.tsx');
+    assert.match(app, /speedLabel\(u\.tok_per_sec, u\.tok_per_sec_source, u\.output_tokens\)/);
+    assert.match(app, /speedLabel\(ev\.payload\.metrics\.tok_per_sec, ev\.payload\.metrics\.tok_per_sec_source, ev\.payload\.metrics\.output_tokens\)\} · \{firstTokenLabel\(/);
+    assert.match(read('../mobile/home/Messages.tsx'), /speedLabel\(metrics\.tok_per_sec, metrics\.tok_per_sec_source, metrics\.output_tokens\)/);
+    assert.match(read('CodexWorkspaceView.tsx'), /speedLabel\(result\.effective_tok_per_sec, undefined, result\.total_output_tokens\)/);
+  });
 });
 
 describe('cacheLabel', () => {
