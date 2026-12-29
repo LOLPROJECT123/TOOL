@@ -64,6 +64,8 @@ pub enum SpendError {
     /// The price rows could not be read, which is not the same as no row.
     PricesUnreadable(String),
     BadEstimate { detail: String },
+    /// The tools of a call don't fit it, or its provider takes none.
+    ToolsRefused(String),
     Db(String),
 }
 
@@ -192,6 +194,7 @@ impl std::fmt::Display for SpendError {
             SpendError::PricesUnreadable(e) => write!(f, "The prices couldn't be read ({}), so the call was not sent.", e),
             SpendError::BadEstimate { detail } => write!(f, "The cost could not be estimated ({}), so the call was not sent.", detail),
             SpendError::Db(e) => write!(f, "The spending ledger could not be read ({}), so the call was not sent.", e),
+            SpendError::ToolsRefused(why) => f.write_str(why),
         }
     }
 }
@@ -211,6 +214,7 @@ impl SpendError {
             SpendError::PricesUnreadable(_) => "prices_unreadable",
             SpendError::BadEstimate { .. } => "bad_estimate",
             SpendError::Db(_) => "ledger_unavailable",
+            SpendError::ToolsRefused(_) => "tools_refused",
         }
     }
 
@@ -219,6 +223,7 @@ impl SpendError {
             SpendError::Db(_) | SpendError::PricesUnreadable(_) | SpendError::MonthLimitUnreadable { .. } => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            SpendError::ToolsRefused(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::PAYMENT_REQUIRED,
         }
     }
@@ -367,7 +372,7 @@ impl<'a> Ask<'a> {
 
     /// Same as `for_request`, with what `tools` adds to the body, measured on
     /// what the functions that write it produce, after the same egress walk.
-    // Not used yet: the call path that uses this follows.
+    // For `/v1/chat/completions`, which follows.
     #[allow(dead_code)]
     pub fn for_request_with_tools(req: &'a GenerationRequest, tools: &ToolContext) -> Self {
         let mut ask = Self::for_request(req);
@@ -377,7 +382,7 @@ impl<'a> Ask<'a> {
 }
 
 /// Tokens for the tool part of the body, at one per 2 bytes and rounded up.
-fn tool_token_bound(req: &GenerationRequest, tools: &ToolContext) -> i64 {
+pub(crate) fn tool_token_bound(req: &GenerationRequest, tools: &ToolContext) -> i64 {
     // A context that is refused here is refused before sending too.
     let tools = tools.redacted().unwrap_or_else(|_| tools.clone());
     let local = crate::providers::is_local_engine(&req.provider);
@@ -469,7 +474,7 @@ pub fn reserve_with_history(
 }
 
 /// `reserve` for a call that sends tools, calls or results with `req`.
-// Not used yet: the call path that uses this follows.
+// For `/v1/chat/completions`, which follows.
 #[allow(dead_code)]
 pub fn reserve_with_tools(
     db: &Database,
@@ -477,6 +482,8 @@ pub fn reserve_with_tools(
     req: &GenerationRequest,
     tools: &ToolContext,
 ) -> Result<Permit, SpendError> {
+    // Refused before anything is reserved.
+    tools.check(req).map_err(SpendError::ToolsRefused)?;
     reserve_ask(db, run, &Ask::for_request_with_tools(req, tools), provider_cap)
 }
 

@@ -6,9 +6,6 @@
 //! where it is checked today. Only what cannot be a message travels beside the
 //! request, in a [`ToolContext`]. Errors name a position, never a name or value.
 
-// Not used yet: the call path that uses this follows. Remove with it.
-#![allow(dead_code)]
-
 use super::{is_local_engine, CompletionOutcome, GenerationRequest};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,6 +17,7 @@ pub const MAX_ALL_DEFINITIONS_BYTES: usize = 512 * 1024;
 pub const MAX_REPLY_CALLS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Built by `/v1`, which follows.
 pub struct ToolDef {
     pub name: String,
     pub description: String,
@@ -28,6 +26,7 @@ pub struct ToolDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Built by `/v1`, which follows.
 pub enum ToolChoice {
     Auto,
     None,
@@ -65,6 +64,7 @@ pub enum CallState {
 
 /// What goes with one message of `GenerationRequest::messages`, by its index.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Built by `/v1`, which follows.
 pub enum Extra {
     /// On an `assistant` message: the calls it made.
     Calls(Vec<ToolCall>),
@@ -88,6 +88,7 @@ pub enum Finish {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // Read by `/v1`, which follows.
 pub struct ToolOutcome {
     pub outcome: CompletionOutcome,
     pub calls: Vec<ToolCall>,
