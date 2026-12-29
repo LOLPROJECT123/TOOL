@@ -119,7 +119,7 @@ async fn a_change_after_approval_stops_the_write_and_keeps_the_approval() {
 
     let r = e.run(&write, Some(&id)).await;
     assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
-    assert_eq!(r.reason, "a.txt changed since you read it. Read it again, then write. Nothing was changed.");
+    assert_eq!(r.reason, "a.txt changed since you read it. Read it again, then try again. Nothing was changed.");
     assert_eq!(e.get("a.txt"), "theirs\n");
     assert!(e.approval(&id)["consumed_at"].is_null(), "the approval was used up");
 
@@ -257,14 +257,92 @@ async fn an_agent_writes_again_after_its_own_write_or_an_edit_of_what_it_read() 
     assert_eq!(r.status, "blocked_not_read", "{}", r.reason);
     assert_eq!(e.get("c.txt"), "two\n");
 
-    // Read, changed by someone else, then edited: the edit is not a new read.
+    // Read, then changed by someone else: neither a write nor an edit of it.
     e.put("d.txt", "one\nkept\n");
     e.read("agent:a", "d.txt").await;
     e.put("d.txt", "one\ntheirs\n");
-    assert_eq!(e.effect(&edits("agent:a", "d.txt", "one", "two")).await.status, "executed");
+    let r = e.effect(&edits("agent:a", "d.txt", "one", "two")).await;
+    assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
     let r = e.effect(&writes("agent:a", "d.txt", "mine\n")).await;
     assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
-    assert_eq!(e.get("d.txt"), "two\ntheirs\n");
+    assert_eq!(e.get("d.txt"), "one\ntheirs\n");
+}
+
+// 18
+#[tokio::test]
+async fn a_file_changed_since_the_read_is_not_edited_and_nobody_is_asked() {
+    let e = env();
+    e.put("a.txt", "one\nkept\n");
+    e.read("agent:a", "a.txt").await;
+    e.put("a.txt", "one\ntheirs\n");
+    let r = e.run(&edits("agent:a", "a.txt", "one", "two"), None).await;
+    assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
+    assert_eq!(r.reason, "a.txt changed since you read it. Read it again, then try again. Nothing was changed.");
+    assert_eq!(e.get("a.txt"), "one\ntheirs\n");
+    assert!(e.db.list_approvals().unwrap().is_empty(), "the owner was asked");
+}
+
+// 19
+#[tokio::test]
+async fn a_change_after_the_owners_yes_stops_the_edit() {
+    let e = env();
+    e.put("a.txt", "one\nkept\n");
+    e.read("agent:a", "a.txt").await;
+    let edit = edits("agent:a", "a.txt", "one", "two");
+    let id = e.approved(&edit).await;
+    e.put("a.txt", "one\ntheirs\n");
+
+    let r = e.run(&edit, Some(&id)).await;
+    assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
+    assert!(e.approval(&id)["consumed_at"].is_null(), "the approval was used up");
+    // And at the write, for a change made after that first look.
+    let r = e.effect(&edit).await;
+    assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
+    assert_eq!(e.get("a.txt"), "one\ntheirs\n");
+    // The same when the text the edit names is gone, or now stands twice.
+    for text in ["theirs\n", "one\none\n"] {
+        e.put("a.txt", text);
+        let r = e.effect(&edit).await;
+        assert_eq!(r.status, "blocked_file_changed", "{text:?}: {}", r.reason);
+        assert_eq!(e.get("a.txt"), text);
+    }
+}
+
+// 20
+#[tokio::test]
+async fn an_edit_by_one_agent_stops_anothers_until_it_reads_again() {
+    let e = env();
+    e.put("a.txt", "one\ntwo\n");
+    e.read("agent:a", "a.txt").await;
+    e.read("agent:b", "a.txt").await;
+    let r = e.effect(&edits("agent:a", "a.txt", "one", "first")).await;
+    assert_eq!(r.status, "executed", "{}", r.reason);
+
+    let stale = edits("agent:b", "a.txt", "two", "second");
+    let r = e.run(&stale, None).await;
+    assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
+    let r = e.effect(&stale).await;
+    assert_eq!(r.status, "blocked_file_changed", "{}", r.reason);
+    assert_eq!(e.get("a.txt"), "first\ntwo\n");
+
+    e.read("agent:b", "a.txt").await;
+    let r = e.effect(&stale).await;
+    assert_eq!(r.status, "executed", "{}", r.reason);
+    assert_eq!(e.get("a.txt"), "first\nsecond\n");
+}
+
+// 21
+#[tokio::test]
+async fn an_agent_edits_twice_in_a_row() {
+    let e = env();
+    e.put("a.txt", "one\ntwo\n");
+    e.read("agent:a", "a.txt").await;
+    for (old, new) in [("one", "first"), ("two", "second")] {
+        let r = e.effect(&edits("agent:a", "a.txt", old, new)).await;
+        assert_eq!(r.status, "executed", "{}", r.reason);
+    }
+    let r = e.run(&edits("agent:a", "a.txt", "first", "third"), None).await;
+    assert_eq!(r.status, "approval_required", "{}", r.reason);
 }
 
 fn dir_link(link: &Path, target: &Path) {
