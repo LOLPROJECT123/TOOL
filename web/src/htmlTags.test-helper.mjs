@@ -38,16 +38,21 @@ export function readTags(html) {
   };
   while ((at = html.indexOf('<', at)) >= 0) {
     const next = html[at + 1] ?? '';
-    if (html.startsWith('<!--', at)) past('-->', at + 4);
-    else if (next === '!') past('>');
-    else if (next === '/') {
-      at += 1;
-      tags.push({ name: word('>'), attrs: {}, body: '' }); // the name begins with /
-      past('>');
-    } else if (!/[a-z]/i.test(next)) at += 1;
-    else {
-      at += 1;
-      const tag = { name: word('/>'), attrs: {}, body: '' };
+    const closing = next === '/';
+    if (html.startsWith('<!--', at)) {
+      // `<!-->` and `<!--->` are whole comments, and `--!>` ends one too.
+      const bang = html.indexOf('--!>', at + 4);
+      const dashes = html.indexOf('-->', at + 2);
+      if (bang >= 0 && (dashes < 0 || bang < dashes)) at = bang + 4;
+      else past('-->', at + 2);
+    } else if (!/[a-z]/i.test(closing ? (html[at + 2] ?? '') : next)) {
+      // `<!x`, `<?x` and `</ x` are comments to the next `>`; any other `<` is text.
+      if (next === '!' || next === '?' || closing) past('>');
+      else at += 1;
+    } else {
+      // An end tag is read like any other, so a `>` in quotes does not end it.
+      at += closing ? 2 : 1;
+      const tag = { name: (closing ? '/' : '') + word('/>'), attrs: {}, body: '' };
       for (;;) {
         skip((c) => space(c) || c === '/');
         if (at >= html.length) throw new Error(`a tag without an end: ${tag.name}`);

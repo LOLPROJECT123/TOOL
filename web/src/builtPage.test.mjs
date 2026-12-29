@@ -51,6 +51,14 @@ describe('the reader of the page', () => {
     assert.throws(() => readTags('<p><!-- <script>'), /no -->/);
   });
 
+  it('ends a comment where a browser does', () => {
+    const script = ['script', '/script'];
+    for (const before of ['<!-- a --!>', '<!-->', '<!--->', '<! <!-- >', '<? <!-- >', '</ <!-- >']) {
+      assert.deepEqual(names(`${before}<script></script><!-- -->`), script, before);
+    }
+    assert.deepEqual(names('</p a="><!--"><script></script><!-- -->'), ['/p', ...script]);
+  });
+
   it('keeps what a script holds as its own', () => {
     const [script, ...rest] = readTags(`<script>a = '<b></scripts>'</script>`);
     assert.equal(script.body, `a = '<b></scripts>'`);
