@@ -81,6 +81,73 @@ async fn a_run_takes_steps_until_the_target_and_keeps_the_answer() {
     }
 }
 
+/// A run of two steps with these replies, as it is shown at its end.
+async fn two_steps(sid: &str, first: &str, second: &str) -> Value {
+    let e = env();
+    let mut replies = reply(first);
+    replies.later = vec![second.to_string()];
+    local(&e.state, replies).await;
+    started(&e.app, with(goal(sid), "budget", json!({ "max_trials": 2 }))).await;
+    finished(&e.app, sid).await
+}
+
+#[tokio::test]
+async fn a_higher_scoring_earlier_step_is_named_and_the_result_stays() {
+    let v = two_steps("run-higher", &answered("first", 0.8), &answered("second", 0.6)).await;
+    assert_eq!(v["run"]["result"], "second", "{v}");
+    assert_eq!(v["steps"].as_array().unwrap().len(), 2);
+    // Steps are newest first.
+    assert_eq!(v["steps"][1]["answer"], "first", "{v}");
+    assert_eq!(
+        v["run"]["higher"],
+        json!({ "trial_id": v["steps"][1]["trial_id"], "score": 0.8, "last_score": 0.6, "measured": false }),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn equal_lower_and_missing_scores_name_no_step() {
+    for (sid, first, second) in [
+        ("run-equal", answered("first", 0.6), answered("second", 0.6)),
+        ("run-rose", answered("first", 0.4), answered("second", 0.6)),
+        // The last score is missing, which is not a zero.
+        ("run-no-last", answered("first", 0.8), r#"{"answer":"second"}"#.to_string()),
+        ("run-no-first", r#"{"answer":"first"}"#.to_string(), answered("second", 0.6)),
+    ] {
+        let v = two_steps(sid, &first, &second).await;
+        assert_eq!(v["run"]["result"], "second", "{v}");
+        assert!(v["run"].get("higher").is_none(), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn only_this_runs_answered_steps_with_the_same_kind_of_score_are_compared() {
+    let e = env();
+    let row = |id: &str, run: &str, score: f64, source: &str, answer: &str| {
+        format!(
+            "INSERT INTO strategist_step_trials (trial_id, session_id, strategist_model, provider, status, score, score_source, tokens_reserved, reason, created_at, answer, run_id)
+             VALUES ('{id}', 'run-kinds', 'm', 'ollama', 'done', {score}, '{source}', 0, '', '2000', {answer}, {run});"
+        )
+    };
+    let mut sql = String::from(
+        "INSERT INTO strategist_step_runs (run_id, session_id, state, result, created_at) VALUES ('r', 'run-kinds', 'ended', 'last', '2000');",
+    );
+    sql.push_str(&row("other-run", "'before'", 0.9, "model_stated", "'a'"));
+    sql.push_str(&row("alone", "NULL", 0.9, "model_stated", "'a'"));
+    sql.push_str(&row("tested", "'r'", 1.0, "sandbox_passed", "'a'"));
+    sql.push_str(&row("unanswered", "'r'", 0.9, "model_stated", "NULL"));
+    sql.push_str(&row("last", "'r'", 0.5, "model_stated", "'last'"));
+    run_sql(&e.state, &sql);
+    let v = view(&e.app, "run-kinds").await;
+    assert!(v["run"].get("higher").is_none(), "{v}");
+
+    // Tests against tests are compared, and said to be measured.
+    run_sql(&e.state, "UPDATE strategist_step_trials SET score = 0.0, score_source = 'sandbox_failed' WHERE trial_id = 'last';");
+    let v = view(&e.app, "run-kinds").await;
+    assert_eq!(v["run"]["higher"]["trial_id"], "tested", "{v}");
+    assert_eq!(v["run"]["higher"]["measured"], true, "{v}");
+}
+
 #[tokio::test]
 async fn a_reply_without_an_answer_has_none_and_none_is_made_up() {
     for (sid, text) in [("run-none", r#"{"score":0.95,"plan":"p"}"#), ("run-wrong", r#"{"answer":7,"score":0.95}"#)] {

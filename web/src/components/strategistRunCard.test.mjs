@@ -375,6 +375,23 @@ test('the answer comes first, then the score as the model’s own estimate, and 
   assert.match(text, /Asked the stronger model: Big/);
 });
 
+test('a higher earlier step is said, with its answer to open, and the result stays', async () => {
+  const steps = [step({ trial_id: 't2', score: 0.6, answer: 'Lyon' }), step({ score: 0.8 })];
+  const higher = { trial_id: 't1', score: 0.8, last_score: 0.6, measured: false };
+  gateway({ view: () => json(200, runView({ state: 'ended', result: 'Lyon', higher }, { steps })) });
+  const view = await card();
+  assert.match(words(view.tree), /AnswerLyon.*Step 1 scored higher \(0\.80\) than this last answer \(0\.60\)\./);
+  const shown = elements(view.tree).filter((e) => e.type === 'details' && words(e).startsWith('Show that answer'));
+  assert.deepEqual(shown.map(words), ['Show that answerParis']);
+});
+
+test('a run without the field says nothing of a higher step', async () => {
+  const steps = [step({ trial_id: 't2', score: 0.6 }), step({ score: 0.8 })];
+  gateway({ view: () => json(200, runView({ state: 'ended', result: 'Lyon' }, { steps })) });
+  const view = await card();
+  assert.doesNotMatch(words(view.tree), /scored higher|Show that answer/);
+});
+
 test('a run that ended with no answer says so', async () => {
   gateway({ view: () => json(200, runView({ state: 'ended', why: 'Step limit (1) reached.' }, { steps: [step({ answer: null })] })) });
   const view = await card();

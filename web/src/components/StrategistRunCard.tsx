@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   costLine,
+  higherStep,
   leftLine,
   leftOf,
   levelName,
@@ -318,6 +319,7 @@ export function StrategistRunCard() {
   // A run that is over and has no answer shows the last one there is.
   const earlier = run?.result === null && !running ? steps.filter((s) => s.answer !== null).pop() : undefined;
   const scored = earlier ?? last;
+  const higher = run ? higherStep(run, steps) : null;
   const answer = (title: string, text: string) => (
     <>
       <h4>{title}</h4>
@@ -457,6 +459,15 @@ export function StrategistRunCard() {
           {earlier && answer('Answer from an earlier step', earlier.answer!)}
           {run.result === null && !running && !earlier && last && <p>This run has no readable answer.</p>}
           {scored && <p>{scoreLine(scored)}</p>}
+          {higher && (
+            <>
+              <p>{higher.text}</p>
+              <details key={higher.id}>
+                <summary>Show that answer</summary>
+                <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{higher.answer}</pre>
+              </details>
+            </>
+          )}
           <p>
             <strong>{stateLabel(run.state)}.</strong> {run.why}
           </p>

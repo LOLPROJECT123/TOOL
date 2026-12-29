@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { costLine, leftLine, scoreLine, stepCost, stepTokens, totals } from './strategistRun.ts';
+import { costLine, higherStep, leftLine, scoreLine, stepCost, stepTokens, totals } from './strategistRun.ts';
 
 const local = { provider: 'ollama', model_id: 'small', name: 'Small', paid: false };
 const paid = { provider: 'openai', model_id: 'big', name: 'Big', paid: true };
@@ -51,6 +51,22 @@ test('a total with an unknown part says at least', () => {
     totals([step({}), step({ tokens_used: null, cost_usd: null })]),
     'at least 100 tokens · at least $0.0100',
   );
+});
+
+test('a higher earlier step is said with its number, both scores and whose they are', () => {
+  const steps = [step({ trial_id: 'a', answer: 'x' }), step({ trial_id: 'b', answer: 'first' }), step({ trial_id: 'c' })];
+  const higher = { trial_id: 'b', score: 0.8, last_score: 0.6, measured: false };
+  assert.deepEqual(higherStep({ higher }, steps), {
+    text: "Step 2 scored higher (0.80) than this last answer (0.60). Both scores are the model's own estimates.",
+    id: 'b',
+    answer: 'first',
+  });
+  assert.match(higherStep({ higher: { ...higher, measured: true } }, steps).text, /Both scores were measured by tests\.$/);
+  assert.match(higherStep({ higher: { ...higher, score: 0.604 } }, steps).text, /\(0\.604\).*\(0\.6\)/);
+  // A run without the field, a step that is not listed, one with no answer.
+  assert.equal(higherStep({}, steps), null);
+  assert.equal(higherStep({ higher: { ...higher, trial_id: 'gone' } }, steps), null);
+  assert.equal(higherStep({ higher }, [step({ trial_id: 'b', answer: null })]), null);
 });
 
 test('a score of the model is called its own estimate, a test result is a test result', () => {

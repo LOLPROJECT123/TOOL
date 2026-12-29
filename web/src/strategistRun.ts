@@ -28,6 +28,8 @@ export interface RunInfo {
   result: string | null;
   used_stronger: boolean;
   stronger_model: string | null;
+  /** An earlier step of this run that scored above the last one. */
+  higher?: { trial_id: string; score: number; last_score: number; measured: boolean };
 }
 
 export interface SessionLeft {
@@ -126,6 +128,28 @@ export function totals(steps: RunStep[]): string {
   const tokens = sum(steps.map((s) => s.tokens_used), false, (v) => `${v} tokens`, 'tokens unknown');
   const cost = sum(steps.map((s) => s.cost_usd), steps.some((s) => !s.cost_confirmed), usd, 'cost unknown');
   return `${tokens} · ${cost}`;
+}
+
+/**
+ * What to say when an earlier step scored above the last answer, and that
+ * step's answer. `steps` are oldest first, numbered as the list shows them.
+ * `null`: there is nothing to say, or no answer to show.
+ */
+export function higherStep(run: RunInfo, steps: RunStep[]): { text: string; id: string; answer: string } | null {
+  const h = run.higher;
+  if (!h) return null;
+  const at = steps.findIndex((s) => s.trial_id === h.trial_id);
+  const answer = steps[at]?.answer;
+  if (typeof answer !== 'string') return null;
+  let shown = [h.score.toFixed(2), h.last_score.toFixed(2)];
+  // Two scores that differ are never shown as the same number.
+  if (shown[0] === shown[1]) shown = [String(h.score), String(h.last_score)];
+  const whose = h.measured ? 'were measured by tests' : "are the model's own estimates";
+  return {
+    text: `Step ${at + 1} scored higher (${shown[0]}) than this last answer (${shown[1]}). Both scores ${whose}.`,
+    id: h.trial_id,
+    answer,
+  };
 }
 
 export function stateLabel(state: RunInfo['state']): string {
