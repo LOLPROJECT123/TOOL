@@ -162,12 +162,23 @@ test('no text is ever lost', () => {
   }
 });
 
-/** Fails, rather than hangs, when splitting takes a second or more. */
+/**
+ * Fails, rather than hangs, when splitting takes a second or more, and returns
+ * the time. A busy machine can pause at any moment, so the fastest of up to
+ * three tries counts: a slow scan is slow every time. A try of over ten
+ * seconds is not repeated.
+ */
 function atOnce(name, text) {
-  const started = performance.now();
-  splitMarkdownFences(text);
-  const took = performance.now() - started;
-  assert.ok(took < 1000, `${name}: ${took.toFixed(0)} ms`);
+  let best = Infinity;
+  for (let tries = 0; tries < 3 && best >= 1000; tries++) {
+    const started = performance.now();
+    splitMarkdownFences(text);
+    const took = performance.now() - started;
+    best = Math.min(best, took);
+    if (took > 10_000) break;
+  }
+  assert.ok(best < 1000, `${name}: ${best.toFixed(0)} ms`);
+  return best;
 }
 
 // The places where an expression reads the text: after a fence that opens a
@@ -228,12 +239,9 @@ test('a 200 KB reply of any awkward shape is split at once', () => {
     'closes mid-line': fill(`${F}a\nb ${F} `),
   };
   for (const [name, text] of Object.entries(shapes)) {
-    const started = performance.now();
-    splitMarkdownFences(`${text}\n`);
-    const took = performance.now() - started;
+    // The target is under 200 ms; the room up to atOnce's limit is for a busy
+    // machine, and the quadratic scans this guards against took about a minute.
+    const took = atOnce(name, `${text}\n`);
     if (process.env.SHOW_TIMES) console.log(name, took.toFixed(0));
-    // The target is under 200 ms; the room above it is for a busy machine, and
-    // the quadratic scans this guards against took about a minute.
-    assert.ok(took < 1000, `${name}: ${took.toFixed(0)} ms`);
   }
 });
