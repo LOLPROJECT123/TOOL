@@ -1510,6 +1510,7 @@ describe('/autocompact on the desktop', () => {
       await app.type('/autocompact');
       await app.enter();
       assert.match(app.text(), /of the window of small:latest/);
+      assert.equal(app.sent.filter((r) => r.path.endsWith('/autocompact')).at(-1).query.get('endpoint'), PICK.endpoint);
     });
   });
 

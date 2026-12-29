@@ -424,7 +424,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
   const [, setAutoSeen] = useState(0);
   const [autos] = useState(() => autoChats((input, init) => fetch(input, init), () => setAutoSeen((n) => n + 1)));
   /** The model picked for the last message, and why. */
-  const [autoPick, setAutoPick] = useState<{ sid: string; line: string; provider: string; model_id: string } | null>(null);
+  const [autoPick, setAutoPick] = useState<{ sid: string; line: string; provider: string; model_id: string; endpoint?: string } | null>(null);
   /** Counts presses of Stop, for a message that is being queued. */
   const stops = useRef(0);
   /** What the screen showed at `submit`, while the box's words are read as a command. */
@@ -1104,7 +1104,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         await putBackUnlessStored(sid);
         return;
       }
-      if (target.line) setAutoPick({ sid, line: target.line, provider: target.model.provider, model_id: target.model.model_id });
+      if (target.line) setAutoPick({ sid, line: target.line, provider: target.model.provider, model_id: target.model.model_id, endpoint: target.model.endpoint });
       await finishRun(sid, await consume(res, started, false), controller);
     } catch (err) {
       // A send that was dropped says nothing in the chat that is open now.
@@ -1364,7 +1364,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     running: sending,
     send: (text?: string) => void send(text, prompt, pressed.current),
     queue: (text, mode) => queueDraft(mode, text, pressed.current),
-    model: nextModel({ autoUnknown: Boolean(auto.unknown) && !pinModel,pinUnread, autoOn }, pickHere, selected),
+    model: nextModel({ autoUnknown: Boolean(auto.unknown) && !pinModel, pinUnread, autoOn }, pickHere, selected),
     actions: {
       new: newChat,
       sessions: showList,

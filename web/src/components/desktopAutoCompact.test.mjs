@@ -23,7 +23,7 @@ test('desktop App.tsx imports and mounts AutoCompactNotices and AutoCompactPanel
 
   assert.match(
     appSource,
-    /<AutoCompactPanel[\s\S]*?key=\{activeSessionId\}[\s\S]*?sid=\{activeSessionId\}[\s\S]*?chatName=\{[\s\S]*?\}[\s\S]*?provider=\{\(auto\.unknown && !pinModel\) \|\| pinUnread \? undefined : autoOn \? pickHere\?\.provider : selectedModel\.provider\}[\s\S]*?modelId=\{\(auto\.unknown && !pinModel\) \|\| pinUnread \? undefined : autoOn \? pickHere\?\.model_id : selectedModel\.model_id\}[\s\S]*?\/>/,
+    /<AutoCompactPanel[\s\S]*?key=\{activeSessionId\}[\s\S]*?sid=\{activeSessionId\}[\s\S]*?chatName=\{[\s\S]*?\}[\s\S]*?provider=\{\(auto\.unknown && !pinModel\) \|\| pinUnread \? undefined : autoOn \? pickHere\?\.provider : selectedModel\.provider\}[\s\S]*?modelId=\{\(auto\.unknown && !pinModel\) \|\| pinUnread \? undefined : autoOn \? pickHere\?\.model_id : selectedModel\.model_id\}\s*endpoint=\{autoOn \? pickHere\?\.endpoint : selectedModel\.endpoint\}\s*\/>/,
     'App.tsx must mount AutoCompactPanel with key={activeSessionId}, sid, chatName, and undefined provider/modelId when chat model is unknown',
   );
 });

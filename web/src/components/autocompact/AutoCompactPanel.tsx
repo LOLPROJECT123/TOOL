@@ -34,6 +34,8 @@ interface Props {
   /** Where the next message goes. */
   provider?: string;
   modelId?: string;
+  /** That model's address, as a send gives it. */
+  endpoint?: string;
 }
 
 const CHOICES: [Choice, string][] = [
@@ -68,7 +70,7 @@ function Choices(props: {
   );
 }
 
-export function AutoCompactPanel({ sid, chatName, provider, modelId }: Props) {
+export function AutoCompactPanel({ sid, chatName, provider, modelId, endpoint }: Props) {
   const [status, setStatus] = useState<Status | null>(null);
   const [readProblem, setReadProblem] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -95,7 +97,7 @@ export function AutoCompactPanel({ sid, chatName, provider, modelId }: Props) {
     const mine = ++reads.current;
     const run = async () => {
       try {
-        const next = await readStatus(sid, provider && modelId ? { provider, model_id: modelId } : undefined);
+        const next = await readStatus(sid, provider && modelId ? { provider, model_id: modelId, endpoint } : undefined);
         if (mine !== reads.current) return latest.current;
         setStatus(next);
         setReadProblem(null);
@@ -108,7 +110,7 @@ export function AutoCompactPanel({ sid, chatName, provider, modelId }: Props) {
     };
     latest.current = run();
     return latest.current;
-  }, [sid, provider, modelId]);
+  }, [sid, provider, modelId, endpoint]);
 
   useEffect(() => {
     const leave = store.view(sid, { failed: setProblem, again: read });

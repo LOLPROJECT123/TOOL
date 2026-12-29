@@ -30,10 +30,11 @@ async function read<T>(url: string, parse: (data: unknown) => T): Promise<T> {
   }
 }
 
-/** `model` is where the next message goes, when known. */
-export function readStatus(sid: string, model?: { provider: string; model_id: string }): Promise<Status> {
-  const query = model ? `?${new URLSearchParams({ provider: model.provider, model_id: model.model_id })}` : '';
-  return read(`${path(sid)}${query}`, parseStatus);
+/** `model` is where the next message goes, when known, with its address as a send gives it. */
+export function readStatus(sid: string, model?: { provider: string; model_id: string; endpoint?: string }): Promise<Status> {
+  const query = model ? new URLSearchParams({ provider: model.provider, model_id: model.model_id }) : null;
+  if (model?.endpoint) query!.set('endpoint', model.endpoint);
+  return read(`${path(sid)}${query ? `?${query}` : ''}`, parseStatus);
 }
 
 /** A save that was sent and may have happened. */

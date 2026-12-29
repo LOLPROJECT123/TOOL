@@ -255,8 +255,18 @@ describe('Automatic on the phone', () => {
         assert.equal(panel().modelId, before);
         await phone.say('Hello');
         assert.equal(panel().modelId, after);
+        assert.equal(panel().endpoint, after === BUILT_IN ? undefined : PICK.endpoint);
       }));
   }
+
+  it('gives the long-chat settings the address of a model picked by hand', () =>
+    withPhone({}, async (phone) => {
+      const picker = await phone.picker();
+      await phone.press(() => picker.onChoose({ provider: 'ollama', model_id: 'other', hosted: false, name: 'Other', endpoint: 'http://127.0.0.1:1' }));
+      await phone.picker();
+      await phone.press(() => find(phone.view.tree, (e) => e.type === 'button' && words(e) === 'Long chats: shorten automatically').props.onClick());
+      assert.equal(find(phone.view.tree, (e) => e.type === AutoCompactPanel).props.endpoint, 'http://127.0.0.1:1');
+    }));
 
   it('sends nothing when no model is picked, and keeps the words', () =>
     withPhone({ settings: { a: AUTO }, route: (r) => (r.path.endsWith('/resolve') ? reply(409, { error: 'No model fits.' }) : undefined) }, async (phone) => {
@@ -815,6 +825,7 @@ describe('/autocompact on the phone', () => {
       await phone.say('Hi');
       await phone.say('/autocompact');
       assert.match(phone.text(), /of the window of small:latest/);
+      assert.equal(phone.sent.filter((r) => r.path.endsWith('/autocompact')).at(-1).query.get('endpoint'), PICK.endpoint);
     });
   });
 

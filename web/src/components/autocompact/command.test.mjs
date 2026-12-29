@@ -20,8 +20,8 @@ const PICKED = { provider: 'ollama', model_id: 'small' };
 const WINDOWS = { stored: 100000, small: 16000 };
 
 /** A chat's compaction; `put` answers a save and `read` a read in its place. */
-function gateway({ own = row(), all = row(), paused = false, window, kind = 'exact', put, read } = {}) {
-  const held = { own, paused, sent: [], paths: [], models: [] };
+function gateway({ own = row(), all = row(), paused = false, window, kind = 'exact', put, read, servers = {} } = {}) {
+  const held = { own, paused, sent: [], paths: [], models: [], addresses: [] };
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input), 'http://gateway');
     held.paths.push(url.pathname);
@@ -35,8 +35,10 @@ function gateway({ own = row(), all = row(), paused = false, window, kind = 'exa
     }
     const model = url.searchParams.get('model_id') ?? 'stored';
     held.models.push(model);
+    const address = url.searchParams.get('endpoint');
+    held.addresses.push(address);
     if (read) return read(held);
-    const size = window === undefined ? WINDOWS[model] : window;
+    const size = window === undefined ? (servers[address] ?? WINDOWS[model]) : window;
     const limits = [held.own.limit_tokens, all.limit_tokens].filter((n) => n !== null);
     return json({
       enabled: held.own.enabled ?? all.enabled ?? true,
@@ -82,6 +84,20 @@ describe('/autocompact', () => {
     assert.match(await run('50'), /Saved as a limit of 8,000 tokens .*at 50% of the window of small/);
     assert.deepEqual([...new Set(held.models.filter((m) => m !== 'stored'))], ['small']);
     assert.deepEqual(held.sent, [row(null, 8000)]);
+  });
+
+  it('asks about the model at its address, so two servers show their own windows', async () => {
+    // Made-up ports: nothing listens, the stand-in answers.
+    const [one, two] = ['http://127.0.0.1:1/v1', 'http://127.0.0.1:2/v1'];
+    const at = (endpoint) =>
+      nextModel({ autoUnknown: false, pinUnread: false, autoOn: false }, null, { ...PICKED, endpoint });
+    const held = gateway({ servers: { [one]: 32000, [two]: 64000 } });
+    assert.match(await run('', at(one)), /\(24,000 tokens\)/);
+    assert.match(await run('', at(two)), /\(48,000 tokens\)/);
+    assert.match(await run('', at(undefined)), /\(12,000 tokens\)/);
+    assert.deepEqual(held.addresses, [one, two, null]);
+    assert.match(await run('50', at(two)), /limit of 32,000 tokens/);
+    assert.deepEqual(held.sent, [row(null, 32000)]);
   });
 
   it('sets no percent when the model of the next message is not known', async () => {
