@@ -251,6 +251,13 @@ impl Recorder {
                             lost.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(error = %e, "tracing: a span was not written");
                         }
+                        // One writer serves every test. A test's folder goes
+                        // when the test ends, and Windows cannot delete a
+                        // database that is still open.
+                        #[cfg(test)]
+                        {
+                            open = None;
+                        }
                     }
                     #[cfg(test)]
                     Message::Flush(done) => {
@@ -303,10 +310,10 @@ impl Recorder {
 }
 
 /// The writer's connection, kept for as long as the file stays the same.
-type Writer = Option<(Arc<Path>, Connection)>;
+pub(super) type Writer = Option<(Arc<Path>, Connection)>;
 
 /// One span in one short transaction.
-fn write_to(open: &mut Writer, file: &Arc<Path>, s: &Span, max: i64, busy: Duration) -> Result<()> {
+pub(super) fn write_to(open: &mut Writer, file: &Arc<Path>, s: &Span, max: i64, busy: Duration) -> Result<()> {
     if open.as_ref().is_none_or(|(f, _)| f != file) {
         // Never creates a database: a file that is gone stays gone.
         let c = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
