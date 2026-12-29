@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const ROOT_DIR: &str = ".harness-worktrees";
+pub(super) const ROOT_DIR: &str = ".harness-worktrees";
 /// Device claims last 5 minutes by default, at most 1 hour.
 pub const CLAIM_DEFAULT_TTL_SECS: i64 = 300;
 pub const CLAIM_MAX_TTL_SECS: i64 = 3600;
@@ -67,7 +67,17 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             expires_at INTEGER NOT NULL
         );
         "#,
-    )
+    )?;
+    // The commit a copy was made from; unknown for copies made before this.
+    let recorded: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('agent_worktrees') WHERE name = 'base_commit'",
+        [],
+        |r| r.get(0),
+    )?;
+    if recorded == 0 {
+        conn.execute_batch("ALTER TABLE agent_worktrees ADD COLUMN base_commit TEXT;")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -102,7 +112,7 @@ pub enum LeaseError {
 }
 
 impl LeaseError {
-    fn into_response(self) -> Response {
+    pub(super) fn into_response(self) -> Response {
         match self {
             LeaseError::NotFound(m) => json_error(StatusCode::NOT_FOUND, &m),
             LeaseError::Conflict(m) => json_error(StatusCode::CONFLICT, &m),
@@ -246,6 +256,11 @@ pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>
     let task_id = derive_task_id(&agent_id, principal_id)?;
     let info = crate::worktrees::create_worktree(ws, &task_id, base_ref)
         .map_err(|e| LeaseError::Conflict(format!("The worktree could not be made: {}", e)))?;
+    // Where the copy starts, as the whole commit id (`info.head` is short).
+    let base = match crate::worktrees::workspace_head(Path::new(&info.path)) {
+        Ok(crate::worktrees::HeadState::Commit(sha)) => Some(sha),
+        _ => None,
+    };
     let row = AgentWorktree {
         principal_id: principal_id.to_string(),
         task_id: info.task_id.clone(),
@@ -258,12 +273,12 @@ pub fn fork(db: &Database, ws: &Path, principal_id: &str, base_ref: Option<&str>
     // Insert, or replace only a tombstone (a live record is never overwritten).
     let inserted = db.with_conn(|c| {
         Ok(c.execute(
-            "INSERT INTO agent_worktrees (principal_id, task_id, path, branch, created_at, removed_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+            "INSERT INTO agent_worktrees (principal_id, task_id, path, branch, created_at, removed_at, base_commit) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
              ON CONFLICT(principal_id) DO UPDATE SET
                 task_id = excluded.task_id, path = excluded.path, branch = excluded.branch,
-                created_at = excluded.created_at, removed_at = NULL
+                created_at = excluded.created_at, removed_at = NULL, base_commit = excluded.base_commit
              WHERE agent_worktrees.removed_at IS NOT NULL",
-            params![row.principal_id, row.task_id, row.path, row.branch, row.created_at],
+            params![row.principal_id, row.task_id, row.path, row.branch, row.created_at, base],
         )?)
     });
     match inserted {
@@ -432,6 +447,8 @@ pub fn routes() -> Router<crate::api::AppState> {
         .route("/worktrees/agents", get(list_handler))
         .route("/worktrees/agents/fork", post(fork_handler))
         .route("/worktrees/agents/{task_id}", delete(delete_handler))
+        .route("/worktrees/agents/{task_id}/changes", get(super::agent_apply::changes_handler))
+        .route("/worktrees/agents/{task_id}/apply", post(super::agent_apply::apply_handler))
         .route("/worktrees/agents/claim-device", post(claim_handler))
         .route("/worktrees/agents/release-device", post(release_handler))
 }

@@ -168,6 +168,8 @@ async fn phone_is_refused_everywhere_but_its_routes() {
         ("POST", "/api/openspec/changes/x/decide"),
         ("GET", "/api/memory/curated"),
         ("GET", "/api/worktrees/agents"),
+        ("GET", "/api/worktrees/agents/x/changes"),
+        ("POST", "/api/worktrees/agents/x/apply"),
         ("GET", "/api/egress/manifest"),
         ("GET", "/api/phone/approvals/x/decide"),
         ("POST", "/api/phone/approvals"),

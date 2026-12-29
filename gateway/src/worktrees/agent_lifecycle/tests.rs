@@ -346,6 +346,24 @@ async fn os_sandbox_keeps_a_leased_agent_out_of_another_fork() {
     assert!(text.contains("BSECRETinsideA"), "the search must have run inside A's fork: {text}");
 }
 
+/// The owner reads a copy's changes and applies what was shown.
+#[tokio::test]
+async fn the_owner_applies_a_copys_changes_over_the_routes() {
+    let e = env();
+    let (_, pa) = agent(&e.app, "alpha", "s1", CAPS).await;
+    let (tid, path) = owner_fork(&e.app, &pa).await;
+    std::fs::write(path.join("added.txt"), "added\n").unwrap();
+    let (st, body) = call(&e.app, "GET", &format!("/api/worktrees/agents/{}/changes", tid), Some(ROOT), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let apply = format!("/api/worktrees/agents/{}/apply", tid);
+    let (st, resp) = call(&e.app, "POST", &apply, Some(ROOT), Some(json!({"hash": "another"}))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert!(!e.ws.join("added.txt").exists());
+    let (st, resp) = call(&e.app, "POST", &apply, Some(ROOT), Some(json!({"hash": j(&body)["hash"]}))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(std::fs::read_to_string(e.ws.join("added.txt")).unwrap(), "added\n");
+}
+
 /// Guard: fork, list and delete are owner-only (middleware allowlist and
 /// `OwnerOnly`); identity fields in bodies are refused, not trusted.
 #[tokio::test]
@@ -357,6 +375,8 @@ async fn agents_cannot_fork_list_or_delete_and_bodies_carry_no_identity() {
         ("POST", "/api/worktrees/agents/fork".to_string(), Some(json!({"principal_id": pa}))),
         ("GET", "/api/worktrees/agents".to_string(), None),
         ("DELETE", format!("/api/worktrees/agents/{}", tid), None),
+        ("GET", format!("/api/worktrees/agents/{}/changes", tid), None),
+        ("POST", format!("/api/worktrees/agents/{}/apply", tid), Some(json!({"hash": "x"}))),
     ] {
         let (st, resp) = call(&e.app, m, &uri, Some(&ta), body).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{m} {uri}: {resp}");
