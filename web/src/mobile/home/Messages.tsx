@@ -15,7 +15,6 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
   const mine = event.actor_kind === 'user';
   if (!tucked && !text) return null;
   const metrics = p?.metrics && typeof p.metrics === 'object' ? p.metrics : null;
-  const hasTok = metrics !== null && typeof metrics.tok_per_sec === 'number' && Number.isFinite(metrics.tok_per_sec);
   return (
     <li className={mine ? 'm-msg m-mine' : 'm-msg'}>
       <span className="m-hidden">{mine ? 'You:' : `${event.actor_kind}:`}</span>
@@ -35,7 +34,7 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
           ))}
           {metrics && (
             <span>
-              {hasTok ? speedLabel(metrics.tok_per_sec, metrics.tok_per_sec_source) : '— tok/s'} · {firstTokenLabel(metrics.ttft_ms, metrics.ttft_source)} ·{' '}
+              {speedLabel(metrics.tok_per_sec, metrics.tok_per_sec_source, metrics.output_tokens)} · {firstTokenLabel(metrics.ttft_ms, metrics.ttft_source)} ·{' '}
               {cacheLabel(metrics)}
               {prefixLabel(metrics.prefix) && ` · ${prefixLabel(metrics.prefix)}`}
               {' · '}

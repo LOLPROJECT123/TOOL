@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CodexTerminalDrawer } from './CodexTerminalDrawer';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import type { Level } from './privacyLevel';
+import { speedLabel } from './cacheMetrics.ts';
 
 interface CodexWorkspaceViewProps {
   activeSessionId?: string | null;
@@ -320,7 +321,7 @@ export const CodexWorkspaceView: React.FC<CodexWorkspaceViewProps> = ({ activeSe
                 </div>
               )}
               <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                {result.effective_tok_per_sec} tok/s · {result.wall_ms}ms · {result.total_input_tokens} in / {result.total_output_tokens} out · ${result.total_cost_usd.toFixed(5)}
+                {speedLabel(result.effective_tok_per_sec, undefined, result.total_output_tokens)} · {result.wall_ms}ms · {result.total_input_tokens} in / {result.total_output_tokens} out · ${result.total_cost_usd.toFixed(5)}
               </div>
               <MarkdownRenderer content={'```python\n' + result.code + '\n```'} />
             </div>
