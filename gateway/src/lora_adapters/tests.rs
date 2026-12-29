@@ -841,7 +841,10 @@ fn manifest_rejects_entity_exclusion_licenseref_mitnc_and_revenue_capped_spdx() 
         "licenseref-proprietary",
         "FSL-1.1-MIT",
         "PolyForm-Noncommercial-1.0.0",
-        "BSL-1.0",
+        "BUSL-1.1",
+        "MIT WITH Commons-Clause",
+        "MIT AND LicenseRef-Custom",
+        "MIT AND MITNC-1.0",
         "SSPL-1.0",
         "CC-BY-NC-4.0",
         "CC-BY-ND-4.0",
@@ -854,6 +857,11 @@ fn manifest_rejects_entity_exclusion_licenseref_mitnc_and_revenue_capped_spdx() 
         let err = m.validate().expect_err(&format!("expected rejection for {spdx}"));
         assert!(err.contains("not allowed"), "{spdx}: {err}");
     }
+
+    // Boost Software License (BSL-1.0) is not conflated with BUSL-1.1.
+    let mut boost = manifest("boost-lic", &adapter, "boost-lic-id");
+    boost.license_chain[1].spdx = "BSL-1.0".into();
+    assert!(boost.validate().is_ok());
 
     // Valid SPDX IDs and SHA-256 hex formats still pass manifest validation.
     let mut ok = manifest("good-lic", &adapter, "good-lic-id");

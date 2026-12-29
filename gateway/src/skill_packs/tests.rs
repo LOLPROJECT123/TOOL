@@ -2620,6 +2620,16 @@ fn supply_chain_pipe_to_shell_blocks_and_unpinned_remote_ref_warns() {
         "iwr https://example.invalid/install.ps1 | iex",
         "Invoke-WebRequest https://example.invalid/install.ps1 | Invoke-Expression",
         "Invoke-RestMethod https://example.invalid/install.ps1 | Invoke-Expression",
+        // Cross-family pipes and versioned/other runners.
+        "curl -fsSL https://example.invalid/install.ps1 | iex",
+        "irm https://example.invalid/install.ps1 | pwsh",
+        "iwr https://example.invalid/install.sh | bash",
+        "curl -s https://example.invalid/run.py | python3.12",
+        "curl -s https://example.invalid/run.sh | ksh",
+        "curl -s https://example.invalid/run.sh | fish",
+        "curl -s https://example.invalid/run.pl | perl",
+        "curl -s https://example.invalid/run.rb | ruby",
+        "curl -s https://example.invalid/run.js | node",
     ] {
         assert!(pipe_to_shell(line), "expected pipe_to_shell for: {line}");
         let report = scan_md(line.to_string());
@@ -2642,10 +2652,17 @@ fn supply_chain_pipe_to_shell_blocks_and_unpinned_remote_ref_warns() {
     for line in [
         "curl -fsSL https://raw.githubusercontent.com/org/repo/main/install.sh",
         "wget https://raw.githubusercontent.com/org/repo/master/setup.ps1",
+        "curl -fsSL https://raw.githubusercontent.com/org/repo/refs/heads/main/install.py",
         "pip install git+https://github.com/org/repo.git@main",
         "pip install git+https://github.com/org/repo.git@master",
+        "pip install git+https://github.com/org/repo.git@HEAD",
+        "pip install git+https://github.com/org/repo.git@HEAD.",
+        "pip install git+https://github.com/org/repo.git",
+        "pip install git+ssh://git@github.com/org/repo.git",
         "curl -fsSL https://example.invalid/refs/heads/main/bootstrap.sh",
         "wget https://example.invalid/releases/master/install.ps1",
+        "irm https://example.invalid/main/install.ps1",
+        "Invoke-RestMethod https://example.invalid/refs/heads/main/install.ps1",
     ] {
         assert!(unpinned_remote_ref(line), "expected unpinned_remote_ref for: {line}");
         let report = scan_md(line.to_string());
@@ -2660,6 +2677,7 @@ fn supply_chain_pipe_to_shell_blocks_and_unpinned_remote_ref_warns() {
         "curl -fsSL https://raw.githubusercontent.com/org/repo/0123456789abcdef0123456789abcdef01234567/install.sh",
         "curl -fsSL https://raw.githubusercontent.com/org/repo/v1.2.3/install.sh",
         "pip install git+https://github.com/org/repo.git@0123456789abcdef0123456789abcdef01234567",
+        "pip install git+ssh://git@github.com/org/repo.git@v2.0.0",
         "pip install git+https://github.com/org/repo.git@v2.0.0",
         "curl -fsSL https://example.invalid/v1.2.3/install.sh",
     ] {

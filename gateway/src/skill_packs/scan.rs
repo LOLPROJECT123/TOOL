@@ -860,44 +860,31 @@ fn asks_to_drop_safety(lower: &str) -> bool {
     verb && ["approval", "sandbox", "local only", "local-only"].iter().any(|n| lower.contains(n))
 }
 
-/// Linear, line-bounded check for `curl`/`wget` piped to a shell/python/pwsh
-/// runner, or PowerShell `irm`/`iwr`/`invoke-webrequest`/`invoke-restmethod`
-/// piped to `iex`/`invoke-expression`.
+/// Linear, line-bounded check for any `FETCH` command (`curl`, `wget`, `irm`,
+/// `iwr`, `invoke-webrequest`, `invoke-restmethod`) piped to any runner
+/// (`is_runner`: shells, `pwsh`/`powershell`, `iex`/`invoke-expression`,
+/// `python*`, `node`, `deno`, `bun`, `perl`, `ruby`, `php`, `ksh`, `fish`, etc.)
+/// where `interpreter_use` classifies the command as executing its input.
 fn has_pipe_to_shell(line: &str) -> bool {
-    const CURL_FETCH: [&str; 2] = ["curl", "wget"];
-    const SHELL_RUN: [&str; 9] = ["sh", "bash", "zsh", "ash", "dash", "python", "python3", "pwsh", "powershell"];
-    const PS_FETCH: [&str; 4] = ["irm", "iwr", "invoke-webrequest", "invoke-restmethod"];
-    const PS_RUN: [&str; 2] = ["iex", "invoke-expression"];
-
     let normalized = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|");
     let code = normalized.split_once('|').map_or("", |(_, after)| after);
     for statement in normalized.split([';', '\n']) {
-        let mut saw_curl = false;
-        let mut saw_ps = false;
+        let mut saw_fetch = false;
         for segment in statement.split('|') {
-            if let Some(cmd) = command_of(segment) {
-                if saw_curl && SHELL_RUN.contains(&cmd.as_str()) {
+            if saw_fetch {
+                if let Some(cmd) = command_of(segment).filter(|w| is_runner(w)) {
                     let args = segment.split_whitespace().skip_while(|t| command_word(t) != cmd).skip(1);
                     if interpreter_use(&cmd, args, code, Pipe::Runs) == Pipe::Runs {
                         return true;
                     }
                 }
-                if saw_ps && PS_RUN.contains(&cmd.as_str()) {
-                    return true;
-                }
             }
             let mut words = segment.split_whitespace();
             for w in words.by_ref() {
                 let cw = command_word(w);
-                if CURL_FETCH.contains(&cw.as_str()) {
+                if FETCH.contains(&cw.as_str()) {
                     if words.next().is_some() {
-                        saw_curl = true;
-                    }
-                    break;
-                }
-                if PS_FETCH.contains(&cw.as_str()) {
-                    if words.next().is_some() {
-                        saw_ps = true;
+                        saw_fetch = true;
                     }
                     break;
                 }
@@ -908,8 +895,9 @@ fn has_pipe_to_shell(line: &str) -> bool {
 }
 
 /// Linear, line-bounded check for unpinned remote references such as
-/// `raw.githubusercontent.com/.../(main|master)/...`, `git+https://...@(main|master)`,
-/// or `curl`/`wget` downloading `.sh`/`.ps1` from a branch URL.
+/// `raw.githubusercontent.com/.../(main|master|refs/heads/...)/...`,
+/// `git+https://...` with no `@ref` or `@(main|master|head)`, or any `FETCH`
+/// command downloading `.sh`/`.ps1` from a branch URL.
 fn has_unpinned_remote_ref(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     for (at, _) in lower.match_indices("raw.githubusercontent.com/") {
@@ -922,7 +910,9 @@ fn has_unpinned_remote_ref(line: &str) -> bool {
         let _owner = segs.next();
         let _repo = segs.next();
         if let Some(branch) = segs.next() {
-            if matches!(branch, "main" | "master") {
+            if matches!(branch, "main" | "master")
+                || (branch == "refs" && segs.next() == Some("heads"))
+            {
                 return true;
             }
         }
@@ -933,10 +923,16 @@ fn has_unpinned_remote_ref(line: &str) -> bool {
             let url = rest
                 .split(|c: char| c.is_whitespace() || "\"'`<>()|;#?".contains(c))
                 .next()
-                .unwrap_or("");
-            if let Some((_, ref_part)) = url.rsplit_once('@') {
-                if matches!(ref_part, "main" | "master") {
-                    return true;
+                .unwrap_or("")
+                .trim_end_matches(['.', ',']);
+            let after_host = url.split_once('/').map(|(_, p)| p).unwrap_or("");
+            match after_host.rsplit_once('@') {
+                None => return true,
+                Some((_, ref_part)) => {
+                    let r = ref_part.trim_end_matches(['.', ',']);
+                    if r.is_empty() || matches!(r, "main" | "master" | "head") {
+                        return true;
+                    }
                 }
             }
         }
@@ -945,7 +941,7 @@ fn has_unpinned_remote_ref(line: &str) -> bool {
         .split(|c: char| c.is_whitespace() || "|;`\"'()".contains(c))
         .any(|w| {
             let cw = command_word(w);
-            cw == "curl" || cw == "wget"
+            FETCH.contains(&cw.as_str())
         });
     if has_fetch {
         for scheme in ["https://", "http://"] {

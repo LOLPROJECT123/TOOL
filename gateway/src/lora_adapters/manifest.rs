@@ -116,14 +116,15 @@ fn gguf_path(what: &str, value: &str) -> Result<(), String> {
 
 fn is_rejected_spdx(spdx: &str) -> bool {
     let s = spdx.trim().to_ascii_lowercase();
-    s.starts_with("licenseref-")
-        || s.starts_with("mitnc")
-        || s.starts_with("fsl-")
-        || s.starts_with("polyform-")
-        || s.starts_with("bsl-")
-        || s.starts_with("sspl")
-        || s.starts_with("cc-by-nc")
-        || s.starts_with("cc-by-nd")
+    s.contains("licenseref-")
+        || s.contains("mitnc")
+        || s.contains("fsl-")
+        || s.contains("polyform-")
+        || s.contains("busl-")
+        || s.contains("commons-clause")
+        || s.contains("sspl")
+        || s.contains("cc-by-nc")
+        || s.contains("cc-by-nd")
         || s.contains("excluded")
         || s.contains("no-anthropic")
         || s.contains("revenue")
