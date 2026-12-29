@@ -51,8 +51,8 @@ A command is one program with its arguments; there is no shell in between.
   ```
 
 - Some of PowerShell's own commands can be missing in the sandbox;
-  `Get-Location` and `Start-Process` were on Windows Server 2022. Where
-  PowerShell has `Start-Process`, it works too, with
+  `Get-Location` and `Start-Process` were on GitHub's Windows Server
+  machines. Where PowerShell has `Start-Process`, it works too, with
   `-NoNewWindow -Wait -PassThru -WorkingDirectory <folder>`.
 - TOOL says this with each PowerShell result, except that of a foreground
   command stopped at its time limit.
