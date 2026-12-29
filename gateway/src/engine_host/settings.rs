@@ -32,6 +32,7 @@ pub(crate) const CACHE_RAM_MAX_MIB: u32 = 32_768;
 const BY_DEFAULT: &str = "TOOL's default";
 const FROM_FILE: &str = "from the model file";
 const BY_OWNER: &str = "you set it";
+const BY_SERVER: &str = "as the server has it";
 
 const UNREADABLE: &str = "TOOL could not read these settings. Use only the listed fields and values.";
 const UNKNOWN_MODEL: &str = "TOOL does not know that model file.";
@@ -69,6 +70,10 @@ pub(crate) struct Saved {
     pub kv_type_k: Option<KvType>,
     pub kv_type_v: Option<KvType>,
     pub cache_ram_mib: Option<u32>,
+    pub top_k: Option<i64>,
+    pub top_p: Option<f64>,
+    pub min_p: Option<f64>,
+    pub repeat_penalty: Option<f64>,
 }
 
 impl Saved {
@@ -83,10 +88,14 @@ impl Saved {
         r.kv_type_k = r.kv_type_k.or(self.kv_type_k);
         r.kv_type_v = r.kv_type_v.or(self.kv_type_v);
         r.cache_ram_mib = r.cache_ram_mib.or(self.cache_ram_mib);
+        r.top_k = r.top_k.or(self.top_k);
+        r.top_p = r.top_p.or(self.top_p);
+        r.min_p = r.min_p.or(self.min_p);
+        r.repeat_penalty = r.repeat_penalty.or(self.repeat_penalty);
     }
 
     /// The same ranges and rules as a start.
-    fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), String> {
         program::check_ranges(&StartRequest {
             context: self.context,
             parallel: self.parallel,
@@ -95,6 +104,10 @@ impl Saved {
             kv_type_k: self.kv_type_k,
             kv_type_v: self.kv_type_v,
             cache_ram_mib: self.cache_ram_mib,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            repeat_penalty: self.repeat_penalty,
             ..Default::default()
         })
     }
@@ -200,6 +213,10 @@ fn view(db: &Database, record: &ModelFileRecord) -> anyhow::Result<Value> {
             "kv_type_k": shown(s.kv_type_k, Value::Null, BY_DEFAULT),
             "kv_type_v": shown(s.kv_type_v, Value::Null, BY_DEFAULT),
             "cache_ram_mib": shown(s.cache_ram_mib, json!(DEFAULT_CACHE_RAM_MIB), BY_DEFAULT),
+            "top_k": shown(s.top_k, Value::Null, BY_SERVER),
+            "top_p": shown(s.top_p, Value::Null, BY_SERVER),
+            "min_p": shown(s.min_p, Value::Null, BY_SERVER),
+            "repeat_penalty": shown(s.repeat_penalty, Value::Null, BY_SERVER),
         }
     }))
 }

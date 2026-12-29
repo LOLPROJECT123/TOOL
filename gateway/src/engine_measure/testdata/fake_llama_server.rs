@@ -14,6 +14,7 @@ const HELP: &str = "
 -c, --ctx-size N
 -ngl, --gpu-layers, --n-gpu-layers N
 -np, --parallel N
+--top-k N
 -a, --alias STRING
 -fa, --flash-attn [on|off|auto]  set Flash Attention use
 -cram, --cache-ram N

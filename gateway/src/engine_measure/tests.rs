@@ -551,6 +551,12 @@ async fn figures_from_another_file_program_or_setting_are_not_current() {
     t.restart_as(t.request()).await;
     assert_eq!(t.get().await["results"][0]["sides"][0]["current"], true);
 
+    let mut req = t.request();
+    req.top_k = Some(40);
+    assert_eq!(changed(&choices(&t.request()), &choices(&req)), ["Top-k: not set → 40"]);
+    t.restart_as(req).await;
+    assert_eq!(other(&t.get().await), "Measured with other settings.");
+
     install(&t.dir.path().join("bin2"));
     let mut req = t.request();
     req.program = t.dir.path().join("bin2").join(PROGRAM).to_string_lossy().into_owned();

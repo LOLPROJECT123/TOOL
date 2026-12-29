@@ -20,7 +20,7 @@ const none = toSettings(EMPTY_SETTINGS);
 
 describe('llama.cpp load settings', () => {
   it('sends an empty field as not set, and zero as zero', () => {
-    assert.deepEqual(Object.values(none), Array(7).fill(null));
+    assert.deepEqual(Object.values(none), Array(11).fill(null));
     const set = toSettings({ ...EMPTY_SETTINGS, gpu_layers: '0', cache_ram_mib: '0', kv_type_v: 'q8_0' });
     assert.equal(set.gpu_layers, 0);
     assert.equal(set.cache_ram_mib, 0);
@@ -78,6 +78,31 @@ describe('llama.cpp load settings', () => {
     assert.equal(sourceText('Context per slot', { ...none, context: 8192 }, file), 'you set it');
     assert.equal(sourceText('Context per slot', { ...none, parallel: 2 }, file), 'you set it');
     assert.equal(sourceText('Context per slot', none, { ...file, file_context: null }), 'unknown');
+  });
+
+  it('leaves sampling as the server has it until a value is set', () => {
+    const lines = (s, d = file) => settingTexts(s, d).slice(8).map(([label, text]) => valueLine(label, text, s, d));
+    assert.deepEqual(lines(none), [
+      'Top-k: as the server has it',
+      'Top-p: as the server has it',
+      'Min-p: as the server has it',
+      'Repeat penalty: as the server has it',
+    ]);
+    const set = toSettings({ ...EMPTY_SETTINGS, top_k: '0', min_p: '0.05' });
+    assert.deepEqual([set.top_k, set.min_p, set.top_p], [0, 0.05, null]);
+    assert.deepEqual(toSettings(toForm(set)), set);
+    assert.equal(lines(set)[0], 'Top-k: 0 (you set it)');
+    assert.deepEqual(changes(none, set, file), ['Top-k: as the server has it -> 0', 'Min-p: as the server has it -> 0.05']);
+  });
+
+  it('gives no number for sampling that has not been read', () => {
+    const unread = settingTexts(none, { ...file, unread: true }).slice(8);
+    assert.deepEqual(unread.map(([label, text]) => valueLine(label, text, none, { ...file, unread: true })), [
+      'Top-k: not known',
+      'Top-p: not known',
+      'Min-p: not known',
+      'Repeat penalty: not known',
+    ]);
   });
 
   it('warns about layers on the processor only when the server said so', () => {

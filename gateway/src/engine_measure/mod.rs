@@ -114,6 +114,10 @@ fn choices(req: &StartRequest) -> Saved {
         kv_type_k: req.kv_type_k,
         kv_type_v: req.kv_type_v,
         cache_ram_mib: req.cache_ram_mib,
+        top_k: req.top_k,
+        top_p: req.top_p,
+        min_p: req.min_p,
+        repeat_penalty: req.repeat_penalty,
     }
 }
 
@@ -142,6 +146,10 @@ fn setting_name(field: &str) -> &str {
         "kv_type_k" => "KV cache type K",
         "kv_type_v" => "KV cache type V",
         "cache_ram_mib" => "Prompt cache in RAM (MiB)",
+        "top_k" => "Top-k",
+        "top_p" => "Top-p",
+        "min_p" => "Min-p",
+        "repeat_penalty" => "Repeat penalty",
         other => other,
     }
 }

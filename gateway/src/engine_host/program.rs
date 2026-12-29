@@ -204,6 +204,14 @@ impl Help {
     pub(super) fn has_cache_ram(&self) -> bool {
         self.has("--cache-ram")
     }
+    /// The sampling settings, by their field names, whose flags are listed.
+    pub(super) fn sampling(&self) -> Vec<&'static str> {
+        SAMPLING_FLAGS.iter().filter(|(_, flag)| self.has(flag)).map(|(name, _)| *name).collect()
+    }
+    #[cfg(test)]
+    pub(super) fn of(text: &str) -> Help {
+        Help(text.to_string())
+    }
     /// `--flash-attn` takes a value in newer builds. In older ones it is a
     /// switch that turns it on, so leaving it out means off.
     fn flash_takes_value(&self) -> bool {
@@ -296,6 +304,18 @@ pub struct StartRequest {
     /// Prompt cache in RAM, MiB. `None`: TOOL's default.
     #[serde(default)]
     pub cache_ram_mib: Option<u32>,
+    /// Sampling defaults of the server, for requests that bring none of their
+    /// own. `None`: as the server has it. Left out of what is written when not
+    /// set, so what was recorded before these existed still reads the same.
+    /// No temperature: TOOL sends its own with each message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_penalty: Option<f64>,
     /// SHA-256 of the model file as the caller saw it. A file with another
     /// hash is not started. Not passed to the program.
     #[serde(default)]
@@ -305,6 +325,30 @@ pub struct StartRequest {
 pub const CONTEXT_RANGE: std::ops::RangeInclusive<u32> = 256..=1_048_576;
 pub const GPU_LAYERS_MAX: u32 = 999;
 pub const PARALLEL_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
+pub const TOP_K_RANGE: std::ops::RangeInclusive<i64> = 0..=1000;
+/// For top-p and min-p.
+pub const SHARE_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+pub const REPEAT_PENALTY_RANGE: std::ops::RangeInclusive<f64> = 0.5..=2.0;
+
+/// The sampling settings and the flag each one is.
+const SAMPLING_FLAGS: [(&str, &str); 4] =
+    [("top_k", "--top-k"), ("top_p", "--top-p"), ("min_p", "--min-p"), ("repeat_penalty", "--repeat-penalty")];
+
+fn check_sampling(r: &StartRequest) -> Result<(), String> {
+    if r.top_k.is_some_and(|k| !TOP_K_RANGE.contains(&k)) {
+        return Err(format!("Top-k must be between {} and {}.", TOP_K_RANGE.start(), TOP_K_RANGE.end()));
+    }
+    for (name, value, range) in [
+        ("Top-p", r.top_p, SHARE_RANGE),
+        ("Min-p", r.min_p, SHARE_RANGE),
+        ("Repeat penalty", r.repeat_penalty, REPEAT_PENALTY_RANGE),
+    ] {
+        if value.is_some_and(|v| !range.contains(&v)) {
+            return Err(format!("{name} must be between {} and {}.", range.start(), range.end()));
+        }
+    }
+    Ok(())
+}
 
 /// A V cache that llama.cpp can only use with flash attention on.
 fn quantized_v(r: &StartRequest) -> bool {
@@ -327,7 +371,7 @@ pub(super) fn check_ranges(r: &StartRequest) -> Result<(), String> {
     if quantized_v(r) && r.flash_attention == Some(FlashAttention::Off) {
         return Err("A quantized V cache needs flash attention. Set flash attention to auto or on, or use f16 for V.".into());
     }
-    Ok(())
+    check_sampling(r)
 }
 
 pub(super) struct Arguments {
@@ -401,6 +445,14 @@ pub(super) fn arguments(
     let cache_ram_mib = r.cache_ram_mib.or_else(|| help.has("--cache-ram").then_some(DEFAULT_CACHE_RAM_MIB));
     if let Some(mib) = cache_ram_mib {
         set("--cache-ram", mib.to_string())?;
+    }
+    if let Some(k) = r.top_k {
+        set("--top-k", k.to_string())?;
+    }
+    for (flag, value) in [("--top-p", r.top_p), ("--min-p", r.min_p), ("--repeat-penalty", r.repeat_penalty)] {
+        if let Some(v) = value {
+            set(flag, v.to_string())?;
+        }
     }
     // The name chats use. A comma would be read as two names.
     if help.has("--alias") && !model_name.contains(',') && !model_name.starts_with('-') {

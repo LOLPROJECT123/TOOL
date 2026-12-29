@@ -28,6 +28,8 @@ mod gone_tests;
 #[cfg(test)]
 mod holding_tests;
 #[cfg(test)]
+mod sampling_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::api::AppState;
@@ -435,6 +437,8 @@ pub struct ProgramOption {
     pub version: Option<String>,
     /// Its help lists `--cache-ram`; `None`: it did not answer.
     pub cache_ram: Option<bool>,
+    /// The sampling settings its help lists; `None`: it did not answer.
+    pub sampling: Option<Vec<&'static str>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -528,14 +532,16 @@ impl Host {
             .map(|p| ProgramOption {
                 version: program::version(&p, &config_home, self.shared.config.probe_timeout),
                 cache_ram: None,
+                sampling: None,
                 path: p.to_string_lossy().into_owned(),
             })
             .map(|mut option| {
                 // A program that did not say its version is not asked again.
                 if option.version.is_some() {
                     let program = Path::new(&option.path);
-                    option.cache_ram = program::Help::read(program, &config_home, self.shared.config.probe_timeout)
-                        .map(|h| h.has_cache_ram());
+                    let help = program::Help::read(program, &config_home, self.shared.config.probe_timeout);
+                    option.cache_ram = help.as_ref().map(|h| h.has_cache_ram());
+                    option.sampling = help.as_ref().map(|h| h.sampling());
                 }
                 option
             })
