@@ -795,3 +795,48 @@ describe('a pin the phone did not read', () => {
     });
   });
 });
+
+/** `/autocompact` through the command reader, with a window of 16,000 tokens. */
+const compaction = (r) => {
+  if (r.path === '/api/commands/parse') {
+    return reply(200, { kind: 'command', name: 'autocompact', args: r.body.text.slice('/autocompact'.length).trim(), available: true });
+  }
+  if (!r.path.endsWith('/autocompact')) return undefined;
+  const none = { enabled: null, limit_tokens: null };
+  const outlook = { state: 'ok', message: 'm', window: { kind: 'exact', value: 16000 }, threshold: 12000 };
+  return reply(200, { enabled: true, paused: false, limit_tokens: null, chat: none, global: none, outlook });
+};
+
+describe('/autocompact on the phone', () => {
+  it('is told the model picked last under Automatic, and of none before that', async () => {
+    await withPhone({ settings: { a: AUTO }, route: compaction }, async (phone) => {
+      await phone.say('/autocompact');
+      assert.match(phone.text(), /Automatic has not picked a model for this chat yet/);
+      await phone.say('Hi');
+      await phone.say('/autocompact');
+      assert.match(phone.text(), /of the window of small:latest/);
+    });
+  });
+
+  it('drops its answer when words are queued past the command reader', async () => {
+    const { SendChoices } = await import('../../components/ChatQueue.tsx');
+    const stream = held();
+    const route = (r) => (r.path.endsWith('/messages/stream') ? stream.promise : compaction(r));
+    await withPhone({ route }, async (phone) => {
+      await phone.say('one');
+      const queue = [
+        () => phone.press(() => find(phone.view.tree, (e) => e.type === SendChoices).props.onSend('queue')),
+        () => phone.press(() => find(phone.view.tree, (e) => e.props['aria-label'] === 'Message').props.onKeyDown({ key: 'Enter', ctrlKey: true, preventDefault: nothing, nativeEvent: {} })),
+      ];
+      for (const press of queue) {
+        await phone.say('/autocompact');
+        assert.match(phone.text(), /Automatic compaction is on for this chat/);
+        await phone.type('more');
+        await press();
+        assert.doesNotMatch(phone.text(), /Automatic compaction is on for this chat/);
+      }
+      stream.give(reply(200, 'event: done\ndata: {}\n\n'));
+      await phone.view.settle();
+    });
+  });
+});

@@ -1,5 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import type { SendMode } from './ChatQueue';
+import { store } from './autocompact/api.ts';
+import { autoCompactCommand, type NextModel } from './autocompact/command.ts';
 
 // Slash commands (#110). The gateway owns the list and decides whether text
 // is a message, a command or unknown; only a message is ever sent to a model.
@@ -61,6 +63,8 @@ interface Options {
   /** Queue the parser's text while a reply is being written. A message: not queued, and why. */
   queue?: (text: string, mode: SendMode) => Promise<string | null>;
   actions: SlashActions;
+  /** Where the next message goes, for what `/autocompact` says. */
+  model: NextModel;
 }
 
 /** One of the owner's own commands, listed after the built-in ones. */
@@ -119,15 +123,28 @@ function matchEntries(word: string, commands: Command[], skills: Skill[]): { ent
   return { entries: [...starts, ...others], preselect: starts.length > 0 ? 0 : -1 };
 }
 
-export function useSlashCommands({ text, setText, sessionId, running, send, queue, actions }: Options) {
+export function useSlashCommands({ text, setText, sessionId, running, send, queue, actions, model }: Options) {
   const [commands, setCommands] = useState<Command[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [picked, setPicked] = useState<{ word: string; label: string } | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
   // `undo` is the typed command a filled-in text replaced.
   const [notice, setNotice] = useState<{ for: string; message: string; undo?: string } | null>(null);
+  // What became of a change, one answer a chat, shown there whatever is typed.
+  const [said, setSaid] = useState<Record<string, { message: string; compaction: boolean }>>({});
+  const say = (chat: string, message: string, compaction = false) =>
+    setSaid((all) => ({ ...all, [chat]: { message, compaction } }));
+  /** Takes a chat's answer away; with `compaction`, only one about compaction. */
+  const unsay = (chat: string | null, compaction = false) =>
+    setSaid((all) => {
+      if (!chat || !all[chat] || (compaction && !all[chat].compaction)) return all;
+      const rest = { ...all };
+      delete rest[chat];
+      return rest;
+    });
   const busy = useRef(false);
   const busyBranch = useRef(false);
+  const busyAutoCompact = useRef(false);
   const skillBusyRef = useRef(false);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const sessionRef = useRef(sessionId);
@@ -137,7 +154,11 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   const optionId = (i: number) => `${baseId}-slash-opt-${i}`;
   useEffect(() => {
     sessionRef.current = sessionId;
+    // Leaving a chat takes its answer away; one that arrives later waits there.
+    return () => unsay(sessionId);
   }, [sessionId]);
+  // A change saved in the panel makes an older answer about it out of date.
+  useEffect(() => store.onSave((sid) => unsay(sid, true)), []);
   useEffect(() => {
     textRef.current = text;
     // Once the filled-in text is edited or sent, there is nothing to undo.
@@ -188,6 +209,10 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
       void branch(args);
       return;
     }
+    if (name === 'autocompact') {
+      void autoCompact(args);
+      return;
+    }
     setText('');
     if (name === 'btw') actions.btw(args);
     else actions[name as ActionName]?.();
@@ -217,6 +242,27 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
     setNotice({ for: textRef.current, message: done.problem });
   };
 
+  const autoCompact = async (args: string) => {
+    if (!sessionId) return;
+    if (busyAutoCompact.current) {
+      say(sessionId, 'The last /autocompact is still being carried out. Try again in a moment.', true);
+      return;
+    }
+    busyAutoCompact.current = true;
+    const asked = sessionId;
+    const typed = textRef.current;
+    textRef.current = '';
+    setText('');
+    const answer = await autoCompactCommand(asked, args, model);
+    busyAutoCompact.current = false;
+    // The command goes back into its box, unless something else was typed.
+    if (answer.failed && sessionRef.current === asked && textRef.current === '') {
+      textRef.current = typed;
+      setText(typed);
+    }
+    say(asked, answer.said, true);
+  };
+
   const turnOnSkill = async (skill: Skill) => {
     if (!sessionId || skillBusyRef.current) return;
     skillBusyRef.current = true;
@@ -234,12 +280,8 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
         setNotice({ for: textRef.current, message: data.error ?? `Could not turn the skill on (${res.status}).` });
         return;
       }
-      if (textRef.current === askedText) {
-        setText('');
-        setNotice({ for: '', message: `Skill ${skill.name} is on for this chat.` });
-      } else {
-        setNotice({ for: textRef.current, message: `Skill ${skill.name} is on for this chat.` });
-      }
+      if (textRef.current === askedText) setText('');
+      say(askedSessionId, `Skill ${skill.name} is on for this chat.`);
     } catch {
       if (sessionRef.current === askedSessionId) {
         setNotice({ for: textRef.current, message: 'Could not reach the gateway. The skill was not turned on.' });
@@ -271,6 +313,8 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
   };
 
   const submit = async (mode: SendMode = 'queue') => {
+    // A chat's answer goes with the next thing sent there.
+    if (text.trim()) unsay(sessionId);
     if (!text.trim().startsWith('/')) {
       send();
       return;
@@ -457,9 +501,22 @@ export function useSlashCommands({ text, setText, sessionId, running, send, queu
             )}
           </div>
         ) : null}
+        {sessionId && said[sessionId] && (
+          <div style={{ marginBottom: 8, overflowWrap: 'anywhere' }}>
+            {said[sessionId].message}
+            <button type="button" className="btn sm" style={{ marginLeft: 8 }} aria-label="Close this answer" onClick={() => unsay(sessionId)}>
+              Close
+            </button>
+          </div>
+        )}
       </div>
     </>
   );
 
-  return { menu, inputProps, onKeyDown, submit };
+  /** For words sent without `submit`: straight into the queue. */
+  const sent = () => {
+    if (textRef.current.trim()) unsay(sessionRef.current);
+  };
+
+  return { menu, inputProps, onKeyDown, submit, sent };
 }

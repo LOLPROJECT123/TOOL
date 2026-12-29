@@ -63,6 +63,14 @@ pub const COMMANDS: &[Command] = &[
     cmd("new", &[], "Chat", "Start a new chat.", Needs::Nothing),
     cmd("sessions", &[], "Chat", "Show your chats and search them.", Needs::Nothing),
     cmd("compact", &["compress"], "Chat", "Tuck away earlier messages in this chat.", Needs::Chat),
+    Command {
+        name: "autocompact",
+        aliases: &[],
+        group: "Chat",
+        help: "Say how automatic compaction is set for this chat, or set on, off or a percent.",
+        takes_args: true,
+        needs: Needs::Chat,
+    },
     cmd("stop", &[], "Chat", "Stop the reply that is being written.", Needs::RunningReply),
     Command {
         name: "btw",

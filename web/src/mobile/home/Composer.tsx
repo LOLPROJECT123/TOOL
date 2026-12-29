@@ -63,6 +63,11 @@ export function Composer({ chat, chatId, onSettings, active, openVoice, above, b
     if (justArrived()) setEarly('text');
     else act();
   };
+  /** Into the queue without the command reader, which has to be told. */
+  const queue = (mode: Parameters<Chat['queueDraft']>[0]) => {
+    slash.sent();
+    void chat.queueDraft(mode);
+  };
   // A key held down must not press again once the button has changed.
   const noRepeat = (e: { key: string; repeat: boolean; preventDefault: () => void }) => {
     if (e.repeat && e.key === 'Enter') e.preventDefault();
@@ -162,7 +167,7 @@ export function Composer({ chat, chatId, onSettings, active, openVoice, above, b
       </div>
       {sending && (
         <div className="m-choices">
-          <SendChoices disabled={!prompt.trim()} onSend={(mode) => unlessNew(() => void chat.queueDraft(mode))()} />
+          <SendChoices disabled={!prompt.trim()} onSend={(mode) => unlessNew(() => queue(mode))()} />
         </div>
       )}
       <UsageMeterStrip
@@ -209,7 +214,7 @@ export function Composer({ chat, chatId, onSettings, active, openVoice, above, b
             if (slash.onKeyDown(e)) return;
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
-              if (sending && sendModeOf(e) !== 'queue') void chat.queueDraft(sendModeOf(e));
+              if (sending && sendModeOf(e) !== 'queue') queue(sendModeOf(e));
               else void slash.submit();
             }
           }}

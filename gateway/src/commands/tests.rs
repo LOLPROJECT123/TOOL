@@ -12,6 +12,8 @@ fn reads_commands_messages_and_unknowns() {
     assert_eq!(classify("/help"), command("help", ""));
     assert_eq!(classify("  /COMPRESS "), command("compact", ""));
     assert_eq!(classify("/config"), command("settings", ""));
+    assert_eq!(classify("/autocompact"), command("autocompact", ""));
+    assert_eq!(classify("/autocompact 50%"), command("autocompact", "50%"));
     assert_eq!(classify("/side what is it doing?"), command("btw", "what is it doing?"));
     assert_eq!(classify("/btw\nline"), command("btw", "line"));
     for unknown in ["/nope", "/ask why", "/message", "/memories", "/stop.", "/", "/$", "/$review"] {
@@ -53,7 +55,7 @@ async fn each_command_says_whether_it_is_available_and_why() {
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(list["commands"].as_array().unwrap().len(), COMMANDS.len());
     for c in list["commands"].as_array().unwrap() {
-        let needs_chat = ["compact", "stop", "btw", "branch"].contains(&c["name"].as_str().unwrap());
+        let needs_chat = ["compact", "autocompact", "stop", "btw", "branch"].contains(&c["name"].as_str().unwrap());
         assert_eq!(c["available"], !needs_chat, "{c}");
         assert_eq!(c["reason"].as_str(), needs_chat.then_some("Open or start a chat first."), "{c}");
     }

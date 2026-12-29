@@ -6,6 +6,7 @@ import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { UNCONFIRMED_ADD } from '../../components/coreHelpers';
 import { addUnsaved, unsavedWhy, type UnsavedReply } from '../../components/unsavedReply';
 import { useSlashCommands, type BranchResult } from '../../components/CommandMenu';
+import { nextModel } from '../../components/autocompact/command.ts';
 import { PIN_FOUND, NOW_AUTOMATIC, NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
 import { levelName, refusalHint } from '../../components/privacyLevel';
 import { envOnly } from '../../components/airplane';
@@ -1363,6 +1364,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     running: sending,
     send: (text?: string) => void send(text, prompt, pressed.current),
     queue: (text, mode) => queueDraft(mode, text, pressed.current),
+    model: nextModel({ autoUnknown: Boolean(auto.unknown) && !pinModel,pinUnread, autoOn }, pickHere, selected),
     actions: {
       new: newChat,
       sessions: showList,

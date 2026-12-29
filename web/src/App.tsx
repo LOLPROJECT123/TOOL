@@ -60,6 +60,7 @@ import { sanitizeQuoteWithMeta } from './components/quote-side/logic';
 import type { QuoteItem } from './components/quote-side/types';
 import { SendChoices, sendModeOf, useChatQueue, type SendMode } from './components/ChatQueue';
 import { CopyButton } from './components/CopyButton';
+import { nextModel } from './components/autocompact/command.ts';
 import { addUnsaved, unsavedWhy, type UnsavedReply } from './components/unsavedReply';
 import { UNCONFIRMED_ADD } from './components/coreHelpers';
 import {
@@ -1410,6 +1411,7 @@ export default function App() {
       void slash.submit(mode);
       return null;
     }
+    if (parsed === undefined) slash.sent();
     // Names the chat when it is no longer the one on screen.
     const notQueued = (why: string) => {
       const elsewhere = activeSessionRef.current !== sid;
@@ -1594,6 +1596,7 @@ export default function App() {
     // Slash input hands over composer words (`//x`, a path), so they can be put back.
     send: (text?: string) => sendMessage(text, undefined, prompt),
     queue: (text, mode) => queueDraft(mode, text),
+    model: nextModel({ autoUnknown: Boolean(auto.unknown) && !pinModel, pinUnread, autoOn }, pickHere, selectedModel),
     actions: {
       new: handleNewChat,
       sessions: () => {

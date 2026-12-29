@@ -39,6 +39,8 @@ export function readStatus(sid: string, model?: { provider: string; model_id: st
 /** A save that was sent and may have happened. */
 class Lost extends GatewayProblem {}
 
+export const lost = (e: unknown): boolean => e instanceof Lost;
+
 /** The gateway answers a save with no content, so there is no JSON to read. */
 export async function writeSetting(sid: string, setting: Setting): Promise<void> {
   let res: Response;
@@ -123,8 +125,14 @@ export function createStore() {
   /** Limits typed and not saved, by chat. */
   const drafts = new Map<string, string>();
   onSignOut(() => drafts.clear());
+  /** Told of each save the panel sends. */
+  const savers = new Set<(sid: string) => void>();
   return {
     drafts,
+    onSave(told: (sid: string) => void) {
+      savers.add(told);
+      return () => void savers.delete(told);
+    },
     snapshot: board.get,
     subscribe: board.subscribe,
     /** Registers the panel showing this chat. Returns how to leave. */
@@ -141,6 +149,8 @@ export function createStore() {
         board.leave(sid);
       };
     },
+    /** A change made elsewhere on this page: an open panel reads again. */
+    changed: (sid: string) => void viewers.get(sid)?.again(),
     /** `alert` until this failure has been said once. */
     role: board.role,
     /** The page's notices go out of sight. */
@@ -158,6 +168,7 @@ export function createStore() {
         sid,
         { running: 'Saving…', failed: '', action: words.action },
         async () => {
+          savers.forEach((told) => told(sid));
           try {
             await change();
           } catch (e) {

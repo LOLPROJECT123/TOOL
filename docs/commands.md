@@ -16,6 +16,7 @@ one with the arrow keys or the mouse.
 | `/new` | Start a new chat |
 | `/sessions` | Show and search your chats |
 | `/compact`, `/compress` | Tuck away earlier messages |
+| `/autocompact [on\|off\|percent]` | Say how automatic compaction is set for this chat, or change it |
 | `/stop` | Stop the reply being written |
 | `/btw`, `/side` | Ask a side question |
 | `/branch [name]`, `/fork` | Copy this chat and go on in the copy |
@@ -33,6 +34,14 @@ Enter turns a skill on only if you typed `/$name` or selected it yourself.
 - An unknown command is not sent to a model. You get near matches instead.
 - To send a message that starts with a slash, type two: `//stop` sends `/stop`.
 - A path such as `/usr/bin` is sent as ordinary text.
+
+`/autocompact` changes this chat only, the same setting as the compaction panel.
+A percent (1 to 85) is of the window of the model you have chosen. Under
+Automatic it is of the model picked last, and the next message may get another
+one. The percent is saved as the panel's token limit, so it stays that many
+tokens if you switch models. A lower limit for all chats still applies. While
+that model is not known, for instance before Automatic has picked one, a percent
+is refused.
 
 ## Side questions (`/btw`)
 
