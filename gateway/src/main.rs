@@ -40,6 +40,7 @@ mod notices;
 mod offline;
 mod packages;
 mod page_rules;
+mod phone_net;
 mod plan_usage;
 mod policy;
 mod pr_feedback;
