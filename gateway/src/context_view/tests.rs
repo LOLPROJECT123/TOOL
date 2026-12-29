@@ -983,6 +983,7 @@ async fn cache_hit_ratio_is_honest_when_unreported_or_zero() {
         (Some(100), None, Value::Null),
         (None, Some(25), Value::Null),
         (Some(0), Some(0), Value::Null),
+        (Some(100), Some(-5), Value::Null),
         (Some(100), Some(0), json!(0.0)),
         (Some(100), Some(25), json!(0.25)),
         (Some(3), Some(1), json!(0.3333)),

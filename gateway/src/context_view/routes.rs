@@ -120,6 +120,9 @@ pub fn cache_hit_ratio(request: Option<&store::RequestRow>) -> Option<f64> {
         return None;
     }
     let cached = r.cached_tokens?;
+    if cached < 0 {
+        return None;
+    }
     let ratio = (cached as f64 / input as f64).clamp(0.0, 1.0);
     Some((ratio * 10_000.0).round() / 10_000.0)
 }
