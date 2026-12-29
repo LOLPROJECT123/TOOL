@@ -36,7 +36,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 use axum::http::{header, HeaderValue, Method};
 use tower_http::cors::CorsLayer;
-use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 mod cascade;
@@ -319,7 +318,7 @@ pub fn build_router(state: AppState) -> Router {
         // Any other address under /api, after sign-in like the rest.
         .route("/{*rest}", axum::routing::any(|| async { StatusCode::NOT_FOUND }));
 
-    let mut router = Router::new()
+    let router = Router::new()
         .nest("/api", api)
         .route("/v1/models", get(openai_v1_models))
         .route("/v1/chat/completions", post(openai_v1_chat_completions))
@@ -332,11 +331,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .with_state(state);
 
-    let web_dist = std::path::PathBuf::from("../web/dist");
-    if web_dist.exists() {
-        router = router.fallback_service(ServeDir::new(web_dist));
-    }
-    router
+    crate::page_rules::with_page_files(router, std::path::Path::new("../web/dist"))
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {

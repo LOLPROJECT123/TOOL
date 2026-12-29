@@ -2,15 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <script>
-      // A chosen dark look, before anything is painted. The key is THEME_KEY in src/theme.ts.
-      // The phone layout has a look of its own.
-      try {
-        if (localStorage.getItem('harness-layout') !== 'mobile' && localStorage.getItem('harness-theme') === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
-      } catch {
-        /* storage refused: light */
-      }
-    </script>
+    <!-- Not deferred: it runs before anything is painted. -->
+    <script src="/look.js" vite-ignore></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Harness — Local-First AI Workspace</title>
     <meta
@@ -28,12 +21,6 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script>
-      if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js').catch(() => {});
-        });
-      }
-    </script>
+    <script src="/register-worker.js" vite-ignore></script>
   </body>
 </html>

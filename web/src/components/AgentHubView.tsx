@@ -10,6 +10,7 @@ import {
   BUILTIN, BUILTIN_HINT, LIST_REQUEST, LIST_UNREAD, STILL_LOOKING, choiceKey, chosen, editChoices, listLines, modelName, offered, readModelList, writtenBy,
   type ModelList,
 } from './botModels';
+import './botFields.css';
 
 interface BotProfile {
   id: string;
@@ -51,14 +52,6 @@ interface BotRoutine {
   prompt: string;
   enabled: boolean;
 }
-
-// The page's fields in its own colours, so they can be read in the light and the
-// dark look. `:where` adds no weight: a field with its own class or background
-// keeps it.
-const FIELD_COLOURS = `
-:where(.bot-page) input, :where(.bot-page) select, :where(.bot-page) textarea, :where(.bot-page) option { color: var(--text-primary); background-color: var(--bg-surface); }
-:where(.bot-page) ::placeholder { color: color-mix(in srgb, var(--text-muted) 75%, var(--text-primary)); }
-`;
 
 // With a name when the dialog that asked was closed before the answer came.
 const botNotMade = (name: string) => `Could not make ${name}.`;
@@ -575,7 +568,6 @@ export const AgentHubView: React.FC = () => {
 
   return (
     <div className="bot-page" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden', background: 'var(--bg-canvas)' }}>
-      <style>{FIELD_COLOURS}</style>
       <div
         style={{
           padding: '8px 16px',
