@@ -1610,6 +1610,16 @@ pub(crate) struct RunOptions {
     pub max_output: usize,
     /// Where output goes while the command runs; created per run if `None`.
     pub tail: Option<OutputTail>,
+    /// The parts were given as a list: what `cmd.exe` runs for itself
+    /// (`echo`, `mkdir`) must receive each of them as one argument.
+    ///
+    /// `false` for a one-line command, whose parts are its words. Three
+    /// callers pass lists of their own and leave it `false`: the code check
+    /// (`api::code_verify`, an interpreter), diagnostics (`worktrees`, build
+    /// tools) and the agent probe (`agents::external`, a fixed `--version`).
+    /// None of them runs `echo` or `mkdir`, so nothing is read by cmd.exe.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub exact_args: bool,
 }
 
 impl RunOptions {
@@ -1622,6 +1632,7 @@ impl RunOptions {
             require_confinement: false,
             max_output: DEFAULT_MAX_OUTPUT,
             tail: None,
+            exact_args: false,
         }
     }
 
@@ -2796,7 +2807,7 @@ pub(crate) fn launch_in_appcontainer_opts(
     parts: &[&str],
     opts: &RunOptions,
 ) -> std::result::Result<LaunchOutput, String> {
-    use win_appcontainer::{cmd_builtin_safe, quote_arg, resolve_program, RunScope};
+    use win_appcontainer::{builtin_list_words, cmd_builtin_safe, quote_arg, resolve_program, RunScope};
 
     let refuse = |why: String| Err(whole_line_or(why, |why| format!("Not run: {}", why)));
     // Checked before canonicalizing (also when tests call this directly): a
@@ -2825,7 +2836,15 @@ pub(crate) fn launch_in_appcontainer_opts(
             return refuse(format!("argument '{}' contains characters cmd.exe would interpret", bad));
         }
         let cmd_exe = system32.join("cmd.exe");
-        let line = format!("cmd.exe /D /Q /C {}", parts.join(" "));
+        let words = if opts.exact_args {
+            match builtin_list_words(parts[0], &parts[1..]) {
+                Ok(words) => words,
+                Err(why) => return refuse(why),
+            }
+        } else {
+            parts[1..].iter().map(|a| a.to_string()).collect()
+        };
+        let line = std::iter::once(format!("cmd.exe /D /Q /C {}", parts[0])).chain(words).collect::<Vec<_>>().join(" ");
         (cmd_exe, line)
     } else {
         let program = match resolve_program(parts[0], &search_dirs) {
@@ -2953,6 +2972,10 @@ fn is_powershell(program: &Path) -> bool {
 #[cfg(all(test, target_os = "windows"))]
 #[path = "tests/powershell_folder.rs"]
 mod powershell_folder_tests;
+
+#[cfg(all(test, target_os = "windows"))]
+#[path = "tests/builtin_words.rs"]
+mod builtin_words_tests;
 
 /// The git folders and hooks one run keeps read-only, in the form its
 /// sandbox takes them. Empty for a run that keeps nothing.

@@ -182,6 +182,47 @@ async fn owner_spawn(e: &Env, session: &str, argv: &[String]) -> Value {
     v
 }
 
+/// A background command's arguments reach cmd's own `mkdir` as the list that
+/// was approved: one folder for each.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn a_background_mkdir_makes_the_folders_it_was_given() {
+    if !real_sandbox() {
+        return;
+    }
+    let e = env();
+    let s = session(&e);
+    let argv: Vec<String> = ["mkdir", "a b", "c,d", "e;f", "g=h"].iter().map(|a| a.to_string()).collect();
+    let v = owner_spawn(&e, &s, &argv).await;
+    let id = v["command"]["id"].as_str().unwrap().to_string();
+    let done = wait_state(&e, ROOT, &id, &["exited", "failed"], 60).await;
+    assert_eq!((done["state"].as_str(), done["exit_code"].as_i64()), (Some("exited"), Some(0)), "{done}");
+    let mut made: Vec<String> = std::fs::read_dir(e._dir.path().join("workspace"))
+        .unwrap()
+        .map(|f| f.unwrap())
+        .filter(|f| f.file_type().unwrap().is_dir())
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .collect();
+    made.sort();
+    assert_eq!(made, ["a b", "c,d", "e;f", "g=h"], "{done}");
+}
+
+/// A list that could not be run as given is refused before anyone is asked.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn a_list_cmd_cannot_take_asks_for_no_approval() {
+    label_sandboxed();
+    let e = env();
+    let s = session(&e);
+    for argv in [["mkdir", "nul"], ["mkdir", "a%b"], ["echo", "off"]] {
+        let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+        let body = spawn_body(&s, &argv, "workspace_write");
+        let (st, _, text) = call(&e.app, "POST", "/api/sandbox/bg/spawn", Some(ROOT), Some(body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{argv:?}: {text}");
+    }
+    assert!(e.db.list_approvals().unwrap().is_empty());
+}
+
 async fn wait_state(e: &Env, token: &str, id: &str, done: &[&str], secs: u64) -> Value {
     let t = Instant::now();
     loop {

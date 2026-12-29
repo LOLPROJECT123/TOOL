@@ -6,7 +6,7 @@
 
 mod fetch;
 mod hub;
-mod names;
+pub(crate) mod names;
 mod routes;
 mod store;
 mod transfer;

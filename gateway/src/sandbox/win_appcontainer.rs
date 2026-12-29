@@ -1637,6 +1637,62 @@ pub fn cmd_builtin_safe(arg: &str) -> bool {
     !arg.contains(['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\n', '\r'])
 }
 
+/// The words that follow `echo` or `mkdir`, from an argument list, written so
+/// that cmd.exe takes each as it was given. `Err` says why one cannot be
+/// passed on. Asked before an approval (`validate_argv`) and again at the
+/// launch.
+///
+/// Every `mkdir` argument is put in quotes: unquoted, cmd splits at more
+/// characters than a short list would hold and reads `/` as a switch. `echo`
+/// prints its text as it stands, quotes included, so it gets none.
+pub fn builtin_list_words(program: &str, args: &[&str]) -> Result<Vec<String>, String> {
+    if let Some(bad) = args.iter().find(|a| !cmd_builtin_safe(a)) {
+        return Err(format!("argument '{}' contains characters cmd.exe would interpret", bad));
+    }
+    if program == "echo" {
+        let text = args.join(" ");
+        // What cmd may skip before it looks for an instruction.
+        let word = text.trim_matches([' ', '\t', '\u{b}', '\u{c}', '\u{a0}', ',', ';', '=']);
+        let instruction = word.is_empty() || word.eq_ignore_ascii_case("on") || word.eq_ignore_ascii_case("off");
+        if !args.is_empty() && (instruction || text.contains("/?")) {
+            return Err("cmd.exe might not print this text: it takes nothing, 'on', 'off' and '/?' as instructions to echo".into());
+        }
+        return Ok(args.iter().map(|a| a.to_string()).collect());
+    }
+    args.iter().map(|a| mkdir_word(a)).collect()
+}
+
+/// One folder name or path for cmd's `mkdir`, in quotes.
+fn mkdir_word(a: &str) -> Result<String, String> {
+    let unprefixed = a.strip_prefix(r"\\?\").unwrap_or(a);
+    let b = unprefixed.as_bytes();
+    let after_drive = match b {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => &unprefixed[2..],
+        _ => unprefixed,
+    };
+    let last = a.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("");
+    // Every name in the path, not only the last: Windows changes those too.
+    let names = || a.split(['\\', '/']).filter(|n| !matches!(*n, "" | "." | ".."));
+    let device = |n: &str| crate::model_downloads::names::is_device(n.split('.').next().unwrap_or("").trim_end());
+    if a.is_empty() {
+        Err("mkdir cannot be given an empty argument".into())
+    } else if a.chars().any(|c| c < ' ') {
+        Err("Windows allows no tab or other control character in a folder name".into())
+    } else if a.starts_with('/') {
+        Err(format!("cmd.exe reads '{}' as a switch, not as a folder name", a))
+    } else if after_drive.contains(':') {
+        Err(format!("'{}' has a ':' that is not part of a drive path such as C:\\folder", a))
+    } else if names().any(device) {
+        Err(format!("Windows keeps a name in '{}' for a device", a))
+    } else if names().any(|n| n.ends_with([' ', '.'])) {
+        Err(format!("Windows would not keep the end of a folder name in '{}'", a))
+    } else if matches!(last, "." | "..") {
+        Err(format!("'{}' names no new folder", a))
+    } else {
+        Ok(format!("\"{}\"", a))
+    }
+}
+
 fn is_exe(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())

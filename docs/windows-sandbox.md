@@ -30,6 +30,11 @@ A command is one program with its arguments; there is no shell in between.
   ordinary arguments (unless the program you name is itself a shell). `echo`
   and `mkdir` are run by `cmd.exe`, and are refused with such characters or
   quotes.
+- Arguments of `mkdir` and `echo` arrive as given: from a background command's
+  list, `mkdir` with `a b` or `a,b` makes one folder of that name, and `a/b`
+  is a path. What cannot be passed on that way is refused before anyone is
+  asked to approve it. In a one-line command, `mkdir` still reads `,`, `;` and
+  `=` as separators.
 - A command given as one line is split at spaces. Quotes do not group words;
   they are passed on as typed. A background command takes its arguments as a
   list, so a space stays inside its argument there.
