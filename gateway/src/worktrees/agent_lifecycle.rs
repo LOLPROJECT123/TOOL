@@ -143,12 +143,16 @@ fn is_link(p: &Path) -> bool {
 /// so git does not discover a parent repository), and the worktree root
 /// must not be a link that leads elsewhere.
 fn check_workspace(ws: &Path) -> Result<(), LeaseError> {
-    let dotgit = ws.join(".git");
-    match std::fs::symlink_metadata(&dotgit) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-        _ => {
+    match super::own_git(ws) {
+        Ok(super::OwnGit::Folder | super::OwnGit::Linked(_)) => {}
+        Ok(super::OwnGit::None) => {
             return Err(LeaseError::Conflict(
                 "The workspace is not a git repository of its own (no .git folder in it), so no worktree was made. Run `git init` in the workspace first.".into(),
+            ))
+        }
+        Ok(super::OwnGit::AgentWorktree(_)) | Err(_) => {
+            return Err(LeaseError::Conflict(
+                "The workspace is not a git repository of its own (no valid .git in it), so no worktree was made. Run `git init` in the workspace first.".into(),
             ))
         }
     }

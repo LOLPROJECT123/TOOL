@@ -274,6 +274,65 @@ fn forged_gitfiles_and_tampered_agent_worktrees_are_refused() {
     assert!(workspace_head(&wt).is_err(), "tampered agent worktree must be refused");
     assert!(host_git_at(&wt, &wt).is_err(), "tampered agent worktree must be refused");
     assert!(crate::egress::cred_proxy::handoff::confine_repo(&wt, "").is_err());
+
+    // 6. Lexical `..` and mixed-case `.HARNESS-WORKTREES` aliases must NOT fall through.
+    let lex_wt = other_repo.join("sub").join("..").join(".harness-worktrees").join("tampered");
+    assert!(workspace_head(&lex_wt).is_err(), "lexical .. tampered agent worktree must be refused");
+    #[cfg(windows)]
+    {
+        let mixed_wt = other_repo.join(".HARNESS-WORKTREES").join("tampered");
+        assert!(workspace_head(&mixed_wt).is_err(), "mixed-case tampered agent worktree must be refused");
+    }
+
+    // 7. Nested agent worktree and forged inner `.git` file inside a linked workspace.
+    let nested_wt = PathBuf::from(create_worktree(&real_linked, "nested-ok", None).unwrap().path);
+    let nested_at = host_git_at(&real_linked, &nested_wt).unwrap();
+    assert_eq!(
+        nested_at.git_dir.as_deref().and_then(|p| local_canonical(p).ok()),
+        local_canonical(&other_repo.join(".git").join("worktrees").join("nested-ok")).ok(),
+        "nested agent worktree must resolve to its own git dir"
+    );
+
+    let evil = real_linked.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(
+        evil.join(".git"),
+        format!("gitdir: {}\n", other_repo.join(".git").display().to_string().replace('\\', "/")),
+    )
+    .unwrap();
+    assert!(host_git_at(&real_linked, &evil).is_err(), "forged inner .git inside linked workspace must be refused");
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&real_linked, "evil").is_err());
+
+    // 8. `list_worktrees` on a linked workspace marks the linked workspace itself as `is_main`
+    // and keeps the nested agent worktree as non-main with counted dirty files.
+    let list = list_worktrees(&real_linked).unwrap();
+    let self_entry = list.iter().find(|w| local_canonical(Path::new(&w.path)).ok() == local_canonical(&real_linked).ok()).unwrap();
+    assert!(self_entry.is_main, "linked workspace should be marked is_main for itself");
+    let main_entry = list.iter().find(|w| local_canonical(Path::new(&w.path)).ok() == local_canonical(&other_repo).ok()).unwrap();
+    assert!(!main_entry.is_main, "sibling main repo should not be marked is_main when listing linked workspace");
+    let nested_entry = list.iter().find(|w| w.task_id == "nested-ok").unwrap();
+    assert!(!nested_entry.is_main);
+    assert!(nested_entry.dirty_files.is_some());
+
+    // 9. Sibling collision refusal: `real_linked` cannot remove or clobber `other_repo`'s `shared-id`.
+    let sibling_wt = PathBuf::from(create_worktree(&other_repo, "shared-id", None).unwrap().path);
+    assert!(sibling_wt.is_dir());
+    assert!(create_worktree(&real_linked, "shared-id", None).is_err(), "linked worktree must refuse sibling worktree id");
+    assert!(remove_worktree(&real_linked, "shared-id", true).is_err(), "linked worktree must refuse removing sibling worktree");
+    assert!(sibling_wt.is_dir(), "sibling worktree must remain untouched");
+    remove_worktree(&real_linked, "nested-ok", true).unwrap();
+    remove_worktree(&other_repo, "shared-id", true).unwrap();
+
+    // 10. `confine_repo` accepts `real_linked` and rejects an external unrelated repo placed inside it.
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&real_linked, "").is_ok());
+    let ext_parent = tempfile::tempdir().unwrap();
+    let ext_repo = workspace(ext_parent.path(), false);
+    let ext_linked = real_linked.join("ext-linked");
+    git(&ext_repo, &["worktree", "add", "-q", "-b", "ext-b", ext_linked.to_str().unwrap()]);
+    assert!(
+        crate::egress::cred_proxy::handoff::confine_repo(&real_linked, "ext-linked").is_err(),
+        "unrelated external linked worktree inside workspace must be rejected by confine_repo"
+    );
 }
 
 #[test]

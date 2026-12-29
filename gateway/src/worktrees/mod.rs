@@ -88,6 +88,9 @@ impl GitAt {
     pub(crate) fn repo(dir: &Path) -> Self {
         GitAt { dir: dir.to_path_buf(), git_dir: None, work_tree: None }
     }
+    pub(crate) fn explicit_git_dir(&self) -> Option<&Path> {
+        self.git_dir.as_deref()
+    }
     fn push_location(&self, cmd: &mut Command) {
         if let Some(g) = &self.git_dir {
             let mut a = std::ffi::OsString::from("--git-dir=");
@@ -198,6 +201,10 @@ fn restore_dotgit(repo_path: &Path, wt_path: &Path) -> Result<()> {
     if !admin.is_dir() || is_link(&admin) {
         return Err(anyhow!("the worktree's git data is missing"));
     }
+    let name_str = name.to_string_lossy();
+    if !records_worktree(repo_path, &admin, &name_str) {
+        return Err(anyhow!("the worktree's git data belongs to another workspace"));
+    }
     let dotgit = wt_path.join(".git");
     if let Ok(m) = std::fs::symlink_metadata(&dotgit) {
         if m.file_type().is_symlink() {
@@ -227,7 +234,11 @@ fn no_git_data(id: &str) -> anyhow::Error {
 fn repo_lock(repo_path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>> =
         std::sync::OnceLock::new();
-    let key = local_canonical(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let key = repo_common_git_dir(repo_path)
+        .ok()
+        .and_then(|c| local_canonical(&c).ok())
+        .or_else(|| local_canonical(repo_path).ok())
+        .unwrap_or_else(|| repo_path.to_path_buf());
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
     locks.entry(key).or_default().clone()
 }
@@ -284,9 +295,12 @@ fn renamed_away(id: &str, now: Option<&str>) -> anyhow::Error {
 /// Before a worktree is created or removed: a folder that a check left under
 /// its other name is renamed back, and TOOL's own left-over lock goes once the
 /// folder is under its own name again.
-fn settle_check(wt_path: &Path, admin: &Path, id: &str) -> Result<()> {
+fn settle_check(repo_path: &Path, wt_path: &Path, admin: &Path, id: &str) -> Result<()> {
     if !admin.is_dir() {
         return Ok(());
+    }
+    if !records_worktree(repo_path, admin, id) {
+        return Err(anyhow!("Worktree name '{}' is already in use by another worktree in this repository. Nothing was changed.", id));
     }
     let ours = lock_reason(admin).as_deref() == Some(OWN_LOCK);
     if std::fs::symlink_metadata(wt_path).is_err() {
@@ -1378,7 +1392,10 @@ pub fn create_worktree(
     let admin = common.join("worktrees").join(&safe_id);
     std::fs::create_dir_all(&root).context("create .harness-worktrees dir")?;
     let wt_path = root.join(&safe_id);
-    settle_check(&wt_path, &admin, &safe_id)?;
+    if admin.exists() && !records_worktree(repo_path, &admin, &safe_id) {
+        return Err(anyhow!("Worktree name '{}' is already in use by another worktree in this repository. Use another name. Nothing was created.", safe_id));
+    }
+    settle_check(repo_path, &wt_path, &admin, &safe_id)?;
     if wt_path.exists() {
         if !admin.is_dir() && common.is_dir() {
             return Err(no_git_data(&safe_id));
@@ -1621,6 +1638,20 @@ fn validate_linked_workspace_git(ws: &Path) -> std::result::Result<GitAt, String
     }
 }
 
+/// If `p`'s immediate parent is named `.harness-worktrees` (ASCII
+/// case-insensitive), return that parent's parent (the owning repo path).
+fn harness_worktree_parent(p: &Path) -> Option<PathBuf> {
+    let parent = p.parent()?;
+    if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case(".harness-worktrees"))
+    {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
 /// Which git folder belongs to the workspace `ws`: the one place that
 /// decides it. `Err` says why the workspace's git is not used.
 fn own_git(ws: &Path) -> std::result::Result<OwnGit, String> {
@@ -1637,13 +1668,14 @@ fn own_git(ws: &Path) -> std::result::Result<OwnGit, String> {
     } else if meta.is_file() {
         // Agent worktrees made here (`<repo>/.harness-worktrees/<id>`) are
         // strictly checked against their trusted admin dir and never fall
-        // through to `OwnGit::Linked`.
-        if let Some(repo) = ws
-            .parent()
-            .filter(|p| p.file_name().is_some_and(|n| n == ".harness-worktrees"))
-            .and_then(|p| p.parent())
-        {
-            return worktree_git_at(repo, ws).map(OwnGit::AgentWorktree).map_err(|e| e.to_string());
+        // through to `OwnGit::Linked`. Check both raw and canonical paths
+        // (covers lexical `..`, symlinks/junctions, and mixed case).
+        if let Some(repo) = harness_worktree_parent(ws) {
+            return worktree_git_at(&repo, ws).map(OwnGit::AgentWorktree).map_err(|e| e.to_string());
+        }
+        let canon_ws = local_canonical(ws)?;
+        if let Some(repo) = harness_worktree_parent(&canon_ws) {
+            return worktree_git_at(&repo, &canon_ws).map(OwnGit::AgentWorktree).map_err(|e| e.to_string());
         }
         validate_linked_workspace_git(ws).map(OwnGit::Linked)
     } else {
@@ -1676,26 +1708,30 @@ pub(crate) fn host_git_at(ws: &Path, dir: &Path) -> std::result::Result<GitAt, S
     let holder = git_holder(ws)?;
     let own = own_git(&holder);
     let outside = matches!((local_canonical(ws), local_canonical(dir)), (Ok(ws), Ok(dir)) if !dir.starts_with(&ws));
-    match own {
-        Err(why) => {
-            if !outside {
-                // The `.git` in question may be a folder above's: say which.
-                return Err(match local_canonical(ws) {
-                    Ok(ws) if ws != holder => {
-                        why.replace("the workspace's .git", &format!("the .git in {} (a folder above)", holder.display()))
-                    }
-                    _ => why,
-                });
-            }
-        }
-        Ok(OwnGit::Linked(at)) if !outside => {
-            return Ok(GitAt {
-                dir: dir.to_path_buf(),
-                git_dir: at.git_dir,
-                work_tree: at.work_tree,
+    if !outside {
+        if let Err(why) = &own {
+            // The `.git` in question may be a folder above's: say which.
+            return Err(match local_canonical(ws) {
+                Ok(ws) if ws != holder => {
+                    why.replace("the workspace's .git", &format!("the .git in {} (a folder above)", holder.display()))
+                }
+                _ => why.clone(),
             });
         }
-        _ => {}
+        let dir_holder = git_holder(dir)?;
+        let effective = if dir_holder == holder { own } else { own_git(&dir_holder) };
+        match effective {
+            Ok(OwnGit::Linked(at) | OwnGit::AgentWorktree(at)) => {
+                let work_tree = at.work_tree.or_else(|| (dir_holder != holder).then_some(dir_holder));
+                return Ok(GitAt {
+                    dir: dir.to_path_buf(),
+                    git_dir: at.git_dir,
+                    work_tree,
+                });
+            }
+            Ok(OwnGit::Folder | OwnGit::None) => {}
+            Err(why) => return Err(why),
+        }
     }
     Ok(GitAt::repo(dir))
 }
@@ -1789,13 +1825,17 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
     let mut cur_head = String::new();
     let mut cur_branch = String::new();
 
+    let canon_repo = local_canonical(repo_path).ok();
     let flush = |results: &mut Vec<WorktreeInfo>,
                  path_opt: &mut Option<String>,
                  head: &mut String,
                  branch: &mut String| {
         if let Some(p) = path_opt.take() {
             let pb = PathBuf::from(&p);
-            let is_main = results.is_empty();
+            let is_main = match (&canon_repo, local_canonical(&pb).ok()) {
+                (Some(r), Some(p)) => r == &p,
+                _ => pb == repo_path,
+            };
             let task_id = pb
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -2075,10 +2115,49 @@ fn delete_branch(repo_at: &GitAt, branch: &str, force: bool) -> Option<KeptBranc
 }
 
 /// Whether git's record `admin` is that of the worktree `id` in
-/// `.harness-worktrees`.
-fn records_worktree(admin: &Path, id: &str) -> bool {
-    std::fs::read_to_string(admin.join("gitdir"))
-        .is_ok_and(|t| t.trim_end_matches(['\n', '\r']).replace('\\', "/").ends_with(&format!("/.harness-worktrees/{}/.git", id)))
+/// `repo_path`'s own `.harness-worktrees`.
+fn records_worktree(repo_path: &Path, admin: &Path, id: &str) -> bool {
+    let Ok(expected) = local_canonical(repo_path)
+        .map(|r| r.join(".harness-worktrees").join(id).join(".git"))
+    else {
+        return false;
+    };
+    let Some(text) = read_git_file(&admin.join("gitdir")).ok().flatten() else {
+        return false;
+    };
+    let target = text.trim_end_matches(['\n', '\r']);
+    if target.is_empty() || is_network_path(target) {
+        return false;
+    }
+    let raw = admin.join(target);
+    // Do NOT follow a link at `<wt>` or `<wt>/.git`: a tampered worktree whose
+    // `.git` (or folder itself) was replaced by a link to another folder must
+    // still be recognized as this worktree's record so `remove_worktree` can
+    // unlink it safely.
+    let norm = |p: &Path| {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        let s = out.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    let Some(raw_abs) = std::path::absolute(&raw).ok() else {
+        return false;
+    };
+    if norm(&raw_abs) == norm(&expected) {
+        return true;
+    }
+    if let Ok(resolved) = local_canonical(&raw) {
+        return resolved == expected;
+    }
+    false
 }
 
 /// Cleanly remove an isolated worktree and its temporary branch. `task_id` is
@@ -2098,12 +2177,15 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<O
     let lock = repo_lock(repo_path);
     let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
     // The owner's `git worktree lock` is respected, also with `force`.
+    if admin.exists() && !records_worktree(repo_path, &admin, &safe_id) {
+        return Err(unknown());
+    }
     if admin.is_dir() && lock_reason(&admin).is_some_and(|reason| reason != OWN_LOCK) {
         return Err(anyhow!("Worktree '{}' is locked with `git worktree lock`. Unlock it first, then try again. Nothing was removed.", safe_id));
     }
-    settle_check(&wt_path, &admin, &safe_id)?;
+    settle_check(repo_path, &wt_path, &admin, &safe_id)?;
     let present = std::fs::symlink_metadata(&wt_path).is_ok();
-    if (!present && !admin.exists()) || (admin.exists() && !records_worktree(&admin, &safe_id)) {
+    if !present && !admin.exists() {
         return Err(unknown());
     }
     if present && (is_link(&worktrees_root(repo_path)) || is_link(&wt_path)) {

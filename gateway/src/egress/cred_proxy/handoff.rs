@@ -79,7 +79,8 @@ pub fn confine_repo(workspace: &Path, repo_path: &str) -> Result<PathBuf> {
     // a repository anywhere. The git dir git actually uses must also be
     // inside the workspace. A workspace whose own `.git` is not used is
     // refused first; this is the check for the git calls made in `repo`.
-    crate::worktrees::host_git_at(&ws, &repo).map_err(|why| anyhow!("Not run: {why}."))?;
+    let ws_at = crate::worktrees::host_git_at(&ws, &repo).map_err(|why| anyhow!("Not run: {why}."))?;
+    let ws_root_at = crate::worktrees::host_git_at(&ws, &ws).map_err(|why| anyhow!("Not run: {why}."))?;
     let out = git_ok(&repo, &["rev-parse", "--absolute-git-dir"])?;
     if !out.status.success() {
         return Err(anyhow!("repo_path is not a git repository."));
@@ -88,7 +89,15 @@ pub fn confine_repo(workspace: &Path, repo_path: &str) -> Result<PathBuf> {
     let git_dir = Path::new(&git_dir)
         .canonicalize()
         .map_err(|_| anyhow!("The repository's git folder could not be found."))?;
-    if !git_dir.starts_with(&ws) {
+    let trusted_external = ws_root_at
+        .explicit_git_dir()
+        .and_then(|g| g.canonicalize().ok())
+        .is_some_and(|g| g == git_dir)
+        && ws_at
+            .explicit_git_dir()
+            .and_then(|g| g.canonicalize().ok())
+            .is_some_and(|g| g == git_dir);
+    if !git_dir.starts_with(&ws) && !trusted_external {
         return Err(anyhow!("The repository's git folder is outside the gateway workspace."));
     }
     Ok(repo)
