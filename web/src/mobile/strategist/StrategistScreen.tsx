@@ -6,7 +6,7 @@ import { airplaneHolds } from '../../components/airplane.ts';
 import { levelNow } from '../../components/privacyLevel.ts';
 import { onShownAgain } from '../../components/shownAgain';
 import { newRunId, STOP_FAILED } from '../../stops.ts';
-import { LEVELS, MODELS_FAILED, modelKey, scoreLine, stateLabel, stepCost, stepTokens, totals } from '../../strategistRun.ts';
+import { higherStep, LEVELS, MODELS_FAILED, modelKey, scoreLine, stateLabel, stepCost, stepTokens, totals } from '../../strategistRun.ts';
 import type { RunModel, RunStep, RunView } from '../../strategistRun.ts';
 import { answerLost, FORBIDDEN, GatewayProblem, getJson, namedProblem, onSignOut, postJson, READ_MS } from '../shell/reach';
 import * as press from './presses.ts';
@@ -288,6 +288,7 @@ export default function StrategistScreen() {
 
   const ledger = ((view?.steps ?? []) as Step[]).slice().reverse();
   const unknown = press.unknownStarts();
+  const higher = run ? higherStep(run, ledger) : null;
 
   return (
     <section className="m-strat" aria-label="Repeat until done">
@@ -439,6 +440,15 @@ export default function StrategistScreen() {
           )}
           {run.result !== null && <pre>{run.result}</pre>}
           {run.result === null && !running && <p>This run has no readable answer.</p>}
+          {higher && (
+            <>
+              <p>{higher.text}</p>
+              <details key={higher.id}>
+                <summary>Show that answer</summary>
+                <pre>{higher.answer}</pre>
+              </details>
+            </>
+          )}
           <ol>
             {ledger.map((s) => (
               <li key={s.trial_id}>

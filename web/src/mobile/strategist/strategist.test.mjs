@@ -87,6 +87,23 @@ async function open() {
 }
 
 describe('repeat until done on the phone', () => {
+  it('says which earlier step scored higher and can show its answer', async () => {
+    const first = { ...STEP, trial_id: 't0', score: 0.8, answer: 'the first one' };
+    // Newest first, as the gateway lists them.
+    const ended = { ...run('ended'), steps: [STEP, first] };
+    answers[`GET ${RUN}`] = () => ended;
+    let p = await open();
+    assert.doesNotMatch(p.text(), /scored higher|Show that answer/);
+    p.view.unmount();
+    ended.run.higher = { trial_id: 't0', score: 0.8, last_score: 0.5, measured: false };
+    p = await open();
+    assert.match(p.text(), /Step 1 scored higher \(0\.80\) than this last answer \(0\.50\)\./);
+    const shown = elements(p.view.tree).filter((e) => e.type === 'details');
+    assert.deepEqual(shown.map(words), ['Show that answerthe first one']);
+    assert.match(p.text(), /the answer/);
+    p.view.unmount();
+  });
+
   it('sends nothing before the press, and one run for two presses', async () => {
     const p = await open();
     await p.ready();

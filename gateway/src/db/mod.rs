@@ -2366,7 +2366,18 @@ mod tests {
         ("usage_ledger", "tok_per_sec_source"),
         ("usage_ledger", "ttft_source"),
         ("usage_meter_balances", "ledger_rowid"),
+        ("strategist_step_trials", "run_id"),
     ];
+
+    /// A database from before steps noted their run takes that note once opened.
+    #[test]
+    fn an_older_strategist_step_can_be_marked_with_its_run() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("harness.db");
+        older_database(&path);
+        let db = Database::open(&path).unwrap();
+        db.with_conn(|c| Ok(c.execute("UPDATE strategist_step_trials SET run_id = 'r'", [])?)).unwrap();
+    }
 
     /// A database without the column opens. Its rows stay "not recorded",
     /// and each source written afterwards is returned as written.

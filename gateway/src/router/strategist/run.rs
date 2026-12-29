@@ -265,13 +265,21 @@ fn next_question(goal: &str, last: Option<(&str, &str)>, compact: bool) -> Strin
     )
 }
 
-/// Keeps the last step's answer, or that it had none.
-fn keep_result(db: &crate::db::Database, run_id: &str, result: Option<&str>) {
-    let written = db.with_conn(|c| {
-        Ok(c.execute(
+/// Keeps the last step's answer, or that it had none, and notes that the step
+/// was this run's.
+fn keep_result(db: &crate::db::Database, run_id: &str, trial_id: &str, result: Option<&str>) {
+    let written = db.with_conn(|conn| {
+        let c = crate::db::begin_step(conn)?;
+        c.execute(
             "UPDATE strategist_step_runs SET result = ?1 WHERE run_id = ?2",
             params![result, run_id],
-        )?)
+        )?;
+        c.execute(
+            "UPDATE strategist_step_trials SET run_id = ?1 WHERE trial_id = ?2",
+            params![run_id, trial_id],
+        )?;
+        c.commit()?;
+        Ok(())
     });
     if let Err(e) = written {
         tracing::error!(error = %e, "a strategist run's answer could not be saved");
@@ -358,7 +366,7 @@ async fn drive(state: &AppState, plan: &Plan, stop: &mut watch::Receiver<bool>) 
         let Some(answered) = response.extensions_mut().remove::<Answered>() else {
             return ("ended", refusal_text(response).await);
         };
-        keep_result(&state.db, &plan.run_id, answered.result.as_deref());
+        keep_result(&state.db, &plan.run_id, &answered.trial_id, answered.result.as_deref());
         why = answered.reason;
         if answered.decision.halts() {
             return ("ended", why);
@@ -643,6 +651,65 @@ struct RunView {
     used_stronger: bool,
     /// The model the session's one stronger step went to.
     stronger_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    higher: Option<Higher>,
+}
+
+/// An earlier step of the run whose score is above the last one's. It is only
+/// said: the run's result stays the last answer.
+#[derive(Debug, Serialize)]
+struct Higher {
+    trial_id: String,
+    score: f64,
+    last_score: f64,
+    /// True: both scores are from tests. False: both are the model's own.
+    measured: bool,
+}
+
+/// Whether a score came from tests. `None`: it is no score to compare.
+fn from_tests(score_source: &str) -> Option<bool> {
+    match score_source {
+        "sandbox_passed" | "sandbox_failed" => Some(true),
+        "model_stated" => Some(false),
+        _ => None,
+    }
+}
+
+/// The highest-scoring earlier step that beats the run's last answered one, of
+/// the same kind of score and with an answer to show. The latest of equals.
+fn higher_step(conn: &Connection, run_id: &str) -> rusqlite::Result<Option<Higher>> {
+    let mut stmt = conn.prepare(
+        "SELECT trial_id, score, score_source, answer IS NOT NULL FROM strategist_step_trials
+         WHERE run_id = ?1 AND status = 'done' ORDER BY rowid",
+    )?;
+    let mut steps = stmt
+        .query_map(params![run_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<f64>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some((_, Some(last_score), source, _)) = steps.pop() else {
+        return Ok(None);
+    };
+    let Some(measured) = from_tests(&source) else {
+        return Ok(None);
+    };
+    Ok(steps
+        .into_iter()
+        .filter_map(|(trial_id, score, source, answered)| {
+            let score = score.filter(|s| *s > last_score + SCORE_EPS)?;
+            (answered && from_tests(&source) == Some(measured)).then(|| Higher {
+                trial_id,
+                score,
+                last_score,
+                measured,
+            })
+        })
+        .max_by(|a, b| a.score.total_cmp(&b.score)))
 }
 
 /// What `GET` can be asked for.
@@ -678,6 +745,7 @@ fn read_run(
                 result: r.get(4)?,
                 used_stronger: r.get::<_, i64>(5)? != 0,
                 stronger_model: r.get(6)?,
+                higher: None,
             })
         },
     )
@@ -694,7 +762,11 @@ async fn view_handler(
     };
     let limits = crate::spend::RunLimits::from_env().ok();
     let read = state.db.with_conn(|conn| {
-        let run = read_run(conn, q.session_id.as_deref(), q.start_id.as_deref(), None)?;
+        let mut run = read_run(conn, q.session_id.as_deref(), q.start_id.as_deref(), None)?;
+        // With no result there is no last answer to set another beside.
+        if let Some(run) = run.as_mut().filter(|r| r.result.is_some()) {
+            run.higher = higher_step(conn, &run.run_id)?;
+        }
         let (steps, session) = match &run {
             Some(run) => (
                 load_ledger(conn, Some(&run.session_id), None)?,

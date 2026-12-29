@@ -111,6 +111,14 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_answer {
         conn.execute("ALTER TABLE strategist_step_trials ADD COLUMN answer TEXT", [])?;
     }
+    // The run an answered step was taken in. Empty for a step asked by itself
+    // and for steps from before this.
+    let has_run = conn
+        .prepare("SELECT 1 FROM pragma_table_info('strategist_step_trials') WHERE name = 'run_id'")?
+        .exists([])?;
+    if !has_run {
+        conn.execute("ALTER TABLE strategist_step_trials ADD COLUMN run_id TEXT", [])?;
+    }
     run::migrate(conn)
 }
 
@@ -1221,6 +1229,7 @@ async fn step_handler(
 /// What an answered step also carries, for a run that repeats steps.
 #[derive(Clone)]
 struct Answered {
+    trial_id: String,
     decision: StrategistAction,
     reason: String,
     answer: String,
@@ -1608,6 +1617,7 @@ async fn take_step(state: &AppState, owner: &str, req: StrategistStepRequest) ->
         Err(e) => return unavailable_after_send(e),
     };
     let answered = Answered {
+        trial_id: entry.trial_id.clone(),
         decision: decision.clone(),
         reason: reason.clone(),
         answer: resp.text,

@@ -42,6 +42,12 @@ at most 240).
 - The run's result is the `answer` of the last answered step. A reply without
   one has no answer. With `test_code`, the answer is the reply that was tested.
   A score without tests is the model's own estimate.
+- The result is the last answer, also when an earlier step of the run scored
+  higher. Then `GET` adds `higher` to the run (`trial_id`, `score`,
+  `last_score`, `measured`: both from tests, or both the model's own), and the
+  cards say which step it was and can show its answer. Scores from tests are
+  not compared with the model's own, and a missing score is compared with
+  nothing. The answer is the one already kept with that step.
 - Stop also ends a test run that is going on in the sandbox.
 
 - It ends when the session stops (below), when a step is refused or its call
