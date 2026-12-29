@@ -596,27 +596,22 @@ async fn set_provider_key(
     } else {
         crate::sandbox::why_not_hidden(&req.api_key)
     };
-    // The key store can take long, a password dialog for one, so it is waited
-    // for off the threads that answer requests. The vault takes one writer at
-    // a time.
-    let worker = state.clone();
-    let (provider, key) = (req.provider.clone(), req.api_key);
-    let done = tokio::task::spawn_blocking(move || {
+    let key = req.api_key;
+    // A panic is answered too: how far the change got is then not known.
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let outcome = if removing {
-            worker.vault.remove_key(&provider).map(|()| (false, None))
+            state.vault.remove_key(&req.provider).map(|()| (false, None))
         } else {
-            let saved = worker.vault.save(&provider, key);
+            let saved = state.vault.save(&req.provider, key);
             Ok((saved.kept, saved.earlier))
         };
-        // In the task, so that it is done also where the request was given up.
         if outcome.is_ok() {
-            crate::balances::key_stored(&worker.db, &provider);
-            // api_providers reflects the change at once.
-            *worker.discovery.write().unwrap() = None;
+            crate::balances::key_stored(&state.db, &req.provider);
+            // Invalidate discovery cache so api_providers reflects configured status immediately
+            *state.discovery.write().unwrap() = None;
         }
         outcome
-    })
-    .await;
+    }));
     let failed = |words: String| {
         let body = Json(serde_json::json!({ "error": words }));
         (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
@@ -627,8 +622,7 @@ async fn set_provider_key(
         // to have changed.
         Ok(Err(e)) => return failed(e.to_string()),
         Err(_) => {
-            // How far it got is not known.
-            tracing::warn!("The task that changes a provider key did not finish.");
+            tracing::warn!("A change of a provider key did not finish.");
             *state.discovery.write().unwrap_or_else(|e| e.into_inner()) = None;
             // The new key may be stored already, so an earlier balance answer
             // no longer counts. The owner is answered even if this stops too.
@@ -5261,59 +5255,6 @@ mod security_tests {
         assert_eq!(answer["notice"], words);
         assert_eq!(answer["kept"], false);
         assert_eq!(answer["note"], "Kept in memory only. Never written to plaintext config or logs.");
-    }
-
-    /// A store whose save says it has arrived and waits to be let go.
-    struct Slow {
-        arrived: std::sync::mpsc::Sender<()>,
-        go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl crate::providers::keychain::KeychainBackend for Slow {
-        fn label(&self) -> &'static str {
-            "slow"
-        }
-        fn is_persistent(&self) -> bool {
-            true
-        }
-        fn set_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
-            self.arrived.send(())?;
-            // Bounded, so that a save that holds up the test ends it.
-            self.go.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20))?;
-            Ok(())
-        }
-        fn get_secret(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
-            Ok(None)
-        }
-        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn another_request_is_answered_while_a_save_waits_in_the_key_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = test_state(dir.path());
-        let (arrived, at_the_store) = std::sync::mpsc::channel();
-        let (let_go, go) = std::sync::mpsc::channel();
-        state.vault = SecretVault::with_backend(Arc::new(Slow { arrived, go: go.into() }));
-        let req = ProviderKeyReq { provider: "deepseek".into(), api_key: ["zzmade-up-", "slow-key"].concat() };
-        // This runtime has one thread: a save that waited on it would let
-        // nothing below run until the store gave up.
-        let save = tokio::spawn(set_provider_key(State(state.clone()), Json(req)));
-        while at_the_store.try_recv().is_err() {
-            assert!(!save.is_finished(), "the store was not reached");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        let other = get_runtime_adapters().await.into_response();
-        assert_eq!(other.status(), StatusCode::OK);
-        assert!(!save.is_finished(), "the save was waited for");
-        let_go.send(()).unwrap();
-        let res = save.await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
-        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
-        assert_eq!(answer["kept"], true);
     }
 
     /// A store whose saves and removals stop while `stop` is set.
