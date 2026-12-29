@@ -9,6 +9,7 @@ import {
   needsDelegateCapWarning,
   needsDelegateDepthNote,
 } from './agentTokenForm';
+import { AgentApply } from './AgentApply';
 
 // Agent worktrees (#32). Owner-only screen.
 // Issue agent tokens (#104) and give an agent its own copy of the workspace
@@ -389,6 +390,12 @@ export function AgentWorktreesPanel() {
     return a ? `${a.agent_id} (chat ${(a.session_id ?? '').slice(0, 8)})` : `agent ${pid.slice(0, 8)}`;
   };
 
+  // Two copies under one name are told apart by their branch.
+  const copyName = (w: Worktree) => {
+    const mine = name(w.principal_id);
+    return live.filter((x) => name(x.principal_id) === mine).length > 1 ? `${mine} on ${w.branch}` : mine;
+  };
+
   const fork = (pid: string) =>
     run(
       () =>
@@ -735,6 +742,7 @@ export function AgentWorktreesPanel() {
                 </>
               )}
             </div>
+            {w && <AgentApply key={w.task_id} taskId={w.task_id} name={copyName(w)} />}
           </div>
         );
       })}
@@ -756,6 +764,8 @@ export function AgentWorktreesPanel() {
                 Delete copy
               </button>
             </div>
+            {/* A finished agent's copy can still be applied. */}
+            <AgentApply taskId={w.task_id} name={copyName(w)} />
           </div>
         ))}
 
