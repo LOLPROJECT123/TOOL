@@ -17,6 +17,7 @@ import {
   valueLine,
   type SettingsForm,
 } from './engineSettings';
+import { statusLabel } from './modelIntegrity';
 
 // Start and stop an installed llama.cpp server (#118). Owner-only screen.
 // This panel installs and downloads nothing.
@@ -225,6 +226,9 @@ export function EngineHostPanel() {
   };
 
   const ready = isReady(view);
+  // Only a list that was read can say that the picked model is not usable.
+  const picked = found?.models.find((m) => m.id === model);
+  const blocked = picked && !picked.usable ? (picked.note ?? statusLabel(picked.status)) : null;
   const saving = view.saving.includes(model);
   const start = () =>
     void post('start', { program, model_id: model, ...toSettings(typed), sha256: stored?.sha256 ?? null }, model);
@@ -453,9 +457,17 @@ export function EngineHostPanel() {
           </div>
         )}
         <div>
-          <button className="btn sm" disabled={busy || running || !ready || !program} onClick={start}>
+          <button
+            className="btn sm"
+            disabled={busy || running || !ready || !program || blocked !== null}
+            aria-describedby={blocked === null ? undefined : 'engine-start-blocked'}
+            onClick={start}
+          >
             Start
           </button>
+          <div role="status" id="engine-start-blocked" style={danger}>
+            {blocked !== null && `The picked model cannot be started: ${blocked}`}
+          </div>
         </div>
       </div>
     </div>

@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const IN_USE: &str = "In use by another TOOL.";
 
@@ -59,6 +59,74 @@ fn is_split(stem: &str) -> bool {
     let Some((left, total)) = stem.rsplit_once("-of-") else { return false };
     let Some((_, part)) = left.rsplit_once('-') else { return false };
     digits(part) && digits(total)
+}
+
+/// Not one part of a model split over several files.
+pub fn one_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !is_split(lower.strip_suffix(".gguf").unwrap_or(&lower))
+}
+
+const NOT_THERE: &str = "The file is not where TOOL's record says, so TOOL deleted nothing.";
+const NOT_PLAIN: &str = "The file, or a folder on the way to it, is a link or not a file, so TOOL deleted nothing.";
+const OUTSIDE: &str = "The file in TOOL's record is not inside the models folder, so TOOL deleted nothing.";
+const OTHER_SIZE: &str = "The file is not the size TOOL downloaded, so TOOL did not delete it.";
+
+/// Whether `file` is a plain file of `size` bytes inside `<data_dir>/models`,
+/// with no link on the way from there. Changes nothing.
+pub fn deletable(data_dir: &Path, file: &Path, size: u64) -> Result<(), &'static str> {
+    let models = data_dir.join("models");
+    let below = file.strip_prefix(&models).map_err(|_| OUTSIDE)?;
+    if !below.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(OUTSIDE);
+    }
+    let mut at = models.clone();
+    let mut found = std::fs::symlink_metadata(&at).map_err(|_| NOT_THERE)?;
+    for piece in below.components() {
+        // A junction counts as a link here.
+        if !found.is_dir() || found.file_type().is_symlink() {
+            return Err(NOT_PLAIN);
+        }
+        at.push(piece);
+        found = std::fs::symlink_metadata(&at).map_err(|_| NOT_THERE)?;
+    }
+    if !found.is_file() {
+        return Err(NOT_PLAIN);
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).map_err(|_| NOT_THERE);
+    if !real(file)?.starts_with(real(&models)?) {
+        return Err(OUTSIDE);
+    }
+    if found.len() != size {
+        return Err(OTHER_SIZE);
+    }
+    Ok(())
+}
+
+/// Certainly nothing at `file`: the models folder is there, every folder on the
+/// way is a plain one, and a step is not found. Any other answer is not "gone".
+pub fn gone(data_dir: &Path, file: &Path) -> bool {
+    let models = data_dir.join("models");
+    let Ok(below) = file.strip_prefix(&models) else { return false };
+    // A junction counts as a link here.
+    let folder = |m: &std::fs::Metadata| m.is_dir() && !m.file_type().is_symlink();
+    if !std::fs::symlink_metadata(&models).is_ok_and(|m| folder(&m)) {
+        return false;
+    }
+    let mut at = models;
+    let mut pieces = below.components().peekable();
+    while let Some(piece) = pieces.next() {
+        if !matches!(piece, Component::Normal(_)) {
+            return false;
+        }
+        at.push(piece);
+        match std::fs::symlink_metadata(&at) {
+            Err(e) => return e.kind() == ErrorKind::NotFound,
+            Ok(m) if pieces.peek().is_some() && folder(&m) => {}
+            Ok(_) => return false,
+        }
+    }
+    false
 }
 
 /// Text from outside that is shown to the owner: one bounded plain line.

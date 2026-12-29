@@ -15,7 +15,8 @@ use std::time::Duration;
 async fn only_the_owner_may_use_any_route() {
     let e = env().await;
     let sid = e.state.db.create_session("c", "api_ok", "m", "claude", "Auto", "Standard", "native").unwrap().id;
-    let routes: [(&str, &str, Option<Value>); 7] = [
+    let routes: [(&str, &str, Option<Value>); 8] = [
+        ("DELETE", "/model-downloads/x/file", None),
         ("GET", "/model-downloads", None),
         ("POST", "/model-downloads", Some(Env::start_body())),
         ("POST", "/model-downloads/search", Some(json!({ "text": "tiny" }))),

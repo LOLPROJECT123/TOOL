@@ -24,6 +24,10 @@ mod program;
 mod server_log;
 pub(crate) mod settings;
 #[cfg(test)]
+mod gone_tests;
+#[cfg(test)]
+mod holding_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::api::AppState;
@@ -452,6 +456,7 @@ pub struct Options {
 }
 
 const SPLIT: &str = "Models split over several files are not supported yet.";
+const GONE: &str = "The file is no longer there.";
 
 type Refusal = (StatusCode, String);
 
@@ -541,10 +546,12 @@ impl Host {
             .map(|r| {
                 let split = program::split_name(&r.file_name)
                     || matches!(program::split_count(Path::new(&r.path)), Ok(Some(n)) if n > 1);
+                // Only "not found" counts; any other error says nothing about the file.
+                let gone = matches!(std::fs::symlink_metadata(&r.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
                 ModelOption {
                     id: model_id_of(&r.path),
-                    usable: !split && !model_integrity::is_blocking(&r.status),
-                    note: split.then_some(SPLIT),
+                    usable: !split && !gone && !model_integrity::is_blocking(&r.status),
+                    note: split.then_some(SPLIT).or(gone.then_some(GONE)),
                     name: r.file_name,
                     status: r.status,
                 }
@@ -965,6 +972,19 @@ pub(crate) struct Running {
     pub model_file: String,
     pub base_url: String,
     pub ready: bool,
+}
+
+/// What the server (`None`: this gateway's own) may have open, without waiting
+/// for it. `None`: nothing is starting, running, ending or kept. `Some(None)`:
+/// something is, and which model file is not known. After a stop it stays held
+/// until the process has ended.
+pub(crate) fn holding(host: Option<&Host>) -> Option<Option<String>> {
+    let mut inner = host.unwrap_or_else(|| global()).shared.inner.lock().unwrap();
+    let held = matches!(inner.phase, Phase::Starting | Phase::Ready)
+        || inner.live.is_some()
+        || inner.busy > 0
+        || inner.stuck.as_mut().is_some_and(|p| !p.all_gone());
+    held.then(|| inner.info.as_ref().map(|i| i.settings.model_id.clone()))
 }
 
 /// The server TOOL started (`None`: this gateway's own), only while it is

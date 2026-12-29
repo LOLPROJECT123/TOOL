@@ -17,6 +17,9 @@ import {
   ask,
   canStart,
   createPoller,
+  deletable,
+  deletedBytes,
+  deleteQuestion,
   hubLink,
   latest,
   licenseText,
@@ -25,6 +28,7 @@ import {
   quantization,
   readLocalOnly,
   rowsOf,
+  saysGone,
   shownRow,
   sizeText,
   speed,
@@ -150,6 +154,12 @@ export function ModelDownloadsPanel() {
         return known.current.some(active);
       }
       const at = Date.now();
+      // A question about a row does not outlast what the row was when it was asked.
+      const moved = list.filter((row) => {
+        const was = known.current.find((r) => r.id === row.id);
+        return was && (was.state !== row.state || was.reason !== row.reason);
+      });
+      if (moved.length) setConfirming((now) => (moved.some((row) => now.endsWith(` ${row.id}`)) ? '' : now));
       const found: Record<string, number> = {};
       for (const row of list) {
         const now = { id: row.id, bytes: row.bytes_done, at };
@@ -352,14 +362,37 @@ export function ModelDownloadsPanel() {
     if (e.repeat) e.preventDefault();
   };
 
-  const pressCancel = (row: Row, detail: number) => {
+  /** "Deleted" is said only when the gateway says so. */
+  const deleteFile = (row: Row) =>
+    change(async () => {
+      const answer = await ask(fetch, `/api/model-downloads/${encodeURIComponent(row.id)}/file`, 'DELETE');
+      const freed = answer.kind === 'ok' ? deletedBytes(answer.data, row.id) : null;
+      if (freed === null) {
+        const unconfirmed = `Could not confirm that ${row.file} was deleted.`;
+        setRowNotice(failure(answer.kind === 'ok' ? { kind: 'lost' } : answer, unconfirmed));
+        return;
+      }
+      // Its row goes, so the keyboard goes to the list's heading.
+      listHeading.current?.focus();
+      // A file that was already gone is never called deleted.
+      const gone = answer.kind === 'ok' && saysGone(answer.data);
+      setRowNotice({
+        tone: 'plain',
+        text: gone ? 'The file was already gone. TOOL took it off this list.' : `Deleted ${row.file}. About ${sizeText(freed)} freed.`,
+      });
+    });
+
+  /** What a confirmation is for: a question about one action never does another. */
+  const askKey = (action: 'cancel' | 'delete', row: Row) => `${action} ${row.id}`;
+  /** The first press asks, a later single one does it. */
+  const pressTwice = (key: string, row: Row, detail: number, run: (row: Row) => void) => {
     if (working.current) return;
-    if (confirming !== row.id) {
+    if (confirming !== key) {
       askedAt.current = Date.now();
-      setConfirming(row.id);
+      setConfirming(key);
     } else if (detail <= 1 && Date.now() - askedAt.current >= CONFIRM_AFTER_MS) {
       // Not the second half of a double click.
-      void cancel(row);
+      run(row);
     }
   };
 
@@ -514,6 +547,8 @@ export function ModelDownloadsPanel() {
         const shown = shownRow(row);
         const removes = nothingKept(row) ? 'Remove from the list' : 'Cancel download';
         const sure = nothingKept(row) ? 'Confirm: remove from the list' : 'Confirm: cancel and delete the partial file';
+        const cancelAsked = confirming === askKey('cancel', row);
+        const deleteAsked = confirming === askKey('delete', row);
         return (
           <div key={row.id} style={box}>
             <strong tabIndex={-1} ref={(node) => void rowNames.current.set(row.id, node)}>
@@ -545,6 +580,7 @@ export function ModelDownloadsPanel() {
                 <div style={small}>{SAME_FILE_TEXT}</div>
               </div>
             )}
+            {deletable(row) && <div role="status">{deleteAsked ? deleteQuestion(row) : ''}</div>}
             <div className="control-group" style={buttons}>
               {shown.pause && (
                 <button
@@ -588,13 +624,26 @@ export function ModelDownloadsPanel() {
                   className="btn sm"
                   style={held(busy)}
                   aria-disabled={busy}
-                  aria-label={`${confirming === row.id ? sure : removes}: ${row.file}`}
-                  onClick={(e) => pressCancel(row, e.detail)}
+                  aria-label={`${cancelAsked ? sure : removes}: ${row.file}`}
+                  onClick={(e) => pressTwice(askKey('cancel', row), row, e.detail, (r) => void cancel(r))}
                   // A held key presses once.
                   onKeyDown={(e) => e.repeat && e.preventDefault()}
                   onBlur={() => setConfirming('')}
                 >
-                  {confirming === row.id ? sure : removes}
+                  {cancelAsked ? sure : removes}
+                </button>
+              )}
+              {deletable(row) && (
+                <button
+                  className="btn sm"
+                  style={held(busy)}
+                  aria-disabled={busy}
+                  aria-label={`${deleteAsked ? 'Confirm: delete the file' : 'Delete model file'}: ${row.file}`}
+                  onClick={(e) => pressTwice(askKey('delete', row), row, e.detail, (r) => void deleteFile(r))}
+                  onKeyDown={noRepeat}
+                  onBlur={() => setConfirming('')}
+                >
+                  {deleteAsked ? 'Confirm: delete the file' : 'Delete model file'}
                 </button>
               )}
             </div>

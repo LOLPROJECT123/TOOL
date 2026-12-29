@@ -65,6 +65,29 @@ pub struct Active {
 
 pub type Slot = Arc<Mutex<Option<Active>>>;
 
+/// What TOOL's own llama.cpp server holds now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Serving {
+    /// No server is starting or running.
+    Nothing,
+    /// The model file, as `engine_host::model_id_of` names it. `None`: a
+    /// server starts or runs, and which file it has is not known.
+    Model(Option<String>),
+}
+
+pub fn serving(engine: &Engine) -> Serving {
+    #[cfg(test)]
+    if let Some(said) = &engine.serving {
+        return said.clone();
+    }
+    #[cfg(not(test))]
+    let _ = engine;
+    match crate::engine_host::holding(None) {
+        None => Serving::Nothing,
+        Some(file) => Serving::Model(file),
+    }
+}
+
 type Disk = Arc<dyn Fn(&Path) -> Option<Space> + Send + Sync>;
 
 /// One per gateway.
@@ -86,6 +109,9 @@ pub struct Engine {
     /// Runs before the SHA-256 of a named file is recorded.
     #[cfg(test)]
     pub before_record: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// What the server is said to hold, instead of asking it.
+    #[cfg(test)]
+    pub serving: Option<Serving>,
 }
 
 impl Default for Engine {
@@ -110,6 +136,8 @@ impl Default for Engine {
             before_check: None,
             #[cfg(test)]
             before_record: None,
+            #[cfg(test)]
+            serving: None,
         }
     }
 }

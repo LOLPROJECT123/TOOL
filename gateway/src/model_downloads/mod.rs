@@ -12,6 +12,8 @@ mod store;
 mod transfer;
 
 #[cfg(test)]
+mod delete_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod test_support;
