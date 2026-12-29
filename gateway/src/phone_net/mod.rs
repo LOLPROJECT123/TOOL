@@ -3,6 +3,9 @@
 
 pub mod checks;
 pub mod interfaces;
+mod routes;
+#[cfg(test)]
+mod routes_tests;
 #[cfg(test)]
 mod tests;
 
