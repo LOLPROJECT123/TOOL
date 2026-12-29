@@ -8,6 +8,8 @@ mod routes;
 #[cfg(test)]
 mod router;
 #[cfg(test)]
+mod pairing_tests;
+#[cfg(test)]
 mod router_tests;
 #[cfg(test)]
 mod routes_tests;
@@ -21,7 +23,11 @@ use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<crate::api::AppState> {
-    Router::new().route("/phone-access/networks", get(networks))
+    let routes = Router::new().route("/phone-access/networks", get(networks));
+    // A code is of no use until something listens for a phone.
+    #[cfg(test)]
+    let routes = routes.merge(crate::principal::phone_pairing::owner_routes());
+    routes
 }
 
 async fn networks(_owner: OwnerOnly, request: axum::extract::Request) -> Response {

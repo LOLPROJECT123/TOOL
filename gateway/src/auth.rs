@@ -16,7 +16,7 @@
 //! Agents get their own scoped tokens from the owner; see `crate::principal`
 //! for how a token maps to a principal and what agents may reach.
 
-use crate::principal::{BodyRule, Principal};
+use crate::principal::{BodyRule, Principal, SignIn};
 use axum::{
     extract::{Request, State},
     http::{header, HeaderMap, Method, StatusCode},
@@ -236,8 +236,17 @@ pub async fn auth_middleware(
     let Some(token) = presented_token(&headers) else {
         return unauthorized();
     };
-    let Some(principal) = crate::principal::resolve(&state.db, &state.config.auth_token, &token) else {
-        return unauthorized();
+    let principal = match crate::principal::look_up(&state.db, &state.config.auth_token, &token) {
+        SignIn::Known { principal, bound: None } => principal,
+        // Says `executed: false`: nothing was done.
+        SignIn::Unchecked => {
+            return crate::principal::json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::principal::UNCHECKED_SIGN_IN,
+            )
+        }
+        // A token bound to a phone's address is not accepted here.
+        SignIn::Known { .. } | SignIn::Unknown => return unauthorized(),
     };
 
     let mut req = req;
