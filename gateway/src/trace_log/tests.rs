@@ -456,6 +456,33 @@ fn hold_write_lock(e: &Env) -> rusqlite::Connection {
 
 const LONG: Duration = Duration::from_secs(120);
 
+/// Only Windows can turn this red: it cannot delete a database that is still
+/// open.
+#[test]
+fn the_writer_does_not_keep_a_test_database_open() {
+    let e = env();
+    let recorder = Recorder::new(8, store::MAX_SPANS, LONG);
+    recorder.record(&file(&e), span(1));
+    recorder.flush();
+    let folder = e._dir.path().to_path_buf();
+    drop(e);
+    assert!(!folder.exists(), "the test's folder was left behind");
+}
+
+/// The writer's loop lets go after each span in test builds, so what reuses a
+/// connection for the same file is held here.
+#[test]
+fn a_second_span_for_the_same_file_uses_the_same_connection() {
+    let e = env();
+    let file = file(&e);
+    let mut open = None;
+    store::write_to(&mut open, &file, &span(1), store::MAX_SPANS, LONG).unwrap();
+    // A temporary table lasts only as long as its connection.
+    open.as_ref().unwrap().1.execute_batch("CREATE TEMP TABLE same (x)").unwrap();
+    store::write_to(&mut open, &file, &span(2), store::MAX_SPANS, LONG).unwrap();
+    open.as_ref().unwrap().1.execute_batch("DROP TABLE temp.same").unwrap();
+}
+
 #[test]
 fn a_full_queue_drops_and_counts_without_waiting() {
     let e = env();
