@@ -42,10 +42,18 @@ A command is one program with its arguments; there is no shell in between.
 - Two ways work. Run the program directly as the command. Or, in the script:
 
   ```powershell
-  $p = Start-Process -FilePath <full path of the program> -ArgumentList <arguments> `
-    -NoNewWindow -Wait -PassThru -WorkingDirectory <folder>
+  $i = [Diagnostics.ProcessStartInfo]::new(<full path of the program>, <arguments>)
+  $i.UseShellExecute = $false
+  $i.WorkingDirectory = <folder>
+  $p = [Diagnostics.Process]::Start($i)
+  $p.WaitForExit()
   $p.ExitCode
   ```
+
+- Some of PowerShell's own commands can be missing in the sandbox;
+  `Get-Location` and `Start-Process` were on Windows Server 2022. Where
+  PowerShell has `Start-Process`, it works too, with
+  `-NoNewWindow -Wait -PassThru -WorkingDirectory <folder>`.
 - TOOL says this with each PowerShell result, except that of a foreground
   command stopped at its time limit.
 

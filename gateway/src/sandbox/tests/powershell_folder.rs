@@ -43,8 +43,12 @@ fn said(out: &LaunchOutput) -> usize {
 #[test]
 fn powershell_starts_outside_the_project() {
     let dir = tempfile::tempdir().unwrap();
-    let script = "'LOCATION=' + (Get-Location).ProviderPath; 'PROCESS=' + [Environment]::CurrentDirectory; \
-                  try { Set-Content -LiteralPath rel.txt -Value x -ErrorAction Stop; 'WROTE' } catch { 'NOT_WRITTEN' }; \
+    // No command of a module: some can be missing in the sandbox.
+    let script = "'LOCATION=' + $ExecutionContext.SessionState.Path.CurrentLocation.ProviderPath; \
+                  'PROCESS=' + [Environment]::CurrentDirectory; \
+                  try { [IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('rel.txt'), 'x'); 'WROTE' } \
+                  catch { 'NOT_WRITTEN' }; \
+                  [IO.File]::WriteAllText([Environment]::CurrentDirectory + '\\own.txt', 'x'); \
                   cmd.exe /d /c cd";
     let out = powershell(dir.path(), script);
     let printed = text(&out.stdout);
@@ -53,6 +57,7 @@ fn powershell_starts_outside_the_project() {
     let location = printed.lines().find_map(|l| l.strip_prefix("LOCATION=")).unwrap_or_else(|| panic!("{printed}"));
     assert!(!location.trim_end_matches('\\').ends_with(ODD), "{printed}");
     assert!(!dir.path().join(ODD).join("rel.txt").exists(), "a relative path reached the project");
+    assert!(dir.path().join(ODD).join("own.txt").exists(), "a full path from the process folder: {printed}");
 }
 
 #[test]
@@ -102,7 +107,7 @@ fn record_where_powershell_is_for_each_kind_of_name() {
             let dir = tempfile::tempdir().unwrap();
             let mut parts = vec!["powershell", "-NoProfile"];
             parts.extend_from_slice(extra);
-            parts.extend_from_slice(&["-Command", "(Get-Location).ProviderPath; $PSHOME"]);
+            parts.extend_from_slice(&["-Command", "$ExecutionContext.SessionState.Path.CurrentLocation.ProviderPath; $PSHOME"]);
             let out = run_in(dir.path(), name, &[], &parts);
             println!("POWERSHELL_LOCATION name={name} {extra:?}: {} {}", text(&out.stdout), text(&out.stderr));
         }
@@ -124,7 +129,7 @@ fn a_program_a_script_starts_by_name_path_or_pipe_does_not_run() {
                   $name = hostname.exe; 'HOSTNAME_EXIT=' + $LASTEXITCODE + ' HOSTNAME_LENGTH=' + \"$name\".Length; \
                   cmd.exe /d /c 'echo direct-from-cmd'; \
                   try { & \"$env:SystemRoot\\System32\\cmd.exe\" /d /c 'echo x>\"%TRIAL_FILE%.path\"' } catch { 'PATH_THREW' }; \
-                  try { $null = cmd.exe /d /c 'echo x>\"%TRIAL_FILE%.pipe\"' | Out-String } catch { 'PIPE_THREW' }; \
+                  try { $null = cmd.exe /d /c 'echo x>\"%TRIAL_FILE%.pipe\"' | ForEach-Object { $_ } } catch { 'PIPE_THREW' }; \
                   [IO.File]::WriteAllText($env:TRIAL_FILE + '.own', 'x'); 'END'";
     let out = run_in(
         dir.path(),
@@ -161,26 +166,85 @@ fn a_program_a_script_starts_by_name_path_or_pipe_does_not_run() {
     assert!(!ws.join("child.txt.pipe").exists(), "a program started in a pipe ran");
 }
 
-/// The way the line and the docs name for a script: the program runs, and
-/// its exit code comes back.
-#[test]
-fn start_process_runs_a_program_and_gives_its_exit_code() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("ws")).unwrap();
-    let ws = strip_verbatim_prefix(&std::fs::canonicalize(dir.path().join("ws")).unwrap());
-    let file = ws.join("child.txt").to_string_lossy().into_owned();
+/// `script` in `dir`'s folder `ws`, told the file a program is to write
+/// (`TRIAL_FILE`) and the folder (`TRIAL_DIR`). Returns that file too.
+fn run_starting(dir: &Path, script: &str) -> (LaunchOutput, PathBuf) {
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    let ws = strip_verbatim_prefix(&std::fs::canonicalize(dir.join("ws")).unwrap());
+    let file = ws.join("child.txt");
+    let file_s = file.to_string_lossy().into_owned();
     let folder = ws.to_string_lossy().into_owned();
-    let script = "$p = Start-Process -FilePath \"$env:SystemRoot\\System32\\cmd.exe\" \
-                  -ArgumentList '/d /c echo x>\"%TRIAL_FILE%\" & exit 7' \
-                  -NoNewWindow -Wait -PassThru -WorkingDirectory $env:TRIAL_DIR; 'PROCESS_EXIT=' + $p.ExitCode";
     let out = run_in(
-        dir.path(),
+        dir,
         "ws",
-        &[("TRIAL_FILE", file.as_str()), ("TRIAL_DIR", folder.as_str())],
+        &[("TRIAL_FILE", file_s.as_str()), ("TRIAL_DIR", folder.as_str())],
         &["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
     );
-    assert!(ws.join("child.txt").exists(), "the program did not run: {}", text(&out.stderr));
+    (out, file)
+}
+
+/// The way the line and the docs name for a script: the program runs, and
+/// its exit code comes back. It needs no command of a module.
+#[test]
+fn dotnet_process_start_runs_a_program_and_gives_its_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "$i = [Diagnostics.ProcessStartInfo]::new($env:SystemRoot + '\\System32\\cmd.exe', '/d /c echo x>\"%TRIAL_FILE%\" & exit 7'); \
+                  $i.UseShellExecute = $false; $i.WorkingDirectory = $env:TRIAL_DIR; \
+                  $p = [Diagnostics.Process]::Start($i); $p.WaitForExit(); 'PROCESS_EXIT=' + $p.ExitCode";
+    let (out, file) = run_starting(dir.path(), script);
+    assert!(file.exists(), "the program did not run: {}", text(&out.stderr));
     assert!(text(&out.stdout).contains("PROCESS_EXIT=7"), "{}{}", text(&out.stdout), text(&out.stderr));
+}
+
+/// `Start-Process` is named for where PowerShell has it: there it runs the
+/// program and gives its exit code.
+#[test]
+fn start_process_runs_a_program_where_powershell_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "try { $p = Start-Process -FilePath \"$env:SystemRoot\\System32\\cmd.exe\" \
+                  -ArgumentList '/d /c echo x>\"%TRIAL_FILE%\" & exit 7' \
+                  -NoNewWindow -Wait -PassThru -WorkingDirectory $env:TRIAL_DIR; 'PROCESS_EXIT=' + $p.ExitCode } \
+                  catch [System.Management.Automation.CommandNotFoundException] { 'NO_START_PROCESS' }";
+    let (out, file) = run_starting(dir.path(), script);
+    if text(&out.stdout).contains("NO_START_PROCESS") {
+        println!("POWERSHELL_START_PROCESS is not a command of the sandboxed PowerShell here");
+        assert!(
+            POWERSHELL_FOLDER_NOTE.contains("where it has Start-Process"),
+            "the line promises a command that is not there"
+        );
+        return;
+    }
+    assert!(file.exists(), "the program did not run: {}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("PROCESS_EXIT=7"), "{}{}", text(&out.stdout), text(&out.stderr));
+}
+
+/// Only records: which commands of PowerShell's modules the sandboxed
+/// PowerShell has, the folders it looks for modules in, and what loading says;
+/// as it is, and told to look in Windows PowerShell's own module folder.
+#[test]
+fn record_which_module_commands_powershell_has() {
+    let script = "'PSHOME=' + $PSHOME; 'AUTOLOAD=' + $PSModuleAutoLoadingPreference; \
+                  foreach ($d in ($env:PSModulePath -split ';')) { \
+                  'ENTRY=' + $d + ' there=' + [IO.Directory]::Exists($d) + ' modules=' + \
+                  $(try { [IO.Directory]::GetDirectories($d).Length } catch { 'not listed' }) }; \
+                  foreach ($n in 'Get-Location', 'Start-Process', 'New-PSDrive', 'Out-String') { \
+                  $n + '=' + [bool]$ExecutionContext.InvokeCommand.GetCommand($n, 'All') }; \
+                  foreach ($m in 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility') { \
+                  try { Import-Module $m -ErrorAction Stop; 'IMPORT ' + $m + ' done' } \
+                  catch { 'IMPORT ' + $m + ' failed: ' + $_.FullyQualifiedErrorId + ' ' + $_.Exception.Message } }";
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let own = format!(r"{system}\System32\WindowsPowerShell\v1.0\Modules");
+    for (label, env) in [("as it is", vec![]), ("own module folder", vec![("PSModulePath", own.as_str())])] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_in(dir.path(), "ws", &env, &["powershell", "-NoProfile", "-NonInteractive", "-Command", script]);
+        println!(
+            "POWERSHELL_MODULES {label}: exit={:?} timed_out={}\n--- stdout\n{}\n--- stderr\n{}",
+            out.exit_code,
+            out.timed_out,
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+    }
 }
 
 /// Only records, and judges nothing: whether a program starts after the
@@ -215,9 +279,9 @@ fn record_the_ways_a_script_could_start_a_program() {
         // Every error of the run, whole, whether or not it stopped the script.
         let script = format!(
             "$LASTEXITCODE = 'none'; $Error.Clear(); \
-             try {{ {first} }} catch {{ 'FIRST_THREW' }}; 'AT=' + (Get-Location).Path; 'TEMP=' + $env:TEMP; \
+             try {{ {first} }} catch {{ 'FIRST_THREW' }}; 'AT=' + $ExecutionContext.SessionState.Path.CurrentLocation.Path; 'TEMP=' + $env:TEMP; \
              try {{ {start} }} catch {{ 'START_THREW' }}; \
-             foreach ($e in $Error) {{ 'ERROR: ' + ($e | Format-List * -Force | Out-String -Width 4096) }}; 'END'"
+             foreach ($e in @($Error)) {{ 'ERROR: ' + $e.FullyQualifiedErrorId + ' ' + $e.Exception.ToString() }}; 'END'"
         );
         let out = run_in(
             dir.path(),

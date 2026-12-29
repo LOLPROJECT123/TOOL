@@ -2940,10 +2940,10 @@ pub(crate) fn launch_in_appcontainer_opts(
 
 /// Said with every result of PowerShell in the AppContainer, where its own
 /// location is not the folder the process runs in, and a script starts a
-/// program with `Start-Process` only.
+/// program through .NET, or with `Start-Process` where it has that command.
 #[cfg(target_os = "windows")]
 const POWERSHELL_FOLDER_NOTE: &str =
-    "PowerShell in the sandbox doesn't start in the project folder. A program its script starts by name, with & and a path, or in a pipe doesn't run, and the script can still report success. Run the program directly as the command, or in the script use Start-Process -FilePath <full path> -ArgumentList <arguments> -NoNewWindow -Wait -PassThru -WorkingDirectory <folder>. For files, use full paths, or [Environment]::CurrentDirectory.";
+    "PowerShell in the sandbox doesn't start in the project folder. A program its script starts by name, with & and a path, or in a pipe doesn't run, and the script can still report success. Run the program directly as the command, or in the script: $i = [Diagnostics.ProcessStartInfo]::new(<full path>, <arguments>); $i.UseShellExecute = $false; $i.WorkingDirectory = <folder>; $p = [Diagnostics.Process]::Start($i); $p.WaitForExit(); $p.ExitCode. Some of PowerShell's own commands can be missing here; where it has Start-Process, -NoNewWindow -Wait -PassThru -WorkingDirectory <folder> works too. For files, use full paths, or [Environment]::CurrentDirectory.";
 
 #[cfg(target_os = "windows")]
 fn is_powershell(program: &Path) -> bool {
