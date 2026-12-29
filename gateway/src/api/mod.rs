@@ -263,6 +263,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tools/check-permission", post(check_permission_handler))
         .route("/threads/{id}/permission", get(get_thread_permission).post(set_thread_permission))
         .merge(crate::chat_branch::routes())
+        .merge(crate::phone_net::routes())
         .route("/sessions/{id}/tree", get(session_tree_handler))
         .route("/worktrees", get(list_worktrees_handler).post(create_worktree_handler))
         .route("/worktrees/{id}/diff", get(diff_worktree_handler))
