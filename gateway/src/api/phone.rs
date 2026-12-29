@@ -50,10 +50,14 @@ use std::collections::{HashMap, HashSet};
 pub const PHONE_SUMMARY_MAX_CHARS: usize = 300;
 
 pub fn routes() -> Router<AppState> {
+    device_routes().route("/inbox/lanes", get(lanes_handler))
+}
+
+/// The routes a phone's token can reach.
+pub fn device_routes() -> Router<AppState> {
     Router::new()
         .route("/phone/approvals", get(list_handler))
         .route("/phone/approvals/{id}/decide", post(decide_handler))
-        .route("/inbox/lanes", get(lanes_handler))
 }
 
 /// One approval as a phone sees it. Deliberately has no `code` field.
