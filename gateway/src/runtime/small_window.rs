@@ -100,6 +100,46 @@ impl SmallWindowReport {
     }
 }
 
+/// What TOOL itself added to a request, kept on the reply. Sizes and the profile's name only,
+/// never the text.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Added {
+    /// Only when a small-window profile was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// The profile's preamble. Part of `system_bytes_total`.
+    pub preamble_bytes: usize,
+    /// Bytes of all system text: the explanation level's instructions, the preamble, notes,
+    /// skills and summaries, after any shortening and with secrets redacted. Separators between
+    /// them are not counted. `SmallWindowReport` and the log line made from it have a figure of
+    /// the same name that leaves out the level's instructions.
+    pub system_bytes_total: usize,
+    /// Estimate from the byte count of the same text.
+    pub system_tokens_est: usize,
+}
+
+impl Added {
+    /// `explanation` is the instruction the provider path puts before `messages`; `messages`
+    /// and `report` are as they are once the profile has been applied.
+    pub fn measure(
+        explanation: &str,
+        messages: &[ChatMessage],
+        profile: Option<&SmallWindowProfile>,
+        report: &SmallWindowReport,
+    ) -> Self {
+        // Redacted as the Context tab measures a request.
+        let system: Vec<String> = std::iter::once(explanation.to_string())
+            .chain(messages.iter().filter(|m| m.role == "system").map(|m| crate::sandbox::redact_persisted(&m.content)))
+            .collect();
+        Self {
+            profile_id: profile.filter(|_| report.applied).map(|p| p.profile_id.clone()),
+            preamble_bytes: report.preamble_bytes,
+            system_bytes_total: system.iter().map(|s| s.len()).sum(),
+            system_tokens_est: approx_tokens(&system.join("\n")).max(0) as usize,
+        }
+    }
+}
+
 const PREAMBLE: &str =
     "Local assistant with a small context window. Be concise, verify edits, and respect workspace and Local Only boundaries. Older messages and tool output may be shortened; a [truncated …] marker shows where.";
 

@@ -78,6 +78,11 @@ async fn chat(e: &Env, earlier: &[(&str, &str, &str)]) -> String {
 /// Sends `text`, and gives the reply event as the answer carried it.
 async fn say(e: &Env, sid: &str, base: &str, text: &str, streamed: bool) -> Value {
     let body = json!({ "text": text, "provider": "ollama", "model_id": "llama3", "endpoint": base, "privacy_class": "local_only" });
+    post(e, sid, body, streamed).await
+}
+
+/// The same, with the whole request given.
+async fn post(e: &Env, sid: &str, body: Value, streamed: bool) -> Value {
     if !streamed {
         let (status, answer) = call(&e.app, "POST", &format!("/api/sessions/{sid}/messages"), Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
@@ -195,6 +200,88 @@ async fn a_reply_kept_after_a_time_limit_says_it_too() {
     let kept = saved(&e, &sid);
     assert_eq!(kept["stopped_early"], true, "{kept}");
     assert_eq!(kept["shortened"], json!({ "messages": 0, "current_message_long": true }));
+    assert_eq!(kept["added_by_tool"]["profile_id"], "small_16k", "{kept}");
+    let preamble = SmallWindowProfile::for_context_limit(16384).preamble.len();
+    assert_eq!(kept["added_by_tool"]["preamble_bytes"], preamble);
+}
+
+#[test]
+fn what_was_added_is_measured_with_secrets_redacted() {
+    let text = "Note: key=sk-proj-abcdefghijklmnop12345";
+    let redacted = crate::sandbox::redact_persisted(text);
+    assert_ne!(redacted.len(), text.len());
+    let messages = [crate::providers::ChatMessage { role: "system".into(), content: text.into() }];
+    let added = crate::runtime::small_window::Added::measure("Be brief.", &messages, None, &Default::default());
+    assert_eq!(added.system_bytes_total, "Be brief.".len() + redacted.len());
+}
+
+/// The built-in reply is made in the gateway, so nothing was sent to a model.
+#[tokio::test]
+async fn a_built_in_reply_keeps_no_figures() {
+    for streamed in [false, true] {
+        let e = env();
+        let sid = chat(&e, &[]).await;
+        let body = json!({ "text": "hello", "provider": "local_builtin", "model_id": "qwen3-4b-local", "privacy_class": "local_only" });
+        post(&e, &sid, body, streamed).await;
+        assert!(saved(&e, &sid).get("added_by_tool").is_none(), "streamed: {streamed}");
+    }
+}
+
+/// A reply keeps the size of what TOOL added, with or without a profile, and
+/// none of its text. The figures are not sent to a model, and a reply stored
+/// without them stays as it was.
+#[tokio::test]
+async fn a_reply_keeps_the_size_of_what_was_added() {
+    let preamble = SmallWindowProfile::for_context_limit(16384).preamble;
+    for streamed in [false, true] {
+        for (window, profiled) in [(None, true), (Some(100_000), false)] {
+            let case = format!("streamed: {streamed}, window: {window:?}");
+            let (base, sent) = engine().await;
+            let e = env();
+            // Two summaries, so the request has more than one system message.
+            let earlier = [
+                ("system", "compaction_summary", "Summary of the start."),
+                ("system", "compaction_summary", "Summary of what followed."),
+                ("user", "message", "Earlier."),
+                ("assistant", "message", "Sure."),
+            ];
+            let sid = chat(&e, &earlier).await;
+            let before = e.state.db.list_events_since(&sid, 0).unwrap();
+            let mut body = json!({ "text": "hello", "provider": "ollama", "model_id": "llama3", "endpoint": base, "privacy_class": "local_only" });
+            if let Some(w) = window {
+                body["context_limit"] = json!(w);
+            }
+            post(&e, &sid, body.clone(), streamed).await;
+            let reply = saved(&e, &sid);
+
+            // One system message was sent: the instructions, then each summary
+            // with a blank line before it, the preamble ahead of the first.
+            let system = sent.lock().unwrap()[0][0]["content"].as_str().unwrap().to_string();
+            let level = e.state.db.get_session(&sid).unwrap().unwrap().explanation_level;
+            let explanation = crate::providers::explanation_system_prompt(&level);
+            let rest = system.strip_prefix(&format!("{explanation}\n\n")).unwrap();
+            let (first, second) = rest.rsplit_once("\n\n").unwrap();
+            let counted = [explanation, first, second].join("\n");
+            let added = &reply["added_by_tool"];
+            assert_eq!(added["preamble_bytes"], if profiled { preamble.len() } else { 0 }, "{case}");
+            // The two blank lines between the three are not counted.
+            assert_eq!(added["system_bytes_total"], system.len() - 4, "{case}");
+            assert_eq!(added["system_tokens_est"], crate::providers::approx_tokens(&counted), "{case}");
+            assert_eq!(added.get("profile_id"), profiled.then_some(&json!("small_16k")), "{case}");
+            assert!(!added.to_string().contains("Local assistant"), "{case}: {added}");
+
+            post(&e, &sid, body, streamed).await;
+            let second = sent.lock().unwrap()[1].to_string();
+            for word in ["added_by_tool", "preamble_bytes", "system_bytes_total"] {
+                assert!(!second.contains(word), "{case}: {second}");
+            }
+            let after = e.state.db.list_events_since(&sid, 0).unwrap();
+            for (old, now) in before.iter().zip(&after) {
+                assert_eq!((&old.payload, &old.hash), (&now.payload, &now.hash), "{case}");
+                assert!(now.payload.get("added_by_tool").is_none(), "{case}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

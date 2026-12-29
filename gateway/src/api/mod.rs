@@ -1293,6 +1293,7 @@ async fn answer_message(
             "small_window_profile_applied"
         );
     }
+    let added = added_by_tool(&explanation_level, &messages, sw_profile.as_ref(), &sw_report);
 
     let gen_req = GenerationRequest {
         provider: provider.clone(),
@@ -1360,8 +1361,9 @@ async fn answer_message(
         match res {
             Ok(crate::providers::CompletionOutcome { response: mut gen_resp, reasoning }) => {
                 permit.settle(&mut gen_resp.metrics);
-                let assistant_ev =
-                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened());
+                let assistant_ev = append_assistant_event(
+                    &db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened(), &added,
+                );
                 match &assistant_ev {
                     Ok(_) => {
                         turn.status = "idle";
@@ -1503,6 +1505,18 @@ fn reserve_for(
     crate::spend::reserve_with_history(&state.db, &run, req, history).map_err(|e| spend_refusal(&e))
 }
 
+/// The sizes of what TOOL adds to these messages, the explanation level's instructions
+/// included.
+fn added_by_tool(
+    explanation_level: &str,
+    messages: &[crate::providers::ChatMessage],
+    profile: Option<&crate::runtime::small_window::SmallWindowProfile>,
+    report: &crate::runtime::small_window::SmallWindowReport,
+) -> crate::runtime::small_window::Added {
+    let explanation = crate::providers::explanation_system_prompt(explanation_level);
+    crate::runtime::small_window::Added::measure(explanation, messages, profile, report)
+}
+
 /// Save an assistant reply (#64). Reasoning goes to its own table, never into
 /// the event payload, so no transcript read path can return it; the payload
 /// only says `has_reasoning`.
@@ -1512,6 +1526,7 @@ fn append_assistant_event(
     resp: &crate::providers::GenerationResponse,
     reasoning: Option<&crate::providers::replay::ReasoningRecord>,
     shortened: Option<crate::runtime::small_window::Shortened>,
+    added: &crate::runtime::small_window::Added,
 ) -> anyhow::Result<crate::db::EventRecord> {
     let mut payload = serde_json::json!({
         "text": resp.text,
@@ -1519,6 +1534,10 @@ fn append_assistant_event(
         "model": resp.model_used,
         "metrics": resp.metrics
     });
+    // The built-in reply is made in the gateway: no model is sent the text.
+    if resp.provider_used != "local_builtin" {
+        payload["added_by_tool"] = serde_json::to_value(added)?;
+    }
     if reasoning.is_some() {
         payload["has_reasoning"] = serde_json::Value::Bool(true);
     }
@@ -1984,6 +2003,7 @@ pub(crate) async fn stream_message(
             "small_window_profile_applied"
         );
     }
+    let added = added_by_tool(&explanation_level, &messages, sw_profile.as_ref(), &sw_report);
 
     let gen_req = GenerationRequest {
         provider: provider.clone(),
@@ -2378,8 +2398,9 @@ pub(crate) async fn stream_message(
                     trace.stop_won();
                     return;
                 }
-                let assistant_ev =
-                    append_assistant_event(&db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened());
+                let assistant_ev = append_assistant_event(
+                    &db_bg, &sid_bg, &gen_resp, reasoning.as_ref(), sw_report.shortened(), &added,
+                );
                 if assistant_ev.is_err() {
                     trace.not_saved();
                 }
@@ -2435,6 +2456,7 @@ pub(crate) async fn stream_message(
                             "provider": gen_req.provider,
                             "model": gen_req.model_id,
                             "stopped_early": true,
+                            "added_by_tool": added,
                         });
                         if let Some(s) = sw_report.shortened() {
                             payload["shortened"] = serde_json::json!(s);
