@@ -1263,7 +1263,7 @@ pub async fn gather_for(state: &AppState, engines: &Engines, context_needed: u64
     stub.fit = Fit { badge: Badge::Unknown, reason: "It is not a real model.".into(), sum: None };
     entries.push(stub);
 
-    let mut configured: Vec<String> = state.vault.configured_providers();
+    let mut configured: Vec<String> = state.vault.listed_providers();
     configured.extend(report.api_providers.iter().filter(|p| p.configured).map(|p| p.provider.clone()));
     for (provider, model_id, name) in API_MODELS.iter().filter(|(p, _, _)| configured.iter().any(|c| c == p)) {
         let mut e = blank(provider, model_id, None, name);

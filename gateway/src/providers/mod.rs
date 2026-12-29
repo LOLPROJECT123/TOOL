@@ -5,6 +5,9 @@ pub mod model_origin;
 pub mod net;
 pub mod prefix;
 pub mod replay;
+pub mod saved_names;
+#[cfg(test)]
+pub(crate) mod saved_names_tests;
 #[cfg(test)]
 mod airplane_tests;
 #[cfg(test)]
@@ -22,7 +25,7 @@ use anyhow::{anyhow, Result};
 use keychain::{default_keychain_backend, KeychainBackend, SaveNotAnswered, KEYCHAIN_SERVICE_NAME};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -302,6 +305,12 @@ pub struct SecretVault {
     /// while `keys` is held for writing, so that a read of the store can tell it
     /// was overtaken. What was read before that is overwritten or removed.
     changes: Arc<AtomicU64>,
+    /// Where the names of saved keys are noted, see `saved_names`.
+    notes: Option<crate::db::Database>,
+    /// Names the key store has said it has no key for, since the start.
+    none_there: Arc<RwLock<HashSet<String>>>,
+    /// The locks of the notes and of the look, see `saved_names`.
+    noting: Arc<saved_names::Noting>,
 }
 
 /// What the owner is told when a saved key could not be removed.
@@ -352,6 +361,9 @@ impl SecretVault {
             backend,
             write: Arc::default(),
             changes: Arc::default(),
+            notes: None,
+            none_there: Arc::default(),
+            noting: Arc::default(),
         }
     }
 
@@ -393,6 +405,7 @@ impl SecretVault {
         }
         let stored = self.read_store(provider)?;
         if stored.is_some_and(|k| !k.trim().is_empty()) {
+            self.note(self.keys.write().unwrap(), provider, true);
             return Ok(None);
         }
         // None is there to be replaced, so the store is not asked about one.
@@ -407,7 +420,7 @@ impl SecretVault {
     pub fn remove_key(&self, provider: &str) -> Result<()> {
         let _one_at_a_time = self.one_writer();
         self.delete_from_store(provider)?;
-        self.forget(provider);
+        self.forget(provider, true);
         Ok(())
     }
 
@@ -439,8 +452,8 @@ impl SecretVault {
         if key.is_empty() {
             // Forgotten here either way. A refusal is logged; `remove_key`
             // is for a caller that answers to it.
-            let _ = self.delete_from_store(provider);
-            self.forget(provider);
+            let gone = self.delete_from_store(provider).is_ok();
+            self.forget(provider, gone);
             return Saved { kept: false, earlier: None };
         }
         // `keys` is not held while the store works: it can take long, and
@@ -463,6 +476,14 @@ impl SecretVault {
         let mut map = self.keys.write().unwrap();
         self.changes.fetch_add(1, SeqCst);
         map.insert(provider.to_string(), key);
+        self.set_unkept(provider, !saved.kept);
+        // Where the save failed and an earlier key may be there, the note stays
+        // as it was.
+        if saved.kept {
+            self.note(map, provider, true);
+        } else if self.backend.is_persistent() && matches!(saved.earlier, None | Some(EARLIER_KEY_REMOVED)) {
+            self.note(map, provider, false);
+        }
         saved
     }
 
@@ -492,10 +513,15 @@ impl SecretVault {
         Ok(())
     }
 
-    fn forget(&self, provider: &str) {
+    /// Forgets the key in memory; `gone` when the store has none either.
+    fn forget(&self, provider: &str, gone: bool) {
         let mut map = self.keys.write().unwrap();
         self.changes.fetch_add(1, SeqCst);
         map.remove(provider);
+        self.set_unkept(provider, false);
+        if gone {
+            self.note(map, provider, false);
+        }
     }
 
     /// The key the owner stored (in memory or the keychain), never one from
@@ -512,21 +538,23 @@ impl SecretVault {
                 }
                 self.changes.load(SeqCst)
             };
-            let read = match self.read_store(provider) {
-                Ok(Some(k)) if !k.trim().is_empty() => Some(k),
-                _ => None,
-            };
-            if let Some(k) = &read {
-                // Known from its first use on. Nothing is read at start, since
-                // a read can make the system ask the owner.
+            let read = self
+                .read_store(provider)
+                .map(|key| key.filter(|k| !k.trim().is_empty()));
+            if let Ok(Some(k)) = &read {
+                // Known from its first read on. Where a read can make the
+                // system ask the owner, nothing is read by itself.
                 crate::sandbox::register_secret_value(k.trim());
             }
             let mut map = self.keys.write().unwrap();
             if self.changes.load(SeqCst) == before {
-                if let Some(k) = &read {
+                // A failed read says nothing of what is saved.
+                let Ok(key) = read else { return None };
+                if let Some(k) = &key {
                     map.insert(provider.to_string(), k.clone());
                 }
-                return read;
+                self.note(map, provider, key.is_some());
+                return key;
             }
         }
         // What was read may have been removed meanwhile, so it is not used.

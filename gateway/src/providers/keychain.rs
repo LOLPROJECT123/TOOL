@@ -33,6 +33,11 @@ pub trait KeychainBackend: Send + Sync {
     fn label(&self) -> &'static str;
     /// True if secrets persist across process restarts in a real OS keychain.
     fn is_persistent(&self) -> bool;
+    /// True if reading a key can make the system ask the owner, for a password
+    /// say. Only a store that says it cannot is read without being asked to.
+    fn may_ask(&self) -> bool {
+        true
+    }
     fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()>;
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>>;
     fn delete_secret(&self, service: &str, account: &str) -> Result<()>;
@@ -92,6 +97,10 @@ impl KeychainBackend for MemoryFallbackKeychain {
     }
 
     fn is_persistent(&self) -> bool {
+        false
+    }
+
+    fn may_ask(&self) -> bool {
         false
     }
 
@@ -190,6 +199,11 @@ mod win_cred {
 
         fn is_persistent(&self) -> bool {
             true
+        }
+
+        // The signed-in user's own credentials are read without a prompt.
+        fn may_ask(&self) -> bool {
+            false
         }
 
         fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
@@ -535,8 +549,7 @@ fn answers_no_such_key(success: bool, code: Option<i32>, stderr: &[u8]) -> bool 
 }
 
 /// The names TOOL saves keys under, apart from those of egress rules.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-const KEY_NAMES: &[&str] = &[
+pub(super) const KEY_NAMES: &[&str] = &[
     "claude",
     "gemini",
     "openai",
