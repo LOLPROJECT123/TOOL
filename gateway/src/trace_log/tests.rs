@@ -946,3 +946,35 @@ fn a_span_running_past_the_run_limit_has_no_recorded_end() {
     let statuses: Vec<&str> = rows.iter().map(|r| r.status.as_str()).collect();
     assert_eq!(statuses, ["end_not_recorded", "running"]);
 }
+
+#[tokio::test]
+async fn temp_chat_writes_zero_trace_spans_and_context_rows() {
+    let e = env();
+    let url = engine(Engine::Replies, "TEMPCANARY").await;
+    let (st, out) = call(
+        &e.app,
+        "POST",
+        "/api/temp-chat/reply",
+        ROOT,
+        Some(json!({
+            "provider": "ollama",
+            "model_id": "qwen3",
+            "endpoint": url,
+            "messages": [{ "role": "user", "content": "TEMPCANARY secret prompt" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    Recorder::global().flush();
+
+    let span_count = store::count(&e.db).unwrap();
+    let context_count: i64 = e
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM context_requests", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(span_count, 0, "temp chat must leave 0 rows in trace_spans");
+    assert_eq!(context_count, 0, "temp chat must leave 0 rows in context_requests");
+
+    let doc = export::otlp(&store::spans(&e.db, None, 0, i64::MAX).unwrap()).to_string();
+    assert!(!doc.contains("TEMPCANARY"), "{doc}");
+}
