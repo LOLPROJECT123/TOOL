@@ -104,6 +104,178 @@ fn an_agent_worktree_keeps_its_own_git_folder() {
     assert!(matches!(workspace_head(&tree), Ok(HeadState::Commit(_))));
 }
 
+/// Real linked worktree created with `git worktree add` is accepted by every caller.
+#[test]
+fn a_linked_worktree_workspace_is_accepted_by_every_caller() {
+    let data = tempfile::tempdir().unwrap();
+    let main_repo = workspace(data.path(), false);
+    let linked = data.path().join("linked-ws");
+    git(&main_repo, &["worktree", "add", "-q", "-b", "linked-branch", linked.to_str().unwrap()]);
+    std::fs::create_dir_all(linked.join("sub")).unwrap();
+    assert!(linked.join(".git").is_file());
+
+    // workspace_head
+    assert!(matches!(workspace_head(&linked), Ok(HeadState::Commit(_))));
+
+    // host_git_at (root & subdir) use explicit validated git_dir and work_tree
+    let canon_linked = local_canonical(&linked).unwrap();
+    for dir in [linked.clone(), linked.join("sub")] {
+        let at = host_git_at(&linked, &dir).unwrap();
+        assert_eq!(at.dir, dir);
+        assert!(at.git_dir.is_some(), "expected explicit git_dir for {dir:?}");
+        assert_eq!(at.work_tree.as_deref(), Some(canon_linked.as_path()));
+    }
+
+    // confine_repo
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&linked, "").is_ok());
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&linked, "sub").is_ok());
+
+    // DurableStore::create_checkpoint
+    let db_dir = tempfile::tempdir().unwrap();
+    let store = crate::durable::DurableStore::open(&db_dir.path().join("harness.db")).unwrap();
+    let checkpoint = store.create_checkpoint("s", "l", 0, &linked, &linked).unwrap();
+    assert!(checkpoint.git_head.is_some(), "expected git_head for linked worktree");
+
+    // create_worktree / list_worktrees / remove_worktree
+    let wt = create_worktree(&linked, "linked-task", None).unwrap();
+    assert_eq!(wt.branch, "harness/linked-task");
+    let list = list_worktrees(&linked).unwrap();
+    assert!(list.iter().any(|w| w.task_id == "linked-task"));
+    remove_worktree(&linked, "linked-task", true).unwrap();
+    let list_after = list_worktrees(&linked).unwrap();
+    assert!(!list_after.iter().any(|w| w.task_id == "linked-task"));
+}
+
+/// Real submodule created with `git submodule add` (local file protocol) is accepted by every caller.
+#[test]
+fn a_submodule_workspace_is_accepted_by_every_caller() {
+    let data = tempfile::tempdir().unwrap();
+    let upstream = data.path().join("upstream");
+    std::fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    commit(&upstream);
+
+    let parent = data.path().join("parent");
+    std::fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "-q"]);
+    commit(&parent);
+    git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            upstream.to_str().unwrap(),
+            "submod",
+        ],
+    );
+    let submod = parent.join("submod");
+    std::fs::create_dir_all(submod.join("nested")).unwrap();
+    assert!(submod.join(".git").is_file());
+
+    // workspace_head
+    assert!(matches!(workspace_head(&submod), Ok(HeadState::Commit(_))));
+
+    // host_git_at (root & subdir) use explicit validated git_dir and work_tree
+    let canon_submod = local_canonical(&submod).unwrap();
+    for dir in [submod.clone(), submod.join("nested")] {
+        let at = host_git_at(&submod, &dir).unwrap();
+        assert_eq!(at.dir, dir);
+        assert!(at.git_dir.is_some(), "expected explicit git_dir for {dir:?}");
+        assert_eq!(at.work_tree.as_deref(), Some(canon_submod.as_path()));
+    }
+
+    // confine_repo
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&submod, "").is_ok());
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&submod, "nested").is_ok());
+
+    // DurableStore::create_checkpoint
+    let db_dir = tempfile::tempdir().unwrap();
+    let store = crate::durable::DurableStore::open(&db_dir.path().join("harness.db")).unwrap();
+    let checkpoint = store.create_checkpoint("s", "l", 0, &submod, &submod).unwrap();
+    assert!(checkpoint.git_head.is_some(), "expected git_head for submodule");
+
+    // create_worktree / list_worktrees / remove_worktree
+    let wt = create_worktree(&submod, "submod-task", None).unwrap();
+    assert_eq!(wt.branch, "harness/submod-task");
+    let list = list_worktrees(&submod).unwrap();
+    assert!(list.iter().any(|w| w.task_id == "submod-task"));
+    remove_worktree(&submod, "submod-task", true).unwrap();
+    let list_after = list_worktrees(&submod).unwrap();
+    assert!(!list_after.iter().any(|w| w.task_id == "submod-task"));
+}
+
+/// Forged / unverified `.git` files and tampered `.harness-worktrees/<id>` are refused.
+#[test]
+fn forged_gitfiles_and_tampered_agent_worktrees_are_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let other_repo = workspace(data.path(), false);
+
+    // 1. Forged `gitdir:` pointing at another repository's `.git` (no back-pointer).
+    let forged = data.path().join("forged");
+    std::fs::create_dir_all(&forged).unwrap();
+    std::fs::write(
+        forged.join(".git"),
+        format!("gitdir: {}\n", other_repo.join(".git").display().to_string().replace('\\', "/")),
+    )
+    .unwrap();
+    assert!(workspace_head(&forged).is_err());
+    assert!(host_git_at(&forged, &forged).is_err());
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&forged, "").is_err());
+
+    // 2. Missing target in `.git` file.
+    let missing = data.path().join("missing");
+    std::fs::create_dir_all(&missing).unwrap();
+    std::fs::write(missing.join(".git"), "gitdir: does-not-exist\n").unwrap();
+    assert!(workspace_head(&missing).is_err());
+    assert!(host_git_at(&missing, &missing).is_err());
+
+    // 3. UNC / network path in `.git` file.
+    let network = data.path().join("network");
+    std::fs::create_dir_all(&network).unwrap();
+    std::fs::write(network.join(".git"), "gitdir: //server/share/repo.git\n").unwrap();
+    assert!(workspace_head(&network).is_err());
+    assert!(host_git_at(&network, &network).is_err());
+
+    // 4. Symlink `.git` file.
+    let linked_dotgit = data.path().join("symlinked");
+    std::fs::create_dir_all(&linked_dotgit).unwrap();
+    let target_file = data.path().join("real-gitfile");
+    std::fs::write(
+        &target_file,
+        format!("gitdir: {}\n", other_repo.join(".git").display().to_string().replace('\\', "/")),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target_file, linked_dotgit.join(".git")).unwrap();
+    #[cfg(windows)]
+    {
+        // Only run if symlinks are allowed without elevation on this host.
+        if std::os::windows::fs::symlink_file(&target_file, linked_dotgit.join(".git")).is_ok() {
+            assert!(workspace_head(&linked_dotgit).is_err());
+            assert!(host_git_at(&linked_dotgit, &linked_dotgit).is_err());
+        }
+    }
+    #[cfg(unix)]
+    {
+        assert!(workspace_head(&linked_dotgit).is_err());
+        assert!(host_git_at(&linked_dotgit, &linked_dotgit).is_err());
+    }
+
+    // 5. Tampered `.harness-worktrees/<id>` whose `.git` points at a valid linked worktree
+    // must NEVER fall through to OwnGit::Linked.
+    let real_linked = data.path().join("real-linked");
+    git(&other_repo, &["worktree", "add", "-q", "-b", "real-linked-b", real_linked.to_str().unwrap()]);
+    let wt = PathBuf::from(create_worktree(&other_repo, "tampered", None).unwrap().path);
+    let real_linked_git = std::fs::read_to_string(real_linked.join(".git")).unwrap();
+    std::fs::write(wt.join(".git"), real_linked_git).unwrap();
+    assert!(workspace_head(&wt).is_err(), "tampered agent worktree must be refused");
+    assert!(host_git_at(&wt, &wt).is_err(), "tampered agent worktree must be refused");
+    assert!(crate::egress::cred_proxy::handoff::confine_repo(&wt, "").is_err());
+}
+
 #[test]
 fn a_checkpoint_without_the_workspace_folder_reads_no_git() {
     let data = tempfile::tempdir().unwrap();
