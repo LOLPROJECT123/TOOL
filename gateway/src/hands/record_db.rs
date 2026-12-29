@@ -1,0 +1,204 @@
+//! SQLite-backed `Record` store for computer control steps.
+//!
+//! Stores only the minimal fields in `StepRecord` (`id`, `session_id`,
+//! `at_unix_ms`, `program`, `step`, `element_kind`, `element_name`, `text`,
+//! `decided`, `outcome`). There are no columns for window titles, look
+//! snapshots, or password field text.
+
+use super::desk::{Decided, Outcome, Record, StepRecord};
+use super::types::Kind;
+use crate::sandbox::redact_persisted;
+use rusqlite::{params, Connection, TransactionBehavior};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const RECORDED_NAME_CHARS: usize = 80;
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS hands_steps (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    at_unix_ms INTEGER NOT NULL,
+    program TEXT NOT NULL,
+    step TEXT NOT NULL,
+    element_kind TEXT,
+    element_name TEXT,
+    text TEXT,
+    decided TEXT NOT NULL,
+    outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_hands_steps_session_at ON hands_steps(session_id, at_unix_ms);
+";
+
+/// One persisted row from `hands_steps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::hands) struct StoredStep {
+    pub id: String,
+    pub session_id: String,
+    pub at_unix_ms: i64,
+    pub program: String,
+    pub step: String,
+    pub element_kind: Option<String>,
+    pub element_name: Option<String>,
+    pub text: Option<String>,
+    pub decided: String,
+    pub outcome: Option<String>,
+}
+
+/// Fail-closed SQLite implementation of `desk::Record`.
+pub(in crate::hands) struct SqliteRecord {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteRecord {
+    pub(in crate::hands) fn open(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::from_conn(conn)
+    }
+
+    pub(in crate::hands) fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_conn(conn)
+    }
+
+    pub(in crate::hands) fn from_conn(conn: Connection) -> rusqlite::Result<Self> {
+        migrate(&conn)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    /// Read all recorded steps for `session`, ordered chronologically.
+    pub(in crate::hands) fn list_session(&self, session: Uuid) -> rusqlite::Result<Vec<StoredStep>> {
+        let conn = self.conn.lock().map_err(|_| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                "hands record lock poisoned",
+            )))
+        })?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, at_unix_ms, program, step, element_kind, element_name, text, decided, outcome
+             FROM hands_steps
+             WHERE session_id = ?1
+             ORDER BY at_unix_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session.to_string()], |row| {
+            Ok(StoredStep {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                at_unix_ms: row.get(2)?,
+                program: row.get(3)?,
+                step: row.get(4)?,
+                element_kind: row.get(5)?,
+                element_name: row.get(6)?,
+                text: row.get(7)?,
+                decided: row.get(8)?,
+                outcome: row.get(9)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    #[cfg(test)]
+    pub(in crate::hands) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
+    }
+}
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA_SQL)
+}
+
+fn unix_ms(at: SystemTime) -> Result<i64, ()> {
+    let ms = at.duration_since(UNIX_EPOCH).map_err(|_| ())?.as_millis();
+    i64::try_from(ms).map_err(|_| ())
+}
+
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Button => "button",
+        Kind::Link => "link",
+        Kind::MenuEntry => "menu_entry",
+        Kind::Menu => "menu",
+        Kind::Tab => "tab",
+        Kind::TextField => "text_field",
+        Kind::PasswordField => "password_field",
+        Kind::Tick => "tick",
+        Kind::Radio => "radio",
+        Kind::ListItem => "list_item",
+        Kind::TreeItem => "tree_item",
+        Kind::Text => "text",
+        Kind::Pane => "pane",
+        Kind::Other => "other",
+    }
+}
+
+fn decided_word(decided: Decided) -> &'static str {
+    match decided {
+        Decided::OwnerYes => "owner_yes",
+        Decided::FreeStep => "free_step",
+    }
+}
+
+fn outcome_word(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Done => "done",
+        Outcome::Unconfirmed => "unconfirmed",
+        Outcome::NotDone => "not_done",
+    }
+}
+
+impl Record for SqliteRecord {
+    fn before(&self, step: &StepRecord) -> Result<(), ()> {
+        // Defense-in-depth: never persist anything targeting a password field.
+        if matches!(step.element, Some((Kind::PasswordField, _))) {
+            return Err(());
+        }
+
+        let id = step.id.to_string();
+        let session_id = step.session.to_string();
+        let at_unix_ms = unix_ms(step.at)?;
+        let program = redact_persisted(&step.program);
+        let (element_kind, element_name) = match &step.element {
+            Some((kind, name)) => {
+                // Redact before truncating so a secret near the boundary is still caught.
+                let redacted = redact_persisted(name);
+                let capped: String = redacted.chars().take(RECORDED_NAME_CHARS).collect();
+                (Some(kind_word(*kind)), Some(capped))
+            }
+            None => (None, None),
+        };
+        let text = step.text.as_deref().map(redact_persisted);
+        let decided = decided_word(step.decided);
+
+        let mut conn = self.conn.lock().map_err(|_| ())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ())?;
+        tx.execute(
+            "INSERT INTO hands_steps
+                 (id, session_id, at_unix_ms, program, step, element_kind, element_name, text, decided, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            params![id, session_id, at_unix_ms, program, step.step, element_kind, element_name, text, decided],
+        )
+        .map_err(|_| ())?;
+        tx.commit().map_err(|_| ())
+    }
+
+    fn after(&self, id: Uuid, outcome: Outcome) -> Result<(), ()> {
+        let mut conn = self.conn.lock().map_err(|_| ())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ())?;
+        let rows = tx
+            .execute(
+                "UPDATE hands_steps SET outcome = ?1 WHERE id = ?2 AND outcome IS NULL",
+                params![outcome_word(outcome), id.to_string()],
+            )
+            .map_err(|_| ())?;
+        if rows != 1 {
+            return Err(());
+        }
+        tx.commit().map_err(|_| ())
+    }
+}
