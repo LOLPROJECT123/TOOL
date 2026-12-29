@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { EventRecord } from '../types';
+import { addedLines, newestReply } from './addedByTool';
+import { shortenedMarks } from './shortened';
 
 // Context tab (#48). Owner-only screen: what each request was made of, what
 // changed, what was tucked away and what TOOL recorded. Numbers and labels
@@ -457,11 +460,23 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function ContextPanel({ sessionId }: { sessionId: string | null }) {
+// From the reply itself, so it is there as soon as the reply is.
+function NewestReply({ reply }: { reply: EventRecord }) {
+  return (
+    <div className="card">
+      <h3 className="card-title">The newest reply</h3>
+      {[...addedLines(reply.payload), ...shortenedMarks(reply.payload)].map((line) => <p key={line}>{line}</p>)}
+    </div>
+  );
+}
+
+export function ContextPanel({ sessionId, events = [] }: { sessionId: string | null; events?: EventRecord[] }) {
+  const reply = sessionId ? newestReply(events, sessionId) : undefined;
   return (
     <div className="content-scroll">
       <div className="container-wide" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <h2>Context</h2>
+        {reply && <NewestReply reply={reply} />}
         {sessionId ? <ContextForChat key={sessionId} sessionId={sessionId} /> : <p>Open a chat to see what its requests were made of.</p>}
       </div>
     </div>
