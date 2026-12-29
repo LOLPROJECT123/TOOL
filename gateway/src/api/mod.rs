@@ -172,6 +172,8 @@ pub fn build_router(state: AppState) -> Router {
         // Recorded speech written down by Whisper (#46): owner only.
         .merge(crate::voice::recording::routes())
         .route("/providers/key", post(set_provider_key))
+        // Looks in the key store for saved keys, when the owner asks.
+        .route("/providers/saved-keys/check", post(crate::providers::saved_names::check_saved_keys))
         .route("/runtime/adapters", get(get_runtime_adapters))
         .route("/runtime/small-window", get(get_small_window_profile_handler))
         .route("/runtime/small-window/truncate", post(truncate_small_window_handler))
@@ -368,16 +370,21 @@ async fn get_discovery(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(cached) = state.discovery.read().unwrap().clone() {
         return Json(cached).into_response();
     }
-    let model_dir = state.config.data_dir.join("models");
-    let report = discover_system(&model_dir, &state.vault.configured_providers()).await;
+    let report = scan(&state).await;
     *state.discovery.write().unwrap() = Some(report.clone());
     observe_model_files_in_background(&state, &report);
     Json(report).into_response()
 }
 
-async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
+async fn scan(state: &AppState) -> SystemDiscoveryReport {
     let model_dir = state.config.data_dir.join("models");
-    let report = discover_system(&model_dir, &state.vault.configured_providers()).await;
+    let mut report = discover_system(&model_dir, &state.vault.listed_providers()).await;
+    state.vault.mark_api_providers(&mut report.api_providers);
+    report
+}
+
+async fn rescan_discovery(State(state): State<AppState>) -> impl IntoResponse {
+    let report = scan(&state).await;
     *state.discovery.write().unwrap() = Some(report.clone());
     observe_model_files_in_background(&state, &report);
     Json(report).into_response()

@@ -198,6 +198,7 @@ async fn agent_is_denied_owner_and_unlisted_routes() {
         ("PUT", "/api/settings/local-only"),
         ("PUT", "/api/settings/profile"),
         ("POST", "/api/providers/key"),
+        ("POST", "/api/providers/saved-keys/check"),
         ("GET", "/api/audit"),
         ("GET", "/api/sessions"),
         ("POST", "/api/tools/search"),

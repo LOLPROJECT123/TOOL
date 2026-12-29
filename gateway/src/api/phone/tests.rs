@@ -157,6 +157,7 @@ async fn phone_is_refused_everywhere_but_its_routes() {
         ("POST", "/v1/chat/completions"),
         ("GET", "/api/sessions"),
         ("POST", "/api/providers/key"),
+        ("POST", "/api/providers/saved-keys/check"),
         ("GET", "/api/audit"),
         // Handlers that take `Principal`.
         ("POST", "/api/memory/curated/propose"),

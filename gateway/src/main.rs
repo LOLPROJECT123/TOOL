@@ -155,8 +155,8 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         config: cfg.clone(),
+        vault: SecretVault::default().noting_in(db.clone()),
         db,
-        vault: SecretVault::default(),
         warm_pool: WarmPool::new(2),
         discovery: Arc::new(RwLock::new(None)),
         pricing,
@@ -186,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
     settle_turns_cut_off_by_restart(&state);
     let db = state.db.clone();
     let council_db = state.db.clone();
+    let (vault, discovery) = (state.vault.clone(), state.discovery.clone());
     let app = build_router(state);
     if cfg.auth_token_source == "generated" {
         eprintln!(
@@ -211,6 +212,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // Saved keys are looked for only where that cannot make the system ask.
+    vault.look_in_background(discovery);
     // Only now: a second start that cannot take the port changes nothing.
     if let Err(e) = router::strategist::fail_interrupted_steps(&db) {
         tracing::warn!(error = %e, "Could not sweep cut-off strategist steps");

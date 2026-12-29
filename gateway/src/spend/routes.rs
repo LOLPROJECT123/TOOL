@@ -94,7 +94,7 @@ async fn pareto(_o: OwnerOnly, State(state): State<AppState>, Query(q): Query<Pa
     }
     let min_samples = q.min_samples.unwrap_or(3);
     let kind = q.task_kind.unwrap_or_else(|| "python_tests".into());
-    let configured = state.vault.configured_providers();
+    let configured = state.vault.listed_providers();
     let cands: Vec<_> = match crate::router::pareto::candidates(&state.db, &kind) {
         Ok(c) => c
             .into_iter()

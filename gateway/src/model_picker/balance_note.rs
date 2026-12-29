@@ -175,6 +175,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_saved_key_not_read_since_the_start_has_its_paid_model_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state(dir.path());
+        let store = crate::providers::saved_names_tests::Store::holding(&["deepseek"]);
+        let started = |s: &AppState| crate::providers::SecretVault::with_backend(store.clone()).noting_in(s.db.clone());
+        // An earlier run used the key, and so noted it.
+        assert!(started(&s).stored_key("deepseek").is_some());
+        s.vault = started(&s);
+        let (_, list) = open_picker(&s, owner(&s)).await;
+        paid(&list);
+    }
+
+    #[tokio::test]
     async fn a_paid_model_shows_what_is_stored_and_a_local_one_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let s = state(dir.path());
