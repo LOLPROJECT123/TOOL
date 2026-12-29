@@ -269,7 +269,11 @@ object IntentSanitizer {
 
     private fun sanitizeShareField(raw: String?, maxLength: Int): String {
         if (raw.isNullOrEmpty()) return ""
-        val bounded = if (raw.length > maxLength) raw.substring(0, maxLength) else raw
+        var end = if (raw.length > maxLength) maxLength else raw.length
+        if (end > 0 && end < raw.length && raw[end - 1].isHighSurrogate()) {
+            end -= 1
+        }
+        val bounded = if (end < raw.length) raw.substring(0, end) else raw
         val out = StringBuilder(bounded.length)
         for (ch in bounded) {
             if (!isDisallowedControlChar(ch)) {
@@ -286,6 +290,14 @@ object IntentSanitizer {
 
     private fun isDisallowedControlChar(ch: Char): Boolean {
         if (ch == '\n' || ch == '\t') return false
-        return isAsciiControl(ch)
+        val code = ch.code
+        return code in 0x00..0x1F ||
+            code in 0x7F..0x9F ||
+            code == 0x200E ||
+            code == 0x200F ||
+            code == 0x2028 ||
+            code == 0x2029 ||
+            code in 0x202A..0x202E ||
+            code in 0x2066..0x2069
     }
 }

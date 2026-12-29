@@ -184,9 +184,9 @@ const HIDDEN_TEXT_REPLACE_REGEX = new RegExp(HIDDEN_TEXT_CLASS, 'gu');
  */
 const ABSOLUTE_PATH_PATTERNS: readonly RegExp[] = [
   /file:\/\/[^\s"'<>]+/gi,
-  /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:\\[^\r\n"'<>:*?|]+)*/g,
+  /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:\\[^\\\r\n"'<>:*?|\s]+)*/g,
   /[A-Za-z]:\\{1,2}(?:[^\\/:*?"<>|\r\n]+\\{1,2})+[^\\/:*?"<>|\r\n\s,;]*/g,
-  /\/(?:Users|home|var|private|etc|opt|tmp|usr|root|storage|sdcard)(?:\/[^\s"'<>]+)+/gi,
+  /\/(?:Users|home|var|private|etc|opt|tmp|usr|root|storage|sdcard)(?:\/[^/\s"'<>]+)+/gi,
 ];
 
 const DEFINITION_BY_ACTION = new Map<string, IntentDefinition>(

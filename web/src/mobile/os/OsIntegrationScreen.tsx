@@ -26,6 +26,10 @@ import {
 
 declare global {
   interface Window {
+    __harnessOsIntentBridge?: {
+      takePendingIntentJson?: () => string | null;
+    };
+    __harnessNotifyOsIntent?: () => void;
     __harnessReceiveOsIntent?: (raw: unknown) => void;
     __harnessPendingOsIntent?: unknown;
   }
@@ -224,8 +228,19 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
       setOsIntentNotice('Shared item received for preview. Review before saving or sending.');
     };
 
-    const previous = window.__harnessReceiveOsIntent;
+    const pullFromBridge = () => {
+      const json = window.__harnessOsIntentBridge?.takePendingIntentJson?.();
+      if (typeof json === 'string' && json.length > 0) {
+        handleEnvelope(json);
+      }
+    };
+
+    const previousReceive = window.__harnessReceiveOsIntent;
+    const previousNotify = window.__harnessNotifyOsIntent;
     window.__harnessReceiveOsIntent = handleEnvelope;
+    window.__harnessNotifyOsIntent = pullFromBridge;
+
+    pullFromBridge();
     if (window.__harnessPendingOsIntent !== undefined) {
       const pending = window.__harnessPendingOsIntent;
       window.__harnessPendingOsIntent = undefined;
@@ -234,10 +249,17 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
 
     return () => {
       if (window.__harnessReceiveOsIntent === handleEnvelope) {
-        if (previous) {
-          window.__harnessReceiveOsIntent = previous;
+        if (previousReceive) {
+          window.__harnessReceiveOsIntent = previousReceive;
         } else {
           delete window.__harnessReceiveOsIntent;
+        }
+      }
+      if (window.__harnessNotifyOsIntent === pullFromBridge) {
+        if (previousNotify) {
+          window.__harnessNotifyOsIntent = previousNotify;
+        } else {
+          delete window.__harnessNotifyOsIntent;
         }
       }
     };

@@ -2,32 +2,43 @@ package org.harness.localfirst
 
 import android.content.Intent
 import android.os.Bundle
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
-import org.json.JSONObject
 import java.lang.ref.WeakReference
 
 class MainActivity : TauriActivity() {
   private var webViewRef: WeakReference<WebView>? = null
   private var pendingEnvelope: SanitizedOsIntent? = null
 
+  private inner class OsIntentBridge {
+    @JavascriptInterface
+    fun takePendingIntentJson(): String? = synchronized(this@MainActivity) {
+      val json = pendingEnvelope?.toJsonString()
+      pendingEnvelope = null
+      json
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
-    captureIntent(intent)
+    if (savedInstanceState == null) {
+      captureIntent(intent)
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
     captureIntent(intent)
-    dispatchPendingIntentIfReady()
+    notifyWebView()
   }
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     webViewRef = WeakReference(webView)
-    dispatchPendingIntentIfReady()
+    webView.addJavascriptInterface(OsIntentBridge(), BRIDGE_NAME)
   }
 
   override fun onDestroy() {
@@ -37,21 +48,21 @@ class MainActivity : TauriActivity() {
 
   private fun captureIntent(intent: Intent?) {
     val envelope = IntentSanitizer.fromIntent(intent) ?: return
-    pendingEnvelope = envelope
+    synchronized(this) {
+      pendingEnvelope = envelope
+    }
   }
 
-  private fun dispatchPendingIntentIfReady() {
+  private fun notifyWebView() {
     val webView = webViewRef?.get() ?: return
-    val envelope = pendingEnvelope ?: return
-    pendingEnvelope = null
-
-    val quotedPayload = JSONObject.quote(envelope.toJsonString())
-    val script =
-      "(function(p){if(typeof window.__harnessReceiveOsIntent==='function'){window.__harnessReceiveOsIntent(p);}else{window.__harnessPendingOsIntent=p;}})(" +
-        quotedPayload +
-        ");"
     webView.post {
-      webView.evaluateJavascript(script, null)
+      webView.evaluateJavascript(NOTIFY_OS_INTENT_JS, null)
     }
+  }
+
+  companion object {
+    private const val BRIDGE_NAME = "__harnessOsIntentBridge"
+    private const val NOTIFY_OS_INTENT_JS =
+      "if (typeof window.__harnessNotifyOsIntent === 'function') { window.__harnessNotifyOsIntent(); }"
   }
 }

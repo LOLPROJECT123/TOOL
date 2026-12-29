@@ -46,6 +46,7 @@
         <service
             android:name=".HarnessQuickAskTileService"
             android:exported="true"
+            android:icon="@drawable/ic_tile_quick_ask"
             android:label="@string/tile_quick_ask_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
