@@ -2230,6 +2230,13 @@ mod tests {
         assert!(now[1].2.is_some());
     }
 
+    /// A raw connection that waits for another's lock as long as a start of
+    /// TOOL does, not the library's shorter default: a slow disk can hold a
+    /// lock for longer than that.
+    fn waiting_connection(path: &Path) -> Connection {
+        Database::connect(path).unwrap()
+    }
+
     /// A start that waited for the write lock looks again, and leaves alone
     /// what was made after the first one finished.
     #[test]
@@ -2241,7 +2248,7 @@ mod tests {
         first
             .execute_batch("CREATE TABLE schema_steps (name TEXT PRIMARY KEY, done_at TEXT NOT NULL); BEGIN IMMEDIATE;")
             .unwrap();
-        let second = Connection::open(&path).unwrap();
+        let second = waiting_connection(&path);
         std::thread::scope(|s| {
             let waiting = s.spawn(move || bind_approvals_to_requester(&second));
             // Long enough for it to have looked once and to be at the lock.
@@ -2271,7 +2278,7 @@ mod tests {
             std::thread::scope(|s| {
                 for _ in 0..4 {
                     s.spawn(|| {
-                        let c = Connection::open(&path).unwrap();
+                        let c = waiting_connection(&path);
                         start.wait();
                         bind_approvals_to_requester(&c).unwrap_or_else(|e| panic!("round {round}: {e}"));
                     });
