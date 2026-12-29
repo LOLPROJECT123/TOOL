@@ -1247,6 +1247,23 @@ pub(crate) fn hardened_git_listed(at: &GitAt, list: &FilterList) -> Result<Comma
     hardened_git_from(at, &[at], &global_carryover().safe_directories, &[], Some(list)).map(|(c, _)| c)
 }
 
+/// The command that prints every `core.hooksPath` in force for `folder`, one
+/// after the other, each ended with a NUL. It reads that one setting and can
+/// be asked nothing else.
+///
+/// Not `hardened_git`: that leaves out the system's and the user's settings
+/// and sets a `core.hooksPath` of its own, and those settings are what is
+/// asked for here. `git config` only reads files: it runs no hook, filter,
+/// fsmonitor or pager, so nothing those settings name is started.
+fn hooks_path_query(folder: &Path) -> Result<Command> {
+    let at = folder_git_at(folder)?;
+    let mut cmd = crate::sandbox::scrubbed_host_command("git");
+    cmd.arg("--no-pager");
+    at.push_location(&mut cmd);
+    cmd.args(["config", "--includes", "--null", "--path", "--get-all", "core.hooksPath"]);
+    Ok(cmd)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Run once before `create_worktree` waits for the repository lock.

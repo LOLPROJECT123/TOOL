@@ -441,12 +441,7 @@ fn text_of(bytes: &[u8]) -> Option<&str> {
 /// the project itself. More than the one git uses is on the safe side.
 fn hooks_folders(ws: &Path, until: Instant) -> Result<Vec<String>, LeaseError> {
     let unread = |e: String| LeaseError::Conflict(format!("Where git takes its hooks from could not be read: {e}"));
-    let repo = super::folder_git_at(ws).map_err(|e| unread(e.to_string()))?;
-    // Reading settings starts no program, so the user's own are read too.
-    let mut cmd = crate::sandbox::scrubbed_host_command("git");
-    cmd.arg("--no-pager");
-    repo.push_location(&mut cmd);
-    cmd.args(["config", "--includes", "--null", "--path", "--get-all", "core.hooksPath"]);
+    let cmd = super::hooks_path_query(ws).map_err(|e| unread(e.to_string()))?;
     let out = run_until(cmd, until)
         .map_err(|e| unread(format!("git could not be run: {e}")))?
         .ok_or_else(|| unread("git took too long".into()))?;
