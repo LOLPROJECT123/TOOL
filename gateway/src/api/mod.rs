@@ -596,17 +596,21 @@ async fn set_provider_key(
     } else {
         crate::sandbox::why_not_hidden(&req.api_key)
     };
-    let kept = if removing {
+    let (kept, earlier) = if removing {
         // A key the store would not remove is still there, so nothing is said
         // to have changed.
         if let Err(e) = state.vault.remove_key(&req.provider) {
             let body = Json(serde_json::json!({ "error": e.to_string() }));
             return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
         }
-        false
+        (false, None)
     } else {
-        state.vault.set_key(&req.provider, req.api_key)
+        let saved = state.vault.save(&req.provider, req.api_key);
+        (saved.kept, saved.earlier)
     };
+    // The page shows the notice after what it says of the save.
+    let notice = [notice, earlier].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let notice = Some(notice).filter(|n| !n.is_empty());
     let note = if removing {
         "Key removed."
     } else if kept {
@@ -5192,6 +5196,42 @@ mod security_tests {
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!((&answer["ok"], &answer["note"]), (&true.into(), &"Key removed.".into()));
         assert!(state.vault.configured_providers().is_empty());
+    }
+
+    /// A store that holds a key, takes no new one and will not remove it.
+    struct Full;
+
+    impl crate::providers::keychain::KeychainBackend for Full {
+        fn label(&self) -> &'static str {
+            "full"
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn set_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("refused"))
+        }
+        fn get_secret(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some(["zzmade-up-", "earlier-key"].concat()))
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("refused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_that_leaves_the_earlier_key_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        state.vault = SecretVault::with_backend(Arc::new(Full));
+        let req = ProviderKeyReq { provider: "deepseek".into(), api_key: ["zzmade-up-", "new-key"].concat() };
+        let res = set_provider_key(State(state), Json(req)).await;
+        let answer = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let words = "The earlier key is still saved in this computer's key store, and will be used after a restart.";
+        assert_eq!(answer["notice"], words);
+        assert_eq!(answer["kept"], false);
+        assert_eq!(answer["note"], "Kept in memory only. Never written to plaintext config or logs.");
     }
 
     #[tokio::test]
