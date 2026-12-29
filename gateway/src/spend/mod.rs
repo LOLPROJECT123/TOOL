@@ -26,6 +26,8 @@ pub mod slots;
 mod tests;
 
 use crate::db::Database;
+use crate::providers::tool_calls::ToolContext;
+use crate::providers::tool_wire_openai::{add_tool_fields, local_openai_tool_messages, openai_tool_messages};
 use crate::providers::{GenerationMetrics, GenerationRequest};
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -362,6 +364,37 @@ impl<'a> Ask<'a> {
             max_output_tokens: crate::providers::effective_max_tokens(req),
         }
     }
+
+    /// Same as `for_request`, with what `tools` adds to the body, measured on
+    /// what the functions that write it produce, after the same egress walk.
+    // Not used yet: the call path that uses this follows.
+    #[allow(dead_code)]
+    pub fn for_request_with_tools(req: &'a GenerationRequest, tools: &ToolContext) -> Self {
+        let mut ask = Self::for_request(req);
+        ask.est_input_tokens = ask.est_input_tokens.saturating_add(tool_token_bound(req, tools));
+        ask
+    }
+}
+
+/// Tokens for the tool part of the body, at one per 2 bytes and rounded up.
+fn tool_token_bound(req: &GenerationRequest, tools: &ToolContext) -> i64 {
+    // A context that is refused here is refused before sending too.
+    let tools = tools.redacted().unwrap_or_else(|_| tools.clone());
+    let local = crate::providers::is_local_engine(&req.provider);
+    let size = |context: &ToolContext| {
+        let messages = if local {
+            local_openai_tool_messages(req, context)
+        } else {
+            openai_tool_messages(req, context)
+        };
+        // Tool data that has no place is refused before sending; until then it
+        // counts as too much to pay for.
+        let Ok(messages) = messages else { return i64::MAX / 4 };
+        let mut body = serde_json::json!({ "model": req.model_id, "messages": messages });
+        add_tool_fields(&mut body, context);
+        serde_json::to_vec(&body).map(|v| v.len() as i64).unwrap_or(i64::MAX / 4)
+    };
+    (size(&tools) - size(&ToolContext::default()) + 1).max(0) / 2
 }
 
 /// Step check: a run that already made `max` calls makes no more.
@@ -433,6 +466,18 @@ pub fn reserve_with_history(
     history: &crate::providers::replay::ReplayHistory,
 ) -> Result<Permit, SpendError> {
     reserve_ask(db, run, &Ask::for_request_with_history(req, history), provider_cap)
+}
+
+/// `reserve` for a call that sends tools, calls or results with `req`.
+// Not used yet: the call path that uses this follows.
+#[allow(dead_code)]
+pub fn reserve_with_tools(
+    db: &Database,
+    run: &Run,
+    req: &GenerationRequest,
+    tools: &ToolContext,
+) -> Result<Permit, SpendError> {
+    reserve_ask(db, run, &Ask::for_request_with_tools(req, tools), provider_cap)
 }
 
 /// `reserve` with the cap source passed in (tests use a fixed cap).

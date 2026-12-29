@@ -1550,3 +1550,84 @@ fn a_stored_name_is_cleaned_first() {
     let note = openai_budget(&db)["note"].as_str().unwrap().to_string();
     assert!(note.contains("the model name your provider reports") && !note.contains("hostile"), "{note}");
 }
+
+fn tool_request(provider: &str) -> GenerationRequest {
+    let message = |role: &str, content: &str| crate::providers::ChatMessage { role: role.into(), content: content.into() };
+    GenerationRequest {
+        provider: provider.into(),
+        model_id: "m-tools".into(),
+        endpoint: None,
+        privacy_class: "api_ok".into(),
+        explanation_level: "Simple".into(),
+        messages: vec![message("user", "q"), message("assistant", ""), message("tool", "r")],
+        temperature: 0.2,
+        max_tokens: 1024,
+        context_limit: 8192,
+    }
+}
+
+/// A tool, one call and its result, the description and arguments `long`
+/// bytes of short words, which no secret shape takes for a value.
+fn tool_context(long: usize) -> ToolContext {
+    use crate::providers::tool_calls::{CallState, Extra, ToolCall, ToolDef};
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({ "path": "a ".repeat(long / 2) }).to_string(),
+        state: CallState::Good,
+    };
+    ToolContext {
+        tools: vec![ToolDef {
+            name: "read".into(),
+            description: "d ".repeat(long / 2),
+            parameters: serde_json::json!({ "type": "object" }),
+        }],
+        choice: None,
+        extras: std::collections::BTreeMap::from([
+            (1, Extra::Calls(vec![call])),
+            (2, Extra::ResultFor { call_id: "c1".into() }),
+        ]),
+    }
+}
+
+#[test]
+fn the_estimate_counts_the_tool_part_of_the_body_that_will_be_sent() {
+    for provider in ["openai", "ollama"] {
+        let req = tool_request(provider);
+        let plain = Ask::for_request(&req).est_input_tokens;
+        assert_eq!(Ask::for_request_with_tools(&req, &ToolContext::default()).est_input_tokens, plain);
+        let context = tool_context(3000);
+        let with = Ask::for_request_with_tools(&req, &context).est_input_tokens;
+        assert!(with - plain >= 3000, "{provider}: the description and the arguments: {plain} then {with}");
+        // Not below the bound of the body the wire functions write.
+        let messages = if provider == "ollama" {
+            local_openai_tool_messages(&req, &context).unwrap()
+        } else {
+            openai_tool_messages(&req, &context).unwrap()
+        };
+        let mut body = serde_json::json!({ "model": req.model_id, "messages": messages });
+        add_tool_fields(&mut body, &context);
+        let bound = (serde_json::to_vec(&body).unwrap().len() as i64 + 1) / 2 + 8 * 5;
+        assert!(with == bound || with == bound + 1, "{provider}: {with} and {bound}");
+    }
+}
+
+#[test]
+fn a_paid_call_that_fits_without_tools_is_refused_with_them() {
+    let (_d, db) = db();
+    // $0.001 a prompt token, so that the prompt decides.
+    prices::upsert(&db, price("openai", "m-tools", 1000.0, 0.0)).unwrap();
+    let req = tool_request("openai");
+    let context = tool_context(1000);
+    let plain = Ask::for_request(&req);
+    let with = Ask::for_request_with_tools(&req, &context);
+    let room = (plain.est_input_tokens + 10) as f64 / 1000.0;
+    let run = Run::start("owner", limits(room, 8));
+    let permit = reserve_ask(&db, &run, &plain, cap(100.0)).unwrap();
+    assert!(permit.check_input_bound(plain.est_input_tokens).is_ok());
+    // Reserved without the tools, then sending them: stopped before sending.
+    assert!(permit.check_input_bound(with.est_input_tokens).is_err());
+    drop(permit);
+    assert_eq!(reserve_ask(&db, &run, &with, cap(100.0)).unwrap_err().code(), "run_cap");
+    assert_eq!(reserve_with_tools(&db, &run, &req, &context).unwrap_err().code(), "run_cap");
+}
