@@ -3,7 +3,10 @@
 A normal chat reply is streamed and has its own Stop
 (`POST /api/sessions/{id}/cancel`). This page is about the replies that arrive
 in one piece. The side question (`/btw`), a bot's chat, a hand-off, a team
-channel post, a team project run and Improve prompt have this Stop.
+channel post, a team project run, Improve prompt and "Suggest notes from a
+chat" (`POST /api/memory/curated/suggest`) have this Stop. A note suggestion
+writes only after the model has answered, without a pause: a stop before that
+saves no note.
 
 ## How it works
 

@@ -20,7 +20,8 @@
 //! `sweep`), `superseded` (replaced by an approved newer note).
 //!
 //! There is no background "dreamer": notes come only from explicit
-//! proposals by the owner or an agent token with `memory.propose`.
+//! proposals by the owner or an agent token with `memory.propose`, or from
+//! the suggestions the owner asked a local model for (`suggest.rs`).
 
 use super::{insert_item, validate_scope_id, MemoryScope, MemoryStore, NewMemory};
 use crate::sandbox::redact_persisted;
@@ -46,6 +47,9 @@ pub const MIN_TTL_SECS: i64 = 86_400;
 pub const MAX_TTL_SECS: i64 = 365 * 86_400;
 
 const PENDING_SQL: &str = "('candidate', 'review', 'blocked')";
+/// How `proposed_by` begins on a note a local model suggested. The gateway
+/// writes that field itself.
+pub const SUGGESTED_BY: &str = "suggested:";
 
 pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -337,7 +341,55 @@ fn get_note(conn: &Connection, id: &str) -> rusqlite::Result<Option<CuratedNote>
     .optional()
 }
 
+/// Why the list takes no further note, when it takes none.
+fn full_reason(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM memory_curation", [], |r| r.get(0))?;
+    if total as usize >= MAX_CURATED_TOTAL {
+        return Ok(Some("The note list is full. Remove rejected and expired notes (Prune), then try again.".into()));
+    }
+    let pending: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM memory_curation WHERE state IN {PENDING_SQL}"),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((pending as usize >= MAX_PENDING_TOTAL)
+        .then(|| format!("{MAX_PENDING_TOTAL} notes are already waiting for review. Approve or reject some first.")))
+}
+
 impl MemoryStore {
+    /// The text of each note of `owner_id` that this chat has or that holds
+    /// for all chats, whatever its state.
+    pub fn curated_texts(&self, owner_id: &str, session_id: &str) -> Result<Vec<String>, CurationError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.content FROM memory_curation c JOIN memory_items m ON m.id = c.item_id \
+             WHERE c.owner_id = ?1 AND (c.tier = 'accepted' OR c.source_session_id = ?2)",
+        )?;
+        let texts = stmt
+            .query_map(params![owner_id, session_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(texts)
+    }
+
+    /// How many suggested notes from this chat wait for the owner.
+    pub fn suggested_waiting(&self, session_id: &str) -> Result<usize, CurationError> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM memory_curation WHERE source_session_id = ?1 AND state IN {PENDING_SQL} \
+                 AND proposed_by LIKE '{SUGGESTED_BY}%'"
+            ),
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// Why no further note can be stored, when none can.
+    pub fn list_full(&self) -> Result<Option<String>, CurationError> {
+        Ok(full_reason(&self.conn.lock().unwrap())?)
+    }
+
     /// Store a proposal and its curation row in one transaction. Returns the
     /// note id and its initial state.
     pub fn propose(&self, p: Proposal, now: i64) -> Result<(String, CurationState), CurationError> {
@@ -377,25 +429,16 @@ impl MemoryStore {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let total: i64 = tx.query_row("SELECT COUNT(*) FROM memory_curation", [], |r| r.get(0))?;
-        if total as usize >= MAX_CURATED_TOTAL {
-            return Err(CurationError::Full(
-                "The note list is full. Remove rejected and expired notes (Prune), then try again.".into(),
-            ));
-        }
-        let pending: i64 = tx.query_row(
-            &format!("SELECT COUNT(*) FROM memory_curation WHERE state IN {PENDING_SQL}"),
-            [],
-            |r| r.get(0),
-        )?;
-        if pending as usize >= MAX_PENDING_TOTAL {
-            return Err(CurationError::Full(format!(
-                "{MAX_PENDING_TOTAL} notes are already waiting for review. Approve or reject some first."
-            )));
+        if let Some(why) = full_reason(&tx)? {
+            return Err(CurationError::Full(why));
         }
         if let Some(cap) = p.max_pending_for_session {
             let n: i64 = tx.query_row(
-                &format!("SELECT COUNT(*) FROM memory_curation WHERE source_session_id = ?1 AND state IN {PENDING_SQL}"),
+                // Suggestions have a limit of their own and do not use this one.
+                &format!(
+                    "SELECT COUNT(*) FROM memory_curation WHERE source_session_id = ?1 AND state IN {PENDING_SQL} \
+                     AND proposed_by NOT LIKE '{SUGGESTED_BY}%'"
+                ),
                 params![p.source_session_id],
                 |r| r.get(0),
             )?;
