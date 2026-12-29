@@ -248,7 +248,7 @@ fn bearer_value(text: &str, i: usize) -> Option<(usize, usize)> {
 /// Twenty or more letters and digits in a row, with both among them, or that
 /// many in all with eight digits or more, as in a UUID. No placeholder's name
 /// has either.
-fn holds_a_random_run(value: &str) -> bool {
+pub(crate) fn holds_a_random_run(value: &str) -> bool {
     let all = value.bytes().filter(u8::is_ascii_alphanumeric).count();
     let digits = value.bytes().filter(u8::is_ascii_digit).count();
     if all >= 20 && digits >= 8 && all > digits {

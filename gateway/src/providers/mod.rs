@@ -6,6 +6,7 @@ pub mod net;
 pub mod prefix;
 pub mod replay;
 pub mod saved_names;
+pub mod tool_calls;
 #[cfg(test)]
 pub(crate) mod saved_names_tests;
 #[cfg(test)]
