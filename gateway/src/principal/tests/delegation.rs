@@ -647,6 +647,14 @@ async fn a_helper_of_a_leased_agent_stays_in_the_parents_copy() {
     let task_id = j(&body)["worktree"]["task_id"].as_str().unwrap().to_string();
     let (st, body) = call(&e.app, "POST", "/api/worktrees/agents/fork", Some(ROOT), Some(json!({ "principal_id": cid }))).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "a helper got a copy of its own: {body}");
+    // Nor can it, or its parent, read the changes or apply them.
+    for token in [&child, &parent] {
+        for (method, tail) in [("GET", "changes"), ("POST", "apply")] {
+            let uri = format!("/api/worktrees/agents/{task_id}/{tail}");
+            let (st, body) = call(&e.app, method, &uri, Some(token), Some(json!({ "hash": "x" }))).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+        }
+    }
 
     // The helper's request is bound to the parent's copy (folder and HEAD).
     let hid = agent_request_approval(&e, &child, write_req("s1", "child.txt")).await;
