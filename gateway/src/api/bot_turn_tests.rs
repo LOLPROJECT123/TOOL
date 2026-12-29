@@ -13,7 +13,7 @@ const ROOT: &str = "test-token-0123456789abcdef0123456789";
 pub(super) struct Env {
     pub(super) state: AppState,
     pub(super) app: Router,
-    _dir: tempfile::TempDir,
+    _dir: crate::test_folders::Folder,
 }
 
 pub(super) fn env() -> Env {
@@ -44,7 +44,7 @@ pub(super) fn env() -> Env {
         ecosystem: crate::local_engines::EcosystemState::default(),
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
-    Env { _dir: dir, app: build_router(state.clone()), state }
+    Env { _dir: dir.into(), app: build_router(state.clone()), state }
 }
 
 fn request(method: &str, uri: &str, body: Option<Value>) -> Request<Body> {
@@ -319,7 +319,7 @@ async fn a_turn_cut_off_by_a_restart_is_idle_at_the_next_start() {
 
     let state = restarted(&e);
     settle_turns_cut_off_by_restart(&state);
-    let after = Env { _dir: tempfile::tempdir().unwrap(), app: build_router(state.clone()), state };
+    let after = Env { _dir: tempfile::tempdir().unwrap().into(), app: build_router(state.clone()), state };
     assert_eq!(shown(&after, &id).await, ("idle".into(), TURN_RESTARTED.into(), "idle".into()));
     turn.abort();
     let _ = turn.await;

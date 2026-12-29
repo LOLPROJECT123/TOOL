@@ -16,7 +16,7 @@ struct Env {
     db: Database,
     vault: SecretVault,
     app: Router,
-    _dir: tempfile::TempDir,
+    _dir: crate::test_folders::Folder,
 }
 
 fn env() -> Env {
@@ -49,7 +49,7 @@ fn env() -> Env {
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
     let (db, vault) = (state.db.clone(), state.vault.clone());
-    Env { _dir: dir, db, vault, app: build_router(state) }
+    Env { _dir: dir.into(), db, vault, app: build_router(state) }
 }
 
 async fn send(e: &Env, method: &str, uri: &str, content_type: &str, body: String) -> (StatusCode, Value) {

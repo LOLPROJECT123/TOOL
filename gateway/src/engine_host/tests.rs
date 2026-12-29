@@ -45,7 +45,7 @@ fn install(root: &Path, mode: &str) -> PathBuf {
     bin
 }
 
-struct T {
+struct T<D = crate::test_folders::Folder> {
     db: Database,
     data: PathBuf,
     bin: PathBuf,
@@ -53,7 +53,7 @@ struct T {
     host: Host,
     // Last: fields are dropped in this order, and Windows cannot delete a
     // folder while the database or a program in it is still open.
-    _dir: tempfile::TempDir,
+    _dir: D,
 }
 
 fn record_model(db: &Database, dir: &Path) -> PathBuf {
@@ -75,6 +75,12 @@ fn host_for(bin: &Path, deadline: Duration) -> Host {
 }
 
 fn setup_with(mode: &str, deadline: Duration) -> T {
+    let t = setup_plain(mode, deadline);
+    T { db: t.db, data: t.data, bin: t.bin, model: t.model, host: t.host, _dir: t._dir.into() }
+}
+
+/// The setup with a folder that goes the moment the setup does.
+fn setup_plain(mode: &str, deadline: Duration) -> T<tempfile::TempDir> {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -175,7 +181,7 @@ fn read_port(path: &Path) -> u16 {
 
 #[tokio::test]
 async fn dropping_the_setup_removes_its_folder() {
-    let t = setup("ok");
+    let t = setup_plain("ok", Duration::from_secs(60));
     let folder = t._dir.path().to_path_buf();
     drop(t);
     assert!(!folder.exists(), "the test's folder was left behind");
@@ -905,7 +911,7 @@ async fn engine_host_parent_helper() {
 
 #[test]
 fn the_server_and_its_children_end_when_tool_is_killed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let bin = install(dir.path(), "children");
     let mut tool = Own(std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "engine_host::tests::engine_host_parent_helper", "--nocapture"])
@@ -1249,7 +1255,7 @@ const ROUTES: [(&str, &str); 8] = [
 
 #[tokio::test]
 async fn only_the_owner_can_use_the_routes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = app_state(dir.path());
     let app = crate::api::build_router(state.clone());
     assert_eq!(call(&app, "GET", "/api/engine-host", ROOT, None).await.0, StatusCode::OK);
@@ -1450,7 +1456,7 @@ fn gguf_with_context(context: u32) -> Vec<u8> {
 
 #[tokio::test]
 async fn settings_are_saved_for_one_file_hash_and_say_where_they_come_from() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = app_state(dir.path());
     let app = crate::api::build_router(state.clone());
     let model = dir.path().join("tiny-q4.gguf");
@@ -1511,7 +1517,7 @@ async fn settings_are_saved_for_one_file_hash_and_say_where_they_come_from() {
 
 #[tokio::test]
 async fn unreadable_or_impossible_settings_are_refused_with_a_fixed_answer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = app_state(dir.path());
     let app = crate::api::build_router(state.clone());
     let model = record_model(&state.db, &dir.path().join("models"));
@@ -1549,7 +1555,7 @@ async fn unreadable_or_impossible_settings_are_refused_with_a_fixed_answer() {
 
 #[tokio::test]
 async fn a_saved_row_that_breaks_the_rules_is_not_shown_or_handed_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = app_state(dir.path());
     let app = crate::api::build_router(state.clone());
     let model = record_model(&state.db, &dir.path().join("models"));
@@ -1574,7 +1580,7 @@ async fn a_saved_row_that_breaks_the_rules_is_not_shown_or_handed_on() {
 
 #[tokio::test]
 async fn settings_are_not_saved_for_a_blocked_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = app_state(dir.path());
     let app = crate::api::build_router(state.clone());
     let model = record_model(&state.db, &dir.path().join("models"));
@@ -1717,7 +1723,7 @@ async fn a_restart_body_that_is_not_a_json_object_announced_as_json_is_refused()
 
 #[test]
 fn a_database_from_before_saved_settings_opens_with_its_records_unchanged() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let path = dir.path().join("harness.db");
     let db = Database::open(&path).unwrap();
     let model = record_model(&db, &dir.path().join("models"));
@@ -1784,7 +1790,7 @@ async fn status_lets_go_of_a_kept_process_that_has_ended() {
 #[cfg(unix)]
 #[test]
 fn a_server_that_ends_by_itself_leaves_nothing_of_its_group() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     // The "server" starts a helper of its own and ends.
     let script = "/bin/sleep 600 </dev/null >/dev/null 2>&1 &".to_string();
     let shell = if cfg!(target_os = "android") { "/system/bin/sh" } else { "/bin/sh" };
@@ -1806,7 +1812,7 @@ fn a_server_that_ends_by_itself_leaves_nothing_of_its_group() {
 #[cfg(unix)]
 #[test]
 fn ending_after_the_watcher_was_waited_for_signals_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let script = "/bin/sleep 600 </dev/null >/dev/null 2>&1 &".to_string();
     let shell = if cfg!(target_os = "android") { "/system/bin/sh" } else { "/bin/sh" };
     let mut process =

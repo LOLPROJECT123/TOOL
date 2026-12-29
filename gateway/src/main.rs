@@ -57,6 +57,8 @@ mod spend;
 mod stops;
 mod superbot;
 mod temp_chat;
+#[cfg(test)]
+mod test_folders;
 mod tools;
 mod trace_log;
 mod usage_meter;

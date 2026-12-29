@@ -133,7 +133,7 @@ async fn mock_engine(turns: usize) -> (std::net::SocketAddr, Arc<std::sync::Mute
 /// pointer, never in full and never with the fixture secret.
 #[tokio::test]
 async fn chat_turn_sends_pointer_not_the_tool_output() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = test_state(dir.path());
     let db = state.db.clone();
     let app = build_router(state);
@@ -182,7 +182,7 @@ async fn chat_turn_sends_pointer_not_the_tool_output() {
 
 #[tokio::test]
 async fn compact_and_put_back_over_http_owner_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = test_state(dir.path());
     let db = state.db.clone();
     let app = build_router(state);
@@ -234,7 +234,7 @@ async fn compact_and_put_back_over_http_owner_only() {
 
 #[tokio::test]
 async fn put_back_restores_and_is_idempotent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = test_state(dir.path());
     let db = state.db.clone();
     let app = build_router(state);
@@ -255,7 +255,7 @@ async fn put_back_restores_and_is_idempotent() {
 /// A branch made after "Put back" sends the originals, not the retired summary.
 #[tokio::test]
 async fn branch_after_put_back_matches_parent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = test_state(dir.path());
     let db = state.db.clone();
     let app = build_router(state);
@@ -283,7 +283,7 @@ async fn branch_after_put_back_matches_parent() {
 /// silently restores the parent chat.
 #[tokio::test]
 async fn put_back_from_a_branch_is_refused_not_applied_to_the_parent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = test_state(dir.path());
     let db = state.db.clone();
     let app = build_router(state);
@@ -304,7 +304,7 @@ async fn put_back_from_a_branch_is_refused_not_applied_to_the_parent() {
 /// reads only blobs of its own chat.
 #[tokio::test]
 async fn blob_handler_scopes_agents_to_their_own_chat() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let state = test_state(dir.path());
     let db = state.db.clone();
     let mine = seed(&db, 0);

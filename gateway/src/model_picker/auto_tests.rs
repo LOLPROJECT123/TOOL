@@ -374,7 +374,7 @@ async fn ask(s: &AppState, engines: &Engines, sid: &str, privacy: &str, prompt: 
 
 #[tokio::test]
 async fn each_chat_keeps_its_own_choice() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (one, two) = (session(&s, "local_only", "High"), session(&s, "local_only", "Turbo"));
     assert_eq!(saved(&s, &one).await, json!({"mode": "fixed", "effort": "high", "last_model": null}));
@@ -391,7 +391,7 @@ async fn each_chat_keeps_its_own_choice() {
 
 #[tokio::test]
 async fn unknown_fields_words_and_chats_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let sid = session(&s, "local_only", "Auto");
     for body in [
@@ -420,7 +420,7 @@ async fn unknown_fields_words_and_chats_are_refused() {
 
 #[tokio::test]
 async fn a_request_that_does_not_fit_gets_a_fixed_answer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let sid = session(&s, "local_only", "Auto");
     let put = json!({"session_id": sid, "mode": {"marker-word": 1}});
@@ -439,7 +439,7 @@ async fn a_request_that_does_not_fit_gets_a_fixed_answer() {
 
 #[tokio::test]
 async fn agents_helpers_and_phones_cannot_use_automatic() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let sid = session(&s, "local_only", "Auto");
     let (agent, agent_token) = principal::issue_agent(
@@ -481,7 +481,7 @@ async fn agents_helpers_and_phones_cannot_use_automatic() {
 
 #[tokio::test]
 async fn a_fixed_chat_gets_no_automatic_answer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (_stand, engines) = Stand::start(&["a:1b"]).await;
     let sid = session(&s, "local_only", "Auto");
@@ -491,7 +491,7 @@ async fn a_fixed_chat_gets_no_automatic_answer() {
 
 #[tokio::test]
 async fn a_pin_beats_automatic() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (_stand, engines) = Stand::start(&["a:1b", "b:1b"]).await;
     let sid = session(&s, "local_only", "Auto");
@@ -505,7 +505,7 @@ async fn a_pin_beats_automatic() {
 
 #[tokio::test]
 async fn the_last_model_is_kept_until_another_ranks_higher() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (stand, engines) = Stand::start(&["b:1b"]).await;
     let (sid, other) = (session(&s, "local_only", "Auto"), session(&s, "local_only", "Auto"));
@@ -531,7 +531,7 @@ async fn the_last_model_is_kept_until_another_ranks_higher() {
 
 #[tokio::test]
 async fn asking_why_saves_nothing_and_changes_no_later_answer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (stand, engines) = Stand::start(&["b:1b"]).await;
     let sid = session(&s, "local_only", "Auto");
@@ -558,7 +558,7 @@ async fn asking_why_saves_nothing_and_changes_no_later_answer() {
 
 #[tokio::test]
 async fn a_model_changed_to_refuse_less_is_never_chosen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (stand, engines) = Stand::start(&["tiny-abliterated:1b"]).await;
     let sid = session(&s, "local_only", "Auto");
@@ -573,7 +573,7 @@ async fn a_model_changed_to_refuse_less_is_never_chosen() {
 
 #[tokio::test]
 async fn a_paid_model_needs_the_switch_at_every_effort() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&["openai"]));
     let sid = session(&s, "api_ok", "Auto");
     const EFFORTS: [&str; 5] = ["low", "medium", "high", "max", "auto"];
@@ -596,7 +596,7 @@ async fn a_paid_model_needs_the_switch_at_every_effort() {
 
 #[tokio::test]
 async fn an_unknown_price_is_not_chosen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&["deepseek"]));
     let sid = session(&s, "api_ok", "Auto");
     automatic(&s, &sid, "max").await;
@@ -608,7 +608,7 @@ async fn an_unknown_price_is_not_chosen() {
 
 #[tokio::test]
 async fn the_stricter_privacy_class_applies() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&["openai"]));
     let (local, open) = (session(&s, "local_only", "Auto"), session(&s, "api_ok", "Auto"));
     automatic(&s, &local, "auto").await;
@@ -624,7 +624,7 @@ async fn the_stricter_privacy_class_applies() {
 
 #[tokio::test]
 async fn an_unreadable_stored_choice_is_an_error_until_set_again() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (_stand, engines) = Stand::start(&["a:1b"]).await;
     let sid = session(&s, "local_only", "Auto");
@@ -642,7 +642,7 @@ async fn an_unreadable_stored_choice_is_an_error_until_set_again() {
 
 #[tokio::test]
 async fn the_local_only_lock_applies_to_resolve() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&["openai"]));
     let sid = session(&s, "api_ok", "Auto");
     automatic(&s, &sid, "auto").await;
@@ -654,7 +654,7 @@ async fn the_local_only_lock_applies_to_resolve() {
 
 #[tokio::test]
 async fn a_high_stakes_message_raises_the_effort_used() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (_stand, engines) = Stand::start(&["a:1b"]).await;
     let sid = session(&s, "local_only", "Auto");
@@ -692,7 +692,7 @@ fn all_rows(s: &AppState) -> String {
 #[tokio::test]
 async fn resolve_keeps_nothing_of_the_message_and_only_lists_models() {
     const MARK: &str = "zzq-marker-7731";
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[]));
     let (stand, engines) = Stand::start(&["a:1b"]).await;
     let sid = session(&s, "local_only", "Auto");

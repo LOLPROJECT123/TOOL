@@ -393,7 +393,7 @@ fn session(s: &AppState, privacy: &str) -> String {
 
 #[tokio::test]
 async fn engine_facts_are_reported_and_sample_fleet_data_never_appears() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     s.fleet.nodes.write().unwrap().push(json!({"id": "node_made_up", "name": "Made-up computer", "loaded_models": ["made-up-model-q4"]}));
     let got = gather::gather(&s, &fake_ollama().await, 8192).await;
@@ -415,7 +415,7 @@ async fn engine_facts_are_reported_and_sample_fleet_data_never_appears() {
 
 #[tokio::test]
 async fn only_models_that_exist_are_offered() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let file = gguf(dir.path(), "m-q4.gguf", "{{ x }}");
     let s = state(dir.path(), discovery(&[&file], &[]));
     let engines = fake_ollama().await;
@@ -447,7 +447,7 @@ async fn only_models_that_exist_are_offered() {
 
 #[tokio::test]
 async fn the_three_old_routing_routes_are_gone() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     // Any other address under /api answers 404. The outer fallback stands in
     // for the static file service, so a request that fell through to it would
@@ -469,7 +469,7 @@ async fn the_three_old_routing_routes_are_gone() {
 
 #[tokio::test]
 async fn a_bad_file_cannot_be_used_or_pinned() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let bad = gguf(dir.path(), "bad-q4.gguf", "{{ ''.__class__.__mro__[1].__subclasses__() }}");
     let good = gguf(dir.path(), "good-q4.gguf", "{{ x }}");
     let s = state(dir.path(), discovery(&[&bad, &good], &[]));
@@ -496,7 +496,7 @@ async fn a_bad_file_cannot_be_used_or_pinned() {
 
 #[tokio::test]
 async fn pins_are_kept_per_chat_and_a_vanished_model_asks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let file = gguf(dir.path(), "m-q4.gguf", "{{ x }}");
     let s = state(dir.path(), discovery(&[&file], &[]));
     let (sid, other) = (session(&s, "local_only"), session(&s, "local_only"));
@@ -524,7 +524,7 @@ async fn pins_are_kept_per_chat_and_a_vanished_model_asks() {
 
 #[tokio::test]
 async fn the_chat_privacy_and_the_paid_switch_apply_to_the_list() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &["openai", "qwen", "deepseek"]));
     let local = session(&s, "local_only");
     let open = session(&s, "api_ok");
@@ -548,7 +548,7 @@ async fn the_chat_privacy_and_the_paid_switch_apply_to_the_list() {
 
 #[tokio::test]
 async fn agents_helpers_and_phones_get_403() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let sid = session(&s, "local_only");
     let (agent, agent_token) = principal::issue_agent(
@@ -600,7 +600,7 @@ async fn agents_helpers_and_phones_get_403() {
 
 #[tokio::test]
 async fn an_engine_that_never_answers_does_not_hold_up_the_list() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     // Accepts connections and says nothing.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -632,7 +632,7 @@ fn shape_and_licence_are_read_from_the_file_header() {
     text(&mut b, "llama.context_length");
     b.extend(10u32.to_le_bytes());
     b.extend(4096u64.to_le_bytes());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let p = dir.path().join("h.gguf");
     std::fs::write(&p, &b).unwrap();
     let a = gather::read_arch(&p).unwrap();
@@ -646,7 +646,7 @@ fn shape_and_licence_are_read_from_the_file_header() {
 
 #[tokio::test]
 async fn files_are_named_as_the_chat_names_them() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let a = gguf(dir.path(), "a-q4.gguf", "{{ x }}");
     let b = gguf(dir.path(), "b-q4.gguf", "{{ x }}");
     let mut report = discovery(&[&a, &b], &[]);
@@ -684,7 +684,7 @@ fn fake_llama() -> &'static Path {
 #[tokio::test]
 async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
     use crate::engine_host::{model_id_of, running, Host, HostConfig, Phase, StartRequest};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join(fake_llama().file_name().unwrap());
@@ -815,7 +815,7 @@ async fn the_running_server_and_its_file_are_one_entry_without_its_key() {
 
 #[tokio::test]
 async fn an_ollama_model_that_runs_elsewhere_is_not_local() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let sid = session(&s, "local_only");
     let show = json!({"capabilities":["completion"]});
@@ -857,7 +857,7 @@ async fn an_ollama_model_that_runs_elsewhere_is_not_local() {
 
 #[tokio::test]
 async fn an_over_long_engine_answer_is_cut() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let tags = json!({"models":[{"name":"big:1b","size":1u64,"filler":"x".repeat(5 << 20)}]});
     let got = gather::gather(&s, &fake_ollama_with(tags, None).await, 8192).await;
@@ -874,7 +874,7 @@ fn slow_to_build(timeout: std::time::Duration) -> Option<reqwest::Client> {
 
 #[tokio::test]
 async fn a_slow_client_build_costs_no_request_its_time() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let tags = json!({"models":[{"name":"quick:1b","size":100u64}]});
     let mock = fake_ollama_with(tags, Some(json!({"capabilities":["completion"]}))).await;
@@ -917,7 +917,7 @@ async fn two_callers_of_one_read_both_get_its_result() {
 
 #[test]
 fn a_header_that_could_not_be_read_is_read_again() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let path = dir.path().join("later.gguf");
     assert_eq!(gather::cached_arch(&path, 1, None).split, None);
     std::fs::write(&path, split_header(0, 0, Some((4, 2u32.to_le_bytes().to_vec())))).unwrap();
@@ -1019,7 +1019,7 @@ fn what_the_system_keeps_free_counts_where_the_graphics_memory_is_unknown() {
 
 #[tokio::test]
 async fn context_is_excluded_on_the_real_need_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let sid = session(&s, "local_only");
     let tags = json!({"models":[{"name":"small:1b","size":1073741824u64}]});
@@ -1040,7 +1040,7 @@ async fn context_is_excluded_on_the_real_need_only() {
 /// Said for a model this computer runs, and for no other entry (#117).
 #[tokio::test]
 async fn the_list_says_how_a_model_here_is_built() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let tags = json!({"models":[{"name":"tiny:1b","size":1073741824u64},{"name":"big:120b-cloud","size":100u64}]});
     let show = json!({"model_info":{"general.parameter_count":900,"x.expert_count":8,"x.expert_used_count":2},
@@ -1078,7 +1078,7 @@ fn reasons_match_the_cause() {
 
 #[tokio::test]
 async fn a_pin_that_cannot_be_checked_or_read_is_said() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let sid = session(&s, "local_only");
     let key = format!("model_picker.pin.{sid}");
@@ -1108,7 +1108,7 @@ async fn a_pin_that_cannot_be_checked_or_read_is_said() {
 
 #[tokio::test]
 async fn only_a_running_chat_model_is_taken_into_use() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let engines = fake_ollama_with(json!({"models":[{"name":"nomic-embed:1b","size":1u64}]}), Some(json!({"capabilities":["embedding"]}))).await;
     let body = json!({"provider": "ollama", "model_id": "nomic-embed:1b"});
@@ -1122,7 +1122,7 @@ async fn only_a_running_chat_model_is_taken_into_use() {
 
 #[tokio::test]
 async fn basalt_files_are_not_offered_as_llama_cpp_models() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let file = dir.path().join("q.basalt");
     std::fs::write(&file, b"x").unwrap();
     let mut report = discovery(&[&file], &[]);
@@ -1160,7 +1160,7 @@ fn header_values_that_cannot_be_used_are_unknown() {
     b.extend([1u32.to_le_bytes(), 1u32.to_le_bytes()].concat());
     number(&mut b, "llama.embedding_length", 512);
     number(&mut b, "llama.context_length", 4096);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let p = dir.path().join("h.gguf");
     std::fs::write(&p, &b).unwrap();
     let mut a = gather::read_arch(&p).unwrap();
@@ -1232,7 +1232,7 @@ fn a_kept_model_is_the_reason_the_others_were_not_picked() {
 
 #[tokio::test]
 async fn a_chosen_model_past_the_detail_limit_is_still_asked_about() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     let sid = session(&s, "local_only");
     let models: Vec<_> = (0..60).map(|i| json!({"name": format!("m{i}:1b"), "size": 1u64})).collect();
@@ -1254,7 +1254,7 @@ async fn a_chosen_model_past_the_detail_limit_is_still_asked_about() {
 
 #[tokio::test]
 async fn a_cloud_name_is_not_sent_to_even_with_no_remote_field() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     for name in ["x:cloud", "x:8b-cloud"] {
         // The engine's answers say nothing about another computer.
@@ -1289,7 +1289,7 @@ async fn a_cloud_name_is_not_sent_to_even_with_no_remote_field() {
 
 #[tokio::test]
 async fn split_models_cannot_be_chosen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let part = gguf(dir.path(), "big-00001-of-00002.gguf", "{{ x }}");
     // Named as one file; only the header says it is split.
     let text = |b: &mut Vec<u8>, s: &str| {
@@ -1417,7 +1417,7 @@ fn split_header(filler: usize, size: usize, count: Option<(u32, Vec<u8>)>) -> Ve
 
 #[tokio::test]
 async fn split_is_read_in_any_width_and_unknown_is_never_not_split() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let write = |name: &str, bytes: Vec<u8>| {
         let p = dir.path().join(name);
         std::fs::write(&p, bytes).unwrap();
@@ -1449,7 +1449,7 @@ async fn split_is_read_in_any_width_and_unknown_is_never_not_split() {
 
 #[tokio::test]
 async fn use_and_pin_ask_what_the_send_path_asks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let tags = json!({"models":[{"name":"odd:1b","size":1u64}]});
     // An answer that is not an object says nothing about where it runs.
     let odd = fake_ollama_with(tags, Some(json!([]))).await;
@@ -1656,8 +1656,8 @@ async fn settled(s: &AppState, loads: &Loads, engine: &str) -> serde_json::Value
     }
 }
 
-fn plain() -> (tempfile::TempDir, AppState) {
-    let dir = tempfile::tempdir().unwrap();
+fn plain() -> (crate::test_folders::Folder, AppState) {
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     (dir, s)
 }
@@ -1767,7 +1767,7 @@ async fn a_model_that_runs_elsewhere_or_an_address_elsewhere_gets_nothing() {
 
 #[tokio::test]
 async fn a_blocked_or_changed_file_is_not_loaded() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     // Ollama's model `bad` has the name of a recorded file.
     let bad = gguf(dir.path(), "bad.gguf", "{{ ''.__class__.__mro__[1].__subclasses__() }}");
     let s = state(dir.path(), discovery(&[], &[]));
@@ -1946,7 +1946,7 @@ struct Llama {
     host: crate::engine_host::Host,
     one: std::path::PathBuf,
     two: std::path::PathBuf,
-    dir: tempfile::TempDir,
+    dir: crate::test_folders::Folder,
 }
 
 /// Two model files and a stand-in llama-server; `record_two` records the second.
@@ -1958,7 +1958,7 @@ fn llama(record_two: bool) -> Llama {
 /// `llama` with these two files.
 fn llama_with(record_two: bool, first: &[u8], second: &[u8]) -> Llama {
     use crate::engine_host::{Host, HostConfig};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join(fake_llama().file_name().unwrap());
@@ -2429,7 +2429,7 @@ fn header(strings: &[(&str, &str)], tags: &[&str], numbers: &[(&str, u32)]) -> V
 
 #[test]
 fn the_class_is_read_from_the_file_header() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let read = |strings: &[(&str, &str)], tags: &[&str]| {
         let path = dir.path().join("m.gguf");
         std::fs::write(&path, header(strings, tags, &[("llama.context_length", 4096)])).unwrap();
@@ -2447,7 +2447,7 @@ fn the_class_is_read_from_the_file_header() {
 
 #[tokio::test]
 async fn a_changed_model_is_only_used_when_the_owner_chooses_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let by_name = gguf(dir.path(), "m-abliterated-q4.gguf", "{{ x }}");
     let by_header = dir.path().join("plain-q4.gguf");
     std::fs::write(&by_header, header(&[("general.finetune", "uncensored")], &[], &[])).unwrap();
@@ -2598,13 +2598,13 @@ async fn the_server_starts_with_the_suggested_or_the_chosen_context() {
 
 #[tokio::test]
 async fn a_new_chat_never_starts_with_a_changed_model() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let by_name = gguf(dir.path(), "a-abliterated.gguf", "{{ x }}");
     let by_header = dir.path().join("b-plain.gguf");
     std::fs::write(&by_header, header(&[("general.finetune", "uncensored")], &[], &[])).unwrap();
     let plain = gguf(dir.path(), "c-plain.gguf", "{{ x }}");
     let ask = |files: Vec<std::path::PathBuf>, engines: Engines| async move {
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let files: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
         // A cloud key is configured: it changes nothing here.
         let s = state(data.path(), discovery(&files, &["gemini"]));
@@ -2629,7 +2629,7 @@ async fn a_new_chat_never_starts_with_a_changed_model() {
 
 #[tokio::test]
 async fn ollamas_header_counts_for_the_starting_model_too() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let mut found = discovery(&[], &[]);
     found["local_models"] = json!([{"id": "t", "name": "tiny:1b", "source_runtime": "ollama", "format": "GGUF", "quant": "",
         "size_gb": 1.0, "est_params_b": 1.0, "path_or_ref": "tiny:1b", "license_hint": "", "endpoint": "http://127.0.0.1:11434/v1"}]);
@@ -2648,7 +2648,7 @@ async fn ollamas_header_counts_for_the_starting_model_too() {
 
 #[tokio::test]
 async fn a_file_that_was_not_read_through_is_not_the_starting_model() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     // A value of an unknown type ends the reading before the name.
     let mut half = header(&[], &[], &[]);
     half[16..24].copy_from_slice(&2u64.to_le_bytes());
@@ -2664,7 +2664,7 @@ async fn a_file_that_was_not_read_through_is_not_the_starting_model() {
     for (name, bytes) in [("half.gguf", half), ("other.gguf", b"XXXX".to_vec())] {
         let file = dir.path().join(name);
         std::fs::write(&file, bytes).unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(data.path(), discovery(&[&file], &[]));
         let (status, v) = call(&s, closed(), owner(&s), "GET", "/model-picker/starting-model", json!({})).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}: {v}");
@@ -2687,7 +2687,7 @@ async fn a_model_ollama_runs_elsewhere_is_not_the_starting_model() {
         ("odd:1b", json!([]), StatusCode::SERVICE_UNAVAILABLE),
         ("empty:1b", json!({}), StatusCode::SERVICE_UNAVAILABLE),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path(), found(name));
         let engines = fake_ollama_with(json!({"models": []}), Some(show)).await;
         let (got, v) = call(&s, engines, owner(&s), "GET", "/model-picker/starting-model", json!({})).await;
@@ -2702,7 +2702,7 @@ async fn a_model_ollama_runs_elsewhere_is_not_the_starting_model() {
 
 #[test]
 fn a_long_list_of_tags_or_a_long_name_is_read_within_bounds() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let read = |mut bytes: Vec<u8>, extra: &[u8]| {
         bytes.extend(extra);
         let path = dir.path().join("h.gguf");
@@ -2811,7 +2811,7 @@ async fn listed_speed(s: &AppState) -> (Option<f64>, Source) {
 
 #[tokio::test]
 async fn speed_is_reported_when_every_reply_in_it_had_a_reported_count() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     for speed in [10.0, 30.0, 20.0] {
         past_reply(&s, speed, "whole_reply");
@@ -2824,7 +2824,7 @@ async fn speed_is_reported_when_every_reply_in_it_had_a_reported_count() {
 #[tokio::test]
 async fn speed_over_mixed_replies_is_estimated() {
     for other in ["estimated", ""] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path(), discovery(&[], &[]));
         past_reply(&s, 10.0, "whole_reply");
         past_reply(&s, 30.0, other);
@@ -2835,7 +2835,7 @@ async fn speed_over_mixed_replies_is_estimated() {
 
 #[tokio::test]
 async fn speed_from_an_older_database_is_estimated() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
     let s = state(dir.path(), discovery(&[], &[]));
     past_reply(&s, 10.0, "whole_reply");
     drop(s);

@@ -14,7 +14,7 @@ const ROOT: &str = "rootSPENDtoken0123456789abcdef0123456789";
 struct Env {
     db: Database,
     app: Router,
-    _dir: tempfile::TempDir,
+    _dir: crate::test_folders::Folder,
 }
 
 fn env() -> Env {
@@ -47,7 +47,7 @@ fn env() -> Env {
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
     let db = state.db.clone();
-    Env { _dir: dir, db, app: build_router(state) }
+    Env { _dir: dir.into(), db, app: build_router(state) }
 }
 
 async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {

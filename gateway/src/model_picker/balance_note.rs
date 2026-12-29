@@ -189,7 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_paid_model_shows_what_is_stored_and_a_local_one_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path());
         let (_, list) = open_picker(&s, owner(&s)).await;
         assert_eq!(paid(&list), Value::Null, "never asked: unknown, not zero");
@@ -215,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_typed_amount_newer_than_a_stopped_answer_is_shown() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path());
         answered(&s, "4.20");
         s.db.with_conn(|c| Ok(c.execute("UPDATE provider_balances SET stopped = 'The key was refused.'", [])?)).unwrap();
@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_paid_ollama_entry_is_unknown() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path());
         balances::record_for_test(&s.db, Provider::OllamaCloud, vec![amount("4.20")], chrono::Utc::now().timestamp(), false).unwrap();
         let mut entries = [json!({ "provider": "ollama", "paid": true })];
@@ -239,7 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_zero_balance_changes_neither_the_pick_nor_the_list() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path());
         s.db.set_setting(super::super::ALLOW_PAID_KEY, &json!(true), true).unwrap();
         // A paid model is picked only when its price is known.
@@ -284,7 +284,7 @@ mod tests {
     /// was asked.
     #[tokio::test]
     async fn opening_the_picker_asks_no_provider() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path());
         for p in Provider::ALL {
             s.vault.set_key(p.id(), "sk-test-000000000000000000000001".into());
@@ -306,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_owner_gets_an_amount() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
         let s = state(dir.path());
         answered(&s, "4.20");
         let sid = s.db.create_session("t", "api_ok", "m", "ollama", "Auto", "Simple", "native").unwrap().id;

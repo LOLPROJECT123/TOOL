@@ -19,7 +19,7 @@ struct Env {
     base: String,
     /// What came to the stand-in.
     seen: Seen,
-    _dir: tempfile::TempDir,
+    _dir: crate::test_folders::Folder,
 }
 
 thread_local! {
@@ -133,7 +133,7 @@ async fn env() -> Env {
     };
     crate::spend::prices::upsert(&state.db, price).unwrap();
     state.db.set_setting(crate::model_picker::ALLOW_PAID_KEY, &json!(true), true).unwrap();
-    Env { _dir: dir, app: build_router(state.clone()), state, hits, base, seen }
+    Env { _dir: dir.into(), app: build_router(state.clone()), state, hits, base, seen }
 }
 
 async fn call(e: &Env, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, String) {

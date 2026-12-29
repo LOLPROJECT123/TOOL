@@ -23,7 +23,7 @@ pub(crate) struct Env {
     pub db: Database,
     pub state: AppState,
     pub app: Router,
-    _dir: tempfile::TempDir,
+    _dir: crate::test_folders::Folder,
 }
 
 pub(crate) fn env() -> Env {
@@ -56,7 +56,7 @@ pub(crate) fn env() -> Env {
         ecosystem: Default::default(),
         bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
     };
-    Env { _dir: dir, db: state.db.clone(), app: build_router(state.clone()), state }
+    Env { _dir: dir.into(), db: state.db.clone(), app: build_router(state.clone()), state }
 }
 
 pub(crate) async fn call(app: &Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
