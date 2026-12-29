@@ -40,12 +40,12 @@ pub trait KeychainBackend: Send + Sync {
 
 /// A save the key store did not answer to. Asking it again would wait as long.
 #[derive(Debug)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The Linux store's.
-pub struct SaveNotAnswered;
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub struct SaveNotAnswered(pub &'static str);
 
 impl std::fmt::Display for SaveNotAnswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The Secret Service did not save the key.")
+        f.write_str(self.0)
     }
 }
 
@@ -295,11 +295,115 @@ pub fn format_macos_security_stdin_add(service: &str, account: &str, secret: &st
 /// The longest line `security` is given, its newline included.
 const MAC_LINE_MAX: usize = 4000;
 
+/// How long a save, a read or a removal may take in a key program. A locked
+/// key store asks the owner for a password meanwhile.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How a key program ended and what it said.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+struct Ran {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn read_aside(
+    mut from: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if from.read_to_end(&mut bytes).is_ok() {
+            let _ = send.send(bytes);
+        }
+    });
+    receive
+}
+
+/// Runs a key program with `args`, giving it `input`. `None` if it could not be
+/// run or was not done within `limit`; it is ended then.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn run_within(
+    mut command: Command,
+    args: &[&str],
+    input: Option<&[u8]>,
+    limit: std::time::Duration,
+) -> Option<Ran> {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = command
+        .args(args)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + limit;
+    let stdout = read_aside(child.stdout.take()?);
+    let stderr = read_aside(child.stderr.take()?);
+    // Written aside, so that a program that does not read holds up nothing past
+    // the limit. Closed once written, so that the program sees the end of it.
+    let written = match input {
+        Some(input) => {
+            let (mut pipe, input) = (child.stdin.take()?, input.to_vec());
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || send.send(pipe.write_all(&input).is_ok()));
+            Some(receive)
+        }
+        None => None,
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let rest = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(1))
+    };
+    // Nothing counts that ended without taking the input.
+    if let Some(written) = written {
+        if !written.recv_timeout(rest()).unwrap_or(false) {
+            return None;
+        }
+    }
+    Some(Ran {
+        status,
+        stdout: stdout.recv_timeout(rest()).ok()?,
+        stderr: stderr.recv_timeout(rest()).ok()?,
+    })
+}
+
 /// macOS Keychain backend using `/usr/bin/security` with `env_clear()`. Built
 /// for the tests on every Unix, with a stand-in program.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub struct MacosKeychain {
     program: &'static str,
+    limit: std::time::Duration,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl MacosKeychain {
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Option<Ran> {
+        run_within(sanitized_command(self.program), args, input, self.limit)
+    }
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -313,24 +417,14 @@ impl KeychainBackend for MacosKeychain {
     }
 
     fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
-        use std::io::Write;
         let name = entry_name(service, account)
             .ok_or_else(|| anyhow!("TOOL saves no key under this name."))?;
         let stdin_cmd = format_macos_security_stdin_add(KEYCHAIN_SERVICE_NAME, &name, secret)?;
-        let mut child = sanitized_command(self.program)
-            .arg("-i")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_cmd.as_bytes())?;
+        match self.run(&["-i"], Some(stdin_cmd.as_bytes())) {
+            Some(ran) if ran.status.success() => Ok(()),
+            Some(_) => Err(anyhow!("macOS security -i add-generic-password failed")),
+            None => Err(SaveNotAnswered("The macOS keychain did not answer the save.").into()),
         }
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(anyhow!("macOS security -i add-generic-password failed"));
-        }
-        Ok(())
     }
 
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
@@ -339,11 +433,10 @@ impl KeychainBackend for MacosKeychain {
             return Ok(None);
         };
         let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
-        let out = sanitized_command(self.program)
-            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()?;
+        let args = ["find-generic-password", "-s", service, "-a", account, "-w"];
+        let out = self
+            .run(&args, None)
+            .ok_or_else(|| anyhow!("The macOS keychain could not be read."))?;
         if !out.status.success() {
             return failed_read(KeyProgram::MacSecurity, out.status.code(), &out.stderr);
         }
@@ -361,15 +454,14 @@ impl KeychainBackend for MacosKeychain {
             return Ok(());
         };
         let (service, account) = (KEYCHAIN_SERVICE_NAME, name.as_ref());
-        let status = sanitized_command(self.program)
-            .args(["delete-generic-password", "-s", service, "-a", account])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        match status {
+        let args = ["delete-generic-password", "-s", service, "-a", account];
+        match self.run(&args, None) {
             // Removed, or nothing was there.
-            Ok(end) if end.success() || end.code() == Some(MAC_NO_SUCH_ITEM) => Ok(()),
+            Some(ran)
+                if ran.status.success() || ran.status.code() == Some(MAC_NO_SUCH_ITEM) =>
+            {
+                Ok(())
+            }
             _ => Err(anyhow!("The macOS keychain did not remove the key.")),
         }
     }
@@ -496,18 +588,11 @@ fn entry_name(service: &str, account: &str) -> Option<std::borrow::Cow<'static, 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod secret_service {
     use super::*;
-    use std::io::{Read, Write};
-    use std::process::ExitStatus;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// For the look at start.
     #[cfg(target_os = "linux")]
     const PROBE_LIMIT: Duration = Duration::from_secs(5);
-    /// For a save, a read or a removal. A locked key ring asks the owner for
-    /// its password meanwhile.
-    #[cfg(target_os = "linux")]
-    const CALL_LIMIT: Duration = Duration::from_secs(30);
 
     /// `secret-tool` cuts its input here and still reports success.
     const MAX_KEY_BYTES: usize = 8192;
@@ -516,23 +601,6 @@ mod secret_service {
         pub(super) program: PathBuf,
         pub(super) variables: Vec<(&'static str, String)>,
         pub(super) limit: Duration,
-    }
-
-    pub(super) struct Ran {
-        status: ExitStatus,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-    }
-
-    fn read_aside(mut from: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
-        let (send, receive) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if from.read_to_end(&mut bytes).is_ok() {
-                let _ = send.send(bytes);
-            }
-        });
-        receive
     }
 
     impl LinuxSecretService {
@@ -546,63 +614,7 @@ mod secret_service {
         ) -> Option<Ran> {
             let mut command = sanitized_command(self.program.to_str()?);
             command.envs(self.variables.iter().map(|(name, value)| (name, value)));
-            let stdin = if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            };
-            let mut child = command
-                .args(args)
-                .stdin(stdin)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .ok()?;
-            let deadline = Instant::now() + limit;
-            let stdout = read_aside(child.stdout.take()?);
-            let stderr = read_aside(child.stderr.take()?);
-            // Written aside, so that a program that does not read holds up
-            // nothing past the limit. Closed once written, so that the program
-            // sees the end of it.
-            let written = match input {
-                Some(input) => {
-                    let (mut pipe, input) = (child.stdin.take()?, input.to_vec());
-                    let (send, receive) = mpsc::channel();
-                    std::thread::spawn(move || send.send(pipe.write_all(&input).is_ok()));
-                    Some(receive)
-                }
-                None => None,
-            };
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Some(status),
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    _ => break None,
-                }
-            };
-            let Some(status) = status else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            };
-            let rest = || {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(Duration::from_secs(1))
-            };
-            // Nothing counts that ended without taking the input.
-            if let Some(written) = written {
-                if !written.recv_timeout(rest()).unwrap_or(false) {
-                    return None;
-                }
-            }
-            Some(Ran {
-                status,
-                stdout: stdout.recv_timeout(rest()).ok()?,
-                stderr: stderr.recv_timeout(rest()).ok()?,
-            })
+            run_within(command, args, input, limit)
         }
 
         /// Looks a name up that nothing can be saved under. Writes nothing.
@@ -642,7 +654,7 @@ mod secret_service {
             match self.run(&args, Some(secret.as_bytes()), self.limit) {
                 Some(ran) if ran.status.success() => Ok(()),
                 Some(_) => Err(anyhow!("The Secret Service did not save the key.")),
-                None => Err(SaveNotAnswered.into()),
+                None => Err(SaveNotAnswered("The Secret Service did not save the key.").into()),
             }
         }
 
@@ -753,7 +765,10 @@ fn system_keychain_backend() -> Arc<dyn KeychainBackend> {
     {
         const SECURITY: &str = "/usr/bin/security";
         if std::path::Path::new(SECURITY).exists() {
-            Arc::new(MacosKeychain { program: SECURITY })
+            Arc::new(MacosKeychain {
+                program: SECURITY,
+                limit: CALL_LIMIT,
+            })
         } else {
             Arc::new(MemoryFallbackKeychain::default())
         }
