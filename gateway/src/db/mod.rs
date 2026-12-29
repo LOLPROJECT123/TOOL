@@ -925,7 +925,12 @@ impl Database {
         pinned: bool,
     ) -> Result<EventRecord> {
         let conn = self.conn.lock().unwrap();
-        append_event_on(&conn, session_id, actor_kind, actor_id, event_type, payload, pinned)
+        // The event and the chat's time are written together or not at all, so
+        // that an error always means nothing was stored.
+        let step = begin_step(&conn)?;
+        let event = append_event_on(&step, session_id, actor_kind, actor_id, event_type, payload, pinned)?;
+        step.commit()?;
+        Ok(event)
     }
 }
 
