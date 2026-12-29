@@ -11,6 +11,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -384,8 +385,18 @@ impl InboxState {
         // The key goes only to the vault, never to SQLite, logs or transcripts.
         // It is saved before the card is closed: a stop in between leaves an
         // open card and a saved key, not a closed card without one.
-        let kept = vault
-            .set_key_if_absent(&provider, secret_value.to_string())
+        // A save that stops unexpectedly leaves the card open and is answered,
+        // since how far it got is not known.
+        let saving = || vault.set_key_if_absent(&provider, secret_value.to_string());
+        let saved = std::panic::catch_unwind(AssertUnwindSafe(saving)).map_err(|_| {
+            tracing::warn!(card_id = %card.id, provider = %provider, "The save of a key did not finish.");
+            // The new key may be stored already, so an earlier balance answer
+            // no longer counts. The owner is answered even if this stops too.
+            let forget = || crate::balances::key_stored(db, &provider);
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(forget));
+            anyhow!("Could not confirm that the key was saved. You can send it again: a key that is already saved is not replaced.")
+        })?;
+        let kept = saved
             .map_err(|e| {
                 logged(e, "Could not check for an existing key. Nothing was saved. You can save it in Settings.")
             })?

@@ -31,6 +31,8 @@ struct Store {
     keys: Mutex<HashMap<String, String>>,
     fail_reads: AtomicBool,
     fail_writes: AtomicBool,
+    /// A save ends without an answer.
+    stop_writes: AtomicBool,
     /// Every read finds another key saved meanwhile.
     changing: Mutex<Option<SecretVault>>,
     /// The reads of `PROVIDER`.
@@ -95,6 +97,7 @@ impl KeychainBackend for Store {
         true
     }
     fn set_secret(&self, _service: &str, account: &str, secret: &str) -> Result<()> {
+        assert!(!self.stop_writes.load(SeqCst), "made-up stop in the store");
         if self.fail_writes.load(SeqCst) {
             return Err(anyhow!("the store is full"));
         }
@@ -456,6 +459,25 @@ fn an_audit_log_that_cannot_be_written_does_not_undo_the_save() {
     let log = e.logs.lock().unwrap().clone();
     assert!(log.contains(&card.id) && log.contains("no room"), "{log}");
     e.no_key_is_written(&[&saved]);
+}
+
+#[test]
+fn a_save_that_does_not_finish_is_not_told_as_saved() {
+    let e = Env::new();
+    let card = e.card();
+    e.store.stop_writes.store(true, SeqCst);
+    let lost = e.submit(&card, FIRST);
+    assert_eq!(
+        lost.as_ref().unwrap_err(),
+        "Could not confirm that the key was saved. You can send it again: a key that is already saved is not replaced."
+    );
+    assert_eq!(e.status(&card), "open");
+
+    // The card can be used again.
+    e.store.stop_writes.store(false, SeqCst);
+    let saved = e.submit(&card, FIRST);
+    assert_eq!(saved.as_ref().unwrap().0.status, "resolved", "{saved:?}");
+    e.no_key_is_written(&[&lost, &saved]);
 }
 
 /// A store that takes long over one provider's key holds up no other.
