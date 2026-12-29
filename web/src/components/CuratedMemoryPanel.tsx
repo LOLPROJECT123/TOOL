@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
+import { SuggestNotes } from './SuggestNotes';
 
 // Curated memory (#35). Owner-only screen.
 // Notes reach the AI only after you approve them here. Nothing is written
-// in the background: notes come from you or from an agent you gave the
-// "memory.propose" permission.
+// in the background: notes come from you, from an agent you gave the
+// "memory.propose" permission, or from a local model when you ask it to
+// read a chat.
 
 type NoteState = 'candidate' | 'review' | 'blocked' | 'approved' | 'rejected' | 'quarantined' | 'superseded';
 
@@ -72,7 +74,12 @@ function expiry(unix: number | null, now: number): string {
 const fromChat = (n: Note) => n.source_session_id !== 'owner';
 
 function source(n: Note): string {
-  const who = n.proposed_by === 'owner' || n.proposed_by.startsWith('owner:') ? 'you' : n.proposed_by;
+  const who =
+    n.proposed_by === 'owner' || n.proposed_by.startsWith('owner:')
+      ? 'you'
+      : n.proposed_by.startsWith('suggested:')
+        ? 'a local model you asked'
+        : n.proposed_by;
   const chat = fromChat(n) ? `chat ${n.source_session_id.slice(0, 8)}` : 'no chat';
   const where = n.tier === 'personal' ? 'that chat only' : 'all chats';
   return `From ${who} in ${chat} · used in ${where}`;
@@ -216,6 +223,8 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
         {notice && <div>{notice}</div>}
       </div>
       {readNote([['the notes', saved]])}
+
+      <SuggestNotes activeSessionId={activeSessionId} onDone={() => void load()} />
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, margin: '8px 0' }}>
         <input
