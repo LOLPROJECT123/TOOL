@@ -15,6 +15,7 @@ import {
   formatUntrustedShareForComposer,
   isNonNegativeWholeNumber,
   parseIntentUri,
+  parseOsIntentEnvelope,
   parseWatchLaterStorage,
   removeWatchLaterItem,
   sanitizeSharePayload,
@@ -22,6 +23,13 @@ import {
   type ShareSourceKind,
   type WatchLaterItem,
 } from './intents';
+
+declare global {
+  interface Window {
+    __harnessReceiveOsIntent?: (raw: unknown) => void;
+    __harnessPendingOsIntent?: unknown;
+  }
+}
 
 interface ScreenProps {
   itemId: string | null;
@@ -176,8 +184,64 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   // Link tester sheet state
   const [validatorOpen, setValidatorOpen] = useState(false);
   const [uriInput, setUriInput] = useState('harness://intent/quick_ask');
+  const [osIntentNotice, setOsIntentNotice] = useState('');
 
   const nativeShell = useMemo(() => isNativeTauri(), []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleEnvelope = (raw: unknown) => {
+      const parsed = parseOsIntentEnvelope(raw);
+      if (!parsed.ok) {
+        setOsIntentNotice(`Ignored OS intent: ${parsed.reason}`);
+        return;
+      }
+      if (parsed.kind === 'intent_uri') {
+        const { action, normalizedUri, params } = parsed.intent;
+        setUriInput(normalizedUri);
+        if (action === 'share_to_harness' || action === 'watch_later') {
+          const nextKind = params.kind;
+          if (nextKind === 'text' || nextKind === 'url' || nextKind === 'file_ref') {
+            setShareKind(nextKind);
+          }
+          setRouteNotice('');
+          setRouteError(false);
+          setShareOpen(true);
+          setOsIntentNotice(`Opened from OS shortcut (${action}). Review before saving.`);
+        } else {
+          setOsIntentNotice(`Opened from OS intent (${action}). No action was run automatically.`);
+        }
+        return;
+      }
+      const { share } = parsed;
+      setShareKind(share.kind);
+      setShareTitle(share.title);
+      setShareText(share.text);
+      setShareUrl(share.url ?? '');
+      setRouteNotice('');
+      setRouteError(false);
+      setShareOpen(true);
+      setOsIntentNotice('Shared item received for preview. Review before saving or sending.');
+    };
+
+    const previous = window.__harnessReceiveOsIntent;
+    window.__harnessReceiveOsIntent = handleEnvelope;
+    if (window.__harnessPendingOsIntent !== undefined) {
+      const pending = window.__harnessPendingOsIntent;
+      window.__harnessPendingOsIntent = undefined;
+      handleEnvelope(pending);
+    }
+
+    return () => {
+      if (window.__harnessReceiveOsIntent === handleEnvelope) {
+        if (previous) {
+          window.__harnessReceiveOsIntent = previous;
+        } else {
+          delete window.__harnessReceiveOsIntent;
+        }
+      }
+    };
+  }, []);
 
   const showSignedOut = useCallback(() => {
     setWidgetState({ kind: 'error', message: SIGNED_OUT });
@@ -328,8 +392,14 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   return (
     <div style={{ paddingBottom: '1.5rem' }}>
       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-        None of this works yet — this page shows the plan. Watch Later works on this phone only.
+        Android static shortcuts, Quick Settings tile, and plain-text share target are wired in the Android shell. Widgets, iOS targets, and push notifications are not wired yet. Watch Later works on this phone only.
       </p>
+
+      {osIntentNotice && (
+        <p className="m-note" role="status">
+          {osIntentNotice}
+        </p>
+      )}
 
       {storageWarning && (
         <p className="m-problem" role="alert">

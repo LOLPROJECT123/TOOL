@@ -189,3 +189,28 @@ test('a refusal from before a sign-out is not shown', async () => {
   await view.settle();
   assert.match(status(view), /Not signed in\./);
 });
+
+test('consumes pending OS intent envelope safely and cleans up handler on unmount', async () => {
+  gateway();
+  globalThis.window.__harnessPendingOsIntent = JSON.stringify({
+    envelope_type: 'intent_uri',
+    uri: 'harness://intent/quick_ask?privacy=local_only',
+    action: 'quick_ask',
+    auto_execute: false,
+  });
+  const view = await show();
+  assert.equal(globalThis.window.__harnessPendingOsIntent, undefined);
+  assert.equal(typeof globalThis.window.__harnessReceiveOsIntent, 'function');
+  assert.match(words(view.tree), /Opened from OS intent \(quick_ask\)\. No action was run automatically\./);
+
+  globalThis.window.__harnessReceiveOsIntent({
+    envelope_type: 'intent_uri',
+    uri: 'harness://intent/quick_ask?token=secret',
+    action: 'quick_ask',
+  });
+  await view.settle();
+  assert.match(words(view.tree), /Ignored OS intent:/);
+
+  view.unmount();
+  assert.equal(globalThis.window.__harnessReceiveOsIntent, undefined);
+});

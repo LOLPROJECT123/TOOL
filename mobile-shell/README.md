@@ -2,7 +2,7 @@
 
 This directory defines the planned native OS integration contracts and machine-readable manifest for iOS and Android shells wrapping the Harness phone layout (`web/src/mobile/os/`).
 
-> **Honest status:** None of this is wired up yet. `web/src-tauri/gen/android` (`org.harness.localfirst`) exists in this repository, while `mobile-shell/android/` is an **unwired reference contract scaffold** not yet registered there. There is currently **no Xcode iOS target** in this repository. Watch Later is the only feature that works today (on this phone only, not encrypted).
+> **Honest status (`android_partially_wired`):** On Android (`web/src-tauri/gen/android`, package `org.harness.localfirst`), static app shortcuts (`android_shortcut`), the Quick Settings tile (`android_tile`), and the `text/plain` `ACTION_SEND` share target (`share_sheet.android_wired`) are wired through `IntentSanitizer.kt` and `MainActivity.kt` with fail-closed validation and zero auto-execution. Home-screen widgets (`widget`), iOS App Intents / Share Extension (`ios_app_intent`, `share_sheet.ios_wired`), and push/notification posting (`notification_action` — only the immutable launch `PendingIntent` builder exists) are **not wired yet**. There is currently **no Xcode iOS target** in this repository. Watch Later works on this phone only (not encrypted).
 
 ## What Can Work With Today's Phone Pairing
 
@@ -14,15 +14,15 @@ Phone pairing covers only health checks and the two approval routes (`/api/phone
 
 ## Architecture & Entry Points
 
-| Entry Point | Platform Surface | Planned Link | Scope Status |
-| --- | --- | --- | --- |
-| `widget` | iOS WidgetKit / Android AppWidget | `harness://intent/approve_pending` | Needs a new narrow scope |
-| `ios_app_intent` | iOS App Intents (Siri, Shortcuts, Action Button) | `harness://intent/quick_ask` | Needs a new narrow scope |
-| `android_shortcut` | Android Static Shortcuts (`quick_ask`, `approve_pending`, `share_to_harness`, `watch_later`) | `harness://intent/quick_ask`, `harness://intent/approve_pending`, `harness://intent/share_to_harness?kind=url&privacy=local_only`, `harness://intent/watch_later?kind=url` | `read_approvals` (`approve_pending`) / needs a new narrow scope |
-| `android_tile` | Android Quick Settings Tile | `harness://intent/quick_ask` | Needs a new narrow scope |
-| `share_sheet` | iOS Share Extension / Android `ACTION_SEND` | `harness://intent/share_to_harness?kind=url` | Needs a new narrow scope |
-| `notification_action` | Notification tap opening the app | `harness://intent/approve_pending?card_id=<id>` | `decide_approvals` (+ `read_approvals` to view card) / needs a new narrow scope |
-| `watch_later` | Local list on this phone only | `harness://intent/watch_later?kind=url` | Needs a new narrow scope for sync |
+| Entry Point | Platform Surface | Planned Link | Scope Status | Wiring Status |
+| --- | --- | --- | --- | --- |
+| `widget` | iOS WidgetKit / Android AppWidget | `harness://intent/approve_pending` | Needs a new narrow scope | Not wired |
+| `ios_app_intent` | iOS App Intents (Siri, Shortcuts, Action Button) | `harness://intent/quick_ask` | Needs a new narrow scope | Not wired (no Xcode target) |
+| `android_shortcut` | Android Static Shortcuts (`quick_ask`, `approve_pending`, `share_to_harness`, `watch_later`) | `harness://intent/quick_ask`, `harness://intent/approve_pending`, `harness://intent/share_to_harness?kind=url&privacy=local_only`, `harness://intent/watch_later?kind=url` | `read_approvals` (`approve_pending`) / needs a new narrow scope | **Android wired** (`res/xml/shortcuts.xml`) |
+| `android_tile` | Android Quick Settings Tile | `harness://intent/quick_ask` | Needs a new narrow scope | **Android wired** (`HarnessQuickAskTileService.kt`) |
+| `share_sheet` | iOS Share Extension / Android `ACTION_SEND` | `harness://intent/share_to_harness?kind=url` | Needs a new narrow scope | **Android `text/plain` wired**; iOS not wired |
+| `notification_action` | Notification tap opening the app | `harness://intent/approve_pending?card_id=<id>` | `decide_approvals` (+ `read_approvals` to view card) / needs a new narrow scope | Not wired (launch `PendingIntent` builder only) |
+| `watch_later` | Local list on this phone only | `harness://intent/watch_later?kind=url` | Needs a new narrow scope for sync | On-device only (not encrypted) |
 
 Machine-readable definitions live in [manifest.json](./manifest.json).
 

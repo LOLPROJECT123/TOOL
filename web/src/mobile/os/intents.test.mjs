@@ -11,6 +11,7 @@ import {
   hasRequiredScope,
   isNonNegativeWholeNumber,
   parseIntentUri,
+  parseOsIntentEnvelope,
   parseWatchLaterStorage,
   removeWatchLaterItem,
   sanitizeSharePayload,
@@ -257,4 +258,90 @@ test('push payload allowlist accepts only allowed fields, patterns, whole counts
   assert.equal(isNonNegativeWholeNumber(-1), false);
   assert.equal(isNonNegativeWholeNumber(1.2), false);
   assert.equal(isNonNegativeWholeNumber('2'), false);
+});
+
+test('parseOsIntentEnvelope re-validates intent_uri and share envelopes fail-closed', () => {
+  const validUri = parseOsIntentEnvelope(
+    JSON.stringify({
+      envelope_type: 'intent_uri',
+      uri: 'harness://intent/quick_ask?privacy=local_only',
+      action: 'quick_ask',
+      auto_execute: false,
+    }),
+  );
+  assert.equal(validUri.ok, true);
+  if (validUri.ok && validUri.kind === 'intent_uri') {
+    assert.equal(validUri.intent.action, 'quick_ask');
+    assert.equal(validUri.autoExecute, false);
+  }
+
+  // Rejects tokens, mismatched action, or auto_execute=true
+  assert.equal(
+    parseOsIntentEnvelope({
+      envelope_type: 'intent_uri',
+      uri: 'harness://intent/quick_ask?token=abc',
+      action: 'quick_ask',
+    }).ok,
+    false,
+  );
+  assert.equal(
+    parseOsIntentEnvelope({
+      envelope_type: 'intent_uri',
+      uri: 'harness://intent/quick_ask',
+      action: 'approve_pending',
+    }).ok,
+    false,
+  );
+  assert.equal(
+    parseOsIntentEnvelope({
+      envelope_type: 'intent_uri',
+      uri: 'harness://intent/quick_ask',
+      auto_execute: true,
+    }).ok,
+    false,
+  );
+
+  // Share envelope sanitized & untrusted
+  const validShare = parseOsIntentEnvelope({
+    envelope_type: 'share',
+    kind: 'text',
+    title: 'Note',
+    text: 'Check hpo_1234567890abcdef1234',
+    source_trust: 'untrusted_share',
+    auto_execute: false,
+    auto_submit: false,
+    auto_fetch: false,
+  });
+  assert.equal(validShare.ok, true);
+  if (validShare.ok && validShare.kind === 'share') {
+    assert.equal(validShare.share.sourceTrust, 'untrusted_share');
+    assert.equal(validShare.share.text.includes('hpo_'), false);
+    assert.equal(validShare.autoExecute, false);
+    assert.equal(validShare.autoSubmit, false);
+    assert.equal(validShare.autoFetch, false);
+  }
+
+  // Rejects share without untrusted_share or with auto flags or unknown envelope
+  assert.equal(
+    parseOsIntentEnvelope({
+      envelope_type: 'share',
+      kind: 'text',
+      title: 'Note',
+      text: 'hi',
+    }).ok,
+    false,
+  );
+  assert.equal(
+    parseOsIntentEnvelope({
+      envelope_type: 'share',
+      kind: 'text',
+      text: 'hi',
+      source_trust: 'untrusted_share',
+      auto_fetch: true,
+    }).ok,
+    false,
+  );
+  assert.equal(parseOsIntentEnvelope({ envelope_type: 'other' }).ok, false);
+  assert.equal(parseOsIntentEnvelope('not json').ok, false);
+  assert.equal(parseOsIntentEnvelope('x'.repeat(5000)).ok, false);
 });
