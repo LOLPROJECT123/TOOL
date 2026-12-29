@@ -82,7 +82,9 @@ export function cameFrom(n: Note): string {
       ? 'you'
       : n.proposed_by.startsWith('agent:')
         ? `the agent ${n.proposed_by.slice('agent:'.length)}`
-        : n.proposed_by;
+        : n.proposed_by.startsWith('suggested:')
+          ? 'a local model you asked'
+          : n.proposed_by;
   return `From ${who}, ${fromChat(n) ? `in chat ${n.source_session_id.slice(0, 8)}` : 'not in a chat'}`;
 }
 
