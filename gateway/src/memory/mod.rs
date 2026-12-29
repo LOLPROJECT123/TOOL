@@ -11,6 +11,7 @@
 
 pub mod curated;
 mod store;
+pub mod suggest;
 pub use store::*;
 
 use serde::{Deserialize, Serialize};

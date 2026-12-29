@@ -685,7 +685,7 @@ pub fn recall_tool(
 /// Curated, owner-approved notes (#35) kept in this store.
 #[path = "curation.rs"]
 mod curation;
-pub use curation::{CuratedNote, CurationError, CurationState, CurationTier, Proposal};
+pub use curation::{CuratedNote, CurationError, CurationState, CurationTier, Proposal, MAX_PENDING_TOTAL, SUGGESTED_BY};
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

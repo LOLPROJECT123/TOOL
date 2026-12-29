@@ -12,7 +12,8 @@
 //! * Prompts: both send routes call [`inject_reference_notes`] for the owner
 //!   before the small-window profile runs, so the notes count toward its
 //!   budget. Only approved, unexpired notes for this chat are used.
-//! * There is no background "dreamer" that writes notes by itself.
+//! * There is no background "dreamer" that writes notes by itself. The owner
+//!   can ask for suggestions from one chat (`suggest.rs`).
 
 use super::{CuratedNote, CurationError, CurationState, CurationTier, MemoryStore, Proposal};
 use crate::api::AppState;
@@ -46,9 +47,13 @@ pub fn routes() -> Router<AppState> {
         .route("/memory/curated/sweep", post(sweep_handler))
         .route("/memory/curated/prune", post(prune_handler))
         .route("/memory/curated/{id}/decide", post(decide_handler))
+        .route(
+            "/memory/curated/suggest",
+            post(super::suggest::suggest_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)),
+        )
 }
 
-fn error_response(e: CurationError) -> Response {
+pub(super) fn error_response(e: CurationError) -> Response {
     let status = match &e {
         CurationError::NotFound => StatusCode::NOT_FOUND,
         CurationError::Conflict(_) => StatusCode::CONFLICT,
@@ -77,7 +82,7 @@ struct ProposeReq {
 /// class, the strictest class it has actually been sent with (request
 /// toggle and gateway lock included, recorded by both send routes), and the
 /// gateway lock now. An unknown chat, or a store error, counts as Local Only.
-fn chat_privacy(state: &AppState, session_id: &str) -> String {
+pub(super) fn chat_privacy(state: &AppState, session_id: &str) -> String {
     let Ok(Some(s)) = state.db.get_session(session_id) else {
         return crate::privacy::LOCAL_ONLY.to_string();
     };
