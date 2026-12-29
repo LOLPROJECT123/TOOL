@@ -2,9 +2,6 @@
 //! providers and local engines alike. Pure functions: nothing is sent, run or
 //! repaired. A reply's calls are handed back as written, each one marked.
 
-// Not used yet: the call path that uses this follows. Remove with it.
-#![allow(dead_code)]
-
 use super::replay::{openai_stop, Stop};
 use super::tool_calls::{
     pieces, CallState, Extra, Finish, Piece, ToolCall, ToolChoice, ToolContext, MAX_REPLY_CALLS,
@@ -102,10 +99,13 @@ fn with_extras(
 /// What a reply holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplyParts {
+    /// The call path reads text and stop the way it does for every reply.
+    #[allow(dead_code)]
     pub text: Option<String>,
     pub calls: Vec<ToolCall>,
     pub finish: Finish,
     /// A declined reply has neither text nor calls.
+    #[allow(dead_code)]
     pub stop: Stop,
 }
 

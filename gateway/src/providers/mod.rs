@@ -15,6 +15,8 @@ mod airplane_tests;
 #[cfg(test)]
 mod known_value_tests;
 #[cfg(test)]
+mod tool_dispatch_tests;
+#[cfg(test)]
 mod saved_key_tests;
 #[cfg(test)]
 pub(crate) mod limits_tests;
@@ -1349,7 +1351,7 @@ pub async fn generate_completion_with_replay(
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    dispatch(req, permit, history, false, vault, warm_start, cold_load_ms).await.map(|(o, _)| o)
+    dispatch(req, permit, history, false, vault, warm_start, cold_load_ms, None).await.map(|(o, _)| o)
 }
 
 /// Session chat (#68): like `generate_completion_with_replay`, plus Claude
@@ -1365,7 +1367,7 @@ pub async fn generate_session_completion(
     warm_start: bool,
     cold_load_ms: f64,
 ) -> Result<CompletionOutcome> {
-    let (mut outcome, fp) = dispatch(req, permit, history, true, vault, warm_start, cold_load_ms).await?;
+    let (mut outcome, fp) = dispatch(req, permit, history, true, vault, warm_start, cold_load_ms, None).await?;
     if let Some(fp) = fp {
         outcome.response.metrics.prefix = Some(prefix::observe(session_id, fp));
     }
@@ -1373,6 +1375,46 @@ pub async fn generate_session_completion(
 }
 
 type Sent = (CompletionOutcome, Option<prefix::Fingerprint>);
+
+/// What a call with tools takes along and brings back (#118).
+struct ToolSlot<'a> {
+    context: &'a tool_calls::ToolContext,
+    /// Filled by the call paths that pass tools on.
+    reply: Option<tool_wire_openai::ReplyParts>,
+}
+
+/// One whole reply that may ask for tool calls. Nothing runs a tool, and the
+/// call goes down the same path as any other. A request that does not fit, or
+/// a provider that takes no tools, is refused and nothing is sent: never a
+/// call without the tools. The permit is one reserved with the tools
+/// (`spend::reserve_with_tools`).
+// No caller yet: `/v1/chat/completions` follows.
+#[allow(dead_code)]
+pub async fn generate_completion_with_tools(
+    req: &GenerationRequest,
+    tools: &tool_calls::ToolContext,
+    permit: &crate::spend::Permit,
+    vault: &SecretVault,
+    warm_start: bool,
+    cold_load_ms: f64,
+) -> Result<tool_calls::ToolOutcome> {
+    let history = replay::ReplayHistory::default();
+    let mut slot = ToolSlot { context: tools, reply: None };
+    let (outcome, _) =
+        dispatch(req, permit, &history, false, vault, warm_start, cold_load_ms, Some(&mut slot)).await?;
+    let (calls, finish) = match slot.reply {
+        Some(reply) => (reply.calls, reply.finish),
+        // Tools were asked for and the call path read no calls: passed on as
+        // an ordinary reply, it would look as if the model had made none.
+        None if !tools.is_empty() => {
+            return Err(anyhow!("TOOL could not pass the tools on to this provider, so its reply is not used."))
+        }
+        // Nothing of tools was sent: an ordinary reply.
+        None if outcome.response.metrics.cut_off => (Vec::new(), tool_calls::Finish::Length),
+        None => (Vec::new(), tool_calls::Finish::Stop),
+    };
+    Ok(tool_calls::ToolOutcome { outcome, calls, finish })
+}
 
 /// Test seam: send a paid provider's calls for one model id to a stand-in
 /// instead of the real API. The entry belongs to the thread that set it, and
@@ -1444,9 +1486,11 @@ async fn dispatch(
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
+    tools: Option<&mut ToolSlot<'_>>,
 ) -> Result<Sent> {
     crate::trace_log::call_started(req);
-    let mut sent = dispatch_untraced(req, permit, history, session_cache, vault, warm_start, cold_load_ms).await;
+    let mut sent =
+        dispatch_untraced(req, permit, history, session_cache, vault, warm_start, cold_load_ms, tools).await;
     // A refusal is settled here, once, for every caller. Nothing is awaited
     // between the reply arriving and this, so Stop cannot come in between.
     if let Err(e) = &mut sent {
@@ -1472,6 +1516,7 @@ async fn dispatch_untraced(
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
+    mut tools: Option<&mut ToolSlot<'_>>,
 ) -> Result<Sent> {
     // Spend gate (#71): claim the permit (one call per permit) and check it
     // was reserved for exactly this provider, model, endpoint and output limit.
@@ -1498,11 +1543,26 @@ async fn dispatch_untraced(
     if let Some(refusal) = privacy_refusal(req) {
         return Err(permit.named(refusal).into());
     }
+    // A request with tools that does not fit together, or for a provider that
+    // takes none, ends here, before the key is read.
+    if let Some(slot) = &tools {
+        slot.context.check(req).map_err(|why| anyhow!(why))?;
+    }
     // The key is read before the gate, so that the gate knows it already in the
     // first message after a start.
     let key_missing = is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none();
     let redacted = egress_gate(req)?;
     let req = &redacted;
+    // The same gate over what is not message text. A context that holds
+    // nothing is left out, so that the call is an ordinary one.
+    let context = match &tools {
+        Some(slot) if !slot.context.is_empty() => Some(slot.context.redacted().map_err(|why| anyhow!(why))?),
+        _ => None,
+    };
+    if context.is_none() {
+        tools = None;
+    }
+    let mut sending = context.as_ref().map(|context| ToolSlot { context, reply: None });
 
     // A paid provider without a key fails here, before the permit counts
     // the call as sent (so its reservation is released, not kept).
@@ -1529,7 +1589,9 @@ async fn dispatch_untraced(
         model_check(req, permit, route, address).await?;
     }
     // The reservation must cover the body actually sent (#101 review).
-    permit.check_input_bound(body_token_bound(req, history))?;
+    // The figure the reservation added for the tools, on the same bound.
+    let tool_part = sending.as_ref().map_or(0, |slot| crate::spend::tool_token_bound(req, slot.context));
+    permit.check_input_bound(body_token_bound(req, history).saturating_add(tool_part))?;
     // A refusal here leaves the permit unsent, so its reservation is released.
     last_look(req, permit, route.as_ref().zip(address.as_deref())).await?;
     permit.mark_sent();
@@ -1546,6 +1608,7 @@ async fn dispatch_untraced(
                 OPENAI_BASE,
                 warm_start,
                 cold_load_ms,
+                sending.as_mut(),
             )
             .await
         }
@@ -1558,6 +1621,7 @@ async fn dispatch_untraced(
                 OPENROUTER_BASE,
                 warm_start,
                 cold_load_ms,
+                sending.as_mut(),
             )
             .await
         }
@@ -1567,7 +1631,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(OPENCODE_BASE);
-            call_remote_openai_compat(req, route.as_ref(), vault, "opencode", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "opencode", base, warm_start, cold_load_ms, sending.as_mut()).await
         }
         "deepseek" => {
             let base = req
@@ -1575,7 +1639,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(DEEPSEEK_BASE);
-            call_remote_openai_compat(req, route.as_ref(), vault, "deepseek", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "deepseek", base, warm_start, cold_load_ms, sending.as_mut()).await
         }
         "minimax" => {
             let base = req
@@ -1583,7 +1647,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(MINIMAX_BASE);
-            call_remote_openai_compat(req, route.as_ref(), vault, "minimax", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "minimax", base, warm_start, cold_load_ms, sending.as_mut()).await
         }
         "qwen" => {
             let base = req
@@ -1591,7 +1655,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(QWEN_BASE);
-            call_remote_openai_compat(req, route.as_ref(), vault, "qwen", base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, "qwen", base, warm_start, cold_load_ms, sending.as_mut()).await
         }
         "bedrock" | "azure_foundry" | "databricks" => {
             let default_base = match req.provider.as_str() {
@@ -1604,7 +1668,7 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(default_base);
-            call_remote_openai_compat(req, route.as_ref(), vault, &req.provider, base, warm_start, cold_load_ms).await
+            call_remote_openai_compat(req, route.as_ref(), vault, &req.provider, base, warm_start, cold_load_ms, sending.as_mut()).await
         }
         "openai_compat" => {
             let base = req
@@ -1612,12 +1676,12 @@ async fn dispatch_untraced(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| anyhow!("Custom OpenAI-compatible provider requires an endpoint URL."))?;
-            call_remote_openai_compat(req, route.as_ref(), vault, "openai_compat", base, warm_start, cold_load_ms)
+            call_remote_openai_compat(req, route.as_ref(), vault, "openai_compat", base, warm_start, cold_load_ms, sending.as_mut())
                 .await
         }
         "ollama" | "llamacpp" | "lmstudio" | "vllm" | "basalt" | "magnitude" => {
             match &route {
-                Some(route) => call_local_openai_compat(req, route, warm_start, cold_load_ms).await,
+                Some(route) => call_local_openai_compat(req, route, warm_start, cold_load_ms, sending.as_mut()).await,
                 None => Err(anyhow!("'{}' has no local engine address.", req.provider)),
             }
         }
@@ -1626,6 +1690,9 @@ async fn dispatch_untraced(
             .map(|response| (CompletionOutcome { response, reasoning: None }, Some(openai_fingerprint(req)))),
     }?;
     label_destination(req, &mut sent.0.response.metrics);
+    if let (Some(slot), Some(sending)) = (tools, sending) {
+        slot.reply = sending.reply;
+    }
     Ok(sent)
 }
 
@@ -2169,6 +2236,7 @@ async fn call_remote_openai_compat(
     base_url: &str,
     warm_start: bool,
     cold_load_ms: f64,
+    tools: Option<&mut ToolSlot<'_>>,
 ) -> Result<Sent> {
     let api_key = vault.get_key(provider_id).ok_or_else(|| {
         anyhow!(
@@ -2179,7 +2247,10 @@ async fn call_remote_openai_compat(
 
     let base_url = remote_base(req, base_url);
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let msgs = openai_messages(req);
+    let msgs = match &tools {
+        Some(slot) => tool_wire_openai::openai_tool_messages(req, slot.context).map_err(|why| anyhow!(why))?,
+        None => openai_messages(req),
+    };
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
@@ -2218,6 +2289,9 @@ async fn call_remote_openai_compat(
     if provider_id == "openrouter" {
         payload["usage"] = serde_json::json!({ "include": true });
     }
+    if let Some(slot) = &tools {
+        tool_wire_openai::add_tool_fields(&mut payload, slot.context);
+    }
 
     // By where it goes: the address may be on the owner's own machines.
     let limit = net::answer_wait(destination(&req.provider, Some(&base_url)).is_paid());
@@ -2249,13 +2323,14 @@ async fn call_remote_openai_compat(
         )
     });
 
+    let (asked_tokens, called_tokens) = read_tools(tools, &json)?;
     let usage = cache_usage::openai_compat_usage(
         &json["usage"],
-        req.messages.iter().map(|m| approx_tokens(&m.content)).sum(),
+        req.messages.iter().map(|m| approx_tokens(&m.content)).sum::<i64>() + asked_tokens,
     );
     let in_tok = usage.input_total;
     let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
-        .unwrap_or_else(|| approx_tokens(&text));
+        .unwrap_or_else(|| approx_tokens(&text) + called_tokens);
     let speed_source = speed_source(&json["usage"]["completion_tokens"]);
     let engine_timings = engine_timings::from_reply(&req.provider, req.endpoint.as_deref(), &json);
     let cached_tok = usage.cache_read;
@@ -2305,7 +2380,7 @@ async fn call_remote_openai_compat(
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| req.model_id.clone());
-    let output_started = !text.is_empty();
+    let output_started = !text.is_empty() || called_tokens > 0;
 
     let outcome = CompletionOutcome { reasoning, response: GenerationResponse {
         text,
@@ -2340,6 +2415,32 @@ async fn call_remote_openai_compat(
     Ok((finish_call(req, outcome, stop, output_started, &api_key)?, Some(fp)))
 }
 
+/// Read the calls of a reply into `tools`. Returns what the tool part adds to
+/// the counts of a reply that reports none: tokens sent and tokens called.
+fn read_tools(tools: Option<&mut ToolSlot<'_>>, json: &serde_json::Value) -> Result<(i64, i64)> {
+    let Some(slot) = tools else {
+        return Ok((0, 0));
+    };
+    let reply = tool_wire_openai::read_reply(json, slot.context).map_err(|why| anyhow!(why))?;
+    let called = |calls: &[tool_calls::ToolCall]| -> i64 {
+        calls.iter().map(|c| approx_tokens(&c.name) + approx_tokens(&c.arguments)).sum()
+    };
+    let mut offered = serde_json::json!({});
+    tool_wire_openai::add_tool_fields(&mut offered, slot.context);
+    let earlier: i64 = slot
+        .context
+        .extras
+        .values()
+        .map(|extra| match extra {
+            tool_calls::Extra::Calls(calls) => called(calls),
+            tool_calls::Extra::ResultFor { .. } => 0,
+        })
+        .sum();
+    let counts = (approx_tokens(&offered.to_string()) + earlier, called(&reply.calls));
+    slot.reply = Some(reply);
+    Ok(counts)
+}
+
 /// Add the key of a server TOOL started, when `url` is that server (#118).
 fn hosted_auth(request: reqwest::RequestBuilder, provider: &str, url: &str) -> reqwest::RequestBuilder {
     let key = (provider == "llamacpp")
@@ -2358,26 +2459,34 @@ async fn call_local_openai_compat(
     route: &net::Route,
     warm_start: bool,
     cold_load_ms: f64,
+    tools: Option<&mut ToolSlot<'_>>,
 ) -> Result<Sent> {
     let base = user_base(req).ok_or_else(|| anyhow!("'{}' has no local engine address.", req.provider))?;
     validate_endpoint(&req.provider, &base, false)?;
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
-    let msgs = local_openai_messages(req);
+    let msgs = match &tools {
+        Some(slot) => tool_wire_openai::local_openai_tool_messages(req, slot.context).map_err(|why| anyhow!(why))?,
+        None => local_openai_messages(req),
+    };
     let fp = prefix::fingerprint_openai(&req.provider, &req.model_id, &msgs);
 
     let start = Instant::now();
     let client = route.client(net::NO_TOTAL)?;
     let limit = net::answer_wait(destination(&req.provider, Some(&base)).is_paid());
 
+    let mut payload = serde_json::json!({
+        "model": req.model_id,
+        "messages": msgs,
+        "temperature": req.temperature,
+        "max_tokens": effective_max_tokens(req),
+        "stream": false
+    });
+    if let Some(slot) = &tools {
+        tool_wire_openai::add_tool_fields(&mut payload, slot.context);
+    }
     let resp = hosted_auth(client.post(&url), &req.provider, &url)
-        .json(&serde_json::json!({
-            "model": req.model_id,
-            "messages": msgs,
-            "temperature": req.temperature,
-            "max_tokens": effective_max_tokens(req),
-            "stream": false
-        }))
+        .json(&payload)
         .timeout(limit)
         .send()
         .await.map_err(|e| net::explain(e, limit))?;
@@ -2386,7 +2495,12 @@ async fn call_local_openai_compat(
     let status = resp.status();
     let json = net::read_json(&req.provider, resp).await?;
     if !status.is_success() {
-        return Err(anyhow!("Local engine {} returned {}", endpoint_for_display(&base), status));
+        let hint = if tools.is_some() && status == reqwest::StatusCode::BAD_REQUEST {
+            ". This model or engine may not take tools."
+        } else {
+            ""
+        };
+        return Err(anyhow!("Local engine {} returned {}{hint}", endpoint_for_display(&base), status));
     }
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -2401,13 +2515,14 @@ async fn call_local_openai_compat(
     });
     let reasoning = replay::think_record(req, think);
 
+    let (asked_tokens, called_tokens) = read_tools(tools, &json)?;
     let usage = cache_usage::openai_compat_usage(
         &json["usage"],
-        req.messages.iter().map(|m| approx_tokens(&m.content)).sum(),
+        req.messages.iter().map(|m| approx_tokens(&m.content)).sum::<i64>() + asked_tokens,
     );
     let in_tok = usage.input_total;
     let out_tok = cache_usage::token_count(&json["usage"]["completion_tokens"])
-        .unwrap_or_else(|| approx_tokens(&text));
+        .unwrap_or_else(|| approx_tokens(&text) + called_tokens);
     let speed_source = speed_source(&json["usage"]["completion_tokens"]);
     let engine_timings = engine_timings::from_reply(&req.provider, req.endpoint.as_deref(), &json);
     let tok_per_sec = if elapsed_ms > 0.0 {
@@ -2416,7 +2531,7 @@ async fn call_local_openai_compat(
         0.0
     };
 
-    let output_started = !text.is_empty();
+    let output_started = !text.is_empty() || called_tokens > 0;
     let outcome = CompletionOutcome { reasoning, response: GenerationResponse {
         text,
         model_used: req.model_id.clone(),
@@ -2637,7 +2752,7 @@ mod security_tests {
             context_limit: 8192,
         };
         let route = net::route(req.endpoint.as_deref().unwrap()).await.unwrap();
-        assert!(call_local_openai_compat(&req, &route, true, 0.0).await.is_err());
+        assert!(call_local_openai_compat(&req, &route, true, 0.0, None).await.is_err());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "redirect was followed");
     }
@@ -2953,7 +3068,7 @@ mod security_tests {
         local.provider = "ollama".into();
         local.privacy_class = "local_only".into();
         let route = net::route(local.endpoint.as_deref().unwrap()).await.unwrap();
-        call_local_openai_compat(&local, &route, true, 0.0).await.expect("local call");
+        call_local_openai_compat(&local, &route, true, 0.0, None).await.expect("local call");
         let vault = mock_vault("openai_compat", "sk-test-proxy-key-0002");
         gen_compat(format!("http://{}/v1", engine), &vault)
             .await
