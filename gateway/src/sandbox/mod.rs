@@ -2918,7 +2918,11 @@ pub(crate) fn launch_in_appcontainer_opts(
     }
     // In front of the command's own output, so no later cut drops them, but
     // after the note about processes that have not ended.
-    let notes: String = git_settings.note_for_output(&out.stdout, &out.stderr).map(|n| format!("{}\n", n)).unwrap_or_default();
+    let mut notes: String = git_settings.note_for_output(&out.stdout, &out.stderr).map(|n| format!("{}\n", n)).unwrap_or_default();
+    if is_powershell(&program) {
+        notes.push_str(POWERSHELL_FOLDER_NOTE);
+        notes.push('\n');
+    }
     let at = match out.not_ended {
         true => out.stderr.iter().position(|&b| b == b'\n').map_or(out.stderr.len(), |i| i + 1),
         false => 0,
@@ -2933,6 +2937,22 @@ pub(crate) fn launch_in_appcontainer_opts(
         tool_lines: Vec::new(),
     })
 }
+
+/// Said with every result of PowerShell in the AppContainer, where its own
+/// location is not the folder the process runs in, and a script starts a
+/// program with `Start-Process` only.
+#[cfg(target_os = "windows")]
+const POWERSHELL_FOLDER_NOTE: &str =
+    "PowerShell in the sandbox doesn't start in the project folder. A program its script starts by name, with & and a path, or in a pipe doesn't run, and the script can still report success. Run the program directly as the command, or in the script use Start-Process -FilePath <full path> -ArgumentList <arguments> -NoNewWindow -Wait -PassThru -WorkingDirectory <folder>. For files, use full paths, or [Environment]::CurrentDirectory.";
+
+#[cfg(target_os = "windows")]
+fn is_powershell(program: &Path) -> bool {
+    program.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("pwsh"))
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[path = "tests/powershell_folder.rs"]
+mod powershell_folder_tests;
 
 /// The git folders and hooks one run keeps read-only, in the form its
 /// sandbox takes them. Empty for a run that keeps nothing.

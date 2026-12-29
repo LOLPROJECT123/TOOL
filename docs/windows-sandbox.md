@@ -22,6 +22,49 @@ Each command and everything it starts share these limits:
 
 If Windows does not accept the limits, the command is not run.
 
+## What a command is
+
+A command is one program with its arguments; there is no shell in between.
+
+- `|`, `&&`, `>` and the like are not understood: the program gets them as
+  ordinary arguments (unless the program you name is itself a shell). `echo`
+  and `mkdir` are run by `cmd.exe`, and are refused with such characters or
+  quotes.
+- A command given as one line is split at spaces. Quotes do not group words;
+  they are passed on as typed. A background command takes its arguments as a
+  list, so a space stays inside its argument there.
+- Only `.exe` and `.com` programs are found. `.cmd` and `.bat` programs, such
+  as `npm`, are not.
+- PowerShell doesn't start in the project folder. For files, use full paths, or
+  `[Environment]::CurrentDirectory`.
+- A program a PowerShell script starts by name, with `&` and a path, or in a
+  pipe doesn't run. The script can still report success.
+- Two ways work. Run the program directly as the command. Or, in the script:
+
+  ```powershell
+  $p = Start-Process -FilePath <full path of the program> -ArgumentList <arguments> `
+    -NoNewWindow -Wait -PassThru -WorkingDirectory <folder>
+  $p.ExitCode
+  ```
+- TOOL says this with each PowerShell result, except that of a foreground
+  command stopped at its time limit.
+
+## Node.js
+
+Tried with Node.js 26.15.0.
+
+- `node --version` and `node -e` run.
+- A script file doesn't start without options. It runs as
+  `node --preserve-symlinks --preserve-symlinks-main script.js`.
+- Node's own tests run as
+  `node --preserve-symlinks --preserve-symlinks-main --test --test-isolation=none`.
+  Without `--test-isolation=none` they don't finish.
+- `npm` doesn't work.
+- Starting other programs from a Node script mostly doesn't work: starting
+  `node` fails, and a start that captures the program's output (the usual way)
+  doesn't finish. Starting `cmd.exe` with `stdio` set to `inherit` or `ignore`
+  did work.
+
 ## What was tested
 
 The check decides on your computer. This is only what has been seen.
