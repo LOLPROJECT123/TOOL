@@ -71,6 +71,15 @@ pub(crate) struct GitAt {
     git_dir: Option<PathBuf>,
 }
 
+/// The same kind and the paths exactly as written: `Path`'s own comparison
+/// would also take `a/./b` and `a/b/` for `a/b`.
+impl PartialEq for GitAt {
+    fn eq(&self, other: &Self) -> bool {
+        let git_dir = |at: &Self| at.git_dir.as_ref().map(|g| g.as_os_str().to_owned());
+        self.dir.as_os_str() == other.dir.as_os_str() && git_dir(self) == git_dir(other)
+    }
+}
+
 impl GitAt {
     /// The repository itself (its `.git` is discovered as usual).
     pub(crate) fn repo(dir: &Path) -> Self {
@@ -976,10 +985,32 @@ fn git_config_read(dir: Option<(&GitAt, Option<&Checked>, &[String])>, scope: &[
 /// which the hardened commands otherwise ignore: line-ending handling and
 /// `safe.directory` (see `safe_directory_for`). Plus the names of global filter drivers (Git LFS,
 /// git-crypt, ...), which are NOT applied and are reported to the user.
+/// A line-ending setting is passed on only where the repository and the
+/// worktree set none of their own (`RepoSays::line_ends`).
 struct GlobalCarryover {
     overrides: Vec<String>,
     safe_directories: Vec<String>,
     filter_names: Vec<String>,
+}
+
+/// The line-ending settings that are carried over, and the values taken.
+const LINE_END_SETTINGS: [(&str, &[&str]); 2] =
+    [("core.autocrlf", &["true", "false", "input"]), ("core.eol", &["lf", "crlf", "native"])];
+
+#[cfg(test)]
+thread_local! {
+    /// Carried line-ending settings for this thread, in place of this
+    /// computer's own.
+    static CARRIED_LINE_ENDS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `key=value` for each line-ending setting of the user's own config.
+fn carried_line_ends() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(carried) = CARRIED_LINE_ENDS.with_borrow(Clone::clone) {
+        return carried;
+    }
+    global_carryover().overrides.clone()
 }
 
 /// A read of the user's own global or system config; `None` carries nothing.
@@ -992,12 +1023,13 @@ fn global_carryover() -> &'static GlobalCarryover {
     CARRY.get_or_init(|| {
         let mut overrides = Vec::new();
         let mut filter_names = Vec::new();
-        for (key, allowed) in [("core.autocrlf", &["true", "false", "input"][..]), ("core.eol", &["lf", "crlf", "native"][..])] {
+        for (key, allowed) in LINE_END_SETTINGS {
             // Global overrides system, as in git.
             for scope in ["--global", "--system"] {
                 if let Some(v) = global_read(scope, &["--get", key]) {
                     let v = v.trim().to_ascii_lowercase();
                     if allowed.contains(&v.as_str()) {
+                        // `-c` wins over the repository: see `hardened_git_from`.
                         overrides.push(format!("{}={}", key, v));
                     }
                     break;
@@ -1030,11 +1062,22 @@ fn filter_name_of(key: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Program-starting config git would read in `dir` (with that worktree's
-/// conditional includes and `config.worktree`): the filter driver names to
-/// empty, or `Err` (refuse) for anything that cannot be neutralised:
-/// config-based hooks (`hook.<name>.command`, which ignore core.hooksPath),
-/// unreadable config, or non-UTF-8 names.
+/// What the repository's own settings say that a hardened call has to heed.
+#[derive(Debug, Clone, Default)]
+struct RepoSays {
+    /// Filter driver names, to empty.
+    filters: Vec<String>,
+    /// Of `LINE_END_SETTINGS`, the keys set by the repository or the worktree
+    /// (their included files too). git reads those itself.
+    line_ends: Vec<String>,
+}
+
+/// What git would read in `dir` (with that worktree's conditional includes
+/// and `config.worktree`): program-starting config as the filter driver names
+/// to empty, or `Err` (refuse) for anything that cannot be neutralised
+/// (config-based hooks, `hook.<name>.command`, which ignore core.hooksPath;
+/// unreadable config; non-UTF-8 names), and which line-ending settings it has
+/// of its own.
 #[cfg(test)]
 fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
     repo_filter_drivers_at(&GitAt::repo(dir))
@@ -1043,10 +1086,10 @@ fn repo_filter_drivers(dir: &Path) -> std::result::Result<Vec<String>, String> {
 #[cfg(test)]
 fn repo_filter_drivers_at(at: &GitAt) -> std::result::Result<Vec<String>, String> {
     let checked = check_repository(at, &mut Folders::default())?;
-    read_filter_drivers(at, checked.as_ref(), &global_carryover().safe_directories, &hardened_git_env())
+    read_filter_drivers(at, checked.as_ref(), &global_carryover().safe_directories, &hardened_git_env()).map(|says| says.filters)
 }
 
-fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], env: &[(String, String)]) -> std::result::Result<Vec<String>, String> {
+fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], env: &[(String, String)]) -> std::result::Result<RepoSays, String> {
     // Every key, each with its scope: a key from the repository itself shows
     // that git really read its config. Without that, "no filters" would not
     // mean anything.
@@ -1055,9 +1098,14 @@ fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], e
     let text = String::from_utf8_lossy(&out);
     let fields: Vec<&str> = text.split_terminator('\0').collect();
     let (mut names, mut keys, mut read) = (Vec::new(), Vec::new(), false);
+    let mut line_ends = Vec::new();
     for pair in fields.chunks_exact(2) {
         let key = pair[1].trim_matches(['\n', '\r']);
-        read |= matches!(pair[0], "local" | "worktree");
+        let own = matches!(pair[0], "local" | "worktree");
+        read |= own;
+        if own && LINE_END_SETTINGS.iter().any(|(k, _)| *k == key) {
+            line_ends.push(key.to_string());
+        }
         if key.starts_with("filter.") || key.starts_with("hook.") {
             // Such a name could not be overridden reliably.
             if key.contains(char::REPLACEMENT_CHARACTER) {
@@ -1082,7 +1130,7 @@ fn read_filter_drivers(at: &GitAt, checked: Option<&Checked>, safe: &[String], e
     }
     names.sort();
     names.dedup();
-    Ok(names)
+    Ok(RepoSays { filters: names, line_ends })
 }
 
 #[cfg(test)]
@@ -1091,13 +1139,13 @@ thread_local! {
     pub(crate) static FILTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The filter driver names of one repository, for calls that follow each
-/// other. git reads them before the first of those calls, and again when the
-/// repository's settings files are not the bytes they were then. Where the
-/// settings include another file, which may depend on the branch, git reads
-/// them before every call.
+/// The filter driver names (and own line-ending settings) of one repository,
+/// for calls that follow each other. git reads them before the first of those
+/// calls, and again when the repository's settings files are not the bytes they
+/// were then. Where the settings include another file, which may depend on the
+/// branch, git reads them before every call.
 #[derive(Default)]
-pub(crate) struct FilterList(std::cell::RefCell<Option<(SettingsBytes, Vec<String>)>>);
+pub(crate) struct FilterList(std::cell::RefCell<Option<(SettingsBytes, RepoSays)>>);
 
 /// The repository's `config` and `config.worktree`.
 type SettingsBytes = [Option<String>; 2];
@@ -1112,19 +1160,19 @@ fn settings_bytes(at: &GitAt) -> Option<SettingsBytes> {
 }
 
 impl FilterList {
-    fn names(&self, at: &GitAt, read: impl FnOnce() -> std::result::Result<Vec<String>, String>) -> std::result::Result<Vec<String>, String> {
+    fn names(&self, at: &GitAt, read: impl FnOnce() -> std::result::Result<RepoSays, String>) -> std::result::Result<RepoSays, String> {
         // Taken before git reads: a change meanwhile shows at the next call.
         let now = settings_bytes(at);
-        if let (Some(now), Some((then, names))) = (&now, &*self.0.borrow()) {
+        if let (Some(now), Some((then, says))) = (&now, &*self.0.borrow()) {
             if now == then {
-                return Ok(names.clone());
+                return Ok(says.clone());
             }
         }
         #[cfg(test)]
         FILTER_READS.set(FILTER_READS.get() + 1);
-        let names = read()?;
-        *self.0.borrow_mut() = now.map(|now| (now, names.clone()));
-        Ok(names)
+        let says = read()?;
+        *self.0.borrow_mut() = now.map(|now| (now, says.clone()));
+        Ok(says)
     }
 }
 
@@ -1172,33 +1220,38 @@ fn hardened_git_ctx(run: &GitAt, ctx: &[&GitAt]) -> Result<(Command, Vec<String>
 /// `hardened_git_ctx` with the user's `safe.directory` entries and extra
 /// environment given by the caller (tests).
 fn hardened_git_with(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[(String, String)]) -> Result<(Command, Vec<String>)> {
-    hardened_git_from(run, ctx, safe, extra_env, None)
+    hardened_git_from(run, run, ctx, safe, extra_env, None)
 }
 
 /// `hardened_git_with`, the filter names taken from `list` where one is
-/// given. `list` is of one repository: `ctx` holds that one only.
-fn hardened_git_from(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[(String, String)], list: Option<&FilterList>) -> Result<(Command, Vec<String>)> {
+/// given. `list` is of one repository: `ctx` holds that one only. `files` is
+/// the worktree whose files git checks, so whose own line-ending settings
+/// count. `run` and `files` are both in `ctx`.
+fn hardened_git_from(run: &GitAt, files: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[(String, String)], list: Option<&FilterList>) -> Result<(Command, Vec<String>)> {
     let not_run = |e: String| anyhow!("Not run: {}.", e);
     let mut read_env = hardened_git_env();
     read_env.extend_from_slice(extra_env);
     let mut filters = Vec::new();
-    let mut of_run = None;
+    let (mut of_run, mut own_line_ends) = (None, None);
     let mut folders = Folders::default();
     for d in ctx {
         let checked = check_repository(d, &mut folders).map_err(not_run)?;
         let read = || read_filter_drivers(d, checked.as_ref(), safe, &read_env);
-        let names = match list {
+        let says = match list {
             Some(list) => list.names(d, read),
             None => read(),
         };
-        filters.extend(names.map_err(not_run)?);
-        if std::ptr::eq(*d, run) {
+        let says = says.map_err(not_run)?;
+        filters.extend(says.filters);
+        if *d == files {
+            own_line_ends = Some(says.line_ends);
+        }
+        if *d == run {
             of_run = Some(checked);
         }
     }
-    let checked = match of_run {
-        Some(checked) => checked,
-        None => check_repository(run, &mut folders).map_err(not_run)?,
+    let (Some(checked), Some(own_line_ends)) = (of_run, own_line_ends) else {
+        return Err(not_run("the settings of the folder it works on were not read".into()));
     };
     filters.sort();
     filters.dedup();
@@ -1211,7 +1264,12 @@ fn hardened_git_from(run: &GitAt, ctx: &[&GitAt], safe: &[String], extra_env: &[
         .envs(extra_env.iter().cloned())
         .arg("--no-pager");
     place_git(&mut cmd, run, checked.as_ref(), safe);
-    for kv in hardened_git_overrides().into_iter().chain(global_carryover().overrides.iter().cloned()) {
+    // `-c` wins over the repository's config, so a carried line-ending setting
+    // is left out where the repository has its own, as git orders them.
+    let carried = carried_line_ends().into_iter().filter(|kv| {
+        !own_line_ends.iter().any(|key| kv.split_once('=').is_some_and(|(k, _)| k == key))
+    });
+    for kv in hardened_git_overrides().into_iter().chain(carried) {
         cmd.arg("-c").arg(kv);
     }
     // `-c` splits at the first '=', so names containing one go through
@@ -1244,7 +1302,7 @@ pub(crate) fn hardened_git(at: &GitAt) -> Result<Command> {
 /// `hardened_git` for one of several calls in the same repository that follow
 /// each other, with their `list`. The repository is checked for every call.
 pub(crate) fn hardened_git_listed(at: &GitAt, list: &FilterList) -> Result<Command> {
-    hardened_git_from(at, &[at], &global_carryover().safe_directories, &[], Some(list)).map(|(c, _)| c)
+    hardened_git_from(at, at, &[at], &global_carryover().safe_directories, &[], Some(list)).map(|(c, _)| c)
 }
 
 /// The command that prints every `core.hooksPath` in force for `folder`, one
@@ -1899,8 +1957,10 @@ pub fn remove_worktree(repo_path: &Path, task_id: &str, force: bool) -> Result<O
         restore_dotgit(repo_path, &wt_path).context("could not restore the worktree's .git file")?;
         let wt_at = worktree_git_at(repo_path, &wt_path)?;
         // `worktree remove` checks the target worktree for changes (running
-        // its clean filters), so its config is read in its context too.
-        let (mut cmd, _) = hardened_git_ctx(&repo_at, &[&repo_at, &wt_at])?;
+        // its clean filters), so its config is read in its context too, and
+        // its own line-ending settings are the ones that count.
+        let safe = &global_carryover().safe_directories;
+        let (mut cmd, _) = hardened_git_from(&repo_at, &wt_at, &[&repo_at, &wt_at], safe, &[], None)?;
         cmd.args(["worktree", "remove"]);
         if force {
             cmd.arg("--force");
@@ -2735,6 +2795,10 @@ mod diagnostics_tests;
 
 #[cfg(test)]
 mod git_guard_tests;
+
+#[cfg(test)]
+#[path = "line_ends_tests.rs"]
+mod line_ends_tests;
 
 #[cfg(test)]
 #[path = "followup_tests.rs"]
