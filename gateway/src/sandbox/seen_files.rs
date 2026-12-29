@@ -1,18 +1,20 @@
-//! An agent's `file_write` replaces only what that agent read.
+//! An agent's `file_write` replaces only what that agent read, and its
+//! `file_edit` is refused when the file changed since it was read.
 //!
 //! For each file an agent reads, this keeps the SHA-256 of the bytes it was
 //! shown, under its chat and its server-derived name. A write over an existing
 //! file needs a record that still matches the file, so the agent is refused
 //! when it has not read the file, or the file changed since, whoever changed
-//! it. The owner, Code Mode and spec changes are never refused here. Commands in
-//! the sandbox and other programs are not held back.
+//! it. An edit needs no record, but one that no longer matches refuses it. The
+//! owner, Code Mode and spec changes are never refused here. Commands in the
+//! sandbox and other programs are not held back.
 //!
-//! The records are in memory only: after a restart an agent reads again, and no
-//! hash of a file is stored in the database. The check is made before the owner
-//! is asked (`before_asking`) and again at the write (`may_replace`), under the
-//! one-writer-at-a-time turn of `git_guard::turn`. Anything that later copies
-//! files into a workspace (for example applying an agent's worktree) must take
-//! the same turn.
+//! The records are in memory only: after a restart an earlier read is not
+//! known, and no hash of a file is stored in the database. The check is made
+//! before the owner is asked (`before_asking`) and again at the write
+//! (`may_replace`, `stale_edit`), under the one-writer-at-a-time turn of
+//! `git_guard::turn`. Anything that later copies files into a workspace (for
+//! example applying an agent's worktree) must take the same turn.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -20,7 +22,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use super::git_guard::{self, Over};
 use super::project_files::{self, Missing};
-use super::{redact_persisted, split_file_write, ToolExecRequest};
+use super::{redact_persisted, split_file_write, EditCommand, ToolExecRequest};
 
 /// Records kept for one agent; the oldest is forgotten and the file is read again.
 pub const MAX_PER_AGENT: usize = 256;
@@ -135,17 +137,34 @@ pub(super) fn not_read(name: &str) -> String {
 }
 
 pub(super) fn changed(name: &str) -> String {
-    format!("{} changed since you read it. Read it again, then write. Nothing was changed.", redact_persisted(name))
+    format!("{} changed since you read it. Read it again, then try again. Nothing was changed.", redact_persisted(name))
 }
 
-/// An agent's `file_write` that would be refused at the write, seen before the
-/// owner is asked and before an approval is used up: `(status, reason)`. A path
-/// that cannot be resolved or read is left to the write to answer.
+/// Why an edit worked out from `from` is refused: the caller read this file and
+/// that is not what it read. A file it has no record of is not refused.
+pub(super) fn stale_edit(req: &ToolExecRequest, resolved: &Path, from: &[u8]) -> Option<String> {
+    let seen = record(req, resolved)?;
+    let name = resolved.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    (Some(seen) != hash(from)).then(|| changed(&name))
+}
+
+/// An agent's `file_write` or `file_edit` that would be refused at the write,
+/// seen before the owner is asked and before an approval is used up:
+/// `(status, reason)`. A path that cannot be resolved or read is left to the
+/// write to answer.
 pub(super) fn before_asking(workspace: &Path, req: &ToolExecRequest) -> Option<(&'static str, String)> {
-    if req.tool_name != "file_write" || !is_agent(req) {
+    if !is_agent(req) {
         return None;
     }
-    let (raw_path, _) = split_file_write(&req.command);
+    let edited;
+    let (raw_path, needs_read) = match req.tool_name.as_str() {
+        "file_write" => (split_file_write(&req.command).0, true),
+        "file_edit" => {
+            edited = serde_json::from_str::<EditCommand>(&req.command).ok()?.path;
+            (edited.as_str(), false)
+        }
+        _ => return None,
+    };
     if git_guard::names_git_data(raw_path) {
         return None;
     }
@@ -154,9 +173,9 @@ pub(super) fn before_asking(workspace: &Path, req: &ToolExecRequest) -> Option<(
     let now = git_guard::hash_now(&target).ok()??;
     let name = target.real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     match record(req, &target.real) {
-        None => Some(("blocked_not_read", not_read(&name))),
+        None if needs_read => Some(("blocked_not_read", not_read(&name))),
         Some(seen) if seen != now => Some(("blocked_file_changed", changed(&name))),
-        Some(_) => None,
+        None | Some(_) => None,
     }
 }
 

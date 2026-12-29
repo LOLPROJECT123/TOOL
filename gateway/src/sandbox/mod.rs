@@ -517,6 +517,12 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
         Err(NotOpened::Failed(err)) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
     let (n, updated, carried) = crate::egress::replace_visible(&src, &e.old_string, &e.new_string, e.replace_all);
+    // A changed file is the answer, before anything about `old_string`.
+    if n == 0 || (n > 1 && !e.replace_all) {
+        if let Some(why) = seen_files::stale_edit(req, &first.real, src.as_bytes()) {
+            return effect_err("blocked_file_changed", why);
+        }
+    }
     if n == 0 && git_guard::holds_placeholder(&e.old_string) {
         return effect_err("error", "old_string holds a placeholder. Use only the text beside it.".into());
     }
@@ -543,6 +549,10 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
         }
         Err(NotOpened::Failed(err)) => return effect_err("error", format!("Failed to write file: {}", err)),
     };
+    // Under the turn, so an edit just made is noted before this looks.
+    if let Some(why) = seen_files::stale_edit(req, &target.real, src.as_bytes()) {
+        return effect_err("blocked_file_changed", why);
+    }
     match git_guard::write_edit_at(&turn, &target, updated.as_bytes(), &src, typed_mark, &carried) {
         Ok(()) => {
             seen_files::note_edit(req, &target.real, src.as_bytes(), updated.as_bytes());
@@ -3748,8 +3758,8 @@ pub(crate) fn authorize(
     let expected_summary = expected_action_summary(req, &audit_cmd, head);
 
     if needs_approval {
-        // An agent's write that cannot happen is refused here: the owner is not
-        // asked, and an approval already given is not used up.
+        // An agent's write or edit that cannot happen is refused here: the owner
+        // is not asked, and an approval already given is not used up.
         if let Some((status, reason)) = seen_files::before_asking(workspace_dir, req) {
             let audit_id = db.record_audit(
                 &req.session_id,
