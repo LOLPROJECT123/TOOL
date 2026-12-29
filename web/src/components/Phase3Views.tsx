@@ -206,7 +206,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
               style={{ maxWidth: 130 }}
               value={approvalCode}
               onChange={(e) => setApprovalCode(e.target.value)}
-              placeholder="Code (e.g. A3F9)"
+              placeholder="8-character code"
             />
             <button id="sandbox-run-btn" className="btn primary" onClick={() => runExec()} disabled={running}>
               {running ? 'Running…' : 'Execute'}

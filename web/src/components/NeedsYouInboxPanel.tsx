@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { NoticesSection } from './notices/NoticesSection';
+import { WaitingRequests } from './WaitingRequests';
 import { lists, readNote, useRead } from './readOrSay';
 
 interface InboxCard {
@@ -413,6 +414,8 @@ export const NeedsYouInboxPanel: React.FC = () => {
       </div>
 
       <NoticesSection />
+
+      <WaitingRequests onDecided={() => void loadInbox()} />
 
       {readNote([['the inbox', inbox], ['the overview of chats', overview]], !!inbox.problem && activeCards.length > 0)}
       {lanes.length > 0 && <LanesView lanes={lanes} />}
