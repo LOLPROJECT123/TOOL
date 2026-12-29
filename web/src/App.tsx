@@ -2469,7 +2469,7 @@ export default function App() {
         )}
         {tab === 'context' && (
           <div style={{ flex: 1, overflowY: 'auto' }}>
-            <ContextPanel sessionId={activeSessionId} />
+            <ContextPanel sessionId={activeSessionId} events={events} />
             <TracePanel sessionId={activeSessionId} />
           </div>
         )}
