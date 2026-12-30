@@ -171,6 +171,9 @@ export interface EventRecord {
     tokens_after?: number;
     bytes_offloaded?: number;
     verified?: boolean;
+    edited?: boolean;
+    edited_at?: string;
+    edited_by?: string;
   };
   pinned: boolean;
   compacted: boolean;
