@@ -1,6 +1,6 @@
 //! Owner-only, read-only routes for the Context tab.
 
-use super::{evidence, store};
+use super::{compaction_metrics, evidence, store};
 use crate::api::AppState;
 use crate::principal::{OwnerOnly, OwnerPrincipal, Principal};
 use crate::runtime::offload;
@@ -24,6 +24,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/sessions/{id}/context", get(turns))
         .route("/sessions/{id}/context/tucked", get(tucked))
+        .route("/sessions/{id}/context/compaction-metrics", get(compaction_metrics_route))
 }
 
 #[derive(Deserialize)]
@@ -55,6 +56,24 @@ fn answer(result: anyhow::Result<Value>) -> Response {
         Ok(v) => Json(v).into_response(),
         Err(e) => {
             tracing::warn!(error = %e, "context view: read failed");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, UNREADABLE)
+        }
+    }
+}
+
+/// Metadata-only summary of reversible compaction for one session.
+async fn compaction_metrics_route(
+    _owner: OwnerOnly,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Err(r) = known(&state, &session_id) {
+        return r;
+    }
+    match compaction_metrics::summarize_session(&state.db, &session_id) {
+        Ok(metrics) => Json(metrics).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "context view: compaction metrics read failed");
             fail(StatusCode::INTERNAL_SERVER_ERROR, UNREADABLE)
         }
     }

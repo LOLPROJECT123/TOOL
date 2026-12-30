@@ -5,6 +5,7 @@
 //! text is stored. Recording happens beside the chat: it never changes the
 //! request, and a failed write is only logged.
 
+pub mod compaction_metrics;
 pub mod compose;
 pub mod evidence;
 pub mod routes;
@@ -12,6 +13,8 @@ pub mod store;
 
 #[cfg(test)]
 mod answer_tests;
+#[cfg(test)]
+mod compaction_metrics_tests;
 #[cfg(test)]
 mod tests;
 
