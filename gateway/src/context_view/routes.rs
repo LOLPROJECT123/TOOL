@@ -70,10 +70,15 @@ async fn compaction_metrics_route(
     if let Err(r) = known(&state, &session_id) {
         return r;
     }
-    match compaction_metrics::summarize_session(&state.db, &session_id) {
-        Ok(metrics) => Json(metrics).into_response(),
-        Err(e) => {
+    let read = tokio::task::spawn_blocking(move || compaction_metrics::summarize_session(&state.db, &session_id)).await;
+    match read {
+        Ok(Ok(metrics)) => Json(metrics).into_response(),
+        Ok(Err(e)) => {
             tracing::warn!(error = %e, "context view: compaction metrics read failed");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, UNREADABLE)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "context view: compaction metrics task failed");
             fail(StatusCode::INTERNAL_SERVER_ERROR, UNREADABLE)
         }
     }

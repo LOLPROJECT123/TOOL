@@ -43,12 +43,13 @@ pub struct CompactionMetrics {
     /// `tokens_after_total / tokens_before_total` when `tokens_before_total > 0`,
     /// otherwise `None`.
     pub compression_ratio: Option<f64>,
-    /// Count of active snapshots whose current `summary_event_id` payload has
-    /// `edited == true`.
+    /// Count of active snapshots whose current `summary_event_id` event is
+    /// uncompacted (`compacted = 0`) and has `edited == true`.
     pub edited_summaries_count: u64,
     /// `true` when `active_snapshots + restored_snapshots == total_snapshots`
-    /// AND every active v2 snapshot's `compaction_members` count matches its
-    /// active summary event's `events_compacted` AND `blob_ids.len()`.
+    /// AND every active snapshot with a non-null `format` has `format == "v2"`,
+    /// at least one member in `compaction_members`, and a summary event whose
+    /// `events_compacted` and `blob_ids.len()` both match that member count.
     pub reconciled: bool,
 }
 
@@ -124,39 +125,42 @@ pub fn summarize_session(db: &Database, session_id: &str) -> Result<CompactionMe
             let member_count = u64::try_from(member_count_raw).unwrap_or(0);
             total_events_compacted = total_events_compacted.saturating_add(member_count);
 
-            let is_v2 = snap.format.as_deref() == Some("v2");
-            let payload_json: Option<String> = match snap.summary_event_id.as_deref() {
+            let summary_row: Option<(String, bool)> = match snap.summary_event_id.as_deref() {
                 Some(ev_id) => conn
                     .query_row(
-                        "SELECT payload_json FROM events WHERE id = ?1 AND session_id = ?2",
+                        "SELECT payload_json, compacted FROM events WHERE id = ?1 AND session_id = ?2",
                         params![ev_id, session_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
                     )
                     .optional()?,
                 None => None,
             };
 
-            let parsed = payload_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let (parsed, summary_compacted) = match summary_row {
+                Some((raw, compacted)) => (serde_json::from_str::<Value>(&raw).ok(), compacted),
+                None => (None, true),
+            };
 
-            if is_v2 {
-                let matches = parsed.as_ref().is_some_and(|p| {
-                    let recorded_events = non_neg_i64(p.get("events_compacted"))
-                        .and_then(|n| u64::try_from(n).ok());
-                    let recorded_blobs = p
-                        .get("blob_ids")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len() as u64);
-                    recorded_events == Some(member_count) && recorded_blobs == Some(member_count)
-                });
+            if snap.format.is_some() {
+                let is_v2 = snap.format.as_deref() == Some("v2");
+                let matches = is_v2
+                    && member_count > 0
+                    && parsed.as_ref().is_some_and(|p| {
+                        let recorded_events = non_neg_i64(p.get("events_compacted"))
+                            .and_then(|n| u64::try_from(n).ok());
+                        let recorded_blobs = p
+                            .get("blob_ids")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64);
+                        recorded_events == Some(member_count) && recorded_blobs == Some(member_count)
+                    });
                 if !matches {
                     all_active_v2_reconciled = false;
                 }
             }
 
             if let Some(p) = parsed.as_ref() {
-                if p.get("edited").and_then(Value::as_bool) == Some(true) {
+                if !summary_compacted && p.get("edited").and_then(Value::as_bool) == Some(true) {
                     edited_summaries_count = edited_summaries_count.saturating_add(1);
                 }
                 if let (Some(before), Some(after)) = (

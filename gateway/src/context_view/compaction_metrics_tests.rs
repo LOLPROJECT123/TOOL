@@ -269,3 +269,113 @@ async fn unknown_session_returns_not_found() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn multi_round_compaction_does_not_double_count_retired_edited_summary() {
+    let e = env();
+    let sid = new_session(&e);
+    seed_turns(&e, &sid, 10, 40);
+
+    let first = maybe_compact(&e.db, &sid, &CompactOptions::new(4096, 0.5, true))
+        .unwrap()
+        .expect("first compaction should run");
+    let owner = Principal::Owner(OwnerPrincipal { session_id: Some(sid.clone()) });
+    offload::edit_compaction_summary(&e.db, &first.snapshot_id, Some(&sid), MARKER_EDIT, &owner).unwrap();
+    assert_eq!(summarize_session(&e.db, &sid).unwrap().edited_summaries_count, 1);
+
+    // Add more turns and run a second compaction that folds the first edited summary in.
+    seed_turns(&e, &sid, 8, 40);
+    let second = maybe_compact(&e.db, &sid, &CompactOptions::new(4096, 0.5, true))
+        .unwrap()
+        .expect("second compaction should run");
+
+    let after_fold = summarize_session(&e.db, &sid).unwrap();
+    assert_eq!(after_fold.active_snapshots, 2);
+    assert_eq!(after_fold.edited_summaries_count, 0, "retired edited summary must not be counted");
+    assert_eq!(after_fold.reconciled, true);
+
+    // Edit the new active summary: only the active one should be counted.
+    offload::edit_compaction_summary(&e.db, &second.snapshot_id, Some(&sid), MARKER_EDIT, &owner).unwrap();
+    let after_second_edit = summarize_session(&e.db, &sid).unwrap();
+    assert_eq!(after_second_edit.active_snapshots, 2);
+    assert_eq!(after_second_edit.edited_summaries_count, 1);
+    assert_eq!(after_second_edit.reconciled, true);
+}
+
+#[tokio::test]
+async fn unknown_format_and_zero_member_v2_snapshot_report_unreconciled() {
+    // Unknown non-null format.
+    let e1 = env();
+    let sid1 = new_session(&e1);
+    e1.db
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO compaction_snapshots (id, session_id, through_seq, summary_json, undone, created_at, format)
+                 VALUES ('snap-unknown-fmt', ?1, 0, '{}', 0, '2026-01-01T00:00:00Z', 'v99')",
+                params![sid1],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let m1 = summarize_session(&e1.db, &sid1).unwrap();
+    assert_eq!(m1.active_snapshots, 1);
+    assert_eq!(m1.reconciled, false);
+
+    // 0-member v2 snapshot whose summary claims 0 events and 0 blobs.
+    let e2 = env();
+    let sid2 = new_session(&e2);
+    let sev = e2
+        .db
+        .append_event(
+            &sid2,
+            "system",
+            "auto_compactor",
+            "compaction_summary",
+            json!({
+                "snapshot_id": "snap-empty-v2",
+                "events_compacted": 0,
+                "blob_ids": [],
+                "tokens_before": 100,
+                "tokens_after": 10,
+                "text": MARKER_MSG,
+            }),
+            false,
+        )
+        .unwrap();
+    e2.db
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO compaction_snapshots (id, session_id, through_seq, summary_json, undone, created_at, format, summary_event_id)
+                 VALUES ('snap-empty-v2', ?1, 0, '{}', 0, '2026-01-01T00:00:00Z', 'v2', ?2)",
+                params![sid2, sev.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let m2 = summarize_session(&e2.db, &sid2).unwrap();
+    assert_eq!(m2.active_snapshots, 1);
+    assert_eq!(m2.reconciled, false);
+}
+
+#[tokio::test]
+async fn db_error_returns_500_without_leaking_details() {
+    let e = env();
+    let sid = new_session(&e);
+    e.db.with_conn(|c| {
+        c.execute_batch("DROP TABLE compaction_snapshots;")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (status, body) = get_raw(
+        &e.app,
+        &format!("/api/sessions/{sid}/context/compaction-metrics"),
+        ROOT,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!body.contains("compaction_snapshots"), "SQL table name leaked: {body}");
+    assert!(!body.contains("no such table"), "SQL error message leaked: {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"], "Could not read the context records.");
+}
