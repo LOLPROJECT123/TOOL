@@ -11,9 +11,10 @@ use crate::sandbox::redact_persisted;
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 const RECORDED_NAME_CHARS: usize = 80;
 
 const SCHEMA_SQL: &str = "
@@ -55,6 +56,7 @@ pub(in crate::hands) struct SqliteRecord {
 impl SqliteRecord {
     pub(in crate::hands) fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         Self::from_conn(conn)
     }
 
@@ -109,6 +111,25 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA_SQL)
 }
 
+fn cap_element_name(redacted: &str, max_chars: usize) -> String {
+    let mut capped: String = redacted.chars().take(max_chars).collect();
+    if capped.len() < redacted.len() {
+        if let Some(pos) = capped.rfind("[REDACTED_") {
+            if !capped[pos..].contains(']') {
+                capped.truncate(pos);
+            }
+        } else if let Some(pos) = capped.rfind('[') {
+            let tail = &capped[pos..];
+            if !tail.contains(']')
+                && ("[REDACTED_SECRET]".starts_with(tail) || "[REDACTED_CANARY]".starts_with(tail))
+            {
+                capped.truncate(pos);
+            }
+        }
+    }
+    capped
+}
+
 fn unix_ms(at: SystemTime) -> Result<i64, ()> {
     let ms = at.duration_since(UNIX_EPOCH).map_err(|_| ())?.as_millis();
     i64::try_from(ms).map_err(|_| ())
@@ -161,9 +182,10 @@ impl Record for SqliteRecord {
         let program = redact_persisted(&step.program);
         let (element_kind, element_name) = match &step.element {
             Some((kind, name)) => {
-                // Redact before truncating so a secret near the boundary is still caught.
+                // Redact before truncating so a secret near the boundary is still caught,
+                // and avoid leaving a clipped `[REDACTED_...` marker at the cut.
                 let redacted = redact_persisted(name);
-                let capped: String = redacted.chars().take(RECORDED_NAME_CHARS).collect();
+                let capped = cap_element_name(&redacted, RECORDED_NAME_CHARS);
                 (Some(kind_word(*kind)), Some(capped))
             }
             None => (None, None),

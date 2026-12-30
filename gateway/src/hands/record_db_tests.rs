@@ -279,3 +279,44 @@ fn migration_is_idempotent_and_preserves_existing_rows() {
     assert_eq!(rows[0].id, row.id.to_string());
     assert_eq!(rows[0].outcome.as_deref(), Some("done"));
 }
+
+#[test]
+fn gate_redacts_secret_crossing_80_char_boundary_before_truncation() {
+    let record = Arc::new(SqliteRecord::open_in_memory().unwrap());
+    let (clock, watch, desk, sign, mut session) = sqlite_rig(record.clone());
+    let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz1234";
+    // Prefix of 72 chars + space places `sk-proj-` across chars 73..81 (crossing 80).
+    let pane_name = format!("{} {secret}", "p".repeat(72));
+    desk.change(|w| {
+        let mut pane = element(10, Kind::Pane, &pane_name);
+        pane.can.scroll = true;
+        w.elements.push(pane);
+    });
+    bring_on(&clock, &watch, &desk, &sign, &mut session);
+
+    let look = session.newest_look().unwrap();
+    let el = look.elements.iter().find(|e| e.name == pane_name).unwrap().short.clone();
+    let scroll = Step::Scroll { target: Target::Seen { look: look.number, el }, dir: Dir::Down };
+
+    Gate.step(&mut session, &desk, &*watch, &scroll).unwrap();
+    let rows = record.list_session(session.id()).unwrap();
+    let stored = rows
+        .iter()
+        .find(|r| r.step == "scroll")
+        .and_then(|r| r.element_name.as_deref())
+        .expect("scroll step recorded with element_name");
+    assert!(!stored.contains("sk-proj"), "secret leaked across truncation boundary: {stored}");
+    assert!(!stored.contains("1234567890"), "secret body leaked: {stored}");
+    assert!(!stored.ends_with("[REDACTED_"), "clipped redaction marker left behind: {stored}");
+    assert!(stored.chars().count() <= 80);
+}
+
+#[test]
+fn pre_epoch_timestamp_is_refused() {
+    let record = SqliteRecord::open_in_memory().unwrap();
+    let session = Uuid::new_v4();
+    let mut row = step_record(session, 0);
+    row.at = UNIX_EPOCH - Duration::from_millis(1);
+    assert_eq!(record.before(&row), Err(()));
+    assert!(record.list_session(session).unwrap().is_empty());
+}
