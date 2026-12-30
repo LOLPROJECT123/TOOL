@@ -19,11 +19,14 @@ fn temporary_chats_yield_zero_proposals() {
         },
         source("temporary", "Remember another preference."),
         source(" TEMPORARY ", "Remember a third preference."),
+        source("temp\u{200B}orary", "Zero-width bypass attempt."),
+        source("\u{FEFF}temporary", "BOM prefix bypass attempt."),
+        source("ｔｅｍｐｏｒａｒｙ", "Fullwidth bypass attempt."),
     ];
 
     let report = generate_dream_proposals(&sources, &BTreeSet::new());
     assert!(report.proposals.is_empty());
-    assert_eq!(report.skipped_temporary, 3);
+    assert_eq!(report.skipped_temporary, 6);
     assert_eq!(report.skipped_secret, 0);
     assert_eq!(report.skipped_duplicate, 0);
     assert_eq!(report.skipped_empty, 0);
@@ -237,13 +240,68 @@ fn utf8_safe_truncation_and_hidden_char_stripping() {
 }
 
 #[test]
+fn obfuscated_secrets_in_session_id_and_past_source_limit_are_skipped() {
+    let mut long_hidden = "a ".repeat(MAX_SOURCE_TEXT_BYTES);
+    long_hidden.push_str("sk-proj-\u{E0001}1234567890\x07AbCdEfGhIj");
+
+    let sources = vec![
+        source(
+            "sess:sk-proj-\u{E0001}1234567890\x07AbCdEfGhIj",
+            "Harmless body with obfuscated secret in session id.",
+        ),
+        source("sess_long_hidden", &long_hidden),
+        source("sess_clean", "Prefer deterministic sorting in reports."),
+    ];
+
+    let report = generate_dream_proposals(&sources, &BTreeSet::new());
+    assert_eq!(report.proposals.len(), 1);
+    assert_eq!(report.skipped_secret, 2);
+    assert_eq!(report.proposals[0].source_session_id, "sess_clean");
+}
+
+#[test]
+fn filter_approved_for_prompt_fails_closed_for_non_local_only_targets() {
+    let approved_local = DreamProposal {
+        id: "dream_0000000000000001".to_string(),
+        state: DreamProposalState::Approved,
+        title: "Local note".to_string(),
+        content: "Keep this local.".to_string(),
+        privacy_class: LOCAL_ONLY.to_string(),
+        source_session_id: "sess_1".to_string(),
+        source_event_seqs: vec![1],
+        content_sha256: "b".repeat(64),
+    };
+    let approved_api = DreamProposal {
+        id: "dream_0000000000000002".to_string(),
+        state: DreamProposalState::Approved,
+        title: "API note".to_string(),
+        content: "Safe for remote APIs.".to_string(),
+        privacy_class: API_OK.to_string(),
+        source_session_id: "sess_2".to_string(),
+        source_event_seqs: vec![2],
+        content_sha256: "c".repeat(64),
+    };
+    let all = vec![approved_local, approved_api];
+
+    for target in ["self_hosted", "fleet", "", "unknown", API_OK] {
+        let kept = filter_approved_for_prompt(&all, target);
+        assert_eq!(kept.len(), 1, "target={target:?}");
+        assert_eq!(kept[0].id, "dream_0000000000000002", "target={target:?}");
+    }
+
+    assert_eq!(filter_approved_for_prompt(&all, LOCAL_ONLY).len(), 2);
+}
+
+#[test]
 fn empty_and_control_only_sources_are_skipped() {
     let sources = vec![
         source("sess_1", ""),
         source("sess_2", "   \n\t\r  "),
         source("sess_3", "\u{200B}\u{202E}\x00\x07"),
+        source("", "Valid text with empty session id."),
+        source("\u{200B}\u{FEFF}\x07  ", "Valid text with hidden-only session id."),
     ];
     let report = generate_dream_proposals(&sources, &BTreeSet::new());
     assert!(report.proposals.is_empty());
-    assert_eq!(report.skipped_empty, 3);
+    assert_eq!(report.skipped_empty, 5);
 }

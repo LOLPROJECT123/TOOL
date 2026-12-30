@@ -7,7 +7,7 @@
 //! prompt inclusion strictly to approved notes compatible with the target
 //! privacy class.
 
-use crate::pr_feedback::classify::is_hidden;
+use crate::pr_feedback::classify::{is_hidden, normalize_for_match};
 use crate::privacy::{API_OK, LOCAL_ONLY};
 use crate::sandbox::redact_persisted;
 use crate::temp_chat;
@@ -155,8 +155,18 @@ fn sha256_hex(input: &str) -> String {
     hex
 }
 
-fn is_temporary_source(src: &DreamSource) -> bool {
-    src.is_temporary || src.session_id.trim().eq_ignore_ascii_case(temp_chat::LABEL)
+fn is_temporary_source(src: &DreamSource, cleaned_sid: &str) -> bool {
+    if src.is_temporary {
+        return true;
+    }
+    if cleaned_sid.eq_ignore_ascii_case(temp_chat::LABEL) {
+        return true;
+    }
+    normalize_for_match(cleaned_sid) == temp_chat::LABEL
+}
+
+fn contains_secret(text: &str) -> bool {
+    redact_persisted(text) != text
 }
 
 /// Generate propose-only memory candidates from session sources.
@@ -185,17 +195,29 @@ pub fn generate_dream_proposals(
     skipped_over_limit += sources.len().saturating_sub(inspect_count);
 
     for src in &sources[..inspect_count] {
-        if is_temporary_source(src) {
+        // Clean and fold session_id first so hidden, control, or fullwidth
+        // characters cannot bypass the temporary-chat exclusion check.
+        let cleaned_sid = clean_text(&src.session_id);
+        if is_temporary_source(src, &cleaned_sid) {
             skipped_temporary += 1;
             continue;
         }
 
-        // Scan full raw text and session_id before any truncation so a secret
-        // sitting past byte 4096 can never be clipped out of detection.
-        if redact_persisted(&src.text) != src.text
-            || redact_persisted(&src.session_id) != src.session_id
+        // Scan full raw text/session_id AND full hidden/control-stripped text
+        // before any truncation so obfuscated secrets or secrets past byte
+        // 4096 can never slip through.
+        let stripped_text_full = clean_text(&src.text);
+        if contains_secret(&src.text)
+            || contains_secret(&src.session_id)
+            || contains_secret(&stripped_text_full)
+            || contains_secret(&cleaned_sid)
         {
             skipped_secret += 1;
+            continue;
+        }
+
+        if cleaned_sid.is_empty() {
+            skipped_empty += 1;
             continue;
         }
 
@@ -206,8 +228,8 @@ pub fn generate_dream_proposals(
             continue;
         }
 
-        // Defense-in-depth: re-check after stripping hidden/control characters.
-        if redact_persisted(&cleaned) != cleaned {
+        // Defense-in-depth: re-check post-truncation cleaned values.
+        if contains_secret(&cleaned) || contains_secret(&cleaned_sid) {
             skipped_secret += 1;
             continue;
         }
@@ -238,7 +260,7 @@ pub fn generate_dream_proposals(
 
         seen_shas.insert(content_sha256.clone());
         let id = format!("dream_{}", &content_sha256[..16]);
-        let source_session_id = clean_text(&src.session_id);
+        let source_session_id = cleaned_sid;
 
         proposals.push(DreamProposal {
             id,
@@ -266,17 +288,19 @@ pub fn generate_dream_proposals(
 /// `target_privacy_class`.
 ///
 /// Only `Approved` proposals are ever returned. `LOCAL_ONLY` (or unknown)
-/// proposals are excluded when the target privacy class is `API_OK`.
+/// proposals are permitted only when `target_privacy_class` is explicitly
+/// `LOCAL_ONLY`; every other target class (including `API_OK`, `self_hosted`,
+/// `fleet`, empty, or unknown) receives only `API_OK` proposals.
 pub fn filter_approved_for_prompt<'a>(
     proposals: &'a [DreamProposal],
     target_privacy_class: &str,
 ) -> Vec<&'a DreamProposal> {
-    let target = normalize_privacy(target_privacy_class);
+    let target_is_local_only = target_privacy_class.trim().eq_ignore_ascii_case(LOCAL_ONLY);
     proposals
         .iter()
         .filter(|p| {
             p.state == DreamProposalState::Approved
-                && (target == LOCAL_ONLY || normalize_privacy(&p.privacy_class) == API_OK)
+                && (target_is_local_only || normalize_privacy(&p.privacy_class) == API_OK)
         })
         .collect()
 }
