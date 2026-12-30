@@ -37,6 +37,7 @@
 //! Confirming records the decision; running the action is not built yet.
 
 pub mod classify;
+pub mod merge_gate;
 pub mod store;
 #[cfg(test)]
 mod tests;
