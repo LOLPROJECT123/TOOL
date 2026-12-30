@@ -21,6 +21,8 @@ export interface UsageMeterStripProps {
   selectedProvider?: string;
   /** True while a reply is streaming; avoids firing requests when sending starts. */
   sending?: boolean;
+  /** Optional live estimated streaming speed (tokens/second) while sending. */
+  liveTokPerSec?: number | null;
   /** Change this value (e.g. when a reply finishes) to re-fetch fresh metrics. */
   refreshKey?: number | string;
   /** Override presentation mode. Defaults to 'popover' on >=768px and 'sheet' on mobile. */
@@ -91,6 +93,7 @@ export function UsageMeterStrip({
   selectedModel,
   selectedProvider,
   sending = false,
+  liveTokPerSec,
   refreshKey,
   mode: modeOverride,
   sayUnknownContext = false,
@@ -229,7 +232,7 @@ export function UsageMeterStrip({
   const errorStatus = sameSession ? snapshot.errorStatus : null;
   const loading = !sameSession || !snapshot.loaded;
 
-  const summary = compactSummary(data, { selectedModel, selectedProvider });
+  const summary = compactSummary(data, { selectedModel, selectedProvider }, { sending, liveTokPerSec });
   const note = sayUnknownContext ? contextUnknownText(data, { selectedModel, selectedProvider }) : null;
   // One short word after a failed read: it must fit at 320px with large text.
   // Not "No usage", which would claim that nothing was used.
