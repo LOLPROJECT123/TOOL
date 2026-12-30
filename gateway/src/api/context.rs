@@ -15,7 +15,7 @@ use super::AppState;
 use crate::principal::{OwnerOnly, Principal};
 use crate::runtime::offload::{self, ContextError};
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -26,7 +26,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/sessions/{id}/compact", post(manual_compact))
         .route("/compaction/{snapshot_id}/undo", post(undo_compact))
-        .route("/compaction/{snapshot_id}/summary", put(edit_summary))
+        .route(
+            "/compaction/{snapshot_id}/summary",
+            put(edit_summary).layer(DefaultBodyLimit::max(MAX_SUMMARY_EDIT_BODY_BYTES)),
+        )
         .route("/context/blobs/{id}", get(get_blob))
 }
 
@@ -203,21 +206,21 @@ async fn edit_summary(
     OwnerOnly(owner): OwnerOnly,
     State(state): State<AppState>,
     Path(snapshot_id): Path<String>,
-    body: axum::body::Bytes,
+    payload: Result<Json<EditSummaryReq>, JsonRejection>,
 ) -> Response {
-    if body.len() > MAX_SUMMARY_EDIT_BODY_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "Request body exceeds 32 KiB limit.",
-                "code": "payload_too_large"
-            })),
-        )
-            .into_response();
-    }
-    let req: EditSummaryReq = match serde_json::from_slice(&body) {
+    let Json(req) = match payload {
         Ok(r) => r,
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Request body exceeds 32 KiB limit.",
+                    "code": "payload_too_large"
+                })),
+            )
+                .into_response();
+        }
         Err(_) => {
             return context_error(&ContextError::InvalidInput(
                 "Send {\"summary\": \"...\", \"session_id\"?: \"...\"}.".into(),
