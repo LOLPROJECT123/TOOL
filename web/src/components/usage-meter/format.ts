@@ -1,3 +1,4 @@
+import { formatLiveSpeed } from './liveSpeed.ts';
 import type {
   BalanceEntry,
   BalancePayload,
@@ -715,6 +716,7 @@ function estimatePrefix(kind: Kind): string {
 export function compactSummary(
   data: UsageMeterResponse | null,
   options?: { selectedModel?: string; selectedProvider?: string },
+  live?: { sending?: boolean; liveTokPerSec?: number | null },
 ): CompactSummary {
   if (!data) {
     return { ring: null, ringKind: 'unknown', pills: [], hasAnyKnown: false };
@@ -735,7 +737,16 @@ export function compactSummary(
     });
   }
 
-  if (isKnown(data.speed.last_reply)) {
+  const liveSpeedText = live?.sending === true ? formatLiveSpeed(live.liveTokPerSec) : null;
+  if (liveSpeedText !== null) {
+    pills.push({
+      id: 'speed',
+      text: liveSpeedText,
+      kind: 'estimated',
+      srKind: KIND_LABEL.estimated,
+      title: `Live streaming speed: ${liveSpeedText}`,
+    });
+  } else if (isKnown(data.speed.last_reply)) {
     const speedText = formatSpeed(data.speed.last_reply);
     pills.push({
       id: 'speed',
