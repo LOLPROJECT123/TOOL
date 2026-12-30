@@ -27,6 +27,7 @@ pub const MAX_BATCH_ITEMS: usize = 25;
 /// Maximum JSON request body size for `/api/decide/batch`.
 pub const MAX_BATCH_BODY_BYTES: usize = 512 * 1024;
 /// Minimum labelled samples required inside a single bin for Laplace smoothing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MIN_BIN_SAMPLES: usize = 5;
 
 /// Validate the batch request body before any model call is made.
@@ -162,9 +163,10 @@ pub(crate) async fn batch_handler(
 // Honest empirical calibration lookup
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct CalibratedEstimate {
-    pub p_null_stated: f64,
+    pub p_null_stated: Option<f64>,
     pub calibrated_p_right: Option<f64>,
     pub calibrated_p_null: Option<f64>,
     pub p_source: &'static str,
@@ -174,10 +176,11 @@ pub struct CalibratedEstimate {
 }
 
 /// Look up a Laplace-smoothed empirical probability for a model-stated `p_null`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn empirical_calibration(cal: &Calibration, p_null: f64) -> CalibratedEstimate {
     if !p_null.is_finite() || !(0.0..=1.0).contains(&p_null) {
         return CalibratedEstimate {
-            p_null_stated: p_null,
+            p_null_stated: p_null.is_finite().then_some(p_null),
             calibrated_p_right: None,
             calibrated_p_null: None,
             p_source: "invalid",
@@ -193,7 +196,7 @@ pub fn empirical_calibration(cal: &Calibration, p_null: f64) -> CalibratedEstima
 
     if !cal.enough || cal.bins.len() <= i {
         return CalibratedEstimate {
-            p_null_stated: p_null,
+            p_null_stated: Some(p_null),
             calibrated_p_right: None,
             calibrated_p_null: None,
             p_source: "model-stated",
@@ -207,29 +210,32 @@ pub fn empirical_calibration(cal: &Calibration, p_null: f64) -> CalibratedEstima
     }
 
     let bin = &cal.bins[i];
-    if bin.n < MIN_BIN_SAMPLES || bin.observed.is_none() {
-        return CalibratedEstimate {
-            p_null_stated: p_null,
-            calibrated_p_right: None,
-            calibrated_p_null: None,
-            p_source: "model-stated",
-            bin_n: bin.n,
-            brier: cal.brier,
-            note: Some(format!(
-                "Not enough labelled decisions in this confidence bin (have {}, need {}).",
-                bin.n, MIN_BIN_SAMPLES
-            )),
-        };
-    }
+    let observed = match bin.observed {
+        Some(obs) if bin.n >= MIN_BIN_SAMPLES && obs.is_finite() => obs,
+        _ => {
+            return CalibratedEstimate {
+                p_null_stated: Some(p_null),
+                calibrated_p_right: None,
+                calibrated_p_null: None,
+                p_source: "model-stated",
+                bin_n: bin.n,
+                brier: cal.brier,
+                note: Some(format!(
+                    "Not enough labelled decisions in this confidence bin (have {}, need {}).",
+                    bin.n, MIN_BIN_SAMPLES
+                )),
+            };
+        }
+    };
 
-    let observed_right = (bin.observed.unwrap() * bin.n as f64)
+    let observed_right = (observed * bin.n as f64)
         .round()
         .clamp(0.0, bin.n as f64);
     let p_right = (observed_right + 1.0) / (bin.n as f64 + 2.0);
     let p_null_cal = 1.0 - p_right;
 
     CalibratedEstimate {
-        p_null_stated: p_null,
+        p_null_stated: Some(p_null),
         calibrated_p_right: Some(p_right),
         calibrated_p_null: Some(p_null_cal),
         p_source: "empirical-bin-laplace",

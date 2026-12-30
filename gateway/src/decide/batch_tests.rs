@@ -4,7 +4,7 @@ use super::batch::{
     empirical_calibration, parse_batch_request, MAX_BATCH_BODY_BYTES, MAX_BATCH_ITEMS,
     MIN_BIN_SAMPLES,
 };
-use super::{calibrate, routes, MIN_CALIBRATION_N};
+use super::{calibrate, routes, MIN_CALIBRATION_N, MODEL_FAILED_MSG};
 use crate::api::AppState;
 use crate::db::Database;
 use crate::principal::{
@@ -106,13 +106,9 @@ async fn send_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) 
     (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
-async fn mock(reply: &str) -> (String, Arc<AtomicUsize>) {
+async fn mock_seq(responses: Vec<(&'static str, String)>) -> (String, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = json!({
-        "choices": [ { "message": { "role": "assistant", "content": reply } } ],
-        "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
-    })
-    .to_string();
+    let responses = Arc::new(responses);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -125,7 +121,7 @@ async fn mock(reply: &str) -> (String, Arc<AtomicUsize>) {
                 return;
             };
             let hits = hits_bg.clone();
-            let body = body.clone();
+            let responses = responses.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -150,9 +146,15 @@ async fn mock(reply: &str) -> (String, Arc<AtomicUsize>) {
                         }
                     }
                 }
-                hits.fetch_add(1, Ordering::SeqCst);
+                let idx = hits.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = responses
+                    .get(idx)
+                    .or_else(|| responses.last())
+                    .cloned()
+                    .unwrap();
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
                     body.len(),
                     body
                 );
@@ -161,6 +163,15 @@ async fn mock(reply: &str) -> (String, Arc<AtomicUsize>) {
         }
     });
     (format!("http://{}/v1", addr), hits)
+}
+
+async fn mock(reply: &str) -> (String, Arc<AtomicUsize>) {
+    let body = json!({
+        "choices": [ { "message": { "role": "assistant", "content": reply } } ],
+        "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+    })
+    .to_string();
+    mock_seq(vec![("200 OK", body)]).await
 }
 
 async fn set_decide(e: &Env, reply: &str) -> Arc<AtomicUsize> {
@@ -324,10 +335,24 @@ fn empirical_calibration_handles_invalid_sparse_and_laplace_smoothing() {
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.1] {
         let est = empirical_calibration(&cal, bad);
         assert_eq!(est.p_source, "invalid", "{bad}");
+        assert_eq!(
+            est.p_null_stated,
+            bad.is_finite().then_some(bad),
+            "p_null_stated mismatch for {bad}"
+        );
         assert_eq!(est.calibrated_p_right, None);
         assert_eq!(est.calibrated_p_null, None);
         assert!(est.note.is_some());
     }
+
+    // Hand-constructed NaN in bin.observed falls back to model-stated.
+    let mut nan_cal = cal.clone();
+    nan_cal.bins[8].observed = Some(f64::NAN);
+    let est_nan_obs = empirical_calibration(&nan_cal, 0.15);
+    assert_eq!(est_nan_obs.p_source, "model-stated");
+    assert_eq!(est_nan_obs.p_null_stated, Some(0.15));
+    assert_eq!(est_nan_obs.calibrated_p_right, None);
+    assert_eq!(est_nan_obs.calibrated_p_null, None);
 
     // Not enough total samples.
     let small_cal = calibrate(&pts[..MIN_CALIBRATION_N - 1]);
@@ -363,5 +388,78 @@ fn empirical_calibration_handles_invalid_sparse_and_laplace_smoothing() {
     let est_bot = empirical_calibration(&cal, 1.0);
     assert_eq!(est_bot.p_source, "empirical-bin-laplace");
     assert_eq!(est_bot.bin_n, 5);
+    assert_eq!(est_bot.p_null_stated, Some(1.0));
     assert!((est_bot.calibrated_p_right.unwrap() - 1.0 / 7.0).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn batch_supports_extract_schema_item() {
+    let e = env();
+    let hits = set_decide(&e, r#"{"value":{"name":"Ann","age":41},"p_null":0.1}"#).await;
+    let body = json!({
+        "items": [
+            {
+                "input": "Ann is 41 years old.",
+                "extract": { "fields": { "name": "string", "age": "number" } }
+            }
+        ]
+    });
+    let (st, v) = send_json(&e.app, "/api/decide/batch", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["completed"], 1);
+    assert_eq!(v["stopped_early"], false);
+    assert_eq!(v["results"][0]["ok"], true);
+    assert_eq!(v["results"][0]["abstained"], false);
+    assert_eq!(
+        v["results"][0]["decision"]["value"],
+        json!({ "name": "Ann", "age": 41 })
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn batch_continues_after_model_failed_and_scrubs_error() {
+    let e = env();
+    let ok_body = json!({
+        "choices": [ { "message": { "role": "assistant", "content": r#"{"value":"b","p_null":0.1}"# } } ],
+        "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+    })
+    .to_string();
+    let (base, hits) = mock_seq(vec![
+        (
+            "500 Internal Server Error",
+            r#"{"error":"LEAKY_INTERNAL_MODEL_TEXT"}"#.to_string(),
+        ),
+        ("200 OK", ok_body),
+    ])
+    .await;
+    crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&base), "owner")
+        .unwrap();
+
+    let body = json!({
+        "items": [
+            choice("first fails", &["a", "b"]),
+            choice("second succeeds", &["a", "b"])
+        ]
+    });
+    let (st, v) = send_json(&e.app, "/api/decide/batch", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["completed"], 2);
+    assert_eq!(v["stopped_early"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    assert_eq!(v["results"][0]["ok"], false);
+    assert_eq!(v["results"][0]["abstained"], true);
+    assert!(v["results"][0]["decision"].is_null());
+    assert_eq!(v["results"][0]["error"], MODEL_FAILED_MSG);
+    assert!(
+        !v.to_string().contains("LEAKY_INTERNAL_MODEL_TEXT"),
+        "leaked upstream error text: {v}"
+    );
+
+    assert_eq!(v["results"][1]["ok"], true);
+    assert_eq!(v["results"][1]["abstained"], false);
+    assert_eq!(v["results"][1]["decision"]["value"], "b");
 }
