@@ -194,7 +194,7 @@ impl Run {
         passed
     }
 
-    async fn check_context_floor(&self) -> (CheckResult, Option<Stop>) {
+    async fn check_context_floor(&mut self) -> (CheckResult, Option<Stop>) {
         if *self.cancel.borrow() {
             return (
                 result(Check::ContextFloor64k, checks::untested(Stop::Cancelled.during()), 0, false),
@@ -218,7 +218,16 @@ impl Run {
                 Some(Stop::ServerGone),
             );
         }
-        let status = self.host.status().await;
+        let status = tokio::select! {
+            biased;
+            _ = self.cancel.wait_for(|stop| *stop) => {
+                return (
+                    result(Check::ContextFloor64k, checks::untested(Stop::Cancelled.during()), 0, false),
+                    Some(Stop::Cancelled),
+                );
+            }
+            status = self.host.status() => status,
+        };
         if status.state != crate::engine_host::Phase::Ready
             || !ask::server(&self.host).is_some_and(|current| same_server(&current))
         {

@@ -110,16 +110,16 @@ impl Check {
     }
 }
 
-/// Judge whether the running server's reported loaded context meets the 64k floor.
+/// Judge whether the running server's reported loaded context per slot meets the 64k floor.
 pub fn judge_context_floor(loaded_ctx: Option<u64>) -> Verdict {
     match loaded_ctx {
         Some(n) if n >= CONTEXT_FLOOR_64K => {
-            works(format!("Loaded context is {n} tokens (meets the {CONTEXT_FLOOR_64K}-token 64k floor)."))
+            works(format!("Loaded context per slot is {n} tokens (meets the {CONTEXT_FLOOR_64K}-token 64k floor)."))
         }
         Some(n) => {
-            broken(format!("Loaded context is {n} tokens (below the {CONTEXT_FLOOR_64K}-token 64k floor)."))
+            broken(format!("Loaded context per slot is {n} tokens (below the {CONTEXT_FLOOR_64K}-token 64k floor)."))
         }
-        None => untested("The server did not report a loaded context size."),
+        None => untested("The server did not report a loaded context size per slot."),
     }
 }
 
