@@ -1,0 +1,508 @@
+//! Agent Passport attenuation, cascade revocation, replay rejection, and
+//! hierarchical token/dollar budget accounting (#27).
+//!
+//! This module is the standalone registry and validator for delegated agent
+//! passports. Live wiring into tool/agent dispatch is separate future work.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+
+/// Maximum delegation depth allowed for a root passport.
+pub const MAX_DEPTH: u8 = 4;
+
+/// Maximum number of passports stored in a registry.
+pub const MAX_PASSPORTS: usize = 2048;
+
+/// Maximum number of spent redemption nonces retained for replay rejection.
+pub const MAX_SPENT_NONCES: usize = 4096;
+
+/// Maximum number of scopes allowed on a single passport.
+pub const MAX_SCOPES: usize = 64;
+
+/// Maximum Unicode scalar value length for identifiers, scopes, and nonces.
+pub const MAX_IDENT_CHARS: usize = 128;
+
+/// Errors returned by [`PassportRegistry`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassportError {
+    InvalidField(&'static str),
+    SelfApprovalRejected,
+    ParentNotFound(String),
+    PassportNotFound(String),
+    Expired(String),
+    Revoked(String),
+    DepthExhausted,
+    ScopeWidening(String),
+    BudgetWidening(&'static str),
+    ExpiryWidening,
+    DuplicatePassport(String),
+    ReplayRejected(String),
+    BudgetExceeded(&'static str),
+    CapacityExceeded(&'static str),
+    Internal(String),
+}
+
+impl fmt::Display for PassportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidField(field) => write!(
+                f,
+                "invalid passport field '{field}': must be non-empty, trimmed, <= {MAX_IDENT_CHARS} chars, with no control or hidden characters"
+            ),
+            Self::SelfApprovalRejected => {
+                write!(f, "issuer_id and subject_id must not refer to the same identity")
+            }
+            Self::ParentNotFound(id) => write!(f, "parent passport not found: {id}"),
+            Self::PassportNotFound(id) => write!(f, "passport not found: {id}"),
+            Self::Expired(id) => write!(f, "passport expired: {id}"),
+            Self::Revoked(id) => write!(f, "passport revoked: {id}"),
+            Self::DepthExhausted => write!(f, "passport delegation depth exhausted or exceeds maximum"),
+            Self::ScopeWidening(scope) => write!(f, "scope widening rejected: '{scope}' not granted by parent"),
+            Self::BudgetWidening(kind) => write!(f, "budget widening rejected for '{kind}'"),
+            Self::ExpiryWidening => write!(f, "expiry widening rejected: child expiry must be in (now, parent.expires_at]"),
+            Self::DuplicatePassport(id) => write!(f, "duplicate passport id: {id}"),
+            Self::ReplayRejected(nonce) => write!(f, "replay rejected: nonce already spent ({nonce})"),
+            Self::BudgetExceeded(kind) => write!(f, "budget exceeded for '{kind}'"),
+            Self::CapacityExceeded(kind) => write!(f, "registry capacity exceeded for '{kind}'"),
+            Self::Internal(msg) => write!(f, "internal passport registry error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PassportError {}
+
+/// An issued or attenuated agent passport with tracked hierarchical spend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passport {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub issuer_id: String,
+    pub subject_id: String,
+    pub scopes: BTreeSet<String>,
+    pub max_tokens: u64,
+    pub spent_tokens: u64,
+    pub max_budget_nano_usd: u128,
+    pub spent_nano_usd: u128,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub remaining_depth: u8,
+    pub revoked: bool,
+    pub digest: String,
+}
+
+/// Request payload for issuing a root passport or attenuating a child passport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassportRequest {
+    pub id: String,
+    pub issuer_id: String,
+    pub subject_id: String,
+    pub scopes: Vec<String>,
+    pub max_tokens: u64,
+    pub max_budget_nano_usd: u128,
+    pub expires_at: i64,
+    pub remaining_depth: u8,
+}
+
+/// Validates an identifier, scope, or nonce string against emptiness, padding,
+/// length, control characters, and hidden/invisible characters.
+pub fn validate_ident<'a>(raw: &'a str, field: &'static str) -> Result<&'a str, PassportError> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.chars().count() > MAX_IDENT_CHARS
+        || raw
+            .chars()
+            .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
+    {
+        return Err(PassportError::InvalidField(field));
+    }
+    Ok(raw)
+}
+
+fn validate_scopes(raw_scopes: &[String]) -> Result<BTreeSet<String>, PassportError> {
+    if raw_scopes.is_empty() || raw_scopes.len() > MAX_SCOPES {
+        return Err(PassportError::InvalidField("scopes"));
+    }
+    let mut scopes = BTreeSet::new();
+    for raw in raw_scopes {
+        let valid = validate_ident(raw, "scope")?;
+        scopes.insert(valid.to_string());
+    }
+    Ok(scopes)
+}
+
+fn check_not_self_approval(issuer_id: &str, subject_id: &str) -> Result<(), PassportError> {
+    if issuer_id.to_lowercase() == subject_id.to_lowercase() {
+        return Err(PassportError::SelfApprovalRejected);
+    }
+    Ok(())
+}
+
+fn write_framed_str(hasher: &mut Sha256, s: &str) {
+    let bytes = s.as_bytes();
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+    hasher.update([0u8]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_digest(
+    id: &str,
+    parent_id: Option<&str>,
+    issuer_id: &str,
+    subject_id: &str,
+    scopes: &BTreeSet<String>,
+    max_tokens: u64,
+    max_budget_nano_usd: u128,
+    issued_at: i64,
+    expires_at: i64,
+    remaining_depth: u8,
+) -> String {
+    let mut hasher = Sha256::new();
+    write_framed_str(&mut hasher, "agent-passport-v1");
+    write_framed_str(&mut hasher, id);
+    match parent_id {
+        Some(pid) => {
+            hasher.update([1u8]);
+            write_framed_str(&mut hasher, pid);
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+    write_framed_str(&mut hasher, issuer_id);
+    write_framed_str(&mut hasher, subject_id);
+    hasher.update((scopes.len() as u64).to_be_bytes());
+    for scope in scopes {
+        write_framed_str(&mut hasher, scope);
+    }
+    hasher.update(max_tokens.to_be_bytes());
+    hasher.update(max_budget_nano_usd.to_be_bytes());
+    hasher.update(issued_at.to_be_bytes());
+    hasher.update(expires_at.to_be_bytes());
+    hasher.update([remaining_depth]);
+
+    let raw = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// In-memory registry managing root passports, attenuated descendants,
+/// cascade revocation, replay nonces, and hierarchical budget accounting.
+#[derive(Debug, Clone)]
+pub struct PassportRegistry {
+    passports: BTreeMap<String, Passport>,
+    spent_nonces: HashSet<String>,
+    max_passports: usize,
+    max_spent_nonces: usize,
+}
+
+impl Default for PassportRegistry {
+    fn default() -> Self {
+        Self {
+            passports: BTreeMap::new(),
+            spent_nonces: HashSet::new(),
+            max_passports: MAX_PASSPORTS,
+            max_spent_nonces: MAX_SPENT_NONCES,
+        }
+    }
+}
+
+impl PassportRegistry {
+    /// Creates an empty registry using the default global limits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(max_passports: usize, max_spent_nonces: usize) -> Self {
+        Self {
+            passports: BTreeMap::new(),
+            spent_nonces: HashSet::new(),
+            max_passports,
+            max_spent_nonces,
+        }
+    }
+
+    /// Returns a reference to the passport with `passport_id`, if present.
+    pub fn get(&self, passport_id: &str) -> Option<&Passport> {
+        self.passports.get(passport_id)
+    }
+
+    /// Issues a new root passport after validating identifiers, scopes, depth,
+    /// expiry, uniqueness, and registry capacity.
+    pub fn issue_root(&mut self, req: PassportRequest, now: i64) -> Result<Passport, PassportError> {
+        let id = validate_ident(&req.id, "id")?;
+        let issuer_id = validate_ident(&req.issuer_id, "issuer_id")?;
+        let subject_id = validate_ident(&req.subject_id, "subject_id")?;
+        check_not_self_approval(issuer_id, subject_id)?;
+        let scopes = validate_scopes(&req.scopes)?;
+
+        if req.expires_at <= now {
+            return Err(PassportError::Expired(id.to_string()));
+        }
+        if req.remaining_depth > MAX_DEPTH {
+            return Err(PassportError::DepthExhausted);
+        }
+        if self.passports.contains_key(id) {
+            return Err(PassportError::DuplicatePassport(id.to_string()));
+        }
+        if self.passports.len() >= self.max_passports {
+            return Err(PassportError::CapacityExceeded("passports"));
+        }
+
+        let digest = compute_digest(
+            id,
+            None,
+            issuer_id,
+            subject_id,
+            &scopes,
+            req.max_tokens,
+            req.max_budget_nano_usd,
+            now,
+            req.expires_at,
+            req.remaining_depth,
+        );
+
+        let passport = Passport {
+            id: id.to_string(),
+            parent_id: None,
+            issuer_id: issuer_id.to_string(),
+            subject_id: subject_id.to_string(),
+            scopes,
+            max_tokens: req.max_tokens,
+            spent_tokens: 0,
+            max_budget_nano_usd: req.max_budget_nano_usd,
+            spent_nano_usd: 0,
+            issued_at: now,
+            expires_at: req.expires_at,
+            remaining_depth: req.remaining_depth,
+            revoked: false,
+            digest,
+        };
+
+        self.passports.insert(passport.id.clone(), passport.clone());
+        Ok(passport)
+    }
+
+    /// Attenuates an existing valid passport into a strictly narrower child passport.
+    pub fn attenuate(
+        &mut self,
+        parent_id: &str,
+        req: PassportRequest,
+        now: i64,
+    ) -> Result<Passport, PassportError> {
+        let parent_id = validate_ident(parent_id, "parent_id")?;
+        let id = validate_ident(&req.id, "id")?;
+        let issuer_id = validate_ident(&req.issuer_id, "issuer_id")?;
+        let subject_id = validate_ident(&req.subject_id, "subject_id")?;
+        check_not_self_approval(issuer_id, subject_id)?;
+        let scopes = validate_scopes(&req.scopes)?;
+
+        if !self.passports.contains_key(parent_id) {
+            return Err(PassportError::ParentNotFound(parent_id.to_string()));
+        }
+
+        let _chain = self.verify_chain_active(parent_id, now)?;
+
+        let parent = self
+            .passports
+            .get(parent_id)
+            .ok_or_else(|| PassportError::ParentNotFound(parent_id.to_string()))?;
+
+        if parent.remaining_depth == 0 {
+            return Err(PassportError::DepthExhausted);
+        }
+        for scope in &scopes {
+            if !parent.scopes.contains(scope) {
+                return Err(PassportError::ScopeWidening(scope.clone()));
+            }
+        }
+        if req.max_tokens > parent.max_tokens {
+            return Err(PassportError::BudgetWidening("tokens"));
+        }
+        if req.max_budget_nano_usd > parent.max_budget_nano_usd {
+            return Err(PassportError::BudgetWidening("budget_nano_usd"));
+        }
+        if req.expires_at <= now || req.expires_at > parent.expires_at {
+            return Err(PassportError::ExpiryWidening);
+        }
+        if req.remaining_depth >= parent.remaining_depth {
+            return Err(PassportError::DepthExhausted);
+        }
+        if self.passports.contains_key(id) {
+            return Err(PassportError::DuplicatePassport(id.to_string()));
+        }
+        if self.passports.len() >= self.max_passports {
+            return Err(PassportError::CapacityExceeded("passports"));
+        }
+
+        let digest = compute_digest(
+            id,
+            Some(parent_id),
+            issuer_id,
+            subject_id,
+            &scopes,
+            req.max_tokens,
+            req.max_budget_nano_usd,
+            now,
+            req.expires_at,
+            req.remaining_depth,
+        );
+
+        let passport = Passport {
+            id: id.to_string(),
+            parent_id: Some(parent_id.to_string()),
+            issuer_id: issuer_id.to_string(),
+            subject_id: subject_id.to_string(),
+            scopes,
+            max_tokens: req.max_tokens,
+            spent_tokens: 0,
+            max_budget_nano_usd: req.max_budget_nano_usd,
+            spent_nano_usd: 0,
+            issued_at: now,
+            expires_at: req.expires_at,
+            remaining_depth: req.remaining_depth,
+            revoked: false,
+            digest,
+        };
+
+        self.passports.insert(passport.id.clone(), passport.clone());
+        Ok(passport)
+    }
+
+    /// Atomically redeems a single-use `nonce` against `passport_id` and every
+    /// ancestor up to the root. On any error, no budget is consumed and `nonce`
+    /// is not burned.
+    pub fn redeem_once(
+        &mut self,
+        passport_id: &str,
+        nonce: &str,
+        tokens: u64,
+        cost_nano_usd: u128,
+        now: i64,
+    ) -> Result<(), PassportError> {
+        let passport_id = validate_ident(passport_id, "passport_id")?;
+        let nonce = validate_ident(nonce, "nonce")?;
+
+        let chain = self.verify_chain_active(passport_id, now)?;
+
+        if self.spent_nonces.contains(nonce) {
+            return Err(PassportError::ReplayRejected(nonce.to_string()));
+        }
+        if self.spent_nonces.len() >= self.max_spent_nonces {
+            return Err(PassportError::CapacityExceeded("spent_nonces"));
+        }
+
+        // Pre-flight check on every ancestor before mutating any state.
+        for id in &chain {
+            let p = self
+                .passports
+                .get(id)
+                .ok_or_else(|| PassportError::Internal(format!("missing passport in chain: {id}")))?;
+            let new_tokens = p
+                .spent_tokens
+                .checked_add(tokens)
+                .ok_or(PassportError::BudgetExceeded("tokens"))?;
+            if new_tokens > p.max_tokens {
+                return Err(PassportError::BudgetExceeded("tokens"));
+            }
+            let new_nano = p
+                .spent_nano_usd
+                .checked_add(cost_nano_usd)
+                .ok_or(PassportError::BudgetExceeded("budget_nano_usd"))?;
+            if new_nano > p.max_budget_nano_usd {
+                return Err(PassportError::BudgetExceeded("budget_nano_usd"));
+            }
+        }
+
+        // Commit nonce and budget charges atomically.
+        self.spent_nonces.insert(nonce.to_string());
+        for id in &chain {
+            if let Some(p) = self.passports.get_mut(id) {
+                p.spent_tokens = p.spent_tokens.saturating_add(tokens);
+                p.spent_nano_usd = p.spent_nano_usd.saturating_add(cost_nano_usd);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Revokes `passport_id` and all of its transitive descendants. Returns the
+    /// sorted list of revoked passport IDs (including `passport_id`).
+    pub fn revoke_cascade(&mut self, passport_id: &str) -> Result<Vec<String>, PassportError> {
+        let passport_id = validate_ident(passport_id, "passport_id")?;
+        if !self.passports.contains_key(passport_id) {
+            return Err(PassportError::PassportNotFound(passport_id.to_string()));
+        }
+
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for p in self.passports.values() {
+            if let Some(pid) = &p.parent_id {
+                children.entry(pid.clone()).or_default().push(p.id.clone());
+            }
+        }
+
+        let mut revoked_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(passport_id.to_string());
+        seen.insert(passport_id.to_string());
+
+        while let Some(current) = queue.pop_front() {
+            if let Some(p) = self.passports.get_mut(&current) {
+                p.revoked = true;
+                revoked_ids.push(current.clone());
+            }
+            if let Some(kids) = children.get(&current) {
+                for kid in kids {
+                    if seen.insert(kid.clone()) {
+                        queue.push_back(kid.clone());
+                    }
+                }
+            }
+        }
+
+        revoked_ids.sort_unstable();
+        Ok(revoked_ids)
+    }
+
+    /// Walks from `start_id` to the root, verifying existence, acyclicity,
+    /// non-revocation, and non-expiration at every node.
+    fn verify_chain_active(&self, start_id: &str, now: i64) -> Result<Vec<String>, PassportError> {
+        let mut chain: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut current = Some(start_id.to_string());
+
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) {
+                return Err(PassportError::Internal(format!(
+                    "cycle detected in passport chain at {id}"
+                )));
+            }
+            let p = self.passports.get(&id).ok_or_else(|| {
+                if chain.is_empty() {
+                    PassportError::PassportNotFound(id.clone())
+                } else {
+                    PassportError::ParentNotFound(id.clone())
+                }
+            })?;
+            if p.revoked {
+                return Err(PassportError::Revoked(id));
+            }
+            if p.expires_at <= now {
+                return Err(PassportError::Expired(id));
+            }
+            chain.push(id);
+            current = p.parent_id.clone();
+        }
+
+        Ok(chain)
+    }
+}
