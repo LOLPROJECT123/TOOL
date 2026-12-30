@@ -6,6 +6,9 @@
 //! snapshots, or password field text.
 
 use super::desk::{Decided, Outcome, Record, StepRecord};
+use super::trace_report::{
+    build_report, is_valid_session_id, ReportError, TraceReport, MAX_REPORT_STEPS,
+};
 use super::types::Kind;
 use crate::sandbox::redact_persisted;
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -98,6 +101,81 @@ impl SqliteRecord {
             })
         })?;
         rows.collect()
+    }
+
+    /// Export recorded steps for `session_id`, failing closed if more than
+    /// `MAX_REPORT_STEPS` rows exist.
+    pub(in crate::hands) fn export_steps(
+        &self,
+        session_id: &str,
+    ) -> rusqlite::Result<Vec<StoredStep>> {
+        if !is_valid_session_id(session_id) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "session_id must be non-empty without leading or trailing whitespace".to_string(),
+            ));
+        }
+        let rows = self.query_export_rows(session_id)?;
+        if rows.len() > MAX_REPORT_STEPS {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::other(format!(
+                    "session exceeds MAX_REPORT_STEPS ({MAX_REPORT_STEPS})"
+                )),
+            )));
+        }
+        Ok(rows)
+    }
+
+    fn query_export_rows(&self, session_id: &str) -> rusqlite::Result<Vec<StoredStep>> {
+        let conn = self.conn.lock().map_err(|_| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                "hands record lock poisoned",
+            )))
+        })?;
+        let limit = (MAX_REPORT_STEPS + 1) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, at_unix_ms, program, step, element_kind, element_name, text, decided, outcome
+             FROM hands_steps
+             WHERE session_id = ?1
+             ORDER BY at_unix_ms ASC, id ASC
+             LIMIT ?2",
+        )?;
+        let rows: Vec<StoredStep> = stmt
+            .query_map(params![session_id, limit], |row| {
+                Ok(StoredStep {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    at_unix_ms: row.get(2)?,
+                    program: row.get(3)?,
+                    step: row.get(4)?,
+                    element_kind: row.get(5)?,
+                    element_name: row.get(6)?,
+                    text: row.get(7)?,
+                    decided: row.get(8)?,
+                    outcome: row.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Export a redacted, SHA-256-verified `TraceReport` for `session_id`.
+    pub(in crate::hands) fn export_trace_report(
+        &self,
+        session_id: &str,
+    ) -> Result<TraceReport, ReportError> {
+        if !is_valid_session_id(session_id) {
+            return Err(ReportError::EmptySessionId);
+        }
+        let steps = self
+            .query_export_rows(session_id)
+            .map_err(|e| ReportError::Storage(e.to_string()))?;
+        if steps.len() > MAX_REPORT_STEPS {
+            return Err(ReportError::TooManySteps {
+                count: steps.len(),
+                max: MAX_REPORT_STEPS,
+            });
+        }
+        build_report(session_id, &steps)
     }
 
     #[cfg(test)]
