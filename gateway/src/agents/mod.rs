@@ -1,4 +1,5 @@
 pub mod external;
+pub mod file_claims;
 pub mod sessions;
 
 #[derive(Clone, Default)]
