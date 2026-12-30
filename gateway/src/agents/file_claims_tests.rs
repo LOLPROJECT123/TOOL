@@ -95,6 +95,17 @@ fn path_validation_rejects_unsafe_inputs_and_normalizes() {
         "src/a\nb.rs",
         ".",
         "././",
+        "src/.",
+        "src/..",
+        "src/trailing.",
+        "src/ leading/file.rs",
+        "src/file.rs /other.rs",
+        "CON",
+        "src/NUL.rs",
+        "LPT1.md",
+        "com9.txt",
+        "src/aux",
+        "conin$",
     ];
     for p in bad {
         assert!(
@@ -290,7 +301,7 @@ fn capacity_bounds_enforced() {
     let h1 = h('1');
 
     // MAX_CLAIMS
-    let reg_claims = ClaimRegistry::with_limits(2, 10, 10);
+    let reg_claims = ClaimRegistry::with_limits(2, 10, 10, 10);
     reg_claims.acquire_claim("a", "f1.rs", 10, 100).unwrap();
     reg_claims.acquire_claim("a", "f2.rs", 10, 100).unwrap();
     assert_eq!(
@@ -301,16 +312,20 @@ fn capacity_bounds_enforced() {
     reg_claims.acquire_claim("a", "f3.rs", 10, 110).unwrap();
 
     // MAX_TRACKED_FILES
-    let reg_files = ClaimRegistry::with_limits(10, 10, 2);
+    let reg_files = ClaimRegistry::with_limits(10, 10, 2, 10);
     reg_files.record_read("a", "f1.rs", &h1, 1).unwrap();
     reg_files.record_read("a", "f2.rs", &h1, 1).unwrap();
     assert_eq!(
         reg_files.record_read("a", "f3.rs", &h1, 1),
         Err(ClaimError::CapacityExceeded("tracked_files"))
     );
+    // Releasing agent "a" drops its reads and GCs unreferenced version==0 files.
+    assert_eq!(reg_files.release_all_for_agent("a").unwrap(), 0);
+    reg_files.record_read("b", "f3.rs", &h1, 2).unwrap();
+    reg_files.record_read("b", "f4.rs", &h1, 2).unwrap();
 
     // MAX_READ_ENTRIES_PER_AGENT
-    let reg_reads = ClaimRegistry::with_limits(10, 2, 10);
+    let reg_reads = ClaimRegistry::with_limits(10, 2, 10, 10);
     reg_reads.record_read("a", "f1.rs", &h1, 1).unwrap();
     reg_reads.record_read("a", "f2.rs", &h1, 1).unwrap();
     // Updating an existing entry stays within capacity.
@@ -319,4 +334,95 @@ fn capacity_bounds_enforced() {
         reg_reads.record_read("a", "f3.rs", &h1, 3),
         Err(ClaimError::CapacityExceeded("read_entries_per_agent"))
     );
+
+    // MAX_TRACKED_AGENTS
+    let reg_agents = ClaimRegistry::with_limits(10, 10, 10, 2);
+    reg_agents.record_read("agent-1", "f1.rs", &h1, 1).unwrap();
+    reg_agents.record_read("agent-2", "f1.rs", &h1, 1).unwrap();
+    assert_eq!(
+        reg_agents.record_read("agent-3", "f1.rs", &h1, 1),
+        Err(ClaimError::CapacityExceeded("tracked_agents"))
+    );
+    // Releasing agent-1 frees a tracked-agent slot.
+    assert_eq!(reg_agents.release_all_for_agent("agent-1").unwrap(), 0);
+    reg_agents.record_read("agent-3", "f1.rs", &h1, 2).unwrap();
+}
+
+#[test]
+fn external_disk_edit_recovery_and_other_agent_invalidation() {
+    let reg = ClaimRegistry::new();
+    let h1 = h('1');
+    let h2 = h('2');
+    let h3 = h('3');
+    let h4 = h('4');
+
+    reg.record_read("agent-a", "src/lib.rs", &h1, 1).unwrap();
+    reg.acquire_claim("agent-a", "src/lib.rs", 60, 2).unwrap();
+    let r1 = reg
+        .commit_write("agent-a", "src/lib.rs", &h1, &h2, 3)
+        .unwrap();
+    assert_eq!(r1.version, 1);
+
+    // Agent B reads at committed h2.
+    reg.record_read("agent-b", "src/lib.rs", &h2, 4).unwrap();
+
+    // External disk edit changes file from h2 to h3. Freshness check reports h3.
+    let err = reg
+        .check_write_freshness("agent-a", "src/lib.rs", &h3, 5)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ClaimError::StaleRead {
+            path: "src/lib.rs".into(),
+            observed_version: 1,
+            current_version: 1,
+            observed_sha256: h2.clone(),
+            current_sha256: h3.clone(),
+        }
+    );
+
+    // Agent A re-reads h3 -> advances version to 2 and invalidates Agent B.
+    let ra = reg.record_read("agent-a", "src/lib.rs", &h3, 6).unwrap();
+    assert_eq!(ra.observed_version, 2);
+    assert!(!ra.invalidated);
+
+    let stale_b = reg.stale_reads_for_agent("agent-b").unwrap();
+    assert_eq!(stale_b.len(), 1);
+    assert_eq!(stale_b[0].path, "src/lib.rs");
+    assert!(stale_b[0].invalidated);
+
+    // Agent A commits h3 -> h4 cleanly.
+    let r2 = reg
+        .commit_write("agent-a", "src/lib.rs", &h3, &h4, 7)
+        .unwrap();
+    assert_eq!(r2.version, 3);
+}
+
+#[test]
+fn stale_reads_for_agent_detects_sha_mismatch() {
+    let reg = ClaimRegistry::new();
+    let h1 = h('1');
+    let h2 = h('2');
+
+    reg.record_read("agent-a", "cfg.rs", &h1, 1).unwrap();
+    reg.record_read("agent-b", "cfg.rs", &h1, 1).unwrap();
+    assert!(reg.stale_reads_for_agent("agent-b").unwrap().is_empty());
+
+    // Simulate a state where current_sha256 differs from agent-b's entry without
+    // relying on the invalidated flag.
+    {
+        let mut inner = reg.inner.lock().unwrap();
+        let file = inner.files.get_mut("cfg.rs").unwrap();
+        file.current_sha256 = Some(h2);
+    }
+
+    let stale = reg.stale_reads_for_agent("agent-b").unwrap();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].path, "cfg.rs");
+    assert!(!stale[0].invalidated);
+}
+
+#[test]
+fn now_secs_is_positive() {
+    assert!(now_secs() > 0);
 }

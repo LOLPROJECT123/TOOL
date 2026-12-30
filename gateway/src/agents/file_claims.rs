@@ -5,6 +5,8 @@
 //! When one agent commits a new hash for a file, every other agent's read entry
 //! for that canonical path is marked invalidated until it re-reads.
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 use serde::Serialize;
 use std::collections::HashMap;
 use std::error::Error;
@@ -17,6 +19,8 @@ pub const MAX_CLAIMS: usize = 2048;
 pub const MAX_READ_ENTRIES_PER_AGENT: usize = 4096;
 /// Maximum number of distinct files tracked in the registry.
 pub const MAX_TRACKED_FILES: usize = 4096;
+/// Maximum number of distinct agents tracked in the read-set map.
+pub const MAX_TRACKED_AGENTS: usize = 256;
 /// Minimum allowed claim TTL in seconds.
 pub const MIN_TTL_SECS: i64 = 1;
 /// Maximum allowed claim TTL in seconds.
@@ -160,6 +164,12 @@ pub fn normalize_workspace_rel_path(raw: &str) -> Result<(String, String), Claim
     }
 
     let posix = raw.replace('\\', "/");
+    if let Some(last) = posix.rsplit('/').next() {
+        if last.is_empty() || last == "." || last == ".." {
+            return Err(ClaimError::InvalidPath("invalid final path segment".into()));
+        }
+    }
+
     let mut segments: Vec<&str> = Vec::new();
     for seg in posix.split('/') {
         if seg.is_empty() || seg == "." {
@@ -168,8 +178,23 @@ pub fn normalize_workspace_rel_path(raw: &str) -> Result<(String, String), Claim
         if seg == ".." {
             return Err(ClaimError::InvalidPath("parent traversal not allowed".into()));
         }
+        if seg.trim() != seg {
+            return Err(ClaimError::InvalidPath(
+                "leading or trailing whitespace in path segment".into(),
+            ));
+        }
+        if seg.ends_with('.') {
+            return Err(ClaimError::InvalidPath(
+                "trailing dot in path segment not allowed".into(),
+            ));
+        }
         if seg.contains(':') {
             return Err(ClaimError::InvalidPath("colon in path segment not allowed".into()));
+        }
+        if is_windows_reserved_device(seg) {
+            return Err(ClaimError::InvalidPath(
+                "reserved device name not allowed".into(),
+            ));
         }
         segments.push(seg);
     }
@@ -181,6 +206,20 @@ pub fn normalize_workspace_rel_path(raw: &str) -> Result<(String, String), Claim
     let display = segments.join("/");
     let key = display.to_lowercase();
     Ok((display, key))
+}
+
+fn is_windows_reserved_device(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || {
+        let bytes = upper.as_bytes();
+        bytes.len() == 4
+            && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+            && (b'1'..=b'9').contains(&bytes[3])
+    }
 }
 
 /// Validate an agent identifier: non-empty, no leading/trailing whitespace,
@@ -221,6 +260,7 @@ struct Limits {
     max_claims: usize,
     max_read_entries_per_agent: usize,
     max_tracked_files: usize,
+    max_tracked_agents: usize,
 }
 
 impl Default for Limits {
@@ -229,6 +269,7 @@ impl Default for Limits {
             max_claims: MAX_CLAIMS,
             max_read_entries_per_agent: MAX_READ_ENTRIES_PER_AGENT,
             max_tracked_files: MAX_TRACKED_FILES,
+            max_tracked_agents: MAX_TRACKED_AGENTS,
         }
     }
 }
@@ -257,6 +298,16 @@ impl Inner {
 
     fn prune_expired_locked(&mut self, now: i64) {
         self.claims.retain(|_, claim| claim.expires_at > now);
+    }
+
+    fn gc_unreferenced_files_locked(&mut self) {
+        let claims = &self.claims;
+        let reads = &self.reads;
+        self.files.retain(|key, file| {
+            file.version > 0
+                || claims.contains_key(key)
+                || reads.values().any(|entries| entries.contains_key(key))
+        });
     }
 }
 
@@ -289,11 +340,13 @@ impl ClaimRegistry {
         max_claims: usize,
         max_read_entries_per_agent: usize,
         max_tracked_files: usize,
+        max_tracked_agents: usize,
     ) -> Self {
         Self::with_limits_inner(Limits {
             max_claims,
             max_read_entries_per_agent,
             max_tracked_files,
+            max_tracked_agents,
         })
     }
 
@@ -306,8 +359,10 @@ impl ClaimRegistry {
     /// Record that `agent_id` read `rel_path` with digest `content_sha256` at `now`.
     ///
     /// Tracks the file at version `0` if it has never been committed. If a prior
-    /// commit recorded a different `current_sha256`, the supplied `content_sha256`
-    /// is still stored so subsequent freshness checks detect the disk mismatch.
+    /// commit or read recorded a different `current_sha256`, this treats it as an
+    /// external disk edit: it advances the file version, updates `current_sha256`
+    /// to `content_sha256`, and invalidates all other agents' reads for that file
+    /// before recording the caller's fresh read.
     pub fn record_read(
         &self,
         agent_id: &str,
@@ -320,8 +375,15 @@ impl ClaimRegistry {
         let sha = validate_sha256(content_sha256)?;
 
         let mut inner = self.lock()?;
+        if !inner.reads.contains_key(agent) && inner.reads.len() >= inner.limits.max_tracked_agents {
+            return Err(ClaimError::CapacityExceeded("tracked_agents"));
+        }
+
         if !inner.files.contains_key(&key) && inner.files.len() >= inner.limits.max_tracked_files {
-            return Err(ClaimError::CapacityExceeded("tracked_files"));
+            inner.gc_unreferenced_files_locked();
+            if inner.files.len() >= inner.limits.max_tracked_files {
+                return Err(ClaimError::CapacityExceeded("tracked_files"));
+            }
         }
 
         let max_reads = inner.limits.max_read_entries_per_agent;
@@ -334,14 +396,34 @@ impl ClaimRegistry {
             return Err(ClaimError::CapacityExceeded("read_entries_per_agent"));
         }
 
-        let observed_version = inner
-            .files
-            .entry(key.clone())
-            .or_insert_with(|| FileState {
+        let (observed_version, external_edit_detected) = {
+            let file = inner.files.entry(key.clone()).or_insert_with(|| FileState {
                 version: 0,
                 current_sha256: None,
-            })
-            .version;
+            });
+            if file.current_sha256.as_deref().is_some_and(|committed| committed != sha) {
+                let next_ver = file
+                    .version
+                    .checked_add(1)
+                    .ok_or_else(|| ClaimError::Internal("file version overflow".into()))?;
+                file.version = next_ver;
+                file.current_sha256 = Some(sha.to_owned());
+                (next_ver, true)
+            } else {
+                (file.version, false)
+            }
+        };
+
+        if external_edit_detected {
+            for (other_agent, entries) in inner.reads.iter_mut() {
+                if other_agent == agent {
+                    continue;
+                }
+                if let Some(other_entry) = entries.get_mut(&key) {
+                    other_entry.invalidated = true;
+                }
+            }
+        }
 
         let entry = ReadEntry {
             path: display,
@@ -515,12 +597,15 @@ impl ClaimRegistry {
         Ok(false)
     }
 
-    /// Release all claims currently held by `agent_id`.
+    /// Release all claims currently held by `agent_id`, drop its read-set entries,
+    /// and garbage-collect unreferenced `version == 0` file entries.
     pub fn release_all_for_agent(&self, agent_id: &str) -> Result<usize, ClaimError> {
         let agent = validate_agent_id(agent_id)?;
         let mut inner = self.lock()?;
         let before = inner.claims.len();
         inner.claims.retain(|_, claim| claim.agent_id != agent);
+        inner.reads.remove(agent);
+        inner.gc_unreferenced_files_locked();
         Ok(before - inner.claims.len())
     }
 
@@ -532,8 +617,12 @@ impl ClaimRegistry {
         let mut stale: Vec<ReadEntry> = Vec::new();
         if let Some(entries) = inner.reads.get(agent) {
             for (key, entry) in entries {
-                let current_version = inner.files.get(key).map_or(0, |f| f.version);
-                if entry.invalidated || entry.observed_version != current_version {
+                let file_opt = inner.files.get(key);
+                let current_version = file_opt.map_or(0, |f| f.version);
+                let sha_mismatch = file_opt
+                    .and_then(|f| f.current_sha256.as_deref())
+                    .is_some_and(|s| s != entry.content_sha256);
+                if entry.invalidated || entry.observed_version != current_version || sha_mismatch {
                     stale.push(entry.clone());
                 }
             }
@@ -585,12 +674,18 @@ fn check_write_freshness_locked(
         || disk_mismatch_with_read
         || disk_mismatch_with_committed
     {
+        let reported_current_sha = if entry.invalidated || entry.observed_version != current_version
+        {
+            current_sha_opt.unwrap_or(disk_sha256)
+        } else {
+            disk_sha256
+        };
         return Err(ClaimError::StaleRead {
             path: display_path.to_owned(),
             observed_version: entry.observed_version,
             current_version,
             observed_sha256: entry.content_sha256.clone(),
-            current_sha256: current_sha_opt.unwrap_or(disk_sha256).to_owned(),
+            current_sha256: reported_current_sha.to_owned(),
         });
     }
 
