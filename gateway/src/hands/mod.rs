@@ -16,6 +16,7 @@ mod run;
 mod session;
 mod sign;
 mod state;
+mod trace_report;
 mod watch;
 
 // Cards and the owner's yes or no.
@@ -48,6 +49,8 @@ mod rig;
 mod session_tests;
 #[cfg(test)]
 mod tick_tests;
+#[cfg(test)]
+mod trace_report_tests;
 
 #[cfg(test)]
 mod http_tests;
