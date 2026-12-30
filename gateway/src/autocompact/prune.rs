@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), allow(dead_code))]
 //! Deterministic pre-summarisation pruning planner, write-refusal memory,
 //! and file output contract verifier (Refs #34).
 
@@ -85,13 +86,14 @@ impl PrunePlanner {
 
             let in_tail = i >= tail_start;
             let is_refusal = item.kind == ItemKind::WriteRefusal;
+            let is_summary = item.kind == ItemKind::Summary;
             if in_tail {
                 preserved_verbatim_ids.push(item.id.clone());
             }
             if is_refusal {
                 preserved_refusal_ids.push(item.id.clone());
             }
-            protected.push(item.pinned || is_refusal || in_tail);
+            protected.push(item.pinned || is_refusal || is_summary || in_tail);
         }
 
         let mut current_tokens = tokens_before;
@@ -131,6 +133,7 @@ impl PrunePlanner {
         }
 
         // Phase 2a: prune oldest unprotected unmasked items first.
+        let mut pruned_message = false;
         if current_tokens > target_tokens {
             for (i, item) in items.iter().enumerate() {
                 if current_tokens <= target_tokens {
@@ -141,6 +144,9 @@ impl PrunePlanner {
                 }
                 current_tokens = current_tokens.saturating_sub(item_tokens[i]);
                 pruned[i] = true;
+                if item.kind == ItemKind::Message {
+                    pruned_message = true;
+                }
                 pruned_ids.push(item.id.clone());
             }
         }
@@ -164,31 +170,30 @@ impl PrunePlanner {
                 }
             }
             if !dropped_masked_indices.is_empty() {
-                let mut dropped_ids: HashSet<String> = HashSet::new();
-                for &idx in &dropped_masked_indices {
-                    dropped_ids.insert(items[idx].id.clone());
-                }
                 // Walk masked_items in index order matching items that were masked.
                 let mut kept = Vec::new();
                 let mut masked_item_iter = masked_items.into_iter();
-                for (i, item) in items.iter().enumerate() {
+                for (i, _item) in items.iter().enumerate() {
                     if masked_pointer_tokens[i].is_some() {
                         if let Some(entry) = masked_item_iter.next() {
                             if !dropped_masked_indices.contains(&i) {
                                 kept.push(entry);
                             }
                         }
-                    } else {
-                        let _ = item;
                     }
                 }
                 masked_items = kept;
-                let _ = dropped_ids;
             }
         }
 
+        // Guarantee strict ID disjointness even if duplicate item IDs were supplied.
+        if !pruned_ids.is_empty() && !masked_items.is_empty() {
+            let pruned_id_set: HashSet<&str> = pruned_ids.iter().map(String::as_str).collect();
+            masked_items.retain(|m| !pruned_id_set.contains(m.id.as_str()));
+        }
+
         let tokens_after = current_tokens;
-        let still_needs_summary = tokens_after > target_tokens;
+        let still_needs_summary = tokens_after > target_tokens || pruned_message;
 
         PruneReport {
             tokens_before,
@@ -206,12 +211,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Strip control characters, whitespace, and brackets from an identifier so it
-/// cannot spoof structured pointer delimiters.
+/// Restrict an identifier to ASCII `[A-Za-z0-9._:-]`, capped at 128 chars,
+/// falling back to `"_"` when empty so it cannot spoof structured delimiters.
 fn sanitize_id(id: &str) -> String {
-    id.chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '[' && *c != ']')
-        .collect()
+    let cleaned: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        .take(128)
+        .collect();
+    if cleaned.is_empty() {
+        "_".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn is_control_or_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
 }
 
 /// A deduplicated record of a refused write operation.
@@ -264,26 +287,43 @@ impl WriteRefusalMemory {
         if trimmed_path.is_empty() {
             return Err("write refusal path must not be empty".to_string());
         }
+        if trimmed_path.len() > 1024 {
+            return Err("write refusal path exceeds 1024 bytes".to_string());
+        }
         if trimmed_reason.is_empty() {
             return Err("write refusal reason_code must not be empty".to_string());
         }
-        if trimmed_path.chars().any(char::is_control) {
-            return Err("write refusal path must not contain control characters".to_string());
+        if trimmed_reason.chars().count() > 64 {
+            return Err("write refusal reason_code exceeds 64 characters".to_string());
         }
-        if trimmed_reason.chars().any(char::is_control) {
-            return Err("write refusal reason_code must not contain control characters".to_string());
+        if trimmed_path.chars().any(is_control_or_hidden) {
+            return Err("write refusal path must not contain control or hidden characters".to_string());
+        }
+        if trimmed_reason.chars().any(is_control_or_hidden) {
+            return Err("write refusal reason_code must not contain control or hidden characters".to_string());
         }
 
-        let normalized_path = trimmed_path.replace('\\', "/");
+        let collapsed_path = trimmed_path
+            .replace('\\', "/")
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        if collapsed_path.is_empty() {
+            return Err("write refusal path must not be empty".to_string());
+        }
+
+        let normalized_path = redact_persisted(&collapsed_path);
+        let reason_code = redact_persisted(trimmed_reason);
         let redacted = redact_persisted(detail);
         let cleaned_detail: String = redacted
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| if is_control_or_hidden(c) { ' ' } else { c })
             .take(MAX_REASON_CHARS)
             .collect();
 
         let key_path = normalized_path.to_ascii_lowercase();
-        let key_reason = trimmed_reason.to_ascii_lowercase();
+        let key_reason = reason_code.to_ascii_lowercase();
 
         for existing in &mut self.records {
             if existing.normalized_path.to_ascii_lowercase() == key_path
@@ -304,7 +344,7 @@ impl WriteRefusalMemory {
 
         self.records.push(WriteRefusalRecord {
             normalized_path,
-            reason_code: trimmed_reason.to_string(),
+            reason_code,
             detail: cleaned_detail,
             at_seq,
             occurrences: 1,
@@ -378,6 +418,16 @@ pub fn check_file_output_contract(
     if rel_path.trim().is_empty() {
         return Err(FileContractViolation::EmptyPath);
     }
+    if rel_path.len() > 1024 {
+        return Err(FileContractViolation::InvalidPath(
+            "exceeds 1024 bytes".to_string(),
+        ));
+    }
+    if rel_path.trim() != rel_path {
+        return Err(FileContractViolation::InvalidPath(
+            "must not have leading or trailing whitespace".to_string(),
+        ));
+    }
     if rel_path.chars().any(char::is_control) {
         return Err(FileContractViolation::InvalidPath(
             "contains control or NUL character".to_string(),
@@ -403,17 +453,41 @@ pub fn check_file_output_contract(
             "must not contain ':'".to_string(),
         ));
     }
-    if rel_path.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(FileContractViolation::InvalidPath(
-            "must not contain '..' segment".to_string(),
-        ));
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty() {
+            return Err(FileContractViolation::InvalidPath(
+                "must not contain empty path segment".to_string(),
+            ));
+        }
+        if seg == "." || seg == ".." {
+            return Err(FileContractViolation::InvalidPath(
+                "must not contain '.' or '..' segment".to_string(),
+            ));
+        }
+        if seg.trim() != seg {
+            return Err(FileContractViolation::InvalidPath(
+                "path segment must not have leading or trailing whitespace".to_string(),
+            ));
+        }
+        if seg.ends_with('.') {
+            return Err(FileContractViolation::InvalidPath(
+                "path segment must not end with '.'".to_string(),
+            ));
+        }
+        if is_windows_reserved_device(seg) {
+            return Err(FileContractViolation::InvalidPath(
+                "must not use reserved Windows device name".to_string(),
+            ));
+        }
     }
 
     if !contract.allowed_extensions.is_empty() {
         let extension = extract_lowercase_extension(rel_path);
-        let allowed = contract.allowed_extensions.iter().any(|entry| {
-            entry.trim().trim_start_matches('.').to_ascii_lowercase() == extension
-        });
+        let allowed = !extension.is_empty()
+            && contract.allowed_extensions.iter().any(|entry| {
+                let norm = entry.trim().trim_start_matches('.').to_ascii_lowercase();
+                !norm.is_empty() && norm.eq_ignore_ascii_case(&extension)
+            });
         if !allowed {
             return Err(FileContractViolation::DisallowedExtension { extension });
         }
@@ -436,6 +510,37 @@ pub fn check_file_output_contract(
 fn has_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_windows_reserved_device(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn extract_lowercase_extension(rel_path: &str) -> String {

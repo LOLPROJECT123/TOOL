@@ -43,13 +43,33 @@ fn planner_masks_oldest_tool_outputs_before_pruning_messages() {
 fn planner_sanitizes_tool_output_id_in_pointer() {
     let big_tool = "a".repeat(600);
     let items = vec![
-        item("bad]id\n [spoof\t", ItemKind::ToolOutput, false, &big_tool),
+        item("bad]id=x\n [spoof\t\u{202E}\u{200B}", ItemKind::ToolOutput, false, &big_tool),
         item("tail", ItemKind::Message, false, "keep"),
     ];
     let total: usize = items.iter().map(|i| approx_tokens(&i.text).max(0) as usize).sum();
     let report = PrunePlanner::plan(&items, total.saturating_sub(1), 1);
     assert_eq!(report.masked_items.len(), 1);
-    assert!(report.masked_items[0].pointer.contains("id=badidspoof "));
+    assert!(report.masked_items[0].pointer.contains("id=badidxspoof "));
+
+    // Empty after sanitization falls back to "_".
+    assert_eq!(sanitize_id("[]=\u{200B}\u{202E} "), "_");
+    // Capped at 128 ASCII chars.
+    assert_eq!(sanitize_id(&"a".repeat(200)).len(), 128);
+}
+
+#[test]
+fn planner_preserves_summary_items() {
+    let big = "s".repeat(500);
+    let items = vec![
+        item("sum1", ItemKind::Summary, false, &big),
+        item("old_msg", ItemKind::Message, false, "drop me"),
+        item("tail", ItemKind::Message, false, "keep"),
+    ];
+
+    let report = PrunePlanner::plan(&items, 10, 1);
+    assert!(report.masked_items.is_empty());
+    assert_eq!(report.pruned_ids, vec!["old_msg"]);
+    assert!(report.still_needs_summary);
 }
 
 #[test]
@@ -129,12 +149,14 @@ fn planner_keeps_masked_and_pruned_ids_disjoint_when_still_over_budget() {
 #[test]
 fn write_refusal_memory_deduplicates_redacts_and_truncates() {
     let mut mem = WriteRefusalMemory::new();
+    assert!(mem.is_empty());
     let long_detail = format!("line1\nline2\t{}", "é".repeat(MAX_REASON_CHARS + 50));
 
     let inserted = mem
-        .record(" src\\foo\\bar.rs ", "PERMISSION_DENIED", &long_detail, 5)
+        .record(" src\\foo\\.\\bar.rs ", "PERMISSION_DENIED", &long_detail, 5)
         .unwrap();
     assert!(inserted);
+    assert!(!mem.is_empty());
     assert_eq!(mem.len(), 1);
 
     let inserted_dup = mem
@@ -160,17 +182,31 @@ fn write_refusal_memory_deduplicates_redacts_and_truncates() {
     assert!(!long_rec.detail.contains('\n'));
     assert!(!long_rec.detail.contains('\t'));
 
-    // Verify secret redaction delegates to sandbox::redact_persisted.
+    // Verify secret redaction delegates to sandbox::redact_persisted for detail, path, and reason_code.
     let secret = "sk-test-secret-for-prune-unit-test";
     let expected = crate::sandbox::redact_persisted(&format!("token={secret}"));
-    mem.record("c/d.rs", "DENIED", &format!("token={secret}"), 11).unwrap();
+    mem.record(
+        &format!("c/{secret}/d.rs"),
+        &format!("ERR_{secret}"),
+        &format!("token={secret}"),
+        11,
+    )
+    .unwrap();
     assert_eq!(mem.records()[2].detail, expected);
+    assert_eq!(
+        mem.records()[2].normalized_path,
+        crate::sandbox::redact_persisted(&format!("c/{secret}/d.rs"))
+    );
+    assert_eq!(
+        mem.records()[2].reason_code,
+        crate::sandbox::redact_persisted(&format!("ERR_{secret}"))
+    );
 
     // Deterministic sorted rendering.
     let lines = mem.render_summary_lines();
     assert_eq!(lines.len(), 3);
     assert!(lines[0].contains("a/b.rs"));
-    assert!(lines[1].contains("c/d.rs"));
+    assert!(lines[1].contains("c/"));
     assert!(lines[2].contains("src/foo/bar.rs"));
 }
 
@@ -252,6 +288,39 @@ fn file_output_contract_validates_paths_extensions_and_size() {
         check_file_output_contract("a/../b.rs", b"x", &contract),
         Err(FileContractViolation::InvalidPath(_))
     ));
+    // Whitespace, dot, trailing dot, empty segment, and Windows DOS device bypasses.
+    for bad in [
+        " /etc/cron.d/pwn.rs",
+        " \\\\evil\\share\\pwn.rs",
+        "dir/ ",
+        "src/.",
+        "src /main.rs",
+        "src./main.rs",
+        "a//b.rs",
+        "CON.rs",
+        "src/NUL.rs",
+        "LPT1.md",
+    ] {
+        assert!(
+            matches!(
+                check_file_output_contract(bad, b"x", &contract),
+                Err(FileContractViolation::InvalidPath(_))
+            ),
+            "expected InvalidPath for {bad:?}"
+        );
+    }
+    // Empty normalized allowlist entries must not allow extensionless files.
+    let bad_allowlist = FileOutputContract {
+        allowed_extensions: vec!["".into(), ".".into(), "rs".into()],
+        max_bytes: 10,
+        require_non_empty: false,
+    };
+    assert_eq!(
+        check_file_output_contract(".gitignore", b"target", &bad_allowlist),
+        Err(FileContractViolation::DisallowedExtension {
+            extension: String::new()
+        })
+    );
     assert_eq!(
         check_file_output_contract(".gitignore", b"target", &contract),
         Err(FileContractViolation::DisallowedExtension {
