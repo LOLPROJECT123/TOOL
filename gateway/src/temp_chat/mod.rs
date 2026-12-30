@@ -14,6 +14,9 @@
 //! Nothing here may put text of a message or reply into a log line or an
 //! error.
 
+pub mod guard;
+#[cfg(test)]
+mod guard_tests;
 #[cfg(test)]
 mod tests;
 
