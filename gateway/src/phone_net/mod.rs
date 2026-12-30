@@ -4,6 +4,7 @@
 pub mod checks;
 pub mod interfaces;
 mod routes;
+pub mod settings_guard;
 // Nothing listens for a phone yet, so only tests build the router.
 #[cfg(test)]
 mod router;
@@ -14,6 +15,8 @@ mod router_tests;
 #[cfg(test)]
 mod routes_tests;
 #[cfg(test)]
+mod settings_guard_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::principal::{peer_is_loopback, OwnerOnly};
@@ -23,7 +26,9 @@ use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<crate::api::AppState> {
-    let routes = Router::new().route("/phone-access/networks", get(networks));
+    let routes = Router::new()
+        .route("/phone-access/networks", get(networks))
+        .merge(settings_guard::routes());
     // A code is of no use until something listens for a phone.
     #[cfg(test)]
     let routes = routes.merge(crate::principal::phone_pairing::owner_routes());

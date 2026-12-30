@@ -1,8 +1,11 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
+
+use crate::offline::confirm_rollback::ConfirmOrRollback;
+use crate::phone_net::settings_guard::PhoneAccessSettings;
 
 pub mod confirm_rollback;
 #[cfg(test)]
@@ -37,6 +40,9 @@ pub struct OfflineState {
     pub outbox: Arc<RwLock<Vec<OutboxItem>>>,
     pub executed_keys: Arc<RwLock<HashSet<String>>>,
     pub cached_sessions: Arc<RwLock<Vec<String>>>,
+    /// In-memory confirm-or-rollback guard for phone-access settings, lazily
+    /// seeded from SQLite so a restart automatically reverts unconfirmed changes.
+    pub phone_settings: Arc<Mutex<Option<ConfirmOrRollback<PhoneAccessSettings>>>>,
 }
 
 impl Default for OfflineState {
@@ -45,6 +51,7 @@ impl Default for OfflineState {
             outbox: Arc::new(RwLock::new(Vec::new())),
             executed_keys: Arc::new(RwLock::new(HashSet::new())),
             cached_sessions: Arc::new(RwLock::new(vec!["Cached Session Snapshot #1".into()])),
+            phone_settings: Arc::new(Mutex::new(None)),
         }
     }
 }

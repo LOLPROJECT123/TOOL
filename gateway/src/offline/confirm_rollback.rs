@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
 //! Standalone state machine implementing the *"confirm, or it goes back by
 //! itself"* rule for remote/phone settings that could cut off a device
 //! (TOOL issue #45, comment #11).
@@ -113,6 +112,7 @@ impl fmt::Debug for ConfirmTicket {
     }
 }
 
+#[derive(Clone)]
 struct PendingChange<T> {
     change_id: String,
     proposed: T,
@@ -122,6 +122,17 @@ struct PendingChange<T> {
     deadline_unix: i64,
     confirm_token_sha256: [u8; 32],
     failed_attempts: u8,
+}
+
+/// Non-secret metadata describing the currently pending change.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PendingMetadata {
+    pub change_id: String,
+    pub proposed_sha256: String,
+    pub proposed_by: String,
+    pub started_at_unix: i64,
+    pub deadline_unix: i64,
+    pub attempts_remaining: u8,
 }
 
 impl<T: fmt::Debug> fmt::Debug for PendingChange<T> {
@@ -138,6 +149,7 @@ impl<T: fmt::Debug> fmt::Debug for PendingChange<T> {
 
 /// Manages a committed setting and at most one pending change awaiting
 /// confirmation before automatic rollback.
+#[derive(Clone)]
 pub struct ConfirmOrRollback<T: Clone> {
     committed: T,
     pending: Option<PendingChange<T>>,
@@ -180,6 +192,18 @@ impl<T: Clone> ConfirmOrRollback<T> {
     /// Returns `true` if a proposal is currently stored as pending.
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Returns non-secret metadata for the currently pending change, if any.
+    pub fn pending_metadata(&self) -> Option<PendingMetadata> {
+        self.pending.as_ref().map(|p| PendingMetadata {
+            change_id: p.change_id.clone(),
+            proposed_sha256: p.proposed_sha256.clone(),
+            proposed_by: p.proposed_by.clone(),
+            started_at_unix: p.started_at_unix,
+            deadline_unix: p.deadline_unix,
+            attempts_remaining: MAX_CONFIRM_ATTEMPTS.saturating_sub(p.failed_attempts),
+        })
     }
 
     /// Advances internal clock state and auto-reverts any expired or
