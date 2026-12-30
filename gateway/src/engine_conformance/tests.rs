@@ -1,4 +1,4 @@
-use super::checks::{judge, lost, Check, Outcome, ALL};
+use super::checks::{judge, judge_context_floor, lost, Check, Outcome, ALL, CONTEXT_FLOOR_64K};
 use super::*;
 use crate::db::Database;
 use crate::engine_host::ask::{Lost, Reply};
@@ -427,6 +427,22 @@ fn a_missing_answer_is_never_does_not_work() {
     }
 }
 
+#[test]
+fn context_floor_64k_judges_loaded_context() {
+    assert_eq!(CONTEXT_FLOOR_64K, 65_536);
+    for (loaded, expected) in [
+        (Some(65_536), Outcome::Works),
+        (Some(131_072), Outcome::Works),
+        (Some(65_535), Outcome::DoesNotWork),
+        (Some(4_096), Outcome::DoesNotWork),
+        (Some(0), Outcome::DoesNotWork),
+        (None, Outcome::NotTested),
+    ] {
+        let v = judge_context_floor(loaded);
+        assert_eq!(v.outcome, expected, "loaded={loaded:?}: {}", v.note);
+    }
+}
+
 #[tokio::test]
 async fn a_right_answer_to_every_request_works_and_only_fixed_text_is_sent() {
     let rig = Rig::started().await;
@@ -436,7 +452,12 @@ async fn a_right_answer_to_every_request_works_and_only_fixed_text_is_sent() {
     assert_eq!(run["state"], "done", "{run}");
     assert_eq!(run["standing"], "current");
     for (check, outcome) in outcomes(&run) {
-        assert_eq!(outcome, "works", "{check}: {run}");
+        if check == "context_floor_64k" {
+            // The stand-in server reports n_ctx: 4096 on /props.
+            assert_eq!(outcome, "does_not_work", "{check}: {run}");
+        } else {
+            assert_eq!(outcome, "works", "{check}: {run}");
+        }
     }
     assert_eq!(one(&run, "embeddings")["note"], "A list of 3 numbers.");
     assert_eq!(one(&run, "pictures")["tries"], 1);

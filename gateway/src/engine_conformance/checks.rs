@@ -40,6 +40,8 @@ pub fn untested(note: impl Into<String>) -> Verdict {
     verdict(Outcome::NotTested, note)
 }
 
+pub const CONTEXT_FLOOR_64K: u64 = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Check {
     Plain,
@@ -50,9 +52,10 @@ pub enum Check {
     Limit,
     Embeddings,
     Pictures,
+    ContextFloor64k,
 }
 
-pub const ALL: [Check; 8] = [
+pub const ALL: [Check; 9] = [
     Check::Plain,
     Check::Stream,
     Check::Json,
@@ -61,6 +64,7 @@ pub const ALL: [Check; 8] = [
     Check::Limit,
     Check::Embeddings,
     Check::Pictures,
+    Check::ContextFloor64k,
 ];
 
 /// The limit of the "stops at the limit" request.
@@ -85,6 +89,7 @@ impl Check {
             Check::Limit => "limit",
             Check::Embeddings => "embeddings",
             Check::Pictures => "pictures",
+            Check::ContextFloor64k => "context_floor_64k",
         }
     }
 
@@ -100,7 +105,21 @@ impl Check {
             Check::Limit => chat(LIMIT),
             Check::Embeddings => vec![(To::Embeddings, EMBEDDINGS)],
             Check::Pictures => pictures::requests().iter().map(|body| (To::Chat, body.as_str())).collect(),
+            Check::ContextFloor64k => Vec::new(),
         }
+    }
+}
+
+/// Judge whether the running server's reported loaded context per slot meets the 64k floor.
+pub fn judge_context_floor(loaded_ctx: Option<u64>) -> Verdict {
+    match loaded_ctx {
+        Some(n) if n >= CONTEXT_FLOOR_64K => {
+            works(format!("Loaded context per slot is {n} tokens (meets the {CONTEXT_FLOOR_64K}-token 64k floor)."))
+        }
+        Some(n) => {
+            broken(format!("Loaded context per slot is {n} tokens (below the {CONTEXT_FLOOR_64K}-token 64k floor)."))
+        }
+        None => untested("The server did not report a loaded context size per slot."),
     }
 }
 

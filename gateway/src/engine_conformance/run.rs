@@ -134,6 +134,9 @@ impl Run {
 
     /// The result, and why the run ends here if it does.
     async fn check(&mut self, check: Check) -> (CheckResult, Option<Stop>) {
+        if check == Check::ContextFloor64k {
+            return self.check_context_floor().await;
+        }
         let (first, failed) = match self.try_once(check).await {
             Tried::Answered { verdict, failed } => (verdict, failed),
             Tried::Stopped { why, sent } => {
@@ -189,6 +192,52 @@ impl Run {
             passed = tried;
         }
         passed
+    }
+
+    async fn check_context_floor(&mut self) -> (CheckResult, Option<Stop>) {
+        if *self.cancel.borrow() {
+            return (
+                result(Check::ContextFloor64k, checks::untested(Stop::Cancelled.during()), 0, false),
+                Some(Stop::Cancelled),
+            );
+        }
+        if may_send(&self.db, &self.server).is_err() {
+            return (
+                result(Check::ContextFloor64k, checks::untested(Stop::FileRefused.during()), 0, false),
+                Some(Stop::FileRefused),
+            );
+        }
+        let same_server = |current: &Server| {
+            current.sha256 == self.server.sha256
+                && current.program == self.server.program
+                && store::settings_of(current) == store::settings_of(&self.server)
+        };
+        if !ask::server(&self.host).is_some_and(|current| same_server(&current)) {
+            return (
+                result(Check::ContextFloor64k, checks::untested(Stop::ServerGone.during()), 0, false),
+                Some(Stop::ServerGone),
+            );
+        }
+        let status = tokio::select! {
+            biased;
+            _ = self.cancel.wait_for(|stop| *stop) => {
+                return (
+                    result(Check::ContextFloor64k, checks::untested(Stop::Cancelled.during()), 0, false),
+                    Some(Stop::Cancelled),
+                );
+            }
+            status = self.host.status() => status,
+        };
+        if status.state != crate::engine_host::Phase::Ready
+            || !ask::server(&self.host).is_some_and(|current| same_server(&current))
+        {
+            return (
+                result(Check::ContextFloor64k, checks::untested(Stop::ServerGone.during()), 0, false),
+                Some(Stop::ServerGone),
+            );
+        }
+        let verdict = checks::judge_context_floor(status.metrics.context_per_slot);
+        (result(Check::ContextFloor64k, verdict, 1, false), None)
     }
 }
 
