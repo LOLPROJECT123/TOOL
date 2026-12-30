@@ -13,6 +13,9 @@ pub const MAX_DICTATION_CHARS: usize = 8000;
 /// Maximum number of segments allowed in a single dictation draft.
 pub const MAX_SEGMENTS: usize = 128;
 
+/// Maximum number of characters allowed in a session identifier.
+pub const MAX_SESSION_ID_CHARS: usize = 128;
+
 const ALLOWED_LICENSES: &[&str] = &[
     "mit",
     "apache-2.0",
@@ -20,13 +23,14 @@ const ALLOWED_LICENSES: &[&str] = &[
     "bsd-3-clause",
     "isc",
     "os built-in",
+    "os-builtin",
+    "os builtin",
 ];
 
 const RESTRICTED_KEYWORDS: &[&str] = &[
     "nc",
     "non-commercial",
     "noncommercial",
-    "proprietary",
     "source-available",
     "research-only",
     "agpl",
@@ -74,13 +78,37 @@ fn contains_keyword_boundary(haystack: &str, keyword: &str) -> bool {
     false
 }
 
+fn has_unnegated_proprietary(haystack: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let keyword = "proprietary";
+    let klen = keyword.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(keyword) {
+        let idx = start + rel;
+        let end = idx + klen;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            let prefix = &haystack[..idx];
+            if !prefix.ends_with("non-") && !prefix.ends_with("non ") {
+                return true;
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Classify a voice provider license string fail-closed.
 ///
-/// - Control or hidden characters yield `LicenseStatus::Unknown`.
+/// - Non-ASCII, control, or hidden characters yield `LicenseStatus::Unknown`.
 /// - Exact lowercase matches against the OSI / OS built-in allowlist yield `Allowed`.
-/// - Word-boundary matches against restriction keywords yield `Restricted`.
+/// - Word-boundary matches against restriction keywords or unnegated `"proprietary"` yield `Restricted`.
 /// - Everything else (including empty strings) yields `Unknown`.
 pub fn classify_voice_license(raw: &str) -> LicenseStatus {
+    if !raw.is_ascii() {
+        return LicenseStatus::Unknown;
+    }
     if raw
         .chars()
         .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
@@ -94,9 +122,10 @@ pub fn classify_voice_license(raw: &str) -> LicenseStatus {
     if ALLOWED_LICENSES.contains(&lower.as_str()) {
         return LicenseStatus::Allowed;
     }
-    if RESTRICTED_KEYWORDS
-        .iter()
-        .any(|kw| contains_keyword_boundary(&lower, kw))
+    if has_unnegated_proprietary(&lower)
+        || RESTRICTED_KEYWORDS
+            .iter()
+            .any(|kw| contains_keyword_boundary(&lower, kw))
     {
         return LicenseStatus::Restricted;
     }
@@ -122,7 +151,7 @@ pub fn evaluate_voice_provider_gate(
         VoiceRole::Stt => settings.stt_provider_id.as_str(),
         VoiceRole::Tts => settings.tts_provider_id.as_str(),
     };
-    if info.id != selected_id {
+    if info.id.trim().is_empty() || info.id != selected_id {
         blockers.push(VoiceGateBlocker::WrongSelection);
     }
     if (local_only_lock || settings.offline_only) && !info.offline_capable {
@@ -134,7 +163,7 @@ pub fn evaluate_voice_provider_gate(
         LicenseStatus::Allowed => {}
         LicenseStatus::Unknown => blockers.push(VoiceGateBlocker::LicenseUnknown),
         LicenseStatus::Restricted => {
-            if info.license.to_ascii_lowercase().contains("proprietary") {
+            if has_unnegated_proprietary(&info.license.to_ascii_lowercase()) {
                 blockers.push(VoiceGateBlocker::ProprietaryBlocked);
             } else if !allow_non_commercial {
                 blockers.push(VoiceGateBlocker::LicenseRestricted);
@@ -190,10 +219,11 @@ impl DictationDraft {
             return Err(DraftError::EmptySessionId);
         }
         let trimmed = session_id.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_SESSION_ID_CHARS {
             return Err(DraftError::EmptySessionId);
         }
-        if is_temporary || trimmed.eq_ignore_ascii_case(crate::temp_chat::LABEL) {
+        let normalized = crate::pr_feedback::classify::normalize_for_match(trimmed);
+        if is_temporary || normalized == crate::temp_chat::LABEL {
             return Err(DraftError::TemporaryChatRefused);
         }
         Ok(Self {
@@ -208,31 +238,56 @@ impl DictationDraft {
     }
 
     pub fn append_segment(&mut self, text: &str) -> Result<usize, DraftError> {
-        let cleaned: String = text
-            .chars()
-            .filter(|&c| !c.is_control() && !crate::pr_feedback::classify::is_hidden(c))
-            .collect();
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
+        let sep = if self.segments.is_empty() { 0 } else { 1 };
+        let remaining = MAX_DICTATION_CHARS.saturating_sub(self.total_chars.saturating_add(sep));
+        let mut cleaned = String::new();
+        let mut cleaned_chars = 0usize;
+        let mut pending_space = false;
+
+        for c in text.chars() {
+            if crate::pr_feedback::classify::is_hidden(c) {
+                continue;
+            }
+            if c.is_whitespace() {
+                if !cleaned.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if c.is_control() {
+                continue;
+            }
+            let add = if pending_space { 2 } else { 1 };
+            if cleaned_chars.saturating_add(add) > remaining {
+                return Err(DraftError::DraftTooLong);
+            }
+            if pending_space {
+                cleaned.push(' ');
+                cleaned_chars += 1;
+                pending_space = false;
+            }
+            cleaned.push(c);
+            cleaned_chars += 1;
+        }
+
+        if cleaned.is_empty() {
             return Ok(self.char_count());
         }
         if self.segments.len() >= MAX_SEGMENTS {
             return Err(DraftError::TooManySegments);
         }
-        let seg_chars = trimmed.chars().count();
-        let sep = if self.segments.is_empty() { 0 } else { 1 };
-        let next_total = self.total_chars.saturating_add(sep).saturating_add(seg_chars);
+        let next_total = self.total_chars.saturating_add(sep).saturating_add(cleaned_chars);
         if next_total > MAX_DICTATION_CHARS {
             return Err(DraftError::DraftTooLong);
         }
-        self.segments.push(trimmed.to_string());
+        self.segments.push(cleaned);
         self.total_chars = next_total;
         Ok(self.total_chars)
     }
 
     pub fn redacted_export(&self) -> String {
         let joined = self.segments.join(" ");
-        crate::sandbox::redact_persisted(&joined)
+        crate::images::redact_delimited_secrets(&joined)
     }
 
     pub fn segment_count(&self) -> usize {

@@ -33,9 +33,14 @@ fn classify_allows_osi_and_os_builtin() {
         "ISC",
         "OS Built-in",
         "os built-in",
+        "OS-Builtin",
+        "os-builtin",
+        "OS Builtin",
     ] {
         assert_eq!(classify_voice_license(lic), LicenseStatus::Allowed, "{lic}");
     }
+    let sapi = crate::voice::VoiceTtsProvider::info(&crate::voice::WindowsSapiOfflineTts);
+    assert_eq!(classify_voice_license(&sapi.license), LicenseStatus::Allowed);
 }
 
 #[test]
@@ -189,6 +194,7 @@ fn draft_refuses_temporary_chat_and_invalid_session_ids() {
 #[test]
 fn draft_strips_hidden_and_control_chars_and_tracks_counts() {
     let mut d = DictationDraft::new("sess-42", false).unwrap();
+    assert_eq!(d.session_id(), "sess-42");
     assert_eq!(d.segment_count(), 0);
     assert_eq!(d.char_count(), 0);
 
@@ -225,6 +231,53 @@ fn draft_enforces_segment_and_char_caps() {
 }
 
 #[test]
+fn gate_blocks_cyrillic_homoglyph_proprietary_as_unknown() {
+    let info = provider("whisper_cpp", VoiceRole::Stt, "CC-BY-NC / Propriet\u{0430}ry", true, true);
+    let s = settings(true, "whisper_cpp", "phonon_tts", false);
+    let v = evaluate_voice_provider_gate(&info, &s, false, true);
+    assert!(!v.allowed);
+    assert_eq!(v.license_status, LicenseStatus::Unknown);
+    assert_eq!(v.blockers, vec![VoiceGateBlocker::LicenseUnknown]);
+}
+
+#[test]
+fn gate_allows_non_proprietary_when_allow_non_commercial() {
+    let info = provider("whisper_cpp", VoiceRole::Stt, "CC-BY-NC (non-proprietary)", true, true);
+    let s = settings(true, "whisper_cpp", "phonon_tts", false);
+    let blocked = evaluate_voice_provider_gate(&info, &s, false, false);
+    assert!(!blocked.allowed);
+    assert_eq!(blocked.license_status, LicenseStatus::Restricted);
+    assert_eq!(blocked.blockers, vec![VoiceGateBlocker::LicenseRestricted]);
+
+    let allowed = evaluate_voice_provider_gate(&info, &s, false, true);
+    assert!(allowed.allowed);
+    assert_eq!(allowed.license_status, LicenseStatus::Restricted);
+    assert!(allowed.blockers.is_empty());
+}
+
+#[test]
+fn gate_blocks_empty_provider_id_as_wrong_selection() {
+    let info = provider("   ", VoiceRole::Stt, "MIT", true, true);
+    let s = settings(true, "   ", "phonon_tts", false);
+    let v = evaluate_voice_provider_gate(&info, &s, false, false);
+    assert!(!v.allowed);
+    assert_eq!(v.blockers, vec![VoiceGateBlocker::WrongSelection]);
+}
+
+#[test]
+fn draft_refuses_fullwidth_temporary_and_oversized_session_id() {
+    assert_eq!(
+        DictationDraft::new("ｔｅｍｐｏｒａｒｙ", false).unwrap_err(),
+        DraftError::TemporaryChatRefused
+    );
+    let too_long = "s".repeat(MAX_SESSION_ID_CHARS + 1);
+    assert_eq!(
+        DictationDraft::new(&too_long, false).unwrap_err(),
+        DraftError::EmptySessionId
+    );
+}
+
+#[test]
 fn draft_redacts_secrets_on_export() {
     let mut d = DictationDraft::new("sess-secret", false).unwrap();
     let fake_key = "sk-proj-1234567890abcdefghijklmnop";
@@ -232,4 +285,10 @@ fn draft_redacts_secrets_on_export() {
         .unwrap();
     let exported = d.redacted_export();
     assert!(!exported.contains(fake_key), "secret leaked: {exported}");
+
+    let mut d_nl = DictationDraft::new("sess-secret-nl", false).unwrap();
+    d_nl.append_segment(&format!("save\n{fake_key}\tnext"))
+        .unwrap();
+    let exported_nl = d_nl.redacted_export();
+    assert!(!exported_nl.contains(fake_key), "secret leaked after newline: {exported_nl}");
 }
