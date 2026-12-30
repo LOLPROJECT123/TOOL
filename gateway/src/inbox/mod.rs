@@ -715,6 +715,8 @@ impl InboxState {
     }
 }
 
+pub mod offline_queue;
+
 #[cfg(test)]
 mod secret_tests;
 
