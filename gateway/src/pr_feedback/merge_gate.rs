@@ -1,18 +1,26 @@
+#![cfg_attr(not(test), allow(dead_code))]
 //! Deterministic, evidence-bound, read-only merge readiness gate.
 //!
 //! Pure advisory verdict over caller-supplied evidence: never runs `git`,
 //! `gh`, or any network/filesystem operation.
 
-use super::{sha256_hex, CheckRun, Mergeable, FAILED, MAX_CHECKS};
+use super::classify::is_hidden;
+use super::{sha256_hex, CheckRun, Mergeable, MAX_CHECKS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Observed check conclusions treated as pending / not yet finished.
 const PENDING: &[&str] = &["", "pending", "queued", "in_progress", "waiting", "requested"];
 
 /// Maximum allowed length of `owner/name`.
 const MAX_REPO_LEN: usize = 200;
+
+/// Maximum allowed byte length of a check name.
+const MAX_CHECK_NAME_LEN: usize = 1000;
+
+/// Maximum allowed byte length of a check conclusion.
+const MAX_CONCLUSION_LEN: usize = 40;
 
 /// Domain prefix for canonical merge-gate evidence digests.
 const DIGEST_DOMAIN: &str = "harness.pr_feedback.merge_gate.v1\n";
@@ -88,9 +96,13 @@ fn valid_repo_segment(seg: &str) -> bool {
     seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Validates a full commit SHA: exact 40 lowercase ASCII hex characters.
+/// Validates a full 40-hex lowercase SHA-1 commit id (matching GitHub PR head commits).
 pub fn is_full_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn has_control_or_hidden(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_hidden(c))
 }
 
 fn mergeable_str(m: Mergeable) -> &'static str {
@@ -103,24 +115,30 @@ fn mergeable_str(m: Mergeable) -> &'static str {
 
 fn evidence_digest(
     evidence: &MergeEvidence,
-    required_checks: &BTreeSet<String>,
-    observed_checks: &[(String, String)],
+    required_checks: &BTreeMap<String, String>,
+    observed_checks: &[(String, String, String)],
+    saw_blank_required: bool,
+    saw_blank_observed: bool,
 ) -> String {
-    let required: Vec<&str> = required_checks.iter().map(String::as_str).collect();
+    let required: Vec<&str> = required_checks.keys().map(String::as_str).collect();
     let observed: Vec<[&str; 2]> = observed_checks
         .iter()
-        .map(|(name, conclusion)| [name.as_str(), conclusion.as_str()])
+        .map(|(key, _display, conclusion)| [key.as_str(), conclusion.as_str()])
         .collect();
     let canonical = json!({
         "expected_head_sha": evidence.expected_head_sha,
         "head_sha": evidence.head_sha,
+        "invalid_blank_observed": saw_blank_observed,
+        "invalid_blank_required": saw_blank_required,
         "local_git_clean": evidence.local_git_clean,
         "mergeable": mergeable_str(evidence.mergeable),
         "observed_checks": observed,
+        "observed_checks_count": evidence.observed_checks.len(),
         "owner_approval_head_sha": evidence.owner_approval_head_sha,
         "pr_number": evidence.pr_number,
         "repo": evidence.repo,
         "required_checks": required,
+        "required_checks_count": evidence.required_checks.len(),
         "unresolved_change_requests": evidence.unresolved_change_requests,
         "unresolved_suspicious_count": evidence.unresolved_suspicious_count,
     });
@@ -129,7 +147,7 @@ fn evidence_digest(
 
 /// Evaluates whether the supplied pull request evidence satisfies all
 /// merge-readiness requirements. Fail-closed: any missing, malformed, stale,
-/// ambiguous, pending, or failing signal produces a blocker.
+/// ambiguous, pending, unknown, or failing signal produces a blocker.
 pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
     let mut blockers: Vec<GateBlocker> = Vec::new();
 
@@ -163,27 +181,38 @@ pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
         });
     }
 
-    let mut required_set: BTreeSet<String> = BTreeSet::new();
+    let mut required_map: BTreeMap<String, String> = BTreeMap::new();
     if evidence.required_checks.len() > MAX_CHECKS {
         blockers.push(GateBlocker::InvalidEvidence {
             reason: format!("required_checks exceeds maximum of {MAX_CHECKS}"),
         });
     }
     let mut saw_blank_required = false;
-    for raw_name in &evidence.required_checks {
+    let mut saw_invalid_required = false;
+    for raw_name in evidence.required_checks.iter().take(MAX_CHECKS) {
+        if raw_name.len() > MAX_CHECK_NAME_LEN || has_control_or_hidden(raw_name) {
+            saw_invalid_required = true;
+            continue;
+        }
         let name = raw_name.trim();
         if name.is_empty() {
             saw_blank_required = true;
             continue;
         }
-        required_set.insert(name.to_string());
+        let key = name.to_lowercase();
+        required_map.entry(key).or_insert_with(|| name.to_string());
+    }
+    if saw_invalid_required {
+        blockers.push(GateBlocker::InvalidEvidence {
+            reason: "required_checks contains an oversized check name or control/hidden characters".into(),
+        });
     }
     if saw_blank_required {
         blockers.push(GateBlocker::InvalidEvidence {
             reason: "required_checks contains a blank check name".into(),
         });
     }
-    if required_set.is_empty() {
+    if required_map.is_empty() {
         blockers.push(GateBlocker::NoRequiredChecks);
     }
 
@@ -194,18 +223,40 @@ pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
         });
     }
 
-    let mut observed_norm: Vec<(String, String)> = Vec::new();
-    let mut observed_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Tuple: (canonical_lowercase_key, trimmed_display_name, normalized_conclusion)
+    let mut observed_norm: Vec<(String, String, String)> = Vec::new();
+    let mut observed_by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut saw_blank_observed = false;
-    for run in &evidence.observed_checks {
+    let mut saw_invalid_observed_name = false;
+    let mut saw_invalid_observed_conclusion = false;
+    for run in evidence.observed_checks.iter().take(MAX_CHECKS) {
+        if run.name.len() > MAX_CHECK_NAME_LEN || has_control_or_hidden(&run.name) {
+            saw_invalid_observed_name = true;
+            continue;
+        }
+        if run.conclusion.len() > MAX_CONCLUSION_LEN || has_control_or_hidden(&run.conclusion) {
+            saw_invalid_observed_conclusion = true;
+            continue;
+        }
         let name = run.name.trim();
         if name.is_empty() {
             saw_blank_observed = true;
             continue;
         }
+        let key = name.to_lowercase();
         let conclusion = run.conclusion.trim().to_ascii_lowercase();
-        observed_norm.push((name.to_string(), conclusion.clone()));
-        observed_by_name.entry(name.to_string()).or_default().push(conclusion);
+        observed_norm.push((key.clone(), name.to_string(), conclusion.clone()));
+        observed_by_key.entry(key).or_default().push(conclusion);
+    }
+    if saw_invalid_observed_name {
+        blockers.push(GateBlocker::InvalidEvidence {
+            reason: "observed_checks contains an oversized check name or control/hidden characters".into(),
+        });
+    }
+    if saw_invalid_observed_conclusion {
+        blockers.push(GateBlocker::InvalidEvidence {
+            reason: "observed_checks contains an oversized conclusion or control/hidden characters".into(),
+        });
     }
     if saw_blank_observed {
         blockers.push(GateBlocker::InvalidEvidence {
@@ -214,24 +265,24 @@ pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
     }
     observed_norm.sort();
 
-    let total_required_checks = required_set.len();
+    let total_required_checks = required_map.len();
     let mut passed_required_checks = 0usize;
-    for req_name in &required_set {
-        match observed_by_name.get(req_name) {
+    for (req_key, req_display) in &required_map {
+        match observed_by_key.get(req_key) {
             None => {
                 blockers.push(GateBlocker::RequiredCheckMissing {
-                    check: req_name.clone(),
+                    check: req_display.clone(),
                 });
             }
             Some(conclusions) if conclusions.is_empty() => {
                 blockers.push(GateBlocker::RequiredCheckMissing {
-                    check: req_name.clone(),
+                    check: req_display.clone(),
                 });
             }
             Some(conclusions) => {
                 if let Some(bad_conclusion) = conclusions.iter().find(|c| c.as_str() != "success") {
                     blockers.push(GateBlocker::RequiredCheckNotPassing {
-                        check: req_name.clone(),
+                        check: req_display.clone(),
                         conclusion: bad_conclusion.clone(),
                     });
                 } else {
@@ -241,15 +292,15 @@ pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
         }
     }
 
-    for (name, conclusion) in &observed_norm {
-        if FAILED.contains(&conclusion.as_str()) {
-            blockers.push(GateBlocker::ObservedCheckFailed {
-                check: name.clone(),
+    for (_key, display_name, conclusion) in &observed_norm {
+        if PENDING.contains(&conclusion.as_str()) {
+            blockers.push(GateBlocker::ObservedCheckPending {
+                check: display_name.clone(),
                 conclusion: conclusion.clone(),
             });
-        } else if PENDING.contains(&conclusion.as_str()) {
-            blockers.push(GateBlocker::ObservedCheckPending {
-                check: name.clone(),
+        } else if !matches!(conclusion.as_str(), "success" | "skipped" | "neutral") {
+            blockers.push(GateBlocker::ObservedCheckFailed {
+                check: display_name.clone(),
                 conclusion: conclusion.clone(),
             });
         }
@@ -279,7 +330,13 @@ pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
         blockers.push(GateBlocker::LocalGitConflict);
     }
 
-    let digest = evidence_digest(evidence, &required_set, &observed_norm);
+    let digest = evidence_digest(
+        evidence,
+        &required_map,
+        &observed_norm,
+        saw_blank_required,
+        saw_blank_observed,
+    );
     let ready = blockers.is_empty() && passed_required_checks == total_required_checks;
 
     MergeGateVerdict {

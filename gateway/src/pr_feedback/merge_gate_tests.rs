@@ -282,7 +282,7 @@ fn digest_stable_under_reordering_and_sensitive_to_every_field() {
     let base_digest = evaluate_merge_gate(&base).evidence_digest;
 
     let mut reordered = base.clone();
-    reordered.required_checks = vec![" test ".to_string(), "build".to_string(), "build".to_string()];
+    reordered.required_checks = vec![" test ".to_string(), "build".to_string()];
     reordered.observed_checks = vec![
         check("lint", "SUCCESS"),
         check(" test ", "success"),
@@ -333,4 +333,99 @@ fn digest_stable_under_reordering_and_sensitive_to_every_field() {
     let mut c = base.clone();
     c.local_git_clean = None;
     assert_ne!(evaluate_merge_gate(&c).evidence_digest, base_digest);
+}
+
+#[test]
+fn optional_check_unknown_conclusions_block_and_skipped_neutral_allow() {
+    for bad in ["stale", "error", "canceled", "aborted", "unknown_weird"] {
+        let mut ev = green_evidence();
+        ev.observed_checks.push(check("opt-bad", bad));
+        let v = evaluate_merge_gate(&ev);
+        assert!(!v.ready, "conclusion {bad:?} must block");
+        assert!(v.blockers.contains(&GateBlocker::ObservedCheckFailed {
+            check: "opt-bad".to_string(),
+            conclusion: bad.to_string(),
+        }));
+    }
+
+    for allowed in ["skipped", "neutral", "SKIPPED", "Neutral"] {
+        let mut ev = green_evidence();
+        ev.observed_checks.push(check("opt-ok", allowed));
+        let v = evaluate_merge_gate(&ev);
+        assert!(v.ready, "conclusion {allowed:?} should be allowed, got {:?}", v.blockers);
+        assert!(v.blockers.is_empty());
+    }
+}
+
+#[test]
+fn case_variant_duplicate_required_check_blocks() {
+    let mut ev = green_evidence();
+    ev.required_checks = vec!["CodeQL".to_string()];
+    ev.observed_checks = vec![
+        check("CodeQL", "success"),
+        check("codeql", "failure"),
+    ];
+    let v = evaluate_merge_gate(&ev);
+    assert!(!v.ready);
+    assert_eq!(v.passed_required_checks, 0);
+    assert!(v.blockers.contains(&GateBlocker::RequiredCheckNotPassing {
+        check: "CodeQL".to_string(),
+        conclusion: "failure".to_string(),
+    }));
+    assert!(v.blockers.contains(&GateBlocker::ObservedCheckFailed {
+        check: "codeql".to_string(),
+        conclusion: "failure".to_string(),
+    }));
+}
+
+#[test]
+fn control_hidden_chars_and_oversized_check_fields_rejected() {
+    // Control char in required check name
+    let mut ev = green_evidence();
+    ev.required_checks.push("bad\ncheck".to_string());
+    let v = evaluate_merge_gate(&ev);
+    assert!(!v.ready);
+    assert!(v.blockers.iter().any(|b| matches!(b, GateBlocker::InvalidEvidence { .. })));
+
+    // Hidden zero-width char in observed check name
+    let mut ev = green_evidence();
+    ev.observed_checks.push(check("lint\u{200B}", "success"));
+    let v = evaluate_merge_gate(&ev);
+    assert!(!v.ready);
+    assert!(v.blockers.iter().any(|b| matches!(b, GateBlocker::InvalidEvidence { .. })));
+
+    // Control char in observed conclusion
+    let mut ev = green_evidence();
+    ev.observed_checks.push(check("extra", "success\x00"));
+    let v = evaluate_merge_gate(&ev);
+    assert!(!v.ready);
+    assert!(v.blockers.iter().any(|b| matches!(b, GateBlocker::InvalidEvidence { .. })));
+
+    // Oversized check name (> 1000 bytes)
+    let mut ev = green_evidence();
+    ev.observed_checks.push(check(&"x".repeat(1001), "success"));
+    let v = evaluate_merge_gate(&ev);
+    assert!(!v.ready);
+    assert!(v.blockers.iter().any(|b| matches!(b, GateBlocker::InvalidEvidence { .. })));
+
+    // Oversized conclusion (> 40 bytes)
+    let mut ev = green_evidence();
+    ev.observed_checks.push(check("extra", &"s".repeat(41)));
+    let v = evaluate_merge_gate(&ev);
+    assert!(!v.ready);
+    assert!(v.blockers.iter().any(|b| matches!(b, GateBlocker::InvalidEvidence { .. })));
+}
+
+#[test]
+fn blank_check_name_changes_evidence_digest() {
+    let base = green_evidence();
+    let base_digest = evaluate_merge_gate(&base).evidence_digest;
+
+    let mut with_blank_req = base.clone();
+    with_blank_req.required_checks.push("   ".to_string());
+    assert_ne!(evaluate_merge_gate(&with_blank_req).evidence_digest, base_digest);
+
+    let mut with_blank_obs = base.clone();
+    with_blank_obs.observed_checks.push(check("  ", "success"));
+    assert_ne!(evaluate_merge_gate(&with_blank_obs).evidence_digest, base_digest);
 }
