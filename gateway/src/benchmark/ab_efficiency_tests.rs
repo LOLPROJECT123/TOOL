@@ -312,3 +312,149 @@ fn digest_is_deterministic_under_input_reordering() {
     assert_eq!(r1.solve_diff_ci_95, r2.solve_diff_ci_95);
     assert_eq!(r1.verdict, r2.verdict);
 }
+
+#[test]
+fn simpsons_paradox_never_returns_reproduced() {
+    let meta = default_meta();
+    let claim = ClaimSpec {
+        claimed_token_savings_pct: 30.0,
+        max_solve_rate_drop_pp: 5.0,
+    };
+    // 19 small tasks save 80%, 1 huge task regresses by 50% (overall savings negative).
+    let mut a: Vec<TaskMeasurement> = (0..19)
+        .map(|i| task(&format!("t{i:02}"), true, 100, 0.01))
+        .collect();
+    let mut b: Vec<TaskMeasurement> = (0..19)
+        .map(|i| task(&format!("t{i:02}"), true, 20, 0.002))
+        .collect();
+    a.push(task("t19", true, 10_000, 1.00));
+    b.push(task("t19", true, 15_000, 1.50));
+
+    let report = evaluate_same_model_ab(&meta, &meta, &a, &b, &claim).expect("valid report");
+    assert!(report.overall_token_savings_pct.expect("overall savings") < 0.0);
+    assert_ne!(report.verdict, ClaimVerdict::Reproduced);
+    assert_eq!(report.verdict, ClaimVerdict::Refuted);
+}
+
+#[test]
+fn zero_token_arm_a_tasks_shrinking_usable_pairs_never_reproduced() {
+    let meta = default_meta();
+    let claim = ClaimSpec {
+        claimed_token_savings_pct: 50.0,
+        max_solve_rate_drop_pp: 5.0,
+    };
+    let mut a: Vec<TaskMeasurement> = (0..19)
+        .map(|i| task(&format!("t{i:02}"), true, 0, 0.0))
+        .collect();
+    let mut b: Vec<TaskMeasurement> = (0..19)
+        .map(|i| task(&format!("t{i:02}"), true, 500, 0.05))
+        .collect();
+    a.push(task("t19", true, 1000, 0.10));
+    b.push(task("t19", true, 100, 0.01));
+
+    let report = evaluate_same_model_ab(&meta, &meta, &a, &b, &claim).expect("valid report");
+    assert_eq!(report.matched_tasks, 20);
+    assert_eq!(report.verdict, ClaimVerdict::Inconclusive);
+}
+
+#[test]
+fn selective_task_attrition_never_returns_reproduced() {
+    let meta = default_meta();
+    let claim = ClaimSpec {
+        claimed_token_savings_pct: 50.0,
+        max_solve_rate_drop_pp: 5.0,
+    };
+    let mut a: Vec<TaskMeasurement> = (0..MIN_REPRODUCIBLE_TASKS)
+        .map(|i| task(&format!("t{i:02}"), true, 1000, 0.10))
+        .collect();
+    let b: Vec<TaskMeasurement> = (0..MIN_REPRODUCIBLE_TASKS)
+        .map(|i| task(&format!("t{i:02}"), true, 400, 0.04))
+        .collect();
+    // Extra task present only in arm A.
+    a.push(task("t99-dropped", true, 5000, 0.50));
+
+    let report = evaluate_same_model_ab(&meta, &meta, &a, &b, &claim).expect("valid report");
+    assert_eq!(report.matched_tasks, MIN_REPRODUCIBLE_TASKS);
+    assert_ne!(report.verdict, ClaimVerdict::Reproduced);
+    assert_eq!(report.verdict, ClaimVerdict::Inconclusive);
+}
+
+#[test]
+fn rejects_excessive_cost_and_total_tokens_overflow() {
+    let meta = default_meta();
+    let claim = ClaimSpec {
+        claimed_token_savings_pct: 20.0,
+        max_solve_rate_drop_pp: 5.0,
+    };
+
+    let expensive = vec![task("t1", true, 100, MAX_TASK_COST_USD + 0.01)];
+    assert_eq!(
+        evaluate_same_model_ab(&meta, &meta, &expensive, &[], &claim),
+        Err(AbError::InvalidInput("cost_usd"))
+    );
+
+    let overflow_a = vec![task("t1", true, u64::MAX, 0.10), task("t2", true, 1, 0.10)];
+    let overflow_b = vec![task("t1", true, 10, 0.01), task("t2", true, 10, 0.01)];
+    assert_eq!(
+        evaluate_same_model_ab(&meta, &meta, &overflow_a, &overflow_b, &claim),
+        Err(AbError::InvalidInput("total_tokens"))
+    );
+}
+
+#[test]
+fn negative_zero_and_positive_zero_produce_identical_digest() {
+    let meta = default_meta();
+    let claim_pos = ClaimSpec {
+        claimed_token_savings_pct: 20.0,
+        max_solve_rate_drop_pp: 0.0,
+    };
+    let claim_neg = ClaimSpec {
+        claimed_token_savings_pct: 20.0,
+        max_solve_rate_drop_pp: -0.0,
+    };
+    let a_pos = vec![task("t1", true, 1000, 0.0)];
+    let b_pos = vec![task("t1", true, 500, 0.0)];
+    let a_neg = vec![task("t1", true, 1000, -0.0)];
+    let b_neg = vec![task("t1", true, 500, -0.0)];
+
+    let r_pos = evaluate_same_model_ab(&meta, &meta, &a_pos, &b_pos, &claim_pos).expect("pos");
+    let r_neg = evaluate_same_model_ab(&meta, &meta, &a_neg, &b_neg, &claim_neg).expect("neg");
+    assert_eq!(r_pos.eval_digest, r_neg.eval_digest);
+}
+
+#[test]
+fn rejects_unicode_tag_soft_hyphen_and_oversized_labels() {
+    let valid = default_meta();
+    let claim = ClaimSpec {
+        claimed_token_savings_pct: 20.0,
+        max_solve_rate_drop_pp: 5.0,
+    };
+
+    // Unicode Tag character (U+E0001) and soft hyphen (U+00AD).
+    let mut tag = default_meta();
+    tag.suite_name = "suite\u{E0001}".to_string();
+    assert_eq!(
+        evaluate_same_model_ab(&tag, &valid, &[], &[], &claim),
+        Err(AbError::InvalidInput("suite_name"))
+    );
+
+    let mut shy = default_meta();
+    shy.provider = "prov\u{00AD}ider".to_string();
+    assert_eq!(
+        evaluate_same_model_ab(&shy, &valid, &[], &[], &claim),
+        Err(AbError::InvalidInput("provider"))
+    );
+
+    let oversized_task = vec![task(&"x".repeat(MAX_LABEL_CHARS + 1), true, 100, 0.01)];
+    assert_eq!(
+        evaluate_same_model_ab(&valid, &valid, &oversized_task, &[], &claim),
+        Err(AbError::InvalidInput("task_id"))
+    );
+
+    let mut oversized_model = default_meta();
+    oversized_model.model_id = "m".repeat(MAX_LABEL_CHARS + 1);
+    assert_eq!(
+        evaluate_same_model_ab(&oversized_model, &valid, &[], &[], &claim),
+        Err(AbError::InvalidInput("model_id"))
+    );
+}
