@@ -15,6 +15,7 @@ import { Agenda } from './agenda/Agenda';
 import { AIRPLANE_NOTE, AIRPLANE_WORDS } from '../../components/airplane';
 import { LOCK_BUTTON, LOCK_RULES, LOCK_WORDS, OFFERED, ONLY_HERE, choiceName, mayChoose, phoneBadge, type LockState } from '../../components/privacyLevel';
 import { lockLine } from './normalize';
+import { insertQuoteIntoDraft } from './quoteToComposer';
 import type { Chat } from './useChat';
 import { useImprove } from './useImprove';
 import { useReadOnOpen } from './useReadOnOpen';
@@ -191,7 +192,25 @@ export function HomeScreen(props: Props) {
               <ChatRows sessions={(sessions ?? []).slice(0, 5)} onOpen={props.openChat} />
             </div>
           ) : (
-            <Messages key={chatId} chat={chat} />
+            <Messages
+              key={chatId}
+              chat={chat}
+              onQuote={(text) => {
+                const next = insertQuoteIntoDraft(chat.prompt, text);
+                if (!next) return;
+                chat.changePrompt(next.draft);
+                const box = messageBox.current;
+                if (box) {
+                  box.focus();
+                  requestAnimationFrame(() => {
+                    const el = messageBox.current;
+                    if (!el) return;
+                    const end = el.value.length;
+                    el.setSelectionRange(end, end);
+                  });
+                }
+              }}
+            />
           )}
           {/* Always there, so a screen reader hears what appears in it. */}
           <div className="m-autoline" role="status">
