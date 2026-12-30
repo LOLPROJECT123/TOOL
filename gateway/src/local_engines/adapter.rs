@@ -20,6 +20,25 @@ use std::time::{Duration, Instant};
 /// Deadline for `<bin> --version`.
 pub const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Hard cap on live HTTP probe response bodies to prevent unbounded memory growth.
+const MAX_PROBE_BODY_BYTES: usize = 1024 * 1024;
+
+async fn read_json_bounded(mut resp: reqwest::Response) -> Option<serde_json::Value> {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_PROBE_BODY_BYTES as u64 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_PROBE_BODY_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineAvailability {
@@ -151,8 +170,9 @@ fn validated_engine_root(base_url: &str) -> Result<reqwest::Url> {
     Ok(parsed)
 }
 
-/// Probe a live loopback OpenAI-compatible / llama-server endpoint for real health,
-/// `loaded_ctx` (via `/props`), and `declared_ctx` (via `/v1/models`).
+/// Probe a live loopback OpenAI-compatible / llama-server / Ollama / LM Studio endpoint for real
+/// health, `loaded_ctx` (via `/props`, `/api/ps`, or `/api/v0/models`), and `declared_ctx` (via
+/// `/v1/models` or `/api/v0/models`).
 /// Blocks non-loopback hosts, userinfo, extra paths/queries, proxies, and redirects.
 pub async fn probe_live_http_engine(engine_id: &str, base_url: &str) -> Result<EngineProbeResult> {
     let root = validated_engine_root(base_url)?;
@@ -167,16 +187,30 @@ pub async fn probe_live_http_engine(engine_id: &str, base_url: &str) -> Result<E
     let mut declared_ctx: Option<usize> = None;
     let mut healthy = false;
 
-    let mut props = root.clone();
-    props.set_path("/props");
-    if let Ok(r) = client.get(props).send().await {
-        if r.status().is_success() {
-            healthy = true;
-            if let Ok(v) = r.json::<serde_json::Value>().await {
-                loaded_ctx = v["default_generation_settings"]["n_ctx"]
-                    .as_u64()
-                    .map(|n| n as usize);
-                declared_ctx = v["n_ctx_train"].as_u64().map(|n| n as usize);
+    let is_ollama = engine_id.eq_ignore_ascii_case("ollama");
+    let is_lmstudio = engine_id.eq_ignore_ascii_case("lmstudio");
+
+    if !is_ollama && !is_lmstudio {
+        let mut props = root.clone();
+        props.set_path("/props");
+        if let Ok(r) = client.get(props).send().await {
+            if r.status().is_success() {
+                if let Some(v) = read_json_bounded(r).await {
+                    if v.is_object()
+                        && (v.get("default_generation_settings").is_some()
+                            || v.get("total_slots").is_some())
+                    {
+                        healthy = true;
+                        loaded_ctx = v["default_generation_settings"]["n_ctx"]
+                            .as_u64()
+                            .filter(|&n| n > 0)
+                            .and_then(|n| usize::try_from(n).ok());
+                        declared_ctx = v["n_ctx_train"]
+                            .as_u64()
+                            .filter(|&n| n > 0)
+                            .and_then(|n| usize::try_from(n).ok());
+                    }
+                }
             }
         }
     }
@@ -185,13 +219,89 @@ pub async fn probe_live_http_engine(engine_id: &str, base_url: &str) -> Result<E
     models.set_path("/v1/models");
     if let Ok(r) = client.get(models).send().await {
         if r.status().is_success() {
-            healthy = true;
-            if declared_ctx.is_none() {
-                if let Ok(v) = r.json::<serde_json::Value>().await {
-                    declared_ctx = v["data"][0]["meta"]["n_ctx_train"]
-                        .as_u64()
-                        .or_else(|| v["data"][0]["context_length"].as_u64())
-                        .map(|n| n as usize);
+            if let Some(v) = read_json_bounded(r).await {
+                if v["data"].is_array() {
+                    healthy = true;
+                    if declared_ctx.is_none() {
+                        declared_ctx = v["data"][0]["meta"]["n_ctx_train"]
+                            .as_u64()
+                            .filter(|&n| n > 0)
+                            .or_else(|| {
+                                v["data"][0]["context_length"].as_u64().filter(|&n| n > 0)
+                            })
+                            .and_then(|n| usize::try_from(n).ok());
+                    }
+                }
+            }
+        }
+    }
+
+    if is_ollama {
+        if loaded_ctx.is_none() {
+            let mut ps = root.clone();
+            ps.set_path("/api/ps");
+            if let Ok(r) = client.get(ps).send().await {
+                if r.status().is_success() {
+                    if let Some(v) = read_json_bounded(r).await {
+                        if let Some(models) = v["models"].as_array() {
+                            healthy = true;
+                            loaded_ctx = models
+                                .first()
+                                .and_then(|m| m["context_length"].as_u64())
+                                .filter(|&n| n > 0)
+                                .and_then(|n| usize::try_from(n).ok());
+                        }
+                    }
+                }
+            }
+        }
+        if !healthy {
+            let mut tags = root.clone();
+            tags.set_path("/api/tags");
+            if let Ok(r) = client.get(tags).send().await {
+                if r.status().is_success() {
+                    if let Some(v) = read_json_bounded(r).await {
+                        if v["models"].is_array() {
+                            healthy = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if is_lmstudio && (loaded_ctx.is_none() || declared_ctx.is_none()) {
+        let mut v0 = root.clone();
+        v0.set_path("/api/v0/models");
+        if let Ok(r) = client.get(v0).send().await {
+            if r.status().is_success() {
+                if let Some(v) = read_json_bounded(r).await {
+                    if let Some(data) = v["data"].as_array() {
+                        healthy = true;
+                        if let Some(loaded) =
+                            data.iter().find(|m| m["state"].as_str() == Some("loaded"))
+                        {
+                            if loaded_ctx.is_none() {
+                                loaded_ctx = loaded["loaded_context_length"]
+                                    .as_u64()
+                                    .filter(|&n| n > 0)
+                                    .and_then(|n| usize::try_from(n).ok());
+                            }
+                            if let Some(max_ctx) = loaded["max_context_length"]
+                                .as_u64()
+                                .filter(|&n| n > 0)
+                                .and_then(|n| usize::try_from(n).ok())
+                            {
+                                declared_ctx = Some(max_ctx);
+                            }
+                        }
+                        if declared_ctx.is_none() {
+                            declared_ctx = data
+                                .iter()
+                                .find_map(|m| m["max_context_length"].as_u64().filter(|&n| n > 0))
+                                .and_then(|n| usize::try_from(n).ok());
+                        }
+                    }
                 }
             }
         }
@@ -199,7 +309,7 @@ pub async fn probe_live_http_engine(engine_id: &str, base_url: &str) -> Result<E
 
     if !healthy {
         return Err(anyhow!(
-            "Engine endpoint '{}' did not respond healthy on /props or /v1/models.",
+            "Engine endpoint '{}' did not respond healthy on /props, /v1/models, /api/ps, /api/tags, or /api/v0/models.",
             base_url
         ));
     }
@@ -526,5 +636,231 @@ mod tests {
             run_version_probe(&bin, &args, Duration::from_secs(5)).as_deref(),
             Some("engine 1.2.3")
         );
+    }
+
+    async fn spawn_mock_http<F>(handler: F) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = std::sync::Arc::new(handler);
+        let server = tokio::spawn(async move {
+            let mut open = tokio::task::JoinSet::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                while open.try_join_next().is_some() {}
+                if open.len() >= 8 {
+                    continue;
+                }
+                let handler = handler.clone();
+                open.spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let (status, body) = handler(path);
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let resp = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        reason,
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn ollama_live_probe_reads_loaded_context_from_api_ps() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/api/ps" => (
+                200,
+                r#"{"models":[{"name":"llama3:8b","context_length":32768}]}"#.to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let live = probe_live_http_engine("ollama", &format!("http://{}", addr))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(live.availability, EngineAvailability::RunningHealthy);
+        assert_eq!(live.loaded_ctx, Some(32768));
+        assert_eq!(live.declared_ctx, None);
+    }
+
+    #[tokio::test]
+    async fn ollama_live_probe_empty_ps_falls_back_to_api_tags_without_fabricating_ctx() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/api/ps" => (200, r#"{"models":[]}"#.to_string()),
+            "/api/tags" => (200, r#"{"models":[{"name":"llama3:8b"}]}"#.to_string()),
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let live = probe_live_http_engine("ollama", &format!("http://{}", addr))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(live.availability, EngineAvailability::RunningHealthy);
+        assert_eq!(live.loaded_ctx, None);
+        assert_eq!(live.declared_ctx, None);
+    }
+
+    #[tokio::test]
+    async fn lmstudio_live_probe_prefers_loaded_model_over_unloaded() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/api/v0/models" => (
+                200,
+                r#"{"data":[{"id":"small","state":"not-loaded","max_context_length":8192},{"id":"big","state":"loaded","loaded_context_length":16384,"max_context_length":65536}]}"#.to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let live = probe_live_http_engine("lmstudio", &format!("http://{}", addr))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(live.availability, EngineAvailability::RunningHealthy);
+        assert_eq!(live.loaded_ctx, Some(16384));
+        assert_eq!(live.declared_ctx, Some(65536));
+    }
+
+    #[tokio::test]
+    async fn lmstudio_live_probe_unloaded_only_sets_declared_ctx_not_loaded_ctx() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/api/v0/models" => (
+                200,
+                r#"{"data":[{"id":"small","state":"not-loaded","max_context_length":8192}]}"#.to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let live = probe_live_http_engine("lmstudio", &format!("http://{}", addr))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(live.availability, EngineAvailability::RunningHealthy);
+        assert_eq!(live.loaded_ctx, None);
+        assert_eq!(live.declared_ctx, Some(8192));
+    }
+
+    #[tokio::test]
+    async fn live_probe_ignores_oversized_response_body() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/api/ps" => {
+                let pad = "a".repeat(MAX_PROBE_BODY_BYTES + 128);
+                (
+                    200,
+                    format!(
+                        r#"{{"models":[{{"context_length":32768,"pad":"{}"}}]}}"#,
+                        pad
+                    ),
+                )
+            }
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let res = probe_live_http_engine("ollama", &format!("http://{}", addr)).await;
+        server.abort();
+        assert!(res.is_err(), "oversized /api/ps body must be ignored cleanly");
+    }
+
+    #[tokio::test]
+    async fn live_probe_rejects_non_loopback_url() {
+        let res = probe_live_http_engine("ollama", "http://10.0.0.1:11434").await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn live_probe_rejects_html_200_on_props_and_v1_models() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut open = tokio::task::JoinSet::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                while open.try_join_next().is_some() {}
+                if open.len() >= 8 {
+                    continue;
+                }
+                open.spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let body = "<html><body>SPA</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let res = probe_live_http_engine("llamacpp", &format!("http://{}", addr)).await;
+        server.abort();
+        assert!(res.is_err(), "HTML 200 must not report RunningHealthy");
+    }
+
+    #[tokio::test]
+    async fn live_probe_rejects_oversized_v1_models_body() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/v1/models" => {
+                let pad = "a".repeat(MAX_PROBE_BODY_BYTES + 128);
+                (200, format!(r#"{{"data":[{{"id":"m","pad":"{}"}}]}}"#, pad))
+            }
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let res = probe_live_http_engine("llamacpp", &format!("http://{}", addr)).await;
+        server.abort();
+        assert!(
+            res.is_err(),
+            "oversized /v1/models body must not report RunningHealthy"
+        );
+    }
+
+    #[tokio::test]
+    async fn lmstudio_live_probe_overwrites_unloaded_v1_models_declared_ctx_with_loaded_model() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/v1/models" => (
+                200,
+                r#"{"data":[{"id":"small","context_length":8192}]}"#.to_string(),
+            ),
+            "/api/v0/models" => (
+                200,
+                r#"{"data":[{"id":"small","state":"not-loaded","max_context_length":8192},{"id":"big","state":"loaded","loaded_context_length":16384,"max_context_length":65536}]}"#.to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let live = probe_live_http_engine("lmstudio", &format!("http://{}", addr))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(live.availability, EngineAvailability::RunningHealthy);
+        assert_eq!(live.loaded_ctx, Some(16384));
+        assert_eq!(live.declared_ctx, Some(65536));
     }
 }
