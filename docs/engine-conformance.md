@@ -17,6 +17,7 @@ file.
 | Stops at the limit | the reply ends because of the limit, at exactly 8 tokens by the engine's count |
 | Embeddings | a list of numbers comes back |
 | Pictures | for both of two small pictures, the answer names the colour of the left half |
+| 64k context floor (`context_floor_64k`) | the server reports a loaded context of at least 65,536 tokens (`n_ctx` from `/props`) |
 
 The request for JSON names the asked fields in its words as well as in the
 form, so a reply that fits does not show that the engine enforces the form.

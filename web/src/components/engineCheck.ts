@@ -42,6 +42,7 @@ export const CHECK_NAMES: Record<string, string> = {
   limit: 'Stops at the limit',
   embeddings: 'Embeddings',
   pictures: 'Pictures',
+  context_floor_64k: '64k context floor',
 };
 
 export const OUTCOME_TEXT: Record<Outcome, string> = {
