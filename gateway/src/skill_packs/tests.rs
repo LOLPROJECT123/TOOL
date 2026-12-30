@@ -2690,3 +2690,149 @@ fn supply_chain_pipe_to_shell_blocks_and_unpinned_remote_ref_warns() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Per-version license history & license-change alerts (#41)
+// ---------------------------------------------------------------------------
+
+async fn list_skill(e: &Env, name: &str) -> Value {
+    let (st, v) = call(&e.app, "GET", "/api/skill-packs", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn license_history_single_version_has_no_change() {
+    let e = env();
+    let (_repo, commit) = good_repo(&e, "lic-single", "Steps v1.");
+    let v1 = import_ok(&e, "lic-single", &commit, "skill").await;
+
+    assert_eq!(v1["changes"]["license_changed"], json!(false));
+    assert!(v1["changes"]["previous_license"].is_null(), "{v1}");
+    assert!(v1["changes"]["previous_license_basis"].is_null(), "{v1}");
+
+    let hist = v1["license_history"].as_array().unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0]["version_no"], json!(1));
+    assert_eq!(hist[0]["id"], v1["id"]);
+    assert_eq!(hist[0]["commit"], json!(commit));
+    assert_eq!(hist[0]["license"], json!("MIT"));
+    assert_eq!(hist[0]["license_basis"], v1["license_basis"]);
+    assert_eq!(hist[0]["state"], json!("candidate"));
+    assert_eq!(hist[0]["blocked"], json!(false));
+    assert!(hist[0]["created_at"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let skill = list_skill(&e, "lic-single").await;
+    assert_eq!(skill["versions"][0]["license_changed_from_active"], json!(false));
+}
+
+#[tokio::test]
+async fn license_history_unchanged_and_case_insensitive_match() {
+    let e = env();
+    let repo = Repo::new(&e, "lic-same");
+    let c1 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-same", "v1")), ("LICENSE", MIT)]);
+    let c2 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-same", "v2")), ("LICENSE", MIT)]);
+
+    let v1 = import_ok(&e, "lic-same", &c1, "skill").await;
+    approve_and_activate(&e, &v1).await;
+    let v2 = import_ok(&e, "lic-same", &c2, "skill").await;
+
+    assert_eq!(v2["changes"]["license_changed"], json!(false));
+    assert_eq!(v2["changes"]["previous_license"], json!("MIT"));
+    assert_eq!(v2["changes"]["previous_license_basis"], v1["license_basis"]);
+
+    let skill = list_skill(&e, "lic-same").await;
+    for ver in skill["versions"].as_array().unwrap() {
+        assert_eq!(ver["license_changed_from_active"], json!(false));
+    }
+
+    // Also verify case-insensitive and whitespace-trimmed comparison via store directly.
+    let ws = e.dir.path().join("workspace");
+    let c3 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-same", "v3")), ("LICENSE", MIT)]);
+    let snap = super::source::read(&ws, "lic-same", &c3, "skill").unwrap();
+    let mut report = super::scan::scan(&snap.files, &snap.front, false);
+    report.license = "  mit  ".into();
+    let hash = super::store::content_sha256(snap.files.iter().map(|f| (f.path.as_str(), f.body.as_str())));
+    let v3_id = super::store::import(&e.db, &snap, report, hash, "owner").unwrap().version_id;
+    let v3 = super::store::detail(&e.db, &v3_id).unwrap();
+    assert_eq!(v3["changes"]["license_changed"], json!(false));
+    let skill_after = list_skill(&e, "lic-same").await;
+    let v3_row = skill_after["versions"].as_array().unwrap().iter().find(|x| x["id"] == v3_id).unwrap();
+    assert_eq!(v3_row["license_changed_from_active"], json!(false));
+}
+
+#[tokio::test]
+async fn license_history_detects_change_against_active_version() {
+    let e = env();
+    let repo = Repo::new(&e, "lic-chg");
+    let c1 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-chg", "v1")), ("LICENSE", MIT)]);
+    let c2 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-chg", "v2")), ("LICENSE", APACHE)]);
+
+    let v1 = import_ok(&e, "lic-chg", &c1, "skill").await;
+    approve_and_activate(&e, &v1).await;
+    let v2 = import_ok(&e, "lic-chg", &c2, "skill").await;
+
+    assert_eq!(v2["changes"]["license_changed"], json!(true));
+    assert_eq!(v2["changes"]["previous_license"], json!("MIT"));
+    assert_eq!(v2["changes"]["previous_license_basis"], v1["license_basis"]);
+    // Existing changes fields remain intact.
+    assert_eq!(v2["changes"]["against_version_id"], v1["id"]);
+    assert!(v2["changes"]["changed"].as_array().unwrap().iter().any(|p| p == "SKILL.md"));
+
+    let hist = v2["license_history"].as_array().unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0]["version_no"], json!(1));
+    assert_eq!(hist[0]["id"], v1["id"]);
+    assert_eq!(hist[0]["commit"], json!(c1));
+    assert_eq!(hist[0]["license"], json!("MIT"));
+    assert_eq!(hist[0]["license_basis"], v1["license_basis"]);
+    assert_eq!(hist[0]["state"], json!("approved"));
+
+    assert_eq!(hist[1]["version_no"], json!(2));
+    assert_eq!(hist[1]["id"], v2["id"]);
+    assert_eq!(hist[1]["commit"], json!(c2));
+    assert_eq!(hist[1]["license"], json!("Apache-2.0"));
+    assert_eq!(hist[1]["license_basis"], v2["license_basis"]);
+    assert_eq!(hist[1]["state"], json!("candidate"));
+
+    let skill = list_skill(&e, "lic-chg").await;
+    let vers = skill["versions"].as_array().unwrap();
+    let v1_list = vers.iter().find(|x| x["id"] == v1["id"]).unwrap();
+    let v2_list = vers.iter().find(|x| x["id"] == v2["id"]).unwrap();
+    assert_eq!(v1_list["license_changed_from_active"], json!(false));
+    assert_eq!(v2_list["license_changed_from_active"], json!(true));
+}
+
+#[tokio::test]
+async fn license_history_falls_back_to_preceding_version_when_none_active() {
+    let e = env();
+    let repo = Repo::new(&e, "lic-noact");
+    let c1 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-noact", "v1")), ("LICENSE", MIT)]);
+    let c2 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-noact", "v2")), ("LICENSE", APACHE)]);
+
+    let v1 = import_ok(&e, "lic-noact", &c1, "skill").await;
+    let (st, _) = decide(&e, &v1, "reject").await;
+    assert_eq!(st, StatusCode::OK);
+    let v2 = import_ok(&e, "lic-noact", &c2, "skill").await;
+
+    assert_eq!(v2["changes"]["license_changed"], json!(true));
+    assert_eq!(v2["changes"]["previous_license"], json!("MIT"));
+    assert_eq!(v2["changes"]["previous_license_basis"], v1["license_basis"]);
+    assert!(v2["changes"]["against_version_id"].is_null());
+
+    let skill = list_skill(&e, "lic-noact").await;
+    for ver in skill["versions"].as_array().unwrap() {
+        assert_eq!(ver["license_changed_from_active"], json!(false));
+    }
+
+    let hist = v2["license_history"].as_array().unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0]["state"], json!("rejected"));
+    assert_eq!(hist[1]["state"], json!("candidate"));
+}
