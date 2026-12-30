@@ -144,7 +144,7 @@ fn a_folder_whose_settings_were_not_read_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let r = repo(dir.path());
     let read = GitAt::repo(&r);
-    let other_kind = GitAt { dir: r.clone(), git_dir: Some(r.join(".git")) };
+    let other_kind = GitAt { dir: r.clone(), git_dir: Some(r.join(".git")), work_tree: None };
     for other in [GitAt::repo(dir.path()), GitAt::repo(&r.join(".")), other_kind] {
         for (run, files) in [(&other, &read), (&read, &other)] {
             let refused = from(run, files, &read).unwrap_err().to_string();

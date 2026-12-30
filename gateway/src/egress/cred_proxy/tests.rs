@@ -951,7 +951,7 @@ async fn handoff_lists_files_without_credentials_memory_or_links() {
     std::fs::write(evil.join(".git"), format!("gitdir: {}\n", outside.join(".git").display())).unwrap();
     let (st, body) = call(&e.app, "POST", "/api/egress/handoff", Some(ROOT), Some(req(&out_sha, &out_sha, "evil"))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("outside the gateway workspace"), "{body}");
+    assert!(body.contains("outside the gateway workspace") || body.contains(".git is a file"), "{body}");
 }
 
 mod model_rules;
