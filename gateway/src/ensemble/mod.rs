@@ -1,4 +1,5 @@
 pub mod council_gate;
+pub mod strategist;
 
 use crate::providers::{
     approx_tokens, generate_completion, is_third_party_api, ChatMessage, GenerationRequest,
