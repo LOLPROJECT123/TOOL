@@ -16,13 +16,13 @@ pub const MAX_DEPTH: u8 = 4;
 /// Maximum number of passports stored in a registry.
 pub const MAX_PASSPORTS: usize = 2048;
 
-/// Maximum number of spent redemption nonces retained for replay rejection.
-pub const MAX_SPENT_NONCES: usize = 4096;
+/// Maximum number of spent redemption IDs retained for replay rejection.
+pub const MAX_SPENT_REDEMPTIONS: usize = 4096;
 
 /// Maximum number of scopes allowed on a single passport.
 pub const MAX_SCOPES: usize = 64;
 
-/// Maximum Unicode scalar value length for identifiers, scopes, and nonces.
+/// Maximum Unicode scalar value length for identifiers, scopes, and redemption IDs.
 pub const MAX_IDENT_CHARS: usize = 128;
 
 /// Errors returned by [`PassportRegistry`] operations.
@@ -68,7 +68,9 @@ impl fmt::Display for PassportError {
             Self::BudgetWidening(kind) => write!(f, "budget widening rejected for '{kind}'"),
             Self::ExpiryWidening => write!(f, "expiry widening rejected: child expiry must be in (now, parent.expires_at]"),
             Self::DuplicatePassport(id) => write!(f, "duplicate passport id: {id}"),
-            Self::ReplayRejected(nonce) => write!(f, "replay rejected: nonce already spent ({nonce})"),
+            Self::ReplayRejected(redemption_id) => {
+                write!(f, "replay rejected: redemption_id already spent ({redemption_id})")
+            }
             Self::BudgetExceeded(kind) => write!(f, "budget exceeded for '{kind}'"),
             Self::CapacityExceeded(kind) => write!(f, "registry capacity exceeded for '{kind}'"),
             Self::Internal(msg) => write!(f, "internal passport registry error: {msg}"),
@@ -110,7 +112,7 @@ pub struct PassportRequest {
     pub remaining_depth: u8,
 }
 
-/// Validates an identifier, scope, or nonce string against emptiness,
+/// Validates an identifier, scope, or redemption_id string against emptiness,
 /// whitespace, length, control characters, and hidden/invisible characters.
 pub fn validate_ident<'a>(raw: &'a str, field: &'static str) -> Result<&'a str, PassportError> {
     if raw.is_empty()
@@ -229,23 +231,23 @@ fn compute_digest(
 }
 
 /// In-memory registry managing root passports, attenuated descendants,
-/// cascade revocation, replay nonces, and hierarchical budget accounting.
+/// cascade revocation, replay redemption IDs, and hierarchical budget accounting.
 #[derive(Debug, Clone)]
 pub struct PassportRegistry {
     passports: BTreeMap<String, Passport>,
-    /// Keyed by `(root_id, nonce)` mapping to the root passport's `expires_at`.
-    spent_nonces: HashMap<(String, String), i64>,
+    /// Keyed by `(root_id, redemption_id)` mapping to the root passport's `expires_at`.
+    spent_redemptions: HashMap<(String, String), i64>,
     max_passports: usize,
-    max_spent_nonces: usize,
+    max_spent_redemptions: usize,
 }
 
 impl Default for PassportRegistry {
     fn default() -> Self {
         Self {
             passports: BTreeMap::new(),
-            spent_nonces: HashMap::new(),
+            spent_redemptions: HashMap::new(),
             max_passports: MAX_PASSPORTS,
-            max_spent_nonces: MAX_SPENT_NONCES,
+            max_spent_redemptions: MAX_SPENT_REDEMPTIONS,
         }
     }
 }
@@ -257,23 +259,24 @@ impl PassportRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_limits(max_passports: usize, max_spent_nonces: usize) -> Self {
+    pub(crate) fn with_limits(max_passports: usize, max_spent_redemptions: usize) -> Self {
         Self {
             passports: BTreeMap::new(),
-            spent_nonces: HashMap::new(),
+            spent_redemptions: HashMap::new(),
             max_passports,
-            max_spent_nonces,
+            max_spent_redemptions,
         }
     }
 
-    /// Removes expired nonces (`exp <= now`) and expired passports (`expires_at <= now`).
+    /// Removes expired redemption IDs (`exp <= now`) and expired passports (`expires_at <= now`).
     /// Returns the total number of entries removed.
     pub fn prune_expired(&mut self, now: i64) -> usize {
-        let before_nonces = self.spent_nonces.len();
-        self.spent_nonces.retain(|_, exp| *exp > now);
+        let before_redemptions = self.spent_redemptions.len();
+        self.spent_redemptions.retain(|_, exp| *exp > now);
         let before_passports = self.passports.len();
         self.passports.retain(|_, p| p.expires_at > now);
-        (before_nonces - self.spent_nonces.len()) + (before_passports - self.passports.len())
+        (before_redemptions - self.spent_redemptions.len())
+            + (before_passports - self.passports.len())
     }
 
     /// Returns a reference to the passport with `passport_id`, if present.
@@ -475,19 +478,19 @@ impl PassportRegistry {
         Ok(passport)
     }
 
-    /// Atomically redeems a single-use `nonce` (scoped to the root passport tree)
+    /// Atomically redeems a single-use `redemption_id` (scoped to the root passport tree)
     /// against `passport_id` and every ancestor up to the root. On any error, no
-    /// budget is consumed and `nonce` is not burned.
+    /// budget is consumed and `redemption_id` is not burned.
     pub fn redeem_once(
         &mut self,
         passport_id: &str,
-        nonce: &str,
+        redemption_id: &str,
         tokens: u64,
         cost_nano_usd: u128,
         now: i64,
     ) -> Result<(), PassportError> {
         let passport_id = validate_ident(passport_id, "passport_id")?;
-        let nonce = validate_ident(nonce, "nonce")?;
+        let redemption_id = validate_ident(redemption_id, "redemption_id")?;
 
         let chain = self.verify_chain_active(passport_id, now)?;
         let root_id = chain
@@ -500,14 +503,14 @@ impl PassportRegistry {
             .ok_or_else(|| PassportError::Internal(format!("missing root passport: {root_id}")))?
             .expires_at;
 
-        let nonce_key = (root_id, nonce.to_string());
-        if self.spent_nonces.contains_key(&nonce_key) {
-            return Err(PassportError::ReplayRejected(nonce.to_string()));
+        let redemption_key = (root_id, redemption_id.to_string());
+        if self.spent_redemptions.contains_key(&redemption_key) {
+            return Err(PassportError::ReplayRejected(redemption_id.to_string()));
         }
-        if self.spent_nonces.len() >= self.max_spent_nonces {
+        if self.spent_redemptions.len() >= self.max_spent_redemptions {
             self.prune_expired(now);
-            if self.spent_nonces.len() >= self.max_spent_nonces {
-                return Err(PassportError::CapacityExceeded("spent_nonces"));
+            if self.spent_redemptions.len() >= self.max_spent_redemptions {
+                return Err(PassportError::CapacityExceeded("spent_redemptions"));
             }
         }
 
@@ -533,8 +536,8 @@ impl PassportRegistry {
             }
         }
 
-        // Commit nonce and budget charges atomically.
-        self.spent_nonces.insert(nonce_key, root_expires_at);
+        // Commit redemption_id and budget charges atomically.
+        self.spent_redemptions.insert(redemption_key, root_expires_at);
         for id in &chain {
             if let Some(p) = self.passports.get_mut(id) {
                 p.spent_tokens = p.spent_tokens.saturating_add(tokens);

@@ -1,5 +1,9 @@
 use super::passport::*;
 
+fn rid(tag: &str, seq: u64) -> String {
+    format!("{tag}-{seq}-{}", uuid::Uuid::new_v4().simple())
+}
+
 fn req(
     id: &str,
     issuer: &str,
@@ -402,14 +406,15 @@ fn cascade_revoke_invalidates_child_and_grandchild() {
     assert!(reg.get("child").unwrap().revoked);
     assert!(reg.get("grandchild").unwrap().revoked);
 
+    let r_id = rid("revoked", 1);
     assert_eq!(
-        reg.redeem_once("grandchild", "n1", 10, 100, 150),
+        reg.redeem_once("grandchild", &r_id, 10, 100, 150),
         Err(PassportError::Revoked("grandchild".to_string()))
     );
 }
 
 #[test]
-fn nonce_replay_rejected() {
+fn redemption_id_replay_rejected() {
     let mut reg = PassportRegistry::new();
     reg.issue_root(
         req("root", "owner", "a", &["read"], 1000, 50_000, 500, 2),
@@ -417,10 +422,11 @@ fn nonce_replay_rejected() {
     )
     .unwrap();
 
-    reg.redeem_once("root", "nonce-1", 100, 500, 150).unwrap();
+    let replay_id = rid("replay", 1);
+    reg.redeem_once("root", &replay_id, 100, 500, 150).unwrap();
     assert_eq!(
-        reg.redeem_once("root", "nonce-1", 100, 500, 150),
-        Err(PassportError::ReplayRejected("nonce-1".to_string()))
+        reg.redeem_once("root", &replay_id, 100, 500, 150),
+        Err(PassportError::ReplayRejected(replay_id))
     );
     assert_eq!(reg.get("root").unwrap().spent_tokens, 100);
     assert_eq!(reg.get("root").unwrap().spent_nano_usd, 500);
@@ -448,23 +454,25 @@ fn hierarchical_budget_prevents_sibling_overspend_atomically() {
     .unwrap();
 
     // child-1 spends 60 tokens / 600 nano-USD
-    reg.redeem_once("c1", "n-c1", 60, 600, 120).unwrap();
+    let r1 = rid("c1", 1);
+    reg.redeem_once("c1", &r1, 60, 600, 120).unwrap();
     assert_eq!(reg.get("root").unwrap().spent_tokens, 60);
     assert_eq!(reg.get("root").unwrap().spent_nano_usd, 600);
 
     // child-2 tries to spend 50 tokens (fits c2's cap of 80, exceeds root's remaining 40)
+    let r2 = rid("c2", 2);
     assert_eq!(
-        reg.redeem_once("c2", "n-c2", 50, 100, 130),
+        reg.redeem_once("c2", &r2, 50, 100, 130),
         Err(PassportError::BudgetExceeded("tokens"))
     );
-    // Verify atomicity: zero budget consumed on root or c2, and n-c2 is not burned.
+    // Verify atomicity: zero budget consumed on root or c2, and r2 is not burned.
     assert_eq!(reg.get("root").unwrap().spent_tokens, 60);
     assert_eq!(reg.get("root").unwrap().spent_nano_usd, 600);
     assert_eq!(reg.get("c2").unwrap().spent_tokens, 0);
     assert_eq!(reg.get("c2").unwrap().spent_nano_usd, 0);
 
-    // Same nonce n-c2 can now succeed with an amount that fits the parent.
-    reg.redeem_once("c2", "n-c2", 40, 400, 130).unwrap();
+    // Same redemption_id r2 can now succeed with an amount that fits the parent.
+    reg.redeem_once("c2", &r2, 40, 400, 130).unwrap();
     assert_eq!(reg.get("root").unwrap().spent_tokens, 100);
     assert_eq!(reg.get("root").unwrap().spent_nano_usd, 1_000);
 }
@@ -491,10 +499,12 @@ fn capacity_limits_enforced_via_with_limits() {
         Err(PassportError::CapacityExceeded("passports"))
     );
 
-    reg.redeem_once("p1", "n1", 10, 100, 110).unwrap();
+    let r1 = rid("cap", 1);
+    let r2 = rid("cap", 2);
+    reg.redeem_once("p1", &r1, 10, 100, 110).unwrap();
     assert_eq!(
-        reg.redeem_once("p1", "n2", 10, 100, 110),
-        Err(PassportError::CapacityExceeded("spent_nonces"))
+        reg.redeem_once("p1", &r2, 10, 100, 110),
+        Err(PassportError::CapacityExceeded("spent_redemptions"))
     );
 
     // After expiration (t = 500), lazy prune_expired recovers capacity.
@@ -504,11 +514,12 @@ fn capacity_limits_enforced_via_with_limits() {
         500,
     )
     .unwrap();
-    reg.redeem_once("p4", "n3", 10, 100, 510).unwrap();
+    let r3 = rid("cap", 3);
+    reg.redeem_once("p4", &r3, 10, 100, 510).unwrap();
 }
 
 #[test]
-fn nonces_are_scoped_per_root_tree() {
+fn redemption_ids_are_scoped_per_root_tree() {
     let mut reg = PassportRegistry::new();
     reg.issue_root(
         req("r1", "owner", "a1", &["read"], 100, 1_000, 500, 2),
@@ -527,15 +538,16 @@ fn nonces_are_scoped_per_root_tree() {
     )
     .unwrap();
 
-    // Spend shared-nonce under r1
-    reg.redeem_once("r1", "shared-nonce", 10, 100, 110).unwrap();
+    // Spend shared_id under r1
+    let shared_id = rid("shared", 1);
+    reg.redeem_once("r1", &shared_id, 10, 100, 110).unwrap();
     // Replay under r1's child is rejected
     assert_eq!(
-        reg.redeem_once("r1-c1", "shared-nonce", 10, 100, 110),
-        Err(PassportError::ReplayRejected("shared-nonce".to_string()))
+        reg.redeem_once("r1-c1", &shared_id, 10, 100, 110),
+        Err(PassportError::ReplayRejected(shared_id.clone()))
     );
-    // Same nonce under unrelated root r2 succeeds
-    reg.redeem_once("r2", "shared-nonce", 10, 100, 110).unwrap();
+    // Same redemption_id under unrelated root r2 succeeds
+    reg.redeem_once("r2", &shared_id, 10, 100, 110).unwrap();
 }
 
 #[test]
@@ -554,7 +566,8 @@ fn attenuation_checks_remaining_unspent_chain_budget() {
     .unwrap();
 
     // Root spends 60 tokens / 600 nano-USD directly; remaining on root is 40 / 400
-    reg.redeem_once("root", "n1", 60, 600, 110).unwrap();
+    let r1 = rid("rem", 1);
+    reg.redeem_once("root", &r1, 60, 600, 110).unwrap();
 
     // Child still has max_tokens=90, but root only has 40 left -> reject grandchild asking for 41
     assert_eq!(
@@ -592,19 +605,23 @@ fn redeem_overflow_clock_rollback_and_verify_scope() {
     .unwrap();
 
     // Overflow checks
-    reg.redeem_once("root", "n-init", 1, 1, 100).unwrap();
+    let r_init = rid("ovf-init", 1);
+    let r_tok = rid("ovf-tok", 2);
+    let r_usd = rid("ovf-usd", 3);
+    reg.redeem_once("root", &r_init, 1, 1, 100).unwrap();
     assert_eq!(
-        reg.redeem_once("root", "n-tok-ovf", u64::MAX, 0, 100),
+        reg.redeem_once("root", &r_tok, u64::MAX, 0, 100),
         Err(PassportError::BudgetExceeded("tokens"))
     );
     assert_eq!(
-        reg.redeem_once("root", "n-usd-ovf", 0, u128::MAX, 100),
+        reg.redeem_once("root", &r_usd, 0, u128::MAX, 100),
         Err(PassportError::BudgetExceeded("budget_nano_usd"))
     );
 
     // Clock rollback
+    let r_back = rid("back", 4);
     assert_eq!(
-        reg.redeem_once("root", "n-back", 1, 1, 99),
+        reg.redeem_once("root", &r_back, 1, 1, 99),
         Err(PassportError::InvalidField("clock"))
     );
 
