@@ -83,6 +83,103 @@ fn self_approval_rejected_ascii_unicode_and_hidden_chars() {
         ),
         Err(PassportError::InvalidField("subject_id"))
     );
+
+    // "agent:" prefix stripping and empty canonical identity rejection
+    assert_eq!(
+        reg.issue_root(
+            req("p5", "agent:alpha", "alpha", &["read"], 100, 1000, 200, 2),
+            100,
+        ),
+        Err(PassportError::SelfApprovalRejected)
+    );
+    assert_eq!(
+        reg.issue_root(
+            req("p6", "agent:agent:alpha", "ALPHA", &["read"], 100, 1000, 200, 2),
+            100,
+        ),
+        Err(PassportError::SelfApprovalRejected)
+    );
+    assert_eq!(
+        reg.issue_root(
+            req("p7", "agent:", "alpha", &["read"], 100, 1000, 200, 2),
+            100,
+        ),
+        Err(PassportError::InvalidField("issuer_id"))
+    );
+
+    // Fullwidth ASCII homoglyph folding
+    assert_eq!(
+        reg.issue_root(
+            req("p8", "\u{FF41}\u{FF47}\u{FF45}\u{FF4E}\u{FF54}-a", "agent-a", &["read"], 100, 1000, 200, 2),
+            100,
+        ),
+        Err(PassportError::SelfApprovalRejected)
+    );
+
+    // Full Unicode case-folding ("ß" -> "SS" -> "ss")
+    assert_eq!(
+        reg.issue_root(
+            req("p9", "\u{00DF}", "SS", &["read"], 100, 1000, 200, 2),
+            100,
+        ),
+        Err(PassportError::SelfApprovalRejected)
+    );
+}
+
+#[test]
+fn unauthorized_attenuation_and_transitive_rings_rejected() {
+    let mut reg = PassportRegistry::new();
+    reg.issue_root(
+        req("root", "owner", "A", &["read", "write"], 1000, 50_000, 500, 3),
+        100,
+    )
+    .unwrap();
+
+    // Unauthorized issuer (does not match parent.subject_id "A")
+    assert_eq!(
+        reg.attenuate(
+            "root",
+            req("bad-issuer", "mallory", "B", &["read"], 500, 10_000, 400, 2),
+            100,
+        ),
+        Err(PassportError::UnauthorizedIssuer)
+    );
+
+    // Direct owner round-trip: owner -> A -> owner
+    assert_eq!(
+        reg.attenuate(
+            "root",
+            req("ring-owner", "A", "owner", &["read"], 500, 10_000, 400, 2),
+            100,
+        ),
+        Err(PassportError::SelfApprovalRejected)
+    );
+
+    // Valid hop: owner -> A -> B
+    reg.attenuate(
+        "root",
+        req("hop-b", "A", "B", &["read"], 500, 10_000, 400, 2),
+        100,
+    )
+    .unwrap();
+
+    // Transitive ring: owner -> A -> B -> A (and with agent: prefix)
+    assert_eq!(
+        reg.attenuate(
+            "hop-b",
+            req("ring-a", "B", "A", &["read"], 200, 5_000, 300, 1),
+            100,
+        ),
+        Err(PassportError::SelfApprovalRejected)
+    );
+    assert_eq!(
+        reg.attenuate(
+            "hop-b",
+            req("ring-a-prefix", "B", "agent:a", &["read"], 200, 5_000, 300, 1),
+            100,
+        ),
+        Err(PassportError::SelfApprovalRejected)
+    );
 }
 
 #[test]
@@ -104,6 +201,10 @@ fn invalid_identifiers_and_scopes_rejected() {
     );
     assert_eq!(
         validate_ident("a\nb", "id"),
+        Err(PassportError::InvalidField("id"))
+    );
+    assert_eq!(
+        validate_ident("a b", "id"),
         Err(PassportError::InvalidField("id"))
     );
     let too_long = "x".repeat(MAX_IDENT_CHARS + 1);
@@ -394,5 +495,123 @@ fn capacity_limits_enforced_via_with_limits() {
     assert_eq!(
         reg.redeem_once("p1", "n2", 10, 100, 110),
         Err(PassportError::CapacityExceeded("spent_nonces"))
+    );
+
+    // After expiration (t = 500), lazy prune_expired recovers capacity.
+    assert!(reg.prune_expired(500) >= 3);
+    reg.issue_root(
+        req("p4", "owner", "a4", &["read"], 100, 1_000, 900, 2),
+        500,
+    )
+    .unwrap();
+    reg.redeem_once("p4", "n3", 10, 100, 510).unwrap();
+}
+
+#[test]
+fn nonces_are_scoped_per_root_tree() {
+    let mut reg = PassportRegistry::new();
+    reg.issue_root(
+        req("r1", "owner", "a1", &["read"], 100, 1_000, 500, 2),
+        100,
+    )
+    .unwrap();
+    reg.attenuate(
+        "r1",
+        req("r1-c1", "a1", "b1", &["read"], 50, 500, 400, 1),
+        100,
+    )
+    .unwrap();
+    reg.issue_root(
+        req("r2", "owner", "a2", &["read"], 100, 1_000, 500, 2),
+        100,
+    )
+    .unwrap();
+
+    // Spend shared-nonce under r1
+    reg.redeem_once("r1", "shared-nonce", 10, 100, 110).unwrap();
+    // Replay under r1's child is rejected
+    assert_eq!(
+        reg.redeem_once("r1-c1", "shared-nonce", 10, 100, 110),
+        Err(PassportError::ReplayRejected("shared-nonce".to_string()))
+    );
+    // Same nonce under unrelated root r2 succeeds
+    reg.redeem_once("r2", "shared-nonce", 10, 100, 110).unwrap();
+}
+
+#[test]
+fn attenuation_checks_remaining_unspent_chain_budget() {
+    let mut reg = PassportRegistry::new();
+    reg.issue_root(
+        req("root", "owner", "p", &["read"], 100, 1_000, 500, 3),
+        100,
+    )
+    .unwrap();
+    reg.attenuate(
+        "root",
+        req("child", "p", "c", &["read"], 90, 900, 450, 2),
+        100,
+    )
+    .unwrap();
+
+    // Root spends 60 tokens / 600 nano-USD directly; remaining on root is 40 / 400
+    reg.redeem_once("root", "n1", 60, 600, 110).unwrap();
+
+    // Child still has max_tokens=90, but root only has 40 left -> reject grandchild asking for 41
+    assert_eq!(
+        reg.attenuate(
+            "child",
+            req("gc-tok", "c", "g", &["read"], 41, 100, 400, 1),
+            120,
+        ),
+        Err(PassportError::BudgetWidening("tokens"))
+    );
+    assert_eq!(
+        reg.attenuate(
+            "child",
+            req("gc-usd", "c", "g", &["read"], 40, 401, 400, 1),
+            120,
+        ),
+        Err(PassportError::BudgetWidening("budget_nano_usd"))
+    );
+    // Exactly remaining budget succeeds
+    reg.attenuate(
+        "child",
+        req("gc-ok", "c", "g", &["read"], 40, 400, 400, 1),
+        120,
+    )
+    .unwrap();
+}
+
+#[test]
+fn redeem_overflow_clock_rollback_and_verify_scope() {
+    let mut reg = PassportRegistry::new();
+    reg.issue_root(
+        req("root", "owner", "a", &["read"], 100, 1_000, 500, 2),
+        100,
+    )
+    .unwrap();
+
+    // Overflow checks
+    reg.redeem_once("root", "n-init", 1, 1, 100).unwrap();
+    assert_eq!(
+        reg.redeem_once("root", "n-tok-ovf", u64::MAX, 0, 100),
+        Err(PassportError::BudgetExceeded("tokens"))
+    );
+    assert_eq!(
+        reg.redeem_once("root", "n-usd-ovf", 0, u128::MAX, 100),
+        Err(PassportError::BudgetExceeded("budget_nano_usd"))
+    );
+
+    // Clock rollback
+    assert_eq!(
+        reg.redeem_once("root", "n-back", 1, 1, 99),
+        Err(PassportError::InvalidField("clock"))
+    );
+
+    // verify_scope
+    assert_eq!(reg.verify_scope("root", "read", 150), Ok(()));
+    assert_eq!(
+        reg.verify_scope("root", "admin", 150),
+        Err(PassportError::ScopeWidening("admin".to_string()))
     );
 }

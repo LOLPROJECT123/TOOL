@@ -30,6 +30,7 @@ pub const MAX_IDENT_CHARS: usize = 128;
 pub enum PassportError {
     InvalidField(&'static str),
     SelfApprovalRejected,
+    UnauthorizedIssuer,
     ParentNotFound(String),
     PassportNotFound(String),
     Expired(String),
@@ -54,6 +55,9 @@ impl fmt::Display for PassportError {
             ),
             Self::SelfApprovalRejected => {
                 write!(f, "issuer_id and subject_id must not refer to the same identity")
+            }
+            Self::UnauthorizedIssuer => {
+                write!(f, "issuer_id does not match parent passport subject_id")
             }
             Self::ParentNotFound(id) => write!(f, "parent passport not found: {id}"),
             Self::PassportNotFound(id) => write!(f, "passport not found: {id}"),
@@ -106,19 +110,50 @@ pub struct PassportRequest {
     pub remaining_depth: u8,
 }
 
-/// Validates an identifier, scope, or nonce string against emptiness, padding,
-/// length, control characters, and hidden/invisible characters.
+/// Validates an identifier, scope, or nonce string against emptiness,
+/// whitespace, length, control characters, and hidden/invisible characters.
 pub fn validate_ident<'a>(raw: &'a str, field: &'static str) -> Result<&'a str, PassportError> {
     if raw.is_empty()
-        || raw.trim() != raw
         || raw.chars().count() > MAX_IDENT_CHARS
-        || raw
-            .chars()
-            .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
+        || raw.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || crate::pr_feedback::classify::is_hidden(c)
+        })
     {
         return Err(PassportError::InvalidField(field));
     }
     Ok(raw)
+}
+
+/// Folds fullwidth ASCII (`FF01..=FF5E`), applies full Unicode case-folding,
+/// and repeatedly strips leading `"agent:"` prefixes.
+pub fn canonical_identity(s: &str) -> String {
+    let folded: String = s
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xFF01..=0xFF5E).contains(&u) {
+                char::from_u32(u - 0xFEE0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect();
+    let mut rest = folded.as_str();
+    while let Some(stripped) = rest.strip_prefix("agent:") {
+        rest = stripped;
+    }
+    rest.to_string()
+}
+
+fn validate_identity<'a>(raw: &'a str, field: &'static str) -> Result<(&'a str, String), PassportError> {
+    let valid = validate_ident(raw, field)?;
+    let canon = canonical_identity(valid);
+    if canon.is_empty() {
+        return Err(PassportError::InvalidField(field));
+    }
+    Ok((valid, canon))
 }
 
 fn validate_scopes(raw_scopes: &[String]) -> Result<BTreeSet<String>, PassportError> {
@@ -133,8 +168,8 @@ fn validate_scopes(raw_scopes: &[String]) -> Result<BTreeSet<String>, PassportEr
     Ok(scopes)
 }
 
-fn check_not_self_approval(issuer_id: &str, subject_id: &str) -> Result<(), PassportError> {
-    if issuer_id.to_lowercase() == subject_id.to_lowercase() {
+fn check_not_self_approval(canon_issuer: &str, canon_subject: &str) -> Result<(), PassportError> {
+    if canon_issuer == canon_subject {
         return Err(PassportError::SelfApprovalRejected);
     }
     Ok(())
@@ -198,7 +233,8 @@ fn compute_digest(
 #[derive(Debug, Clone)]
 pub struct PassportRegistry {
     passports: BTreeMap<String, Passport>,
-    spent_nonces: HashSet<String>,
+    /// Keyed by `(root_id, nonce)` mapping to the root passport's `expires_at`.
+    spent_nonces: HashMap<(String, String), i64>,
     max_passports: usize,
     max_spent_nonces: usize,
 }
@@ -207,7 +243,7 @@ impl Default for PassportRegistry {
     fn default() -> Self {
         Self {
             passports: BTreeMap::new(),
-            spent_nonces: HashSet::new(),
+            spent_nonces: HashMap::new(),
             max_passports: MAX_PASSPORTS,
             max_spent_nonces: MAX_SPENT_NONCES,
         }
@@ -224,10 +260,20 @@ impl PassportRegistry {
     pub(crate) fn with_limits(max_passports: usize, max_spent_nonces: usize) -> Self {
         Self {
             passports: BTreeMap::new(),
-            spent_nonces: HashSet::new(),
+            spent_nonces: HashMap::new(),
             max_passports,
             max_spent_nonces,
         }
+    }
+
+    /// Removes expired nonces (`exp <= now`) and expired passports (`expires_at <= now`).
+    /// Returns the total number of entries removed.
+    pub fn prune_expired(&mut self, now: i64) -> usize {
+        let before_nonces = self.spent_nonces.len();
+        self.spent_nonces.retain(|_, exp| *exp > now);
+        let before_passports = self.passports.len();
+        self.passports.retain(|_, p| p.expires_at > now);
+        (before_nonces - self.spent_nonces.len()) + (before_passports - self.passports.len())
     }
 
     /// Returns a reference to the passport with `passport_id`, if present.
@@ -235,13 +281,36 @@ impl PassportRegistry {
         self.passports.get(passport_id)
     }
 
+    /// Verifies that `passport_id` and its entire ancestor chain are active at `now`
+    /// and grant `scope`.
+    pub fn verify_scope(
+        &self,
+        passport_id: &str,
+        scope: &str,
+        now: i64,
+    ) -> Result<(), PassportError> {
+        let passport_id = validate_ident(passport_id, "passport_id")?;
+        let scope = validate_ident(scope, "scope")?;
+        let chain = self.verify_chain_active(passport_id, now)?;
+        for id in &chain {
+            let p = self
+                .passports
+                .get(id)
+                .ok_or_else(|| PassportError::Internal(format!("missing passport in chain: {id}")))?;
+            if !p.scopes.contains(scope) {
+                return Err(PassportError::ScopeWidening(scope.to_string()));
+            }
+        }
+        Ok(())
+    }
+
     /// Issues a new root passport after validating identifiers, scopes, depth,
     /// expiry, uniqueness, and registry capacity.
     pub fn issue_root(&mut self, req: PassportRequest, now: i64) -> Result<Passport, PassportError> {
         let id = validate_ident(&req.id, "id")?;
-        let issuer_id = validate_ident(&req.issuer_id, "issuer_id")?;
-        let subject_id = validate_ident(&req.subject_id, "subject_id")?;
-        check_not_self_approval(issuer_id, subject_id)?;
+        let (issuer_id, canon_issuer) = validate_identity(&req.issuer_id, "issuer_id")?;
+        let (subject_id, canon_subject) = validate_identity(&req.subject_id, "subject_id")?;
+        check_not_self_approval(&canon_issuer, &canon_subject)?;
         let scopes = validate_scopes(&req.scopes)?;
 
         if req.expires_at <= now {
@@ -254,7 +323,10 @@ impl PassportRegistry {
             return Err(PassportError::DuplicatePassport(id.to_string()));
         }
         if self.passports.len() >= self.max_passports {
-            return Err(PassportError::CapacityExceeded("passports"));
+            self.prune_expired(now);
+            if self.passports.len() >= self.max_passports {
+                return Err(PassportError::CapacityExceeded("passports"));
+            }
         }
 
         let digest = compute_digest(
@@ -300,22 +372,45 @@ impl PassportRegistry {
     ) -> Result<Passport, PassportError> {
         let parent_id = validate_ident(parent_id, "parent_id")?;
         let id = validate_ident(&req.id, "id")?;
-        let issuer_id = validate_ident(&req.issuer_id, "issuer_id")?;
-        let subject_id = validate_ident(&req.subject_id, "subject_id")?;
-        check_not_self_approval(issuer_id, subject_id)?;
+        let (issuer_id, canon_issuer) = validate_identity(&req.issuer_id, "issuer_id")?;
+        let (subject_id, canon_subject) = validate_identity(&req.subject_id, "subject_id")?;
+        check_not_self_approval(&canon_issuer, &canon_subject)?;
         let scopes = validate_scopes(&req.scopes)?;
 
         if !self.passports.contains_key(parent_id) {
             return Err(PassportError::ParentNotFound(parent_id.to_string()));
         }
 
-        let _chain = self.verify_chain_active(parent_id, now)?;
+        let chain = self.verify_chain_active(parent_id, now)?;
+
+        // Compute remaining budget across the full ancestor chain and block
+        // transitive delegated self-approval rings (e.g. owner -> A -> B -> A).
+        let mut min_remaining_tokens = u64::MAX;
+        let mut min_remaining_nano_usd = u128::MAX;
+        for anc_id in &chain {
+            let anc = self
+                .passports
+                .get(anc_id)
+                .ok_or_else(|| PassportError::ParentNotFound(anc_id.clone()))?;
+            if canon_subject == canonical_identity(&anc.issuer_id)
+                || canon_subject == canonical_identity(&anc.subject_id)
+            {
+                return Err(PassportError::SelfApprovalRejected);
+            }
+            min_remaining_tokens =
+                min_remaining_tokens.min(anc.max_tokens.saturating_sub(anc.spent_tokens));
+            min_remaining_nano_usd = min_remaining_nano_usd
+                .min(anc.max_budget_nano_usd.saturating_sub(anc.spent_nano_usd));
+        }
 
         let parent = self
             .passports
             .get(parent_id)
             .ok_or_else(|| PassportError::ParentNotFound(parent_id.to_string()))?;
 
+        if canon_issuer != canonical_identity(&parent.subject_id) {
+            return Err(PassportError::UnauthorizedIssuer);
+        }
         if parent.remaining_depth == 0 {
             return Err(PassportError::DepthExhausted);
         }
@@ -324,10 +419,10 @@ impl PassportRegistry {
                 return Err(PassportError::ScopeWidening(scope.clone()));
             }
         }
-        if req.max_tokens > parent.max_tokens {
+        if req.max_tokens > min_remaining_tokens {
             return Err(PassportError::BudgetWidening("tokens"));
         }
-        if req.max_budget_nano_usd > parent.max_budget_nano_usd {
+        if req.max_budget_nano_usd > min_remaining_nano_usd {
             return Err(PassportError::BudgetWidening("budget_nano_usd"));
         }
         if req.expires_at <= now || req.expires_at > parent.expires_at {
@@ -340,7 +435,10 @@ impl PassportRegistry {
             return Err(PassportError::DuplicatePassport(id.to_string()));
         }
         if self.passports.len() >= self.max_passports {
-            return Err(PassportError::CapacityExceeded("passports"));
+            self.prune_expired(now);
+            if self.passports.len() >= self.max_passports {
+                return Err(PassportError::CapacityExceeded("passports"));
+            }
         }
 
         let digest = compute_digest(
@@ -377,9 +475,9 @@ impl PassportRegistry {
         Ok(passport)
     }
 
-    /// Atomically redeems a single-use `nonce` against `passport_id` and every
-    /// ancestor up to the root. On any error, no budget is consumed and `nonce`
-    /// is not burned.
+    /// Atomically redeems a single-use `nonce` (scoped to the root passport tree)
+    /// against `passport_id` and every ancestor up to the root. On any error, no
+    /// budget is consumed and `nonce` is not burned.
     pub fn redeem_once(
         &mut self,
         passport_id: &str,
@@ -392,12 +490,25 @@ impl PassportRegistry {
         let nonce = validate_ident(nonce, "nonce")?;
 
         let chain = self.verify_chain_active(passport_id, now)?;
+        let root_id = chain
+            .last()
+            .ok_or_else(|| PassportError::Internal("empty passport chain".to_string()))?
+            .clone();
+        let root_expires_at = self
+            .passports
+            .get(&root_id)
+            .ok_or_else(|| PassportError::Internal(format!("missing root passport: {root_id}")))?
+            .expires_at;
 
-        if self.spent_nonces.contains(nonce) {
+        let nonce_key = (root_id, nonce.to_string());
+        if self.spent_nonces.contains_key(&nonce_key) {
             return Err(PassportError::ReplayRejected(nonce.to_string()));
         }
         if self.spent_nonces.len() >= self.max_spent_nonces {
-            return Err(PassportError::CapacityExceeded("spent_nonces"));
+            self.prune_expired(now);
+            if self.spent_nonces.len() >= self.max_spent_nonces {
+                return Err(PassportError::CapacityExceeded("spent_nonces"));
+            }
         }
 
         // Pre-flight check on every ancestor before mutating any state.
@@ -423,7 +534,7 @@ impl PassportRegistry {
         }
 
         // Commit nonce and budget charges atomically.
-        self.spent_nonces.insert(nonce.to_string());
+        self.spent_nonces.insert(nonce_key, root_expires_at);
         for id in &chain {
             if let Some(p) = self.passports.get_mut(id) {
                 p.spent_tokens = p.spent_tokens.saturating_add(tokens);
@@ -495,6 +606,9 @@ impl PassportRegistry {
             })?;
             if p.revoked {
                 return Err(PassportError::Revoked(id));
+            }
+            if now < p.issued_at {
+                return Err(PassportError::InvalidField("clock"));
             }
             if p.expires_at <= now {
                 return Err(PassportError::Expired(id));
