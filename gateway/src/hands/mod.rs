@@ -11,6 +11,7 @@ mod types;
 // The session and its gate, and what they need from the computer.
 mod desk;
 mod gate;
+mod record_db;
 mod run;
 mod session;
 mod sign;
@@ -39,6 +40,8 @@ mod fake;
 mod gate_tests;
 #[cfg(test)]
 mod list_tests;
+#[cfg(test)]
+mod record_db_tests;
 #[cfg(test)]
 mod rig;
 #[cfg(test)]

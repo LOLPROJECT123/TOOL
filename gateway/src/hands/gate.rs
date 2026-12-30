@@ -272,7 +272,15 @@ impl Gate {
             element: element
                 .as_ref()
                 .or(focused.as_ref())
-                .map(|e| (e.kind, shown_name(&e.name).chars().take(RECORDED_NAME).collect())),
+                .map(|e| {
+                    (
+                        e.kind,
+                        shown_name(&crate::sandbox::redact_persisted(&e.name))
+                            .chars()
+                            .take(RECORDED_NAME)
+                            .collect(),
+                    )
+                }),
             text: match step {
                 Step::Type { text, .. } => Some(text.clone()),
                 _ => None,
