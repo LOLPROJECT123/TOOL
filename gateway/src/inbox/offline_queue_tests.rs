@@ -57,12 +57,26 @@ fn enqueue_rejects_secret_request_cards() {
 fn enqueue_validates_card_id_and_payload_hash() {
     let mut q = OfflineDecisionQueue::new();
 
-    for bad_id in ["", "   ", "bad\nid", "bad\u{200b}id", &"a".repeat(MAX_ID_CHARS + 1)] {
+    for bad_id in [
+        "",
+        "   ",
+        "bad\nid",
+        "bad\u{200b}id",
+        "bad\u{E0001}id",
+        &"a".repeat(MAX_ID_CHARS + 1),
+    ] {
         let err = q
             .enqueue(sample_req(bad_id, InboxCardKind::Approval, "approved"), NOW)
             .unwrap_err();
         assert_eq!(err, QueueError::InvalidField("card_id"));
     }
+
+    let secret_id = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+    assert_eq!(
+        q.enqueue(sample_req(secret_id, InboxCardKind::Approval, "approved"), NOW)
+            .unwrap_err(),
+        QueueError::SecretDetectedInAnswer
+    );
 
     for bad_hash in [
         "short",
@@ -93,6 +107,10 @@ fn enqueue_validates_timestamps_and_expiry() {
 
     let mut req = sample_req("card-1", InboxCardKind::Approval, "approved");
     req.queued_at = "bad".to_string();
+    assert_eq!(q.enqueue(req, NOW).unwrap_err(), QueueError::InvalidField("queued_at"));
+
+    let mut req = sample_req("card-future-q", InboxCardKind::Approval, "approved");
+    req.queued_at = FUTURE.to_string();
     assert_eq!(q.enqueue(req, NOW).unwrap_err(), QueueError::InvalidField("queued_at"));
 
     let mut req = sample_req("card-exp", InboxCardKind::Approval, "approved");
@@ -155,7 +173,9 @@ fn enqueue_validates_note_length_chars_and_secrets() {
 
 #[test]
 fn enqueue_rejects_duplicates_and_enforces_capacity() {
+    assert_eq!(OfflineDecisionQueue::new().max_entries(), MAX_QUEUED_DECISIONS);
     let mut q = OfflineDecisionQueue::with_max_entries(2);
+    assert_eq!(q.max_entries(), 2);
     let first = q
         .enqueue(sample_req("dup-1", InboxCardKind::Approval, "approved"), NOW)
         .unwrap();
@@ -186,13 +206,27 @@ fn drain_separates_valid_expired_and_tampered_entries() {
     q.enqueue(valid_req, NOW).unwrap();
 
     q.enqueue(sample_req("tampered", InboxCardKind::Approval, "denied"), NOW).unwrap();
+    assert!(verify_entry_digest(&q.entries_mut()[2]).is_ok());
     q.entries_mut()[2].choice = "approved".to_string();
+    assert_eq!(
+        verify_entry_digest(&q.entries_mut()[2]),
+        Err(QueueError::DigestMismatch("tampered".to_string()))
+    );
+
+    q.enqueue(sample_req("secret-injected", InboxCardKind::Approval, "approved"), NOW)
+        .unwrap();
+    q.entries_mut()[3].kind = InboxCardKind::SecretRequest;
+    let recomputed = compute_entry_digest(&q.entries_mut()[3]);
+    q.entries_mut()[3].entry_digest = recomputed;
 
     let result = q.drain_valid("2026-12-30T20:45:00Z").unwrap();
     assert_eq!(result.valid.len(), 1);
     assert_eq!(result.valid[0].card_id, "still-valid");
     assert_eq!(result.expired_card_ids, vec!["expiring".to_string()]);
-    assert_eq!(result.tampered_card_ids, vec!["tampered".to_string()]);
+    assert_eq!(
+        result.tampered_card_ids,
+        vec!["tampered".to_string(), "secret-injected".to_string()]
+    );
     assert!(q.is_empty());
 }
 
@@ -228,8 +262,32 @@ fn validate_question_rules() {
     bad.options[0].description = Some("bad\x07desc".to_string());
     assert_eq!(
         validate_question(&bad),
-        Err(QuestionError::InvalidQuestion("option.description"))
+        Err(QuestionError::InvalidQuestion("description"))
     );
+
+    let mut bad = sample_question(false, 1, false);
+    bad.options[0].description = Some("d".repeat(MAX_DESCRIPTION_CHARS + 1));
+    assert_eq!(
+        validate_question(&bad),
+        Err(QuestionError::InvalidQuestion("description"))
+    );
+
+    let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+    let mut bad = sample_question(false, 1, false);
+    bad.prompt = format!("Use {secret}?");
+    assert_eq!(validate_question(&bad), Err(QuestionError::SecretDetectedInAnswer));
+
+    let mut bad = sample_question(false, 1, false);
+    bad.options[0].id = secret.to_string();
+    assert_eq!(validate_question(&bad), Err(QuestionError::SecretDetectedInAnswer));
+
+    let mut bad = sample_question(false, 1, false);
+    bad.options[0].label = format!("Key {secret}");
+    assert_eq!(validate_question(&bad), Err(QuestionError::SecretDetectedInAnswer));
+
+    let mut bad = sample_question(false, 1, false);
+    bad.options[0].description = Some(format!("Desc {secret}"));
+    assert_eq!(validate_question(&bad), Err(QuestionError::SecretDetectedInAnswer));
 
     assert_eq!(
         validate_question(&sample_question(false, 2, false)),
@@ -255,6 +313,18 @@ fn validate_structured_answer_rules() {
     assert_eq!(
         validate_structured_answer(&single, &["unknown".to_string()], None),
         Err(QuestionError::UnknownOption("unknown".to_string()))
+    );
+    assert_eq!(
+        validate_structured_answer(&single, &["bad\u{E0001}opt".to_string()], None),
+        Err(QuestionError::InvalidCharacters)
+    );
+    assert_eq!(
+        validate_structured_answer(&single, &["bad\x07opt".to_string()], None),
+        Err(QuestionError::InvalidCharacters)
+    );
+    assert_eq!(
+        validate_structured_answer(&single, &[ "a".repeat(MAX_ID_CHARS + 1) ], None),
+        Err(QuestionError::InvalidQuestion("option.id"))
     );
     assert_eq!(
         validate_structured_answer(&single, &[], None),

@@ -14,6 +14,7 @@ pub const MAX_QUEUED_DECISIONS: usize = 128;
 pub const MAX_ANSWER_CHARS: usize = 1024;
 pub const MAX_ID_CHARS: usize = 128;
 pub const MAX_PROMPT_CHARS: usize = 2000;
+pub const MAX_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_OPTIONS: usize = 12;
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_LABEL_CHARS: usize = 200;
@@ -124,11 +125,11 @@ impl OfflineDecisionQueue {
         }
 
         let card_id = req.card_id.trim();
-        if card_id.is_empty()
-            || card_id.chars().count() > MAX_ID_CHARS
-            || has_forbidden_chars(card_id)
-        {
+        if !is_valid_card_id(card_id) {
             return Err(QueueError::InvalidField("card_id"));
+        }
+        if contains_secret(card_id) {
+            return Err(QueueError::SecretDetectedInAnswer);
         }
 
         let payload_hash = req.payload_hash.trim();
@@ -141,20 +142,19 @@ impl OfflineDecisionQueue {
         let expires_at =
             parse_rfc3339(expires_at_str).ok_or(QueueError::InvalidField("expires_at"))?;
         let queued_at_str = req.queued_at.trim();
-        let _queued_at =
+        let queued_at =
             parse_rfc3339(queued_at_str).ok_or(QueueError::InvalidField("queued_at"))?;
+
+        if queued_at > now {
+            return Err(QueueError::InvalidField("queued_at"));
+        }
 
         if expires_at <= now {
             return Err(QueueError::ExpiredCard(card_id.to_string()));
         }
 
         let choice = req.choice.trim();
-        let choice_ok = match req.kind {
-            InboxCardKind::Approval => matches!(choice, "approved" | "denied"),
-            InboxCardKind::Question => choice == "answered",
-            InboxCardKind::SecretRequest => false,
-        };
-        if !choice_ok {
+        if !is_valid_choice(req.kind, choice) {
             return Err(QueueError::InvalidField("choice"));
         }
 
@@ -163,7 +163,7 @@ impl OfflineDecisionQueue {
                 if n.chars().count() > MAX_ANSWER_CHARS || has_forbidden_chars(&n) {
                     return Err(QueueError::InvalidField("note"));
                 }
-                if crate::sandbox::redact_persisted(&n) != n {
+                if contains_secret(&n) {
                     return Err(QueueError::SecretDetectedInAnswer);
                 }
                 Some(n)
@@ -203,8 +203,7 @@ impl OfflineDecisionQueue {
         let mut tampered_card_ids = Vec::new();
 
         for entry in drained {
-            let expected = compute_entry_digest(&entry);
-            if !constant_time_eq(expected.as_bytes(), entry.entry_digest.as_bytes()) {
+            if verify_entry_digest(&entry).is_err() || !is_entry_policy_valid(&entry) {
                 tampered_card_ids.push(entry.card_id);
                 continue;
             }
@@ -259,6 +258,55 @@ pub fn compute_entry_digest(entry: &QueuedDecision) -> String {
     hex
 }
 
+pub fn verify_entry_digest(entry: &QueuedDecision) -> Result<(), QueueError> {
+    let expected = compute_entry_digest(entry);
+    if constant_time_eq(expected.as_bytes(), entry.entry_digest.as_bytes()) {
+        Ok(())
+    } else {
+        Err(QueueError::DigestMismatch(entry.card_id.clone()))
+    }
+}
+
+fn is_valid_card_id(card_id: &str) -> bool {
+    !card_id.is_empty() && card_id.chars().count() <= MAX_ID_CHARS && !has_forbidden_chars(card_id)
+}
+
+fn is_valid_choice(kind: InboxCardKind, choice: &str) -> bool {
+    match kind {
+        InboxCardKind::Approval => matches!(choice, "approved" | "denied"),
+        InboxCardKind::Question => choice == "answered",
+        InboxCardKind::SecretRequest => false,
+    }
+}
+
+fn is_entry_policy_valid(entry: &QueuedDecision) -> bool {
+    if entry.kind == InboxCardKind::SecretRequest {
+        return false;
+    }
+    if !is_valid_card_id(&entry.card_id)
+        || entry.card_id.trim() != entry.card_id
+        || contains_secret(&entry.card_id)
+    {
+        return false;
+    }
+    if !is_lowercase_sha256_hex(&entry.payload_hash) {
+        return false;
+    }
+    if !is_valid_choice(entry.kind, &entry.choice) {
+        return false;
+    }
+    if let Some(n) = entry.note.as_deref() {
+        if n.chars().count() > MAX_ANSWER_CHARS || has_forbidden_chars(n) || contains_secret(n) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_secret(s: &str) -> bool {
+    crate::sandbox::redact_persisted(s) != s || crate::images::redact_delimited_secrets(s) != s
+}
+
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
@@ -290,18 +338,8 @@ fn is_lowercase_sha256_hex(s: &str) -> bool {
 fn has_forbidden_chars(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
-            || matches!(
-                c,
-                '\u{00AD}'
-                    | '\u{034F}'
-                    | '\u{061C}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{FE00}'..='\u{FE0F}'
-                    | '\u{FEFF}'
-            )
+            || crate::pr_feedback::classify::is_hidden(c)
+            || matches!(c, '\u{180E}' | '\u{2028}' | '\u{2029}')
     })
 }
 
@@ -366,6 +404,9 @@ pub fn validate_question(q: &StructuredQuestion) -> Result<(), QuestionError> {
     {
         return Err(QuestionError::InvalidQuestion("prompt"));
     }
+    if contains_secret(prompt) {
+        return Err(QuestionError::SecretDetectedInAnswer);
+    }
 
     if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&q.options.len()) {
         return Err(QuestionError::InvalidQuestion("options"));
@@ -376,6 +417,9 @@ pub fn validate_question(q: &StructuredQuestion) -> Result<(), QuestionError> {
         let id = opt.id.trim();
         if id.is_empty() || id.chars().count() > MAX_ID_CHARS || has_forbidden_chars(id) {
             return Err(QuestionError::InvalidQuestion("option.id"));
+        }
+        if contains_secret(id) {
+            return Err(QuestionError::SecretDetectedInAnswer);
         }
         if !seen_ids.insert(id) {
             return Err(QuestionError::InvalidQuestion("duplicate option.id"));
@@ -388,10 +432,16 @@ pub fn validate_question(q: &StructuredQuestion) -> Result<(), QuestionError> {
         {
             return Err(QuestionError::InvalidQuestion("option.label"));
         }
+        if contains_secret(label) {
+            return Err(QuestionError::SecretDetectedInAnswer);
+        }
 
         if let Some(desc) = opt.description.as_deref() {
-            if has_forbidden_chars(desc) {
-                return Err(QuestionError::InvalidQuestion("option.description"));
+            if desc.chars().count() > MAX_DESCRIPTION_CHARS || has_forbidden_chars(desc) {
+                return Err(QuestionError::InvalidQuestion("description"));
+            }
+            if contains_secret(desc) {
+                return Err(QuestionError::SecretDetectedInAnswer);
             }
         }
     }
@@ -429,7 +479,7 @@ pub fn validate_structured_answer(
                 if trimmed.chars().count() > MAX_ANSWER_CHARS {
                     return Err(QuestionError::FreeformTooLong);
                 }
-                if crate::sandbox::redact_persisted(trimmed) != trimmed {
+                if contains_secret(trimmed) {
                     return Err(QuestionError::SecretDetectedInAnswer);
                 }
                 Some(trimmed.to_string())
@@ -443,9 +493,18 @@ pub fn validate_structured_answer(
     let mut validated_ids: Vec<String> = Vec::new();
 
     for raw_id in selected_ids {
+        if has_forbidden_chars(raw_id) {
+            return Err(QuestionError::InvalidCharacters);
+        }
+        if raw_id.chars().count() > MAX_ID_CHARS {
+            return Err(QuestionError::InvalidQuestion("option.id"));
+        }
         let id = raw_id.trim();
+        if contains_secret(id) {
+            return Err(QuestionError::SecretDetectedInAnswer);
+        }
         if id.is_empty() || !allowed.contains(id) {
-            return Err(QuestionError::UnknownOption(raw_id.clone()));
+            return Err(QuestionError::UnknownOption(id.to_string()));
         }
         if !seen.insert(id) {
             return Err(QuestionError::DuplicateSelection(id.to_string()));
