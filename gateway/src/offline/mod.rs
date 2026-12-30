@@ -4,6 +4,10 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+pub mod confirm_rollback;
+#[cfg(test)]
+mod confirm_rollback_tests;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboxItem {
     pub id: String,
