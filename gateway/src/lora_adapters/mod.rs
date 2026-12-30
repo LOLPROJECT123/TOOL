@@ -11,6 +11,9 @@
 //!
 //! Every route is owner only.
 
+pub mod license_policy;
+#[cfg(test)]
+mod license_policy_tests;
 pub mod manifest;
 pub mod store;
 #[cfg(test)]
