@@ -92,6 +92,9 @@ pub enum Cap {
 
 pub mod delegation;
 pub use delegation::Lineage;
+// Nothing listens for a phone yet, so only tests build pairing.
+#[cfg(test)]
+pub mod phone_pairing;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OwnerPrincipal {
@@ -127,6 +130,16 @@ pub enum DeviceScope {
     ReadApprovals,
     /// Approve or deny one, with its single-use code.
     DecideApprovals,
+}
+
+impl DeviceScope {
+    /// The permission as the owner reads it.
+    pub fn words(self) -> &'static str {
+        match self {
+            DeviceScope::ReadApprovals => "See what waits for your approval",
+            DeviceScope::DecideApprovals => "Approve or deny, with the code from the computer's screen",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -258,6 +271,22 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             expires_at INTEGER NOT NULL,
             revoked_at INTEGER
         );
+        -- The one open code for pairing a phone. Only its SHA-256 is stored.
+        CREATE TABLE IF NOT EXISTS phone_pairing_codes (
+            one INTEGER PRIMARY KEY CHECK (one = 1),
+            code_sha256 TEXT NOT NULL,
+            name TEXT NOT NULL,
+            scopes_json TEXT NOT NULL,
+            ttl_days INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            wrong_tries INTEGER NOT NULL DEFAULT 0,
+            last_from TEXT
+        );
+        -- Wrong codes sent by phones (rate limit, apart from the computer's).
+        CREATE TABLE IF NOT EXISTS phone_pairing_failures (
+            at_unix INTEGER NOT NULL,
+            peer TEXT NOT NULL
+        );
         -- Pairing attempts that named no live code (rate limit).
         CREATE TABLE IF NOT EXISTS pairing_failures (
             at_unix INTEGER NOT NULL
@@ -295,13 +324,37 @@ fn ct_eq(a: &str, b: &str) -> bool {
     crate::auth::token_matches(a, b)
 }
 
-/// Who presented `token`? `None` means unknown, revoked or expired (401).
+/// What looking a token up found.
+pub enum SignIn {
+    /// `bound` is the address a phone's token was paired from, as stored. Such
+    /// a token works only from there.
+    Known { principal: Principal, bound: Option<String> },
+    /// Unknown, revoked or expired.
+    Unknown,
+    /// The database could not be read, so nothing is known about the token.
+    Unchecked,
+}
+
+pub const UNCHECKED_SIGN_IN: &str =
+    "TOOL couldn't check the sign-in because its database couldn't be read. Try again in a moment.";
+
+/// Who presented `token` on the computer itself? A token bound to an address is
+/// nobody here.
+#[cfg(test)]
 pub fn resolve(db: &Database, root_token: &str, token: &str) -> Option<Principal> {
+    match look_up(db, root_token, token) {
+        SignIn::Known { principal, bound: None } => Some(principal),
+        _ => None,
+    }
+}
+
+pub fn look_up(db: &Database, root_token: &str, token: &str) -> SignIn {
+    let known = |principal| SignIn::Known { principal, bound: None };
     if token.is_empty() {
-        return None;
+        return SignIn::Unknown;
     }
     if ct_eq(token, root_token) {
-        return Some(Principal::Owner(OwnerPrincipal { session_id: None }));
+        return known(Principal::Owner(OwnerPrincipal { session_id: None }));
     }
     let hash = sha256_hex(token);
     let now = now_unix();
@@ -321,7 +374,7 @@ pub fn resolve(db: &Database, root_token: &str, token: &str) -> Option<Principal
     }
     // The row and its ancestor walk are read under one lock, so a revoke
     // between the two reads cannot be missed.
-    let found: Option<(Row, Option<Vec<String>>)> = db
+    let found: Result<Option<(Row, Option<Vec<String>>)>> = db
         .with_conn(|c| {
             let row = c
                 .query_row(
@@ -357,76 +410,72 @@ pub fn resolve(db: &Database, root_token: &str, token: &str) -> Option<Principal
                 };
                 (row, ancestors)
             }))
-        })
-        .ok()
-        .flatten();
-    let Some((row, ancestors)) = found else {
-        return resolve_device(db, &hash, now);
+        });
+    let (row, ancestors) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return look_up_device(db, &hash, now),
+        Err(_) => return SignIn::Unchecked,
     };
     if row.revoked_at.is_some() || row.expires_at <= now {
-        return None;
+        return SignIn::Unknown;
     }
-    match row.kind.as_str() {
-        "owner_session" => Some(Principal::Owner(OwnerPrincipal { session_id: Some(row.id) })),
-        "agent" => {
-            let ancestors = ancestors?;
-            let caps: Vec<Cap> = serde_json::from_str(&row.caps_json).ok()?;
-            Some(Principal::Agent(AgentPrincipal {
-                id: row.id,
-                agent_id: row.agent_id?,
-                session_id: row.session_id?,
-                caps,
-                // Unknown mode in storage: fail closed to read-only.
-                max_sandbox_mode: row.max_mode.as_deref().and_then(parse_mode).unwrap_or(SandboxMode::ReadOnly),
-                expires_at: row.expires_at,
-                lineage: Lineage {
-                    parent_id: row.parent_id,
-                    ancestors,
-                    depth_left: row.depth_left,
-                    max_calls: row.max_calls,
-                    used_calls: row.used_calls,
-                },
-            }))
+    let principal = || -> Option<Principal> {
+        match row.kind.as_str() {
+            "owner_session" => Some(Principal::Owner(OwnerPrincipal { session_id: Some(row.id) })),
+            "agent" => {
+                let ancestors = ancestors?;
+                let caps: Vec<Cap> = serde_json::from_str(&row.caps_json).ok()?;
+                Some(Principal::Agent(AgentPrincipal {
+                    id: row.id,
+                    agent_id: row.agent_id?,
+                    session_id: row.session_id?,
+                    caps,
+                    // Unknown mode in storage: fail closed to read-only.
+                    max_sandbox_mode: row.max_mode.as_deref().and_then(parse_mode).unwrap_or(SandboxMode::ReadOnly),
+                    expires_at: row.expires_at,
+                    lineage: Lineage {
+                        parent_id: row.parent_id,
+                        ancestors,
+                        depth_left: row.depth_left,
+                        max_calls: row.max_calls,
+                        used_calls: row.used_calls,
+                    },
+                }))
+            }
+            _ => None,
         }
-        _ => None,
-    }
+    };
+    principal().map_or(SignIn::Unknown, known)
 }
 
-/// A phone token by hash. Revoked, expired or unreadable scopes: `None` (401).
-fn resolve_device(db: &Database, hash: &str, now: i64) -> Option<Principal> {
-    type Row = (String, String, String, i64, Option<i64>);
-    let row: Option<Row> = db
-        .with_conn(|c| {
-            Ok(c.query_row(
-                "SELECT id, name, scopes_json, expires_at, revoked_at FROM device_tokens WHERE token_sha256 = ?1",
-                params![hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?)
-        })
-        .ok()
-        .flatten();
-    let (id, name, scopes_json, expires_at, revoked_at) = row?;
+/// A phone token by hash. Revoked, expired or unreadable scopes are unknown.
+fn look_up_device(db: &Database, hash: &str, now: i64) -> SignIn {
+    type Row = (String, String, String, i64, Option<i64>, Option<String>);
+    let row: Result<Option<Row>> = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT id, name, scopes_json, expires_at, revoked_at, bound_address
+             FROM device_tokens WHERE token_sha256 = ?1",
+            params![hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?)
+    });
+    let (id, name, scopes_json, expires_at, revoked_at, bound) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return SignIn::Unknown,
+        Err(_) => return SignIn::Unchecked,
+    };
     if revoked_at.is_some() || expires_at <= now {
-        return None;
+        return SignIn::Unknown;
     }
-    let scopes: Vec<DeviceScope> = serde_json::from_str(&scopes_json).ok()?;
-    Some(Principal::Device(DevicePrincipal { id, name, scopes, expires_at }))
+    let Ok(scopes) = serde_json::from_str::<Vec<DeviceScope>>(&scopes_json) else {
+        return SignIn::Unknown;
+    };
+    let principal = Principal::Device(DevicePrincipal { id, name, scopes, expires_at });
+    SignIn::Known { principal, bound }
 }
 
-/// The address a phone's token is bound to. `None`: bound to none, or it could
-/// not be read. Only the phone's router asks, and only tests build that so far.
-#[cfg(test)]
-pub fn device_address(db: &Database, id: &str) -> Option<std::net::IpAddr> {
-    let text: Option<String> = db
-        .with_conn(|c| {
-            Ok(c.query_row("SELECT bound_address FROM device_tokens WHERE id = ?1", params![id], |r| r.get(0))?)
-        })
-        .ok()?;
-    text?.parse().ok()
-}
-
-/// Stands in for pairing, which does not exist yet.
+/// Binds a token made by `issue_device`, for tests of the phone's router.
 #[cfg(test)]
 pub fn bind_device(db: &Database, id: &str, address: std::net::IpAddr) -> Result<()> {
     db.with_conn(|c| {
@@ -444,9 +493,9 @@ pub struct IssueDevice {
     pub ttl_days: Option<i64>,
 }
 
-/// Issue a phone token. Returns the device and the raw token, which is
-/// shown once and never stored.
-pub fn issue_device(db: &Database, req: &IssueDevice) -> Result<(DevicePrincipal, String)> {
+/// The name, the permissions without repeats and the days of a request for a
+/// phone token, or why it is refused.
+fn checked_device(req: &IssueDevice) -> Result<(&str, Vec<DeviceScope>, i64)> {
     let name = req.name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
         return Err(anyhow!("Give the phone a name of 1-64 characters."));
@@ -464,6 +513,13 @@ pub fn issue_device(db: &Database, req: &IssueDevice) -> Result<(DevicePrincipal
     if !(1..=DEVICE_MAX_TTL_DAYS).contains(&ttl) {
         return Err(anyhow!("A phone token lasts 1 to {} days.", DEVICE_MAX_TTL_DAYS));
     }
+    Ok((name, scopes, ttl))
+}
+
+/// Issue a phone token. Returns the device and the raw token, which is
+/// shown once and never stored.
+pub fn issue_device(db: &Database, req: &IssueDevice) -> Result<(DevicePrincipal, String)> {
+    let (name, scopes, ttl) = checked_device(req)?;
     let token = format!("hpd_{}", random_hex());
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_unix();
@@ -571,6 +627,14 @@ pub fn issue_owner_session(db: &Database) -> Result<(String, String, i64)> {
     Ok((id, token, expires_at))
 }
 
+/// One audit row about a phone. Never carries a code or a token.
+fn audit_phone(db: &Database, actor: &str, phone: &str, outcome: &str, reason: &str) {
+    let what = format!("phone {phone}");
+    if let Err(e) = db.record_audit("phone-access", actor, "phone_access", &what, "none", None, None, outcome, reason) {
+        tracing::warn!(cause = %e, "A phone access audit entry could not be written.");
+    }
+}
+
 /// Revoke an agent token, owner session or phone, and every helper below
 /// it (#27). True if it was active.
 pub fn revoke(db: &Database, id: &str) -> Result<bool> {
@@ -616,11 +680,11 @@ pub const MAX_ENDED_LISTED: usize = 200;
 /// includes the token or its hash.
 fn device_rows(c: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = c.prepare(
-        "SELECT id, name, scopes_json, created_at, expires_at, revoked_at
+        "SELECT id, name, scopes_json, created_at, expires_at, revoked_at, bound_address
          FROM device_tokens WHERE revoked_at IS NULL AND expires_at > ?1
          UNION ALL
          SELECT * FROM (
-             SELECT id, name, scopes_json, created_at, expires_at, revoked_at
+             SELECT id, name, scopes_json, created_at, expires_at, revoked_at, bound_address
              FROM device_tokens WHERE revoked_at IS NOT NULL OR expires_at <= ?1
              ORDER BY created_at DESC LIMIT ?2)",
     )?;
@@ -629,16 +693,29 @@ fn device_rows(c: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
             let scopes: String = r.get(2)?;
             let expires_at: i64 = r.get(4)?;
             let revoked_at: Option<i64> = r.get(5)?;
-            Ok(json!({
+            let created_at: i64 = r.get(3)?;
+            let mut row = json!({
                 "id": r.get::<_, String>(0)?,
                 "kind": "device",
                 "name": r.get::<_, String>(1)?,
                 "scopes": serde_json::from_str::<Value>(&scopes).unwrap_or(Value::Null),
-                "created_at": r.get::<_, i64>(3)?,
+                "created_at": created_at,
                 "expires_at": expires_at,
                 "revoked_at": revoked_at,
                 "active": revoked_at.is_none() && expires_at > now,
-            }))
+            });
+            if let Some(address) = r.get::<_, Option<String>>(6)? {
+                let lately = if now - created_at < PAIRING_TTL_SECS { "just now " } else { "" };
+                // Null when they cannot be read: unknown is not none.
+                let rights: Option<Vec<&str>> = serde_json::from_str::<Vec<DeviceScope>>(&scopes)
+                    .ok()
+                    .map(|all| all.into_iter().map(DeviceScope::words).collect());
+                row["paired"] = json!(format!("paired {lately}from {address}"));
+                // A part of a day left counts as a day.
+                row["days_left"] = json!((expires_at - now).max(0).saturating_add(86_399) / 86_400);
+                row["rights"] = json!(rights);
+            }
+            Ok(row)
         })?
         .collect();
     rows
@@ -1278,10 +1355,18 @@ async fn issue_device_handler(
 }
 
 async fn revoke_handler(
-    _o: OwnerOnly,
+    OwnerOnly(owner): OwnerOnly,
     State(state): State<crate::api::AppState>,
     Path(id): Path<String>,
 ) -> Response {
+    // Only a phone's removal is written to the audit log here.
+    let phone: Option<String> = state
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row("SELECT name FROM device_tokens WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
+        })
+        .ok()
+        .flatten();
     let revoked = delegation::revoke_tree(&state.db, &id);
     // #73: running background commands of this agent and of every helper
     // below it are stopped now (whole process tree; the runner records the
@@ -1295,6 +1380,9 @@ async fn revoke_handler(
             stopped.push(v.id);
         }
         stopped.extend(state.bg_procs.reap(&state.db).into_iter().map(|v| v.id));
+    }
+    if let (Some(name), Ok((true, _))) = (&phone, &revoked) {
+        audit_phone(&state.db, &owner.label(), name, "removed", "the owner removed the phone");
     }
     match revoked {
         Ok((true, helpers)) => {

@@ -322,12 +322,22 @@ fn stored_on(db: &Database, key: &str) -> bool {
 
 /// A switch as stored; `None`: it cannot be read.
 fn stored(db: &Database, key: &str) -> Option<bool> {
+    db.with_conn(|conn| Ok(stored_in(conn, key))).ok().flatten()
+}
+
+/// `airplane_cause` for a caller that holds the connection, so that it can
+/// check inside its own transaction.
+#[cfg(test)]
+pub fn airplane_cause_in(conn: &rusqlite::Connection) -> Option<Cause> {
+    let on = stored_in(conn, AIRPLANE_SETTING_KEY);
+    (on != Some(false)).then_some(Cause::Airplane { unreadable: on.is_none() })
+}
+
+fn stored_in(conn: &rusqlite::Connection, key: &str) -> Option<bool> {
     // Read directly, so an error is seen.
-    let row = db.with_conn(|conn| {
-        Ok(conn
-            .query_row("SELECT value_json FROM settings WHERE key = ?1", [key], |r| r.get::<_, String>(0))
-            .optional()?)
-    });
+    let row = conn
+        .query_row("SELECT value_json FROM settings WHERE key = ?1", [key], |r| r.get::<_, String>(0))
+        .optional();
     match row {
         Ok(None) => Some(false),
         Ok(Some(text)) => serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("enabled")?.as_bool()),
