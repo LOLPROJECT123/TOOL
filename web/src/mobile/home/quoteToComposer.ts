@@ -33,7 +33,7 @@ export function insertQuoteIntoDraft(
   const { text, truncated } = normalizeQuoteText(rawQuote);
   if (!text) return null;
 
-  const block = formatQuotedBlock(text);
+  const block = formatQuotedBlock(truncated ? `${text}…` : text);
   const draft = existingDraft.trim()
     ? `${existingDraft.trimEnd()}\n\n${block}\n\n`
     : `${block}\n\n`;
@@ -49,9 +49,11 @@ export function selectedTextWithin(
     return null;
   }
 
-  const range = selection.getRangeAt(0);
-  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
-    return null;
+  for (let i = 0; i < selection.rangeCount; i += 1) {
+    const range = selection.getRangeAt(i);
+    if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
+      return null;
+    }
   }
   if (selection.anchorNode && !container.contains(selection.anchorNode)) {
     return null;

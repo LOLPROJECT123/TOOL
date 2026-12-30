@@ -71,11 +71,11 @@ test('insertQuoteIntoDraft appends after existing draft with or without trailing
   });
 });
 
-test('insertQuoteIntoDraft propagates truncated flag', () => {
+test('insertQuoteIntoDraft propagates truncated flag and marks clipped quote with ellipsis', () => {
   const res = insertQuoteIntoDraft('', 'z'.repeat(MAX_QUOTE_CHARS + 10));
   assert.ok(res);
   assert.equal(res.truncated, true);
-  assert.equal(res.draft, `> ${'z'.repeat(MAX_QUOTE_CHARS)}\n\n`);
+  assert.equal(res.draft, `> ${'z'.repeat(MAX_QUOTE_CHARS)}…\n\n`);
 });
 
 test('selectedTextWithin returns null for missing container, missing selection, or collapsed selection', () => {
@@ -143,6 +143,47 @@ test('selectedTextWithin returns trimmed text only when selection stays inside c
       focusNode: insideB,
       getRangeAt: () => ({ startContainer: insideA, endContainer: insideB }),
       toString: () => 'picked text',
+    }),
+    null,
+  );
+});
+
+test('selectedTextWithin checks all ranges in multi-range selections', () => {
+  const insideA = {};
+  const insideB = {};
+  const outside = {};
+  const container = {
+    contains: (node) => node === insideA || node === insideB,
+  };
+
+  const allInside = [
+    { startContainer: insideA, endContainer: insideA },
+    { startContainer: insideB, endContainer: insideB },
+  ];
+  assert.equal(
+    selectedTextWithin(container, {
+      isCollapsed: false,
+      rangeCount: allInside.length,
+      anchorNode: insideA,
+      focusNode: insideB,
+      getRangeAt: (i) => allInside[i],
+      toString: () => '  multi inside  ',
+    }),
+    'multi inside',
+  );
+
+  const secondOutside = [
+    { startContainer: insideA, endContainer: insideB },
+    { startContainer: insideA, endContainer: outside },
+  ];
+  assert.equal(
+    selectedTextWithin(container, {
+      isCollapsed: false,
+      rangeCount: secondOutside.length,
+      anchorNode: insideA,
+      focusNode: insideB,
+      getRangeAt: (i) => secondOutside[i],
+      toString: () => 'leaked text',
     }),
     null,
   );

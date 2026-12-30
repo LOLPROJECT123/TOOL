@@ -23,6 +23,7 @@ function Message({
   const bubbleRef = useRef<HTMLDivElement>(null);
   const p = event.payload;
   const text = typeof p?.text === 'string' ? p.text : '';
+  if (event.event_type === 'compaction_summary' && event.compacted) return null;
   const tucked = event.event_type === 'compaction_summary' && p?.snapshot_id && !event.compacted;
   const mine = event.actor_kind === 'user';
   if (!tucked && !text) return null;
@@ -58,6 +59,7 @@ function Message({
             <button
               type="button"
               className="m-text-button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 const chosen = selectedTextWithin(bubbleRef.current, window.getSelection()) ?? text;
                 onQuote(chosen);
