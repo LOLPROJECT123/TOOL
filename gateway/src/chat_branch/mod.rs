@@ -435,6 +435,20 @@ fn copy_events(c: &Connection, parent_id: &str, new_id: &str, events: &[Event], 
         }
     }
 
+    // For each snapshot carried over, only its last compaction_summary event in
+    // `take` is the effective summary row attached to the new snapshot.
+    let mut last_summary_pos: HashMap<String, usize> = HashMap::new();
+    for &i in take {
+        if events[i].event_type == "compaction_summary" {
+            let payload: Value = serde_json::from_str(&events[i].payload_json)?;
+            if let Some(old_id) = payload["snapshot_id"].as_str() {
+                if snaps.contains_key(old_id) {
+                    last_summary_pos.insert(old_id.to_string(), i);
+                }
+            }
+        }
+    }
+
     let mut new_events: HashMap<&str, String> = HashMap::new();
     let mut new_blobs: HashMap<String, (String, String)> = HashMap::new(); // old id -> (new id, sha256)
     let mut prev = "GENESIS".to_string();
@@ -443,10 +457,20 @@ fn copy_events(c: &Connection, parent_id: &str, new_id: &str, events: &[Event], 
         let id = Uuid::new_v4().to_string();
         let old: Value = serde_json::from_str(&e.payload_json)?;
         let mut snapshot: Option<&Snapshot> = None;
+        let mut is_superseded = false;
         let payload = match e.event_type.as_str() {
             "compaction_summary" | "context_restored" => {
                 let mut p = old.clone();
-                let found = old["snapshot_id"].as_str().and_then(|s| snaps.get(s));
+                let found = if e.event_type == "compaction_summary" {
+                    let sid = old["snapshot_id"].as_str();
+                    let is_last = sid.and_then(|s| last_summary_pos.get(s)).is_some_and(|&pos| pos == i);
+                    if sid.and_then(|s| last_summary_pos.get(s)).is_some() && !is_last {
+                        is_superseded = true;
+                    }
+                    sid.filter(|_| is_last).and_then(|s| snaps.get(s))
+                } else {
+                    old["snapshot_id"].as_str().and_then(|s| snaps.get(s))
+                };
                 if let Some(o) = p.as_object_mut() {
                     match found {
                         Some(s) => {
@@ -481,11 +505,16 @@ fn copy_events(c: &Connection, parent_id: &str, new_id: &str, events: &[Event], 
         };
         let payload_json = serde_json::to_string(&payload)?;
         let hash = event_chain_hash(&prev, new_id, e.seq, &e.event_type, &payload_json);
-        let compacted = tucked.contains(e.id.as_str())
-            || snapshot.is_some_and(|s| s.undone)
-            || (e.compacted
-                && !listed.contains(&e.id)
-                && (e.seq <= covered_through || e.event_type == "compaction_summary"));
+        let compacted = if is_superseded {
+            true
+        } else if snapshot.is_some() {
+            tucked.contains(e.id.as_str()) || snapshot.is_some_and(|s| s.undone)
+        } else {
+            tucked.contains(e.id.as_str())
+                || (e.compacted
+                    && !listed.contains(&e.id)
+                    && (e.seq <= covered_through || e.event_type == "compaction_summary"))
+        };
         c.prepare_cached(
             "INSERT INTO events (id, session_id, seq, ts, actor_kind, actor_id, event_type, payload_json, pinned, compacted, hash, prev_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",

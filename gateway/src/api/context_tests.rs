@@ -339,3 +339,142 @@ async fn blob_handler_scopes_agents_to_their_own_chat() {
         .status();
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn edit_summary_http_happy_path_redaction_and_undo() {
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
+    let state = test_state(dir.path());
+    let db = state.db.clone();
+    let app = build_router(state);
+    let sid = seed(&db, 10);
+
+    let (st, body) = call(&app, req("POST", &format!("/api/sessions/{sid}/compact"), TOKEN, None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let snap = body["compaction"]["snapshot_id"].as_str().unwrap().to_string();
+
+    let (st, body) = call(
+        &app,
+        req(
+            "PUT",
+            &format!("/api/compaction/{snap}/summary"),
+            TOKEN,
+            Some(serde_json::json!({
+                "summary": format!("Summary line with {SECRET}\nSecond line"),
+                "session_id": sid,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["edited"], true);
+    assert_eq!(body["redacted"], true);
+    assert_eq!(body["snapshot_id"], snap);
+    assert_eq!(body["session_id"], sid);
+    let edited_text = body["text"].as_str().unwrap();
+    assert!(!edited_text.contains(SECRET));
+    assert!(edited_text.contains("[REDACTED_SECRET]"));
+    let first_ev_id = body["summary_event_id"].as_str().unwrap().to_string();
+
+    // Second edit supersedes the first summary event.
+    let (st, body) = call(
+        &app,
+        req(
+            "PUT",
+            &format!("/api/compaction/{snap}/summary"),
+            TOKEN,
+            Some(serde_json::json!({ "summary": "Updated summary text" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["redacted"], false);
+    assert_ne!(body["summary_event_id"].as_str().unwrap(), first_ev_id);
+
+    let replay_texts: Vec<String> = crate::runtime::compile_context_for_replay(&db, &sid, 16384, 0.75, false)
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert!(replay_texts.iter().any(|t| t.contains("Updated summary text")), "{replay_texts:?}");
+
+    // Undo still verifies the hash chain and restores originals byte-for-byte.
+    let (st, body) = call(&app, req("POST", &format!("/api/compaction/{snap}/undo"), TOKEN, None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["restored"]["events_restored"], 6);
+    let restored: Vec<String> = crate::runtime::compile_context_for_replay(&db, &sid, 16384, 0.75, false)
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(restored.len(), 10);
+    assert_eq!(restored[0], "turn 0");
+    assert_eq!(restored[9], "turn 9");
+}
+
+#[tokio::test]
+async fn edit_summary_http_auth_validation_and_conflicts() {
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
+    let state = test_state(dir.path());
+    let db = state.db.clone();
+    let app = build_router(state);
+    let sid = seed(&db, 10);
+    let agent = agent_token(&db, &sid);
+
+    let (_, body) = call(&app, req("POST", &format!("/api/sessions/{sid}/compact"), TOKEN, None)).await;
+    let snap = body["compaction"]["snapshot_id"].as_str().unwrap().to_string();
+
+    // Agent token rejected with 403.
+    let (st, _) = call(&app, req("PUT", &format!("/api/compaction/{snap}/summary"), &agent, Some(serde_json::json!({ "summary": "nope" })))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Empty / whitespace rejected with 400.
+    let (st, body) = call(&app, req("PUT", &format!("/api/compaction/{snap}/summary"), TOKEN, Some(serde_json::json!({ "summary": "   " })))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // Oversize summary text (> 16 KiB) rejected with 400.
+    let big_summary = "x".repeat(offload::MAX_SUMMARY_EDIT_BYTES + 1);
+    let (st, body) = call(&app, req("PUT", &format!("/api/compaction/{snap}/summary"), TOKEN, Some(serde_json::json!({ "summary": big_summary })))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // Unknown field rejected with 400.
+    let (st, _) = call(&app, req("PUT", &format!("/api/compaction/{snap}/summary"), TOKEN, Some(serde_json::json!({ "summary": "ok", "extra": 1 })))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Body > 32 KiB rejected with 413.
+    let huge_body = format!(r#"{{"summary":"{}"}}"#, "a".repeat(33 * 1024));
+    let req_huge = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/compaction/{snap}/summary"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(huge_body))
+        .unwrap();
+    let (st, _) = call(&app, req_huge).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Unknown snapshot -> 404.
+    let (st, _) = call(&app, req("PUT", "/api/compaction/does-not-exist/summary", TOKEN, Some(serde_json::json!({ "summary": "ok" })))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Mismatched session_id -> 409.
+    let (st, body) = call(&app, req("PUT", &format!("/api/compaction/{snap}/summary"), TOKEN, Some(serde_json::json!({ "summary": "ok", "session_id": "other" })))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "session_mismatch");
+
+    // Running chat -> 409 working.
+    db.with_conn(|c| Ok(c.execute("UPDATE sessions SET status = 'running' WHERE id = ?1", rusqlite::params![sid])?)).unwrap();
+    let (st, body) = call(&app, req("PUT", &format!("/api/compaction/{snap}/summary"), TOKEN, Some(serde_json::json!({ "summary": "ok" })))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "working");
+    db.with_conn(|c| Ok(c.execute("UPDATE sessions SET status = 'idle' WHERE id = ?1", rusqlite::params![sid])?)).unwrap();
+
+    // Already undone -> 409 already_undone.
+    let (st, _) = call(&app, req("POST", &format!("/api/compaction/{snap}/undo"), TOKEN, None)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = call(&app, req("PUT", &format!("/api/compaction/{snap}/summary"), TOKEN, Some(serde_json::json!({ "summary": "late" })))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "already_undone");
+}

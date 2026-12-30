@@ -4,6 +4,8 @@
 //!   `{"context_limit": <tokens>}`.
 //! - `POST /api/compaction/{snapshot_id}/undo` — owner only ("Put back"):
 //!   verified restore, 409 on any hash/chain/blob problem.
+//! - `PUT /api/compaction/{snapshot_id}/summary` — owner only: replace the
+//!   active summary with an append-only edited `compaction_summary` event.
 //! - `GET /api/context/blobs/{id}` — hash-verified read. Owner: any blob;
 //!   agent: only its own chat's (the agent route allowlist does not include
 //!   this route yet, so agent tokens are refused at the middleware today).
@@ -13,10 +15,10 @@ use super::AppState;
 use crate::principal::{OwnerOnly, Principal};
 use crate::runtime::offload::{self, ContextError};
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 
@@ -24,14 +26,20 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/sessions/{id}/compact", post(manual_compact))
         .route("/compaction/{snapshot_id}/undo", post(undo_compact))
+        .route(
+            "/compaction/{snapshot_id}/summary",
+            put(edit_summary).layer(DefaultBodyLimit::max(MAX_SUMMARY_EDIT_BODY_BYTES)),
+        )
         .route("/context/blobs/{id}", get(get_blob))
 }
 
 const DEFAULT_CONTEXT_LIMIT: i64 = 16384;
 const MAX_CONTEXT_LIMIT: i64 = 10_000_000;
+const MAX_SUMMARY_EDIT_BODY_BYTES: usize = 32 * 1024;
 
 pub(crate) fn context_error(e: &ContextError) -> Response {
     let (status, code) = match e {
+        ContextError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
         ContextError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
         ContextError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
         ContextError::Conflict { code, .. } => (StatusCode::CONFLICT, *code),
@@ -183,6 +191,85 @@ async fn undo_compact(
             }))
             .into_response()
         }
+        Err(e) => context_error(&e),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditSummaryReq {
+    summary: String,
+    session_id: Option<String>,
+}
+
+async fn edit_summary(
+    OwnerOnly(owner): OwnerOnly,
+    State(state): State<AppState>,
+    Path(snapshot_id): Path<String>,
+    payload: Result<Json<EditSummaryReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(r) => r,
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Request body exceeds 32 KiB limit.",
+                    "code": "payload_too_large"
+                })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return context_error(&ContextError::InvalidInput(
+                "Send {\"summary\": \"...\", \"session_id\"?: \"...\"}.".into(),
+            ))
+        }
+    };
+    let sid = match offload::snapshot_session(&state.db, &snapshot_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return context_error(&ContextError::NotFound("No tucked-away messages with that id.".into())),
+        Err(e) => return context_error(&e),
+    };
+    if let Some(expected) = req.session_id.as_deref() {
+        if expected != sid {
+            return context_error(&ContextError::Conflict {
+                code: "session_mismatch",
+                message: "These messages were tucked away in a different chat. Open that chat to edit the summary.".into(),
+            });
+        }
+    }
+    let _gate = crate::chat_queue::lock(&state, &sid).await;
+    let writing = state.agents.runs.is_working(&sid);
+    match state.db.get_session(&sid) {
+        Ok(Some(s)) if writing || s.status == "running" => {
+            return context_error(&ContextError::Conflict {
+                code: "working",
+                message: "This chat is still working on a reply. Wait for it, or press Stop first.".into(),
+            })
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => return context_error(&ContextError::NotFound("Session not found".into())),
+        Err(e) => return context_error(&ContextError::Storage(e)),
+    }
+    match offload::edit_compaction_summary(
+        &state.db,
+        &snapshot_id,
+        req.session_id.as_deref(),
+        &req.summary,
+        &owner,
+    ) {
+        Ok(edited) => Json(serde_json::json!({
+            "ok": true,
+            "snapshot_id": edited.snapshot_id,
+            "session_id": edited.session_id,
+            "summary_event_id": edited.summary_event_id,
+            "text": edited.text,
+            "redacted": edited.redacted,
+            "edited": true,
+        }))
+        .into_response(),
         Err(e) => context_error(&e),
     }
 }

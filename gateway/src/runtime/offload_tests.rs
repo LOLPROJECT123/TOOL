@@ -614,3 +614,202 @@ fn putting_back_waits_for_another_writer() {
     let back = while_another_connection_writes(&dir.path().join("ctx.db"), || restore(&db, &second.snapshot_id, &owner()));
     assert!(back.expect("put back").events_restored > 0);
 }
+
+#[test]
+fn edit_summary_replaces_event_preserves_chain_and_undo_restores_originals() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let before = compile(&db, &sid);
+    let res = force_compact(&db, &sid);
+    let orig_sev = summary_event(&db, &sid, &res.snapshot_id);
+
+    let edited = edit_compaction_summary(
+        &db,
+        &res.snapshot_id,
+        Some(&sid),
+        "Decision: keep SQLite\nOpen item: add retry backoff",
+        &owner(),
+    )
+    .unwrap();
+    assert_eq!(edited.snapshot_id, res.snapshot_id);
+    assert_eq!(edited.session_id, sid);
+    assert!(!edited.redacted);
+    assert_ne!(edited.summary_event_id, orig_sev.id);
+
+    let evs = events(&db, &sid);
+    let old_after = evs.iter().find(|e| e.id == orig_sev.id).unwrap();
+    let new_after = evs.iter().find(|e| e.id == edited.summary_event_id).unwrap();
+    assert!(old_after.compacted, "original summary must be retired");
+    assert!(!new_after.compacted, "edited summary must be active");
+    assert_eq!(old_after.payload, orig_sev.payload, "original summary payload must never be mutated");
+    assert_eq!(new_after.payload["edited"], true);
+    assert_eq!(new_after.payload["replaces_summary_event_id"], orig_sev.id.as_str());
+    assert_eq!(new_after.payload["summary"]["kind"], "owner_edited");
+    assert_eq!(new_after.payload["blob_ids"], orig_sev.payload["blob_ids"]);
+    assert_eq!(new_after.payload["digest"], orig_sev.payload["digest"]);
+
+    let prompt: String = compile(&db, &sid).into_iter().map(|(_, c)| c).collect::<Vec<_>>().join("\n");
+    assert!(prompt.contains("Decision: keep SQLite"), "{prompt}");
+    assert!(prompt.contains("Open item: add retry backoff"), "{prompt}");
+    db.with_conn(|c| Ok(verify_chain(c, &sid).map_err(|e| anyhow::anyhow!(e.to_string()))?)).unwrap();
+
+    let out = restore(&db, &res.snapshot_id, &owner()).unwrap();
+    assert_eq!(out.events_restored, res.events_compacted);
+    assert_eq!(compile(&db, &sid), before, "undo after edit must restore originals byte-for-byte");
+    assert!(events(&db, &sid).iter().find(|e| e.id == edited.summary_event_id).unwrap().compacted);
+}
+
+#[test]
+fn edit_summary_twice_keeps_only_latest_active_and_undo_works() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let before = compile(&db, &sid);
+    let res = force_compact(&db, &sid);
+    let first = edit_compaction_summary(&db, &res.snapshot_id, None, "First draft", &owner()).unwrap();
+    let second = edit_compaction_summary(&db, &res.snapshot_id, None, "Second final draft", &owner()).unwrap();
+
+    let evs = events(&db, &sid);
+    let active_summaries: Vec<_> = evs.iter().filter(|e| e.event_type == "compaction_summary" && !e.compacted).collect();
+    assert_eq!(active_summaries.len(), 1);
+    assert_eq!(active_summaries[0].id, second.summary_event_id);
+    assert!(evs.iter().find(|e| e.id == first.summary_event_id).unwrap().compacted);
+    db.with_conn(|c| Ok(verify_chain(c, &sid).map_err(|e| anyhow::anyhow!(e.to_string()))?)).unwrap();
+
+    restore(&db, &res.snapshot_id, &owner()).unwrap();
+    assert_eq!(compile(&db, &sid), before);
+}
+
+#[test]
+fn edit_summary_subsequent_compaction_carries_edited_lines_and_blocks_old_edit() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let a = force_compact(&db, &sid);
+    edit_compaction_summary(&db, &a.snapshot_id, None, "Carried decision: use WAL mode", &owner()).unwrap();
+
+    for i in 10..20 {
+        msg(&db, &sid, i);
+    }
+    let b = force_compact(&db, &sid);
+    let lines = b.summary["lines"].as_array().unwrap();
+    assert!(
+        lines.iter().any(|l| l.as_str().unwrap_or("").contains("Carried decision: use WAL mode")),
+        "expected carried edited line in {lines:?}"
+    );
+    assert_eq!(b.summary["kind"], "mixed");
+    assert!(
+        b.summary["method"].as_str().unwrap_or("").contains("owner-edited"),
+        "expected mixed method metadata, got {:?}",
+        b.summary["method"]
+    );
+    let b_sev = summary_event(&db, &sid, &b.snapshot_id);
+    assert!(
+        b_sev.payload["text"].as_str().unwrap_or("").contains("Mixed summary"),
+        "expected mixed header in {:?}",
+        b_sev.payload["text"]
+    );
+    let err = edit_compaction_summary(&db, &a.snapshot_id, None, "Too late", &owner()).unwrap_err();
+    assert_eq!(conflict_code(err), "summary_not_active");
+}
+
+#[test]
+fn edit_summary_redacts_multiline_pem_private_key() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let res = force_compact(&db, &sid);
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0123456789abcdef\n9876543210fedcba\n-----END RSA PRIVATE KEY-----";
+    let input = format!("Server note\n{pem}\nAfter key");
+
+    let edited = edit_compaction_summary(&db, &res.snapshot_id, None, &input, &owner()).unwrap();
+    assert!(edited.redacted, "expected redacted=true for multi-line PEM");
+    assert!(!edited.text.contains("MIIEowIBAAKCAQEA0123456789abcdef"), "PEM body leaked: {}", edited.text);
+    assert!(!edited.text.contains("9876543210fedcba"), "PEM body leaked: {}", edited.text);
+
+    let sev = events(&db, &sid).into_iter().find(|e| e.id == edited.summary_event_id).unwrap();
+    let stored_lines = sev.payload["summary"]["lines"].as_array().unwrap();
+    for line in stored_lines {
+        let s = line.as_str().unwrap();
+        assert!(!s.contains("MIIEowIBAAKCAQEA0123456789abcdef"), "PEM leaked in summary.lines: {s}");
+        assert!(!s.contains("9876543210fedcba"), "PEM leaked in summary.lines: {s}");
+    }
+}
+
+#[test]
+fn edit_summary_refuses_running_session_inside_transaction() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let res = force_compact(&db, &sid);
+    db.with_conn(|c| Ok(c.execute("UPDATE sessions SET status = 'running' WHERE id = ?1", params![sid])?)).unwrap();
+    let err = edit_compaction_summary(&db, &res.snapshot_id, None, "should fail", &owner()).unwrap_err();
+    assert_eq!(conflict_code(err), "working");
+}
+
+#[test]
+fn edit_summary_redacts_secrets_and_validates_inputs() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let res = force_compact(&db, &sid);
+
+    let edited = edit_compaction_summary(
+        &db,
+        &res.snapshot_id,
+        None,
+        &format!("Key used: {SECRET_ANT}\nNext step: deploy"),
+        &owner(),
+    )
+    .unwrap();
+    assert!(edited.redacted);
+    assert!(!edited.text.contains(SECRET_ANT));
+    assert!(edited.text.contains("[REDACTED_SECRET]"));
+    let prompt: String = compile(&db, &sid).into_iter().map(|(_, c)| c).collect::<Vec<_>>().join("\n");
+    assert!(!prompt.contains(SECRET_ANT));
+
+    assert!(matches!(edit_compaction_summary(&db, &res.snapshot_id, None, "   \n\t ", &owner()), Err(ContextError::InvalidInput(_))));
+    let too_big = "a".repeat(MAX_SUMMARY_EDIT_BYTES + 1);
+    assert!(matches!(edit_compaction_summary(&db, &res.snapshot_id, None, &too_big, &owner()), Err(ContextError::InvalidInput(_))));
+    assert!(matches!(edit_compaction_summary(&db, &res.snapshot_id, None, "ok", &agent(&sid)), Err(ContextError::Forbidden(_))));
+    assert!(matches!(edit_compaction_summary(&db, "missing", None, "ok", &owner()), Err(ContextError::NotFound(_))));
+    assert_eq!(
+        conflict_code(edit_compaction_summary(&db, &res.snapshot_id, Some("other-session"), "ok", &owner()).unwrap_err()),
+        "session_mismatch"
+    );
+
+    restore(&db, &res.snapshot_id, &owner()).unwrap();
+    assert_eq!(
+        conflict_code(edit_compaction_summary(&db, &res.snapshot_id, None, "after undo", &owner()).unwrap_err()),
+        "already_undone"
+    );
+}
+
+#[test]
+fn summary_in_prompt_respects_limit_for_owner_edited_summary() {
+    let lines: Vec<String> = (0..10).map(|i| format!("line {i}: {}", "x".repeat(20))).collect();
+    let text = lines.join("\n");
+    let payload = serde_json::json!({
+        "summary": {
+            "kind": "owner_edited",
+            "method": SUMMARY_EDIT_METHOD,
+            "lines": lines,
+        }
+    });
+    let out = summary_in_prompt(&text, &payload, Some(SummaryLimit { bytes: 180, lines: 5 }));
+    assert!(out.contains("earlier lines not listed here"), "{out}");
+    assert!(out.contains("line 9:"), "{out}");
+}
