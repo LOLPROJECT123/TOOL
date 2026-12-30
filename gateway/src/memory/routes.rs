@@ -430,7 +430,7 @@ async fn import_handler(
             "Import exceeds maximum of 500 items.",
         );
     }
-    let mut items = Vec::with_capacity(req.items.len());
+    let mut items = Vec::new();
     for (idx, dto) in req.items.into_iter().enumerate() {
         let item = match dto.into_item() {
             Ok(it) => it,
