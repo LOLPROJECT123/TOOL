@@ -43,7 +43,7 @@ export function matchesMakeFilter(make: Make | null | undefined, filter: MakeFil
   if (filter === '') return true;
   if (filter === 'dense') return make?.kind === 'dense';
   if (filter === 'mixture') return !!make && isValidMixture(make);
-  return !make || make.kind === 'not_known' || (make.kind === 'mixture' && !isValidMixture(make));
+  return !make || (make.kind !== 'dense' && !isValidMixture(make));
 }
 
 function count(n: number): string {
@@ -60,16 +60,17 @@ export function makeWords(make: Make | null | undefined): string | null {
   if (make.kind === 'dense') {
     return `Dense: ${total}. All of it has to fit into memory, and all of it works on each word.`;
   }
-  if (make.kind !== 'mixture' || !make.experts) return NOT_KNOWN;
+  if (!isValidMixture(make)) return NOT_KNOWN;
   const inAll = make.total_params ? `${total} in total` : total;
   const active = make.active_params
     ? `about ${count(make.active_params)} of them work on each word (estimated)`
     : 'active size not known';
   const used = make.experts_used;
+  const validUsed = typeof used === 'number' && Number.isInteger(used) && used >= 1;
   const fits = 'All of it has to fit into memory';
-  const means = !used
+  const means = !validUsed
     ? `${fits}.`
-    : used < make.experts
+    : used < (make.experts as number)
       ? `${fits}, but only part of it works on each word, so it can answer faster than its size suggests (not always on this computer).`
       : `${fits}, and all of its experts work on each word.`;
   return `Mixture of experts: ${inAll}, ${active}, ${make.experts} experts. ${means}`;

@@ -60,8 +60,18 @@ describe('how a model is built', () => {
     for (const given of [make('not_known'), make('something_new', 5, 5, 4)]) {
       assert.equal(makeWords(given), 'Dense or mixture of experts: not known.');
     }
-    // A mixture without its number of experts says no more than that.
-    assert.equal(makeWords(make('mixture', 500, 100)), 'Dense or mixture of experts: not known.');
+    // A mixture without valid integer experts > 1 says no more than not known, matching makeBadge.
+    for (const experts of [null, undefined, 0, 1, -2, 1.5, NaN, Infinity, -Infinity]) {
+      const invalid = make('mixture', 500, 100, experts, 2);
+      assert.equal(makeWords(invalid), 'Dense or mixture of experts: not known.');
+      assert.equal(makeBadge(invalid), 'Architecture: unknown');
+    }
+    // Invalid experts_used values are treated as unknown use in both makeWords and makeBadge.
+    for (const used of [null, undefined, 0, -1, 1.5, NaN, Infinity, -Infinity]) {
+      const m = make('mixture', null, null, 4, used);
+      assert.ok(makeWords(m).endsWith(`4 experts. ${FITS_ONLY}`));
+      assert.equal(makeBadge(m), 'MoE · 4 experts');
+    }
   });
 
   it('says nothing where the gateway gives nothing', () => {
@@ -138,10 +148,13 @@ describe('architecture filter', () => {
     assert.equal(matchesMakeFilter(undefined, 'mixture'), false);
   });
 
-  it('matches null, undefined, not_known, and invalid mixtures for not_known filter', () => {
+  it('matches null, undefined, not_known, unknown kinds, and invalid mixtures for not_known filter', () => {
     assert.equal(matchesMakeFilter(null, 'not_known'), true);
     assert.equal(matchesMakeFilter(undefined, 'not_known'), true);
     assert.equal(matchesMakeFilter(make('not_known'), 'not_known'), true);
+    assert.equal(matchesMakeFilter(make('something_new', 5, 5, 4), 'not_known'), true);
+    assert.equal(matchesMakeFilter(make('something_new', 5, 5, 4), 'dense'), false);
+    assert.equal(matchesMakeFilter(make('something_new', 5, 5, 4), 'mixture'), false);
     for (const experts of [null, undefined, 0, 1, -4, 3.5, NaN, Infinity, -Infinity]) {
       assert.equal(matchesMakeFilter(make('mixture', null, null, experts), 'not_known'), true);
     }
