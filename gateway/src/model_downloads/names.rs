@@ -24,7 +24,7 @@ fn piece(s: &str, max: usize) -> bool {
 }
 
 /// `CON`, `nul.gguf`, `com1.x`: Windows opens a device for these.
-fn is_device(s: &str) -> bool {
+pub(crate) fn is_device(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4

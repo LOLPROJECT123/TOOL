@@ -589,6 +589,12 @@ fn validate_argv(ws: &Path, argv: &[String]) -> Result<(), String> {
         }
     }
     let parts: Vec<&str> = argv.iter().map(String::as_str).collect();
+    // What cmd.exe runs for itself: refused here, so that the owner is not
+    // asked to approve a list that the launch would then turn down.
+    #[cfg(target_os = "windows")]
+    if matches!(parts[0], "echo" | "mkdir") {
+        super::win_appcontainer::builtin_list_words(parts[0], &parts[1..]).map_err(|why| format!("{}.", why))?;
+    }
     validate_command_args_confined(ws, &parts)
 }
 
@@ -854,6 +860,7 @@ pub(crate) async fn spawn(
         require_confinement: true,
         max_output: MAX_BG_OUTPUT_BYTES,
         tail: Some(tail),
+        exact_args: true,
     };
     let mgr2 = mgr.clone();
     let db2 = db.clone();
