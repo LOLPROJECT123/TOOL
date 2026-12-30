@@ -1,7 +1,7 @@
 use super::desk::{Decided, Outcome, Record, StepRecord};
 use super::record_db::{SqliteRecord, StoredStep};
 use super::trace_report::{
-    build_report, verify_report, ReportError, TraceReport, MAX_REPORT_STEPS,
+    build_report, digest_for_test, verify_report, ReportError, TraceReport, MAX_REPORT_STEPS,
     TRACE_REPORT_SCHEMA_VERSION,
 };
 use super::types::Kind;
@@ -81,21 +81,17 @@ fn empty_session_produces_valid_zero_step_report() {
 }
 
 #[test]
-fn empty_or_whitespace_session_id_is_rejected() {
+fn empty_whitespace_or_untrimmed_session_id_is_rejected() {
     let record = SqliteRecord::open_in_memory().unwrap();
-    assert!(record.export_steps("").is_err());
-    assert!(record.export_steps("   ").is_err());
-    assert!(matches!(
-        record.export_trace_report(""),
-        Err(ReportError::Storage(_))
-    ));
+    for bad in ["", "   ", " \t\n", " sess-1", "sess-1 ", " sess-1 "] {
+        assert!(record.export_steps(bad).is_err(), "expected export_steps error for {bad:?}");
+        assert_eq!(record.export_trace_report(bad), Err(ReportError::EmptySessionId));
+        assert_eq!(build_report(bad, &[]), Err(ReportError::EmptySessionId));
 
-    assert_eq!(build_report("", &[]), Err(ReportError::EmptySessionId));
-    assert_eq!(build_report(" \t\n", &[]), Err(ReportError::EmptySessionId));
-
-    let mut report = build_report("sess-1", &[]).unwrap();
-    report.session_id = "  ".into();
-    assert_eq!(verify_report(&report), Err(ReportError::EmptySessionId));
+        let mut report = build_report("sess-1", &[]).unwrap();
+        report.session_id = bad.into();
+        assert_eq!(verify_report(&report), Err(ReportError::EmptySessionId));
+    }
 }
 
 #[test]
@@ -153,9 +149,10 @@ fn tampering_any_field_fails_verify() {
     t.steps.swap(0, 1);
     assert_eq!(verify_report(&t), Err(ReportError::DigestMismatch));
 
-    // extra step
+    // extra step (distinct id so digest check is reached)
     let mut t = base.clone();
-    let extra = t.steps[0].clone();
+    let mut extra = t.steps[0].clone();
+    extra.id = "id-3".into();
     t.steps.push(extra);
     t.step_count = t.steps.len();
     assert_eq!(verify_report(&t), Err(ReportError::DigestMismatch));
@@ -287,10 +284,157 @@ fn exceeding_max_report_steps_is_refused() {
     });
 
     assert!(record.export_steps(session).is_err());
-    assert!(matches!(
+    assert_eq!(
         record.export_trace_report(session),
-        Err(ReportError::Storage(_))
-    ));
+        Err(ReportError::TooManySteps {
+            count: MAX_REPORT_STEPS + 1,
+            max: MAX_REPORT_STEPS,
+        })
+    );
+}
+
+#[test]
+fn element_kind_allowlist_rejects_password_variants_and_unknown_kinds() {
+    for bad_kind in ["password_field\u{200b}", "password", "password-field", "unknown_kind"] {
+        let mut s = make_stored_step("sess-ek", "step-ek", 10);
+        s.element_kind = Some(bad_kind.into());
+        assert_eq!(
+            build_report("sess-ek", &[s]),
+            Err(ReportError::InvalidElementKind {
+                step_id: "step-ek".into(),
+                element_kind: bad_kind.into(),
+            })
+        );
+
+        let mut report =
+            build_report("sess-ek", &[make_stored_step("sess-ek", "step-ek", 10)]).unwrap();
+        report.steps[0].element_kind = Some(bad_kind.into());
+        assert_eq!(
+            verify_report(&report),
+            Err(ReportError::InvalidElementKind {
+                step_id: "step-ek".into(),
+                element_kind: bad_kind.into(),
+            })
+        );
+    }
+}
+
+#[test]
+fn invalid_decided_and_outcome_are_rejected() {
+    let mut bad_decided = make_stored_step("sess-d", "id-d", 1);
+    bad_decided.decided = "auto_yes".into();
+    assert_eq!(
+        build_report("sess-d", &[bad_decided]),
+        Err(ReportError::InvalidDecided { step_id: "id-d".into(), decided: "auto_yes".into() })
+    );
+
+    let mut report = build_report("sess-d", &[make_stored_step("sess-d", "id-d", 1)]).unwrap();
+    report.steps[0].decided = "auto_yes".into();
+    assert_eq!(
+        verify_report(&report),
+        Err(ReportError::InvalidDecided { step_id: "id-d".into(), decided: "auto_yes".into() })
+    );
+
+    let mut bad_outcome = make_stored_step("sess-o", "id-o", 1);
+    bad_outcome.outcome = Some("maybe".into());
+    assert_eq!(
+        build_report("sess-o", &[bad_outcome]),
+        Err(ReportError::InvalidOutcome { step_id: "id-o".into(), outcome: "maybe".into() })
+    );
+
+    let mut report = build_report("sess-o", &[make_stored_step("sess-o", "id-o", 1)]).unwrap();
+    report.steps[0].outcome = Some("maybe".into());
+    assert_eq!(
+        verify_report(&report),
+        Err(ReportError::InvalidOutcome { step_id: "id-o".into(), outcome: "maybe".into() })
+    );
+}
+
+#[test]
+fn empty_and_duplicate_step_ids_are_rejected() {
+    let mut empty_id = make_stored_step("sess-id", "  ", 1);
+    assert_eq!(build_report("sess-id", &[empty_id.clone()]), Err(ReportError::InvalidStepId));
+    empty_id.id = "dup-1".into();
+    let dup = empty_id.clone();
+    assert_eq!(
+        build_report("sess-id", &[empty_id, dup]),
+        Err(ReportError::DuplicateStepId { step_id: "dup-1".into() })
+    );
+
+    let mut report =
+        build_report("sess-id", &[make_stored_step("sess-id", "id-1", 1)]).unwrap();
+    let mut copy = report.steps[0].clone();
+    copy.id = "id-1".into();
+    report.steps.push(copy);
+    report.step_count = 2;
+    assert_eq!(
+        verify_report(&report),
+        Err(ReportError::DuplicateStepId { step_id: "id-1".into() })
+    );
+
+    let mut report =
+        build_report("sess-id", &[make_stored_step("sess-id", "id-1", 1)]).unwrap();
+    report.steps[0].id = " ".into();
+    assert_eq!(verify_report(&report), Err(ReportError::InvalidStepId));
+}
+
+#[test]
+fn verify_rejects_unredacted_secret_even_with_valid_self_computed_digest() {
+    let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz1234";
+    let mut report = build_report("sess-raw", &[make_stored_step("sess-raw", "id-1", 1)]).unwrap();
+    report.steps[0].text = Some(format!("token={secret}"));
+    report.report_sha256 = digest_for_test(
+        report.schema_version,
+        &report.session_id,
+        report.step_count,
+        &report.steps,
+    );
+    assert_eq!(
+        verify_report(&report),
+        Err(ReportError::UnredactedContent { step_id: "id-1".into(), field: "text" })
+    );
+}
+
+#[test]
+fn multiline_pem_private_key_is_redacted_and_verified() {
+    let record = SqliteRecord::open_in_memory().unwrap();
+    let session = "sess-pem";
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestkeydata\n-----END RSA PRIVATE KEY-----";
+
+    record.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO hands_steps
+                 (id, session_id, at_unix_ms, program, step, element_kind, element_name, text, decided, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                "pem-1",
+                session,
+                500_i64,
+                "notepad.exe",
+                "type",
+                "text_field",
+                "Key box",
+                pem,
+                "owner_yes",
+                "done",
+            ],
+        )
+        .unwrap();
+    });
+
+    let report = record.export_trace_report(session).unwrap();
+    let text = report.steps[0].text.as_deref().unwrap();
+    assert!(!text.contains("MIIEowIBAAKCAQEAtestkeydata"), "PEM body leaked: {text}");
+    assert!(!text.contains("BEGIN RSA PRIVATE KEY"), "PEM header leaked: {text}");
+    verify_report(&report).unwrap();
+}
+
+#[test]
+fn uppercase_hex_digest_returns_invalid_digest_format() {
+    let mut report =
+        build_report("sess-upper", &[make_stored_step("sess-upper", "id-1", 1)]).unwrap();
+    report.report_sha256 = report.report_sha256.to_ascii_uppercase();
+    assert_eq!(verify_report(&report), Err(ReportError::InvalidDigestFormat));
 }
 
 #[test]

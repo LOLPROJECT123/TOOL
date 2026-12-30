@@ -6,7 +6,9 @@
 //! snapshots, or password field text.
 
 use super::desk::{Decided, Outcome, Record, StepRecord};
-use super::trace_report::{build_report, ReportError, TraceReport, MAX_REPORT_STEPS};
+use super::trace_report::{
+    build_report, is_valid_session_id, ReportError, TraceReport, MAX_REPORT_STEPS,
+};
 use super::types::Kind;
 use crate::sandbox::redact_persisted;
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -107,11 +109,23 @@ impl SqliteRecord {
         &self,
         session_id: &str,
     ) -> rusqlite::Result<Vec<StoredStep>> {
-        if session_id.trim().is_empty() {
+        if !is_valid_session_id(session_id) {
             return Err(rusqlite::Error::InvalidParameterName(
-                "session_id must not be empty".to_string(),
+                "session_id must be non-empty without leading or trailing whitespace".to_string(),
             ));
         }
+        let rows = self.query_export_rows(session_id)?;
+        if rows.len() > MAX_REPORT_STEPS {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::other(format!(
+                    "session exceeds MAX_REPORT_STEPS ({MAX_REPORT_STEPS})"
+                )),
+            )));
+        }
+        Ok(rows)
+    }
+
+    fn query_export_rows(&self, session_id: &str) -> rusqlite::Result<Vec<StoredStep>> {
         let conn = self.conn.lock().map_err(|_| {
             rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                 "hands record lock poisoned",
@@ -141,13 +155,6 @@ impl SqliteRecord {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.len() > MAX_REPORT_STEPS {
-            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                std::io::Error::other(format!(
-                    "session exceeds MAX_REPORT_STEPS ({MAX_REPORT_STEPS})"
-                )),
-            )));
-        }
         Ok(rows)
     }
 
@@ -156,9 +163,18 @@ impl SqliteRecord {
         &self,
         session_id: &str,
     ) -> Result<TraceReport, ReportError> {
+        if !is_valid_session_id(session_id) {
+            return Err(ReportError::EmptySessionId);
+        }
         let steps = self
-            .export_steps(session_id)
+            .query_export_rows(session_id)
             .map_err(|e| ReportError::Storage(e.to_string()))?;
+        if steps.len() > MAX_REPORT_STEPS {
+            return Err(ReportError::TooManySteps {
+                count: steps.len(),
+                max: MAX_REPORT_STEPS,
+            });
+        }
         build_report(session_id, &steps)
     }
 
