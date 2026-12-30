@@ -147,6 +147,7 @@ describe('what the screens add to the page', () => {
   it('makes blob: addresses only to save files', () => {
     const making = source.filter((f) => f.text.includes('createObjectURL')).map((f) => f.name);
     assert.deepEqual(making.sort(), [
+      'components/MemoryLedgerSection.tsx',
       'components/OwnCommandsCard.tsx',
       'components/SkillPacksPanel.tsx',
       'components/TracePanel.tsx',

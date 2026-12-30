@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 import { SuggestNotes } from './SuggestNotes';
+import { MemoryLedgerSection } from './MemoryLedgerSection';
 
 // Curated memory (#35). Owner-only screen.
 // Notes reach the AI only after you approve them here. Nothing is written
@@ -277,6 +278,7 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
         </button>
       </div>
       {showDone && done.map(row)}
+      <MemoryLedgerSection activeSessionId={activeSessionId} />
     </div>
   );
 }
