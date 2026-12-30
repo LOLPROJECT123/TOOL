@@ -1,4 +1,5 @@
 pub mod offload;
+pub mod phone_npu;
 pub mod residency;
 pub mod small_window;
 
