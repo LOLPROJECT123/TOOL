@@ -224,8 +224,18 @@ impl<T: Clone> ConfirmOrRollback<T> {
         window_secs: i64,
         now_unix: i64,
     ) -> Result<ConfirmTicket, RollbackError> {
-        // Auto-revert any already-expired pending change before overlap check.
-        self.tick(now_unix);
+        // Reject overflow-prone timestamps before mutating any state.
+        if now_unix > i64::MAX - MAX_CONFIRM_WINDOW_SECS {
+            return Err(RollbackError::InvalidTimestamp);
+        }
+
+        // Only advance the clock here when a pending change exists, so a
+        // rejected proposal when idle never mutates `last_unix`.
+        if self.pending.is_some() {
+            if let Some(RollbackReason::ClockRollback) = self.tick(now_unix) {
+                return Err(RollbackError::AutoRolledBack(RollbackReason::ClockRollback));
+            }
+        }
 
         if self.pending.is_some() {
             return Err(RollbackError::ChangeAlreadyPending);
@@ -245,7 +255,7 @@ impl<T: Clone> ConfirmOrRollback<T> {
 
         let deadline_unix = now_unix
             .checked_add(window_secs)
-            .ok_or(RollbackError::InvalidWindow)?;
+            .ok_or(RollbackError::InvalidTimestamp)?;
         let confirm_token = generate_confirm_token()?;
         let change_id = generate_change_id()?;
         let confirm_token_sha256 = sha256_bytes(confirm_token.as_bytes());
@@ -342,15 +352,13 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     Sha256::digest(input).into()
 }
 
-fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn ct_eq_bytes(presented: &[u8], expected: &[u8]) -> bool {
+    let mut diff = presented.len() ^ expected.len();
+    for (i, &exp) in expected.iter().enumerate() {
+        let got = std::hint::black_box(presented.get(i).copied().unwrap_or(0));
+        diff |= usize::from(got ^ exp);
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn is_lower_hex_sha256(s: &str) -> bool {

@@ -229,6 +229,8 @@ fn propose_validation_errors() {
 
 #[test]
 fn confirm_ticket_debug_redacts_token_and_tokens_are_distinct() {
+    use sha2::{Digest, Sha256};
+
     let mut state = ConfirmOrRollback::new("base");
     let t1 = state.propose("one", HASH_A, "owner", 30, 1_000).unwrap();
     let dbg = format!("{t1:?}");
@@ -237,9 +239,65 @@ fn confirm_ticket_debug_redacts_token_and_tokens_are_distinct() {
         !dbg.contains(&t1.confirm_token),
         "debug output leaked raw token: {dbg}"
     );
+
+    let state_dbg = format!("{state:?}");
+    let token_sha256_hex: String = Sha256::digest(t1.confirm_token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        !state_dbg.contains(&t1.confirm_token),
+        "state debug output leaked raw token: {state_dbg}"
+    );
+    assert!(
+        !state_dbg.contains(&token_sha256_hex),
+        "state debug output leaked token sha256: {state_dbg}"
+    );
     assert!(state.rollback_now());
 
     let t2 = state.propose("two", HASH_B, "owner", 30, 1_001).unwrap();
     assert_ne!(t1.confirm_token, t2.confirm_token);
     assert_ne!(t1.change_id, t2.change_id);
+}
+
+#[test]
+fn propose_i64_max_rejected_without_poisoning_last_unix() {
+    let mut state = ConfirmOrRollback::new("base");
+    assert_eq!(
+        state.propose("overflow", HASH_A, "owner", 30, i64::MAX),
+        Err(RollbackError::InvalidTimestamp)
+    );
+    assert!(!state.has_pending());
+    let ticket = state
+        .propose("valid", HASH_A, "owner", 30, 1_000)
+        .expect("subsequent valid propose should succeed");
+    assert!(state.has_pending());
+    assert_eq!(ticket.deadline_unix, 1_030);
+}
+
+#[test]
+fn propose_and_confirm_under_clock_rollback_return_auto_rolled_back() {
+    // propose while pending with now_unix < last_unix
+    let mut s1 = ConfirmOrRollback::new("safe");
+    let _t1 = s1.propose("pending", HASH_A, "owner", 60, 1_000).unwrap();
+    assert_eq!(*s1.effective(1_010), "pending");
+    assert_eq!(
+        s1.propose("newer", HASH_B, "owner", 30, 1_005),
+        Err(RollbackError::AutoRolledBack(RollbackReason::ClockRollback))
+    );
+    assert!(!s1.has_pending());
+    assert_eq!(s1.last_rollback_reason(), Some(RollbackReason::ClockRollback));
+    assert_eq!(*s1.committed(), "safe");
+
+    // confirm while pending with now_unix < last_unix and wrong token
+    let mut s2 = ConfirmOrRollback::new("safe");
+    let t2 = s2.propose("pending", HASH_A, "owner", 60, 2_000).unwrap();
+    assert_eq!(*s2.effective(2_010), "pending");
+    assert_eq!(
+        s2.confirm(&t2.change_id, "wrong-token", HASH_A, 2_005),
+        Err(RollbackError::AutoRolledBack(RollbackReason::ClockRollback))
+    );
+    assert!(!s2.has_pending());
+    assert_eq!(s2.last_rollback_reason(), Some(RollbackReason::ClockRollback));
+    assert_eq!(*s2.committed(), "safe");
 }
