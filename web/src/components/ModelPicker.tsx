@@ -15,7 +15,7 @@ import {
 import { modelKey } from './EngineHostPanel';
 import { AUTOMATIC_WORDS, PINNED_NOTE, type AutoChange, type Effort } from './autoModel';
 import { EffortPicker } from './EffortPicker';
-import { makeWords, type Make } from './modelMake';
+import { MAKE_FILTER_OPTIONS, makeBadge, makeWords, matchesMakeFilter, type Make, type MakeFilter } from './modelMake';
 import { amountWords, answerWords, type Amount } from './provider-balances/logic';
 import { formatCurrencyAmount } from './usage-meter/format';
 
@@ -781,6 +781,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
   const [quant, setQuant] = useState('');
   const [licence, setLicence] = useState('');
   const [capability, setCapability] = useState('');
+  const [architecture, setArchitecture] = useState<MakeFilter>('');
   const [maxSize, setMaxSize] = useState('');
   const [minContext, setMinContext] = useState('');
   const [onlyFits, setOnlyFits] = useState(false);
@@ -940,6 +941,7 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
       (!quant || e.quant.value === quant) &&
       (!licence || e.licence.value === licence) &&
       (!capability || !!e.capabilities.value?.includes(capability)) &&
+      matchesMakeFilter(e.make, architecture) &&
       (maxSizeGb === null || (e.disk_gb.value !== null && e.disk_gb.value <= maxSizeGb)) &&
       (minContextTokens === null || (ctx !== null && ctx >= minContextTokens)) &&
       (!onlyFits || e.fit.badge === 'fits')
@@ -1028,6 +1030,19 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
             {filter('Quantisation', quant, setQuant, options(entries.map((e) => e.quant.value)))}
             {filter('Licence', licence, setLicence, options(entries.map((e) => e.licence.value)))}
             {filter('Capability', capability, setCapability, options(entries.flatMap((e) => e.capabilities.value ?? [])))}
+            <select
+              className="select-pill"
+              style={{ maxWidth: '100%' }}
+              aria-label="Architecture"
+              value={architecture}
+              onChange={(e) => setArchitecture(e.target.value as MakeFilter)}
+            >
+              {MAKE_FILTER_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
             <label>
               <input type="checkbox" checked={onlyFits} onChange={(e) => setOnlyFits(e.target.checked)} /> Fits this computer
             </label>
@@ -1050,11 +1065,15 @@ export function ModelPicker({ sessionId, privacyClass, prompt, current, onChoose
                   const usable =
                     !blocked && e.file_check?.status !== 'unreadable' && !e.not_for_chat && e.allowed_by_privacy && e.group !== 'fleet';
                   const pinned = same(data.pin, e);
+                  const archBadge = makeBadge(e.make);
                   return (
                     <div className="card" key={modelKey(e)} style={{ overflowWrap: 'anywhere' }}>
                       <div className="card-header">
                         <strong>{e.name}</strong>
-                        <span className="badge">{e.loaded.value === true && e.fit.badge === 'fits' ? 'Loaded' : BADGE[e.fit.badge]}</span>
+                        <span style={{ display: 'inline-flex', gap: '0.35rem', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                          {archBadge && <span className="badge">{archBadge}</span>}
+                          <span className="badge">{e.loaded.value === true && e.fit.badge === 'fits' ? 'Loaded' : BADGE[e.fit.badge]}</span>
+                        </span>
                       </div>
                       <p className="muted-sm">
                         {e.provider} · {e.device} · {show('size on disk', e.disk_gb, (v) => `${v} GB`)} · {show('memory needed', e.memory_gb, (v) => `${v} GB`)} ·{' '}

@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { describe, it } from 'node:test';
-import { mount, words } from '../mobile/shell/testing/screenStand.mjs';
-import { makeWords } from './modelMake.ts';
+import { elements, find, mount, words } from '../mobile/shell/testing/screenStand.mjs';
+import { MAKE_FILTER_OPTIONS, makeBadge, makeWords, matchesMakeFilter } from './modelMake.ts';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -70,6 +70,86 @@ describe('how a model is built', () => {
   });
 });
 
+describe('architecture badges', () => {
+  it('returns null when no make is given', () => {
+    assert.equal(makeBadge(null), null);
+    assert.equal(makeBadge(undefined), null);
+  });
+
+  it('labels dense models without inferring from names', () => {
+    assert.equal(makeBadge(make('dense', 8_000_000_000, 8_000_000_000)), 'Dense');
+    assert.equal(makeBadge(make('dense')), 'Dense');
+  });
+
+  it('labels mixtures with active/total experts when experts_used is strictly less than experts', () => {
+    assert.equal(makeBadge(make('mixture', 46_700_000_000, 12_900_000_000, 8, 2)), 'MoE · 2/8 experts');
+    assert.equal(makeBadge(make('mixture', null, null, 4, 1)), 'MoE · 1/4 experts');
+    assert.equal(makeBadge(make('mixture', null, null, 4, 3)), 'MoE · 3/4 experts');
+  });
+
+  it('omits experts_used when missing, zero, negative, non-integer, or >= experts', () => {
+    for (const used of [null, undefined, 0, -1, 1.5, NaN, Infinity, 4, 5]) {
+      assert.equal(makeBadge(make('mixture', null, null, 4, used)), 'MoE · 4 experts');
+    }
+  });
+
+  it('labels not_known and invalid mixtures as Architecture: unknown', () => {
+    assert.equal(makeBadge(make('not_known')), 'Architecture: unknown');
+    assert.equal(makeBadge(make('something_new', 5, 5, 4)), 'Architecture: unknown');
+    for (const experts of [null, undefined, 0, 1, -2, 2.5, NaN, Infinity, -Infinity]) {
+      assert.equal(makeBadge(make('mixture', 500, 100, experts, 2)), 'Architecture: unknown');
+    }
+  });
+});
+
+describe('architecture filter', () => {
+  it('exposes the expected filter options', () => {
+    assert.deepEqual(MAKE_FILTER_OPTIONS, [
+      { value: '', label: 'All architectures' },
+      { value: 'dense', label: 'Dense' },
+      { value: 'mixture', label: 'Mixture of experts' },
+      { value: 'not_known', label: 'Not known' },
+    ]);
+  });
+
+  it('matches everything for the empty filter', () => {
+    for (const m of [null, undefined, make('dense'), make('mixture', null, null, 8, 2), make('mixture', null, null, 1), make('not_known')]) {
+      assert.equal(matchesMakeFilter(m, ''), true);
+    }
+  });
+
+  it('matches only dense models for dense filter', () => {
+    assert.equal(matchesMakeFilter(make('dense'), 'dense'), true);
+    assert.equal(matchesMakeFilter(make('mixture', null, null, 8, 2), 'dense'), false);
+    assert.equal(matchesMakeFilter(make('not_known'), 'dense'), false);
+    assert.equal(matchesMakeFilter(null, 'dense'), false);
+    assert.equal(matchesMakeFilter(undefined, 'dense'), false);
+  });
+
+  it('matches only valid mixtures with integer experts > 1', () => {
+    assert.equal(matchesMakeFilter(make('mixture', null, null, 8, 2), 'mixture'), true);
+    assert.equal(matchesMakeFilter(make('mixture', null, null, 2), 'mixture'), true);
+    for (const experts of [null, undefined, 0, 1, -4, 3.5, NaN, Infinity, -Infinity]) {
+      assert.equal(matchesMakeFilter(make('mixture', null, null, experts), 'mixture'), false);
+    }
+    assert.equal(matchesMakeFilter(make('dense'), 'mixture'), false);
+    assert.equal(matchesMakeFilter(make('not_known'), 'mixture'), false);
+    assert.equal(matchesMakeFilter(null, 'mixture'), false);
+    assert.equal(matchesMakeFilter(undefined, 'mixture'), false);
+  });
+
+  it('matches null, undefined, not_known, and invalid mixtures for not_known filter', () => {
+    assert.equal(matchesMakeFilter(null, 'not_known'), true);
+    assert.equal(matchesMakeFilter(undefined, 'not_known'), true);
+    assert.equal(matchesMakeFilter(make('not_known'), 'not_known'), true);
+    for (const experts of [null, undefined, 0, 1, -4, 3.5, NaN, Infinity, -Infinity]) {
+      assert.equal(matchesMakeFilter(make('mixture', null, null, experts), 'not_known'), true);
+    }
+    assert.equal(matchesMakeFilter(make('mixture', null, null, 8, 2), 'not_known'), false);
+    assert.equal(matchesMakeFilter(make('dense'), 'not_known'), false);
+  });
+});
+
 const unknown = { value: null, source: 'unknown' };
 const entry = (name, more) => ({
   provider: name, model_id: name, name, endpoint: null, aka: [], group: 'device', device: 'Somewhere',
@@ -92,7 +172,54 @@ it('the picker shows it for the models that have it, and for no other', async (t
     globalThis.fetch = real;
   });
   await view.settle();
-  const text = words(view.tree);
-  assert.equal(text.match(/Mixture of experts:/g)?.length, 1);
-  assert.doesNotMatch(text, /Dense/);
+  const cards = elements(view.tree).filter((e) => e.type === 'div' && e.props.className === 'card' && e.props.style?.overflowWrap === 'anywhere');
+  const cardText = cards.map(words).join('\n');
+  assert.equal(cardText.match(/Mixture of experts:/g)?.length, 1);
+  assert.equal(cardText.match(/MoE · 4 experts/g)?.length, 1);
+  assert.doesNotMatch(cardText, /Dense/);
+});
+
+it('the picker filters models by architecture and shows badges', async (t) => {
+  const real = globalThis.fetch;
+  const list = {
+    entries: [
+      entry('DenseOne', { make: make('dense', 8_000_000_000, 8_000_000_000) }),
+      entry('MoeOne', { make: make('mixture', 46_700_000_000, 12_900_000_000, 8, 2) }),
+      entry('UnknownOne', { make: make('not_known') }),
+      entry('NoMake', { make: null }),
+    ],
+    notes: [], choice: { status: 'none', pick: null, reasons: [], runners_up: [] }, pin: null, allow_paid: false,
+  };
+  globalThis.fetch = async (url) => (String(url) === '/api/model-picker' ? new Response(JSON.stringify(list)) : new Response('{}', { status: 404 }));
+  const view = mount(ModelPicker, { sessionId: 'b', privacyClass: 'local_only' });
+  t.after(() => {
+    view.unmount();
+    globalThis.fetch = real;
+  });
+  await view.settle();
+
+  const cardNames = () =>
+    elements(view.tree)
+      .filter((e) => e.type === 'div' && e.props.className === 'card' && e.props.style?.overflowWrap === 'anywhere')
+      .map((card) => words(find(card, (e) => e.type === 'strong')));
+
+  assert.deepEqual(cardNames(), ['DenseOne', 'MoeOne', 'UnknownOne', 'NoMake']);
+  const select = find(view.tree, (e) => e.type === 'select' && e.props['aria-label'] === 'Architecture');
+  select.props.onChange({ target: { value: 'dense' } });
+  await view.settle();
+  assert.deepEqual(cardNames(), ['DenseOne']);
+
+  find(view.tree, (e) => e.type === 'select' && e.props['aria-label'] === 'Architecture').props.onChange({ target: { value: 'mixture' } });
+  await view.settle();
+  assert.deepEqual(cardNames(), ['MoeOne']);
+  assert.match(words(view.tree), /MoE · 2\/8 experts/);
+
+  find(view.tree, (e) => e.type === 'select' && e.props['aria-label'] === 'Architecture').props.onChange({ target: { value: 'not_known' } });
+  await view.settle();
+  assert.deepEqual(cardNames(), ['UnknownOne', 'NoMake']);
+  assert.match(words(view.tree), /Architecture: unknown/);
+
+  find(view.tree, (e) => e.type === 'select' && e.props['aria-label'] === 'Architecture').props.onChange({ target: { value: '' } });
+  await view.settle();
+  assert.deepEqual(cardNames(), ['DenseOne', 'MoeOne', 'UnknownOne', 'NoMake']);
 });
