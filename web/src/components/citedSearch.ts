@@ -211,7 +211,7 @@ function validatePathPrefix(raw: string): { ok: true; value: string } | { ok: fa
   }
   for (let i = 0; i < trimmed.length; i++) {
     const code = trimmed.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
       return { ok: false, error: 'Subfolder prefix must not contain control characters.' };
     }
   }

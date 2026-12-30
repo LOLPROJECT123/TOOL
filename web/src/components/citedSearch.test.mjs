@@ -432,7 +432,7 @@ describe('buildCitedSearchPayload', () => {
     assert.equal(blank.ok, true);
     assert.equal('path_prefix' in blank.payload, false);
 
-    for (const bad of ['../secret', 'a/../b', '.', 'a/./b', '/etc', 'src/', 'a\\b', 'C:foo', 'a//b', 'a/\0b', 'a'.repeat(257)]) {
+    for (const bad of ['../secret', 'a/../b', '.', 'a/./b', '/etc', 'src/', 'a\\b', 'C:foo', 'a//b', 'a/\0b', 'a/\u0085b', 'a'.repeat(257)]) {
       assert.equal(buildCitedSearchPayload('q', 'local_workspace', null, bad).ok, false, `expected failure for ${JSON.stringify(bad)}`);
     }
     assert.equal(buildCitedSearchPayload('q', 'local_searxng_loopback', null, 'src').ok, false);

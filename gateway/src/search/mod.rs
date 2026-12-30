@@ -350,6 +350,14 @@ struct Cited {
 }
 
 impl Cited {
+    fn matches_prefix(&self, rel: &Path) -> bool {
+        let Some(prefix) = self.path_prefix.as_deref() else {
+            return true;
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        norm == prefix || norm.starts_with(&format!("{prefix}/"))
+    }
+
     fn score(&mut self, rel: &str, content: &str) {
         let terms = &self.terms;
         let count = |line: &str| {
@@ -393,12 +401,24 @@ impl project_files::Search for Cited {
             || norm.starts_with(&format!("{prefix}/"))
     }
 
+    fn reads(&self, rel: &Path) -> bool {
+        if !self.matches_prefix(rel) {
+            return false;
+        }
+        !rel.file_name().is_some_and(|n| is_sensitive_file_name(&n.to_string_lossy()))
+    }
+
+    fn unopened(&mut self, rel: &Path, _size: u64) -> ControlFlow<()> {
+        if self.matches_prefix(rel) {
+            self.skipped_files += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
     fn file(&mut self, rel: &Path, file: std::fs::File) -> ControlFlow<()> {
         let norm = rel.to_string_lossy().replace('\\', "/");
-        if let Some(prefix) = self.path_prefix.as_deref() {
-            if norm != prefix && !norm.starts_with(&format!("{prefix}/")) {
-                return ControlFlow::Continue(());
-            }
+        if !self.matches_prefix(rel) {
+            return ControlFlow::Continue(());
         }
         let sensitive = rel.file_name().is_some_and(|n| is_sensitive_file_name(&n.to_string_lossy()));
         // The size is that of the open file, and the read stops at the limit
@@ -1142,5 +1162,46 @@ mod tests {
             .unwrap();
         assert_eq!(capped.files_searched, Some(500));
         assert!(capped.file_cap_reached);
+    }
+
+    #[tokio::test]
+    async fn skipped_files_counts_in_prefix_sensitive_once_and_excludes_out_of_prefix() {
+        let ws = tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::create_dir_all(ws.path().join("other")).unwrap();
+        std::fs::write(ws.path().join("src/ok.rs"), "needle ok\n").unwrap();
+        std::fs::write(ws.path().join("src/.env"), "needle secret\n").unwrap();
+        std::fs::write(ws.path().join("other/.env"), "needle outside secret\n").unwrap();
+        std::fs::write(ws.path().join("other/skip.key"), "needle outside key\n").unwrap();
+        std::fs::write(ws.path().join(".env"), "needle root secret\n").unwrap();
+
+        let r = CitedSearchRequest {
+            query: "needle".into(),
+            channel: SearchChannel::LocalWorkspace,
+            max_results: Some(10),
+            path_prefix: Some("src".into()),
+        };
+        let res = run_cited_search(ws.path(), &r, true, &SearchEndpoints::default())
+            .await
+            .unwrap();
+        assert_eq!(res.hits.iter().map(|h| h.source.as_str()).collect::<Vec<_>>(), vec!["src/ok.rs"]);
+        assert_eq!(res.files_searched, Some(1));
+        assert_eq!(res.skipped_files, Some(1), "only src/.env should count, exactly once");
+        assert!(!res.file_cap_reached);
+
+        // Directly verify unopened() counts in-prefix unreadable files and ignores out-of-prefix files.
+        use project_files::Search;
+        let mut cited = Cited {
+            terms: vec!["needle".into()],
+            path_prefix: Some("src".into()),
+            files: 0,
+            skipped_files: 0,
+            file_cap_reached: false,
+            scored: Vec::new(),
+        };
+        let _ = cited.unopened(Path::new("other/locked.rs"), 10);
+        assert_eq!(cited.skipped_files, 0);
+        let _ = cited.unopened(Path::new("src/locked.rs"), 10);
+        assert_eq!(cited.skipped_files, 1);
     }
 }

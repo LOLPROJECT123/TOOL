@@ -348,26 +348,38 @@ export function CitedSearchPanel() {
           />
           <input
             className="text-input"
-            style={{ maxWidth: 200 }}
+            style={{ maxWidth: 230 }}
             type="text"
             aria-label="Subfolder prefix"
             value={pathPrefix}
             onChange={(e) => setPathPrefix(e.target.value)}
             placeholder={
               channel === 'local_workspace'
-                ? 'Subfolder (e.g. src/search)'
+                ? 'Case-exact subfolder (e.g. src/search)'
                 : 'Local files only'
             }
-            disabled={channel !== 'local_workspace'}
+            disabled={channel !== 'local_workspace' && pathPrefix.trim() === ''}
           />
           <button type="submit" className="btn primary" disabled={searching}>
             {searching ? 'Searching…' : 'Search'}
           </button>
         </div>
         {channel !== 'local_workspace' && pathPrefix.trim() !== '' && (
-          <p className="muted-sm" style={{ marginTop: 0, marginBottom: 10 }}>
-            Subfolder prefix applies to Local Workspace (files) only. Switch back or clear it before searching.
-          </p>
+          <div
+            className="control-group"
+            style={{ marginTop: 0, marginBottom: 10, gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
+          >
+            <span className="muted-sm">
+              Subfolder prefix applies to Local Workspace (files) only (case-exact relative subfolder). Switch back or clear it before searching.
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setPathPrefix('')}
+            >
+              Clear prefix
+            </button>
+          </div>
         )}
       </form>
 
