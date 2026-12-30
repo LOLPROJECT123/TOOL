@@ -15,6 +15,7 @@ pub mod chat_turns;
 #[cfg(test)]
 mod chat_turns_tests;
 pub mod finder;
+pub mod regressions;
 pub mod routes;
 pub mod taxonomy;
 #[cfg(test)]
