@@ -112,6 +112,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 /// history exactly as it was.
 #[derive(Debug)]
 pub enum ContextError {
+    /// Invalid request input (empty/oversize summary, etc.). HTTP 400.
+    InvalidInput(String),
     NotFound(String),
     /// Not allowed for this principal (agents, phones).
     Forbidden(String),
@@ -125,7 +127,7 @@ pub enum ContextError {
 impl std::fmt::Display for ContextError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ContextError::NotFound(m) | ContextError::Forbidden(m) => f.write_str(m),
+            ContextError::InvalidInput(m) | ContextError::NotFound(m) | ContextError::Forbidden(m) => f.write_str(m),
             ContextError::Conflict { message, .. } => f.write_str(message),
             ContextError::Storage(e) => write!(f, "storage error: {}", e),
         }
@@ -542,6 +544,11 @@ impl SummaryLimit {
     }
 }
 
+/// Maximum allowed byte length of an owner-edited compaction summary.
+pub const MAX_SUMMARY_EDIT_BYTES: usize = 16_384;
+/// Label carried by an owner-edited summary.
+pub const SUMMARY_EDIT_METHOD: &str = "edited by owner, secrets redacted";
+
 /// A summary's text as it goes into the prompt: unchanged if it fits, else the
 /// header, how many earlier lines are left out, and the newest lines that fit
 /// (at least one).
@@ -549,12 +556,32 @@ pub fn summary_in_prompt(text: &str, payload: &serde_json::Value, limit: Option<
     let Some(limit) = limit.filter(|l| text.len() > l.bytes || text.lines().count() > l.lines) else {
         return text.to_string();
     };
+    let is_owner_edited = payload["summary"]["kind"].as_str() == Some("owner_edited");
     let lines: Vec<&str> = payload["summary"]["lines"]
         .as_array()
         .map(|a| a.iter().filter_map(|l| l.as_str()).collect())
         .unwrap_or_default();
     if lines.is_empty() {
         return text.to_string();
+    }
+    if is_owner_edited {
+        let note = |n: usize| format!("... {n} earlier lines not listed here (all are kept and can be put back) ...");
+        let mut bytes = note(lines.len()).len();
+        let mut kept = 0;
+        while kept < lines.len() {
+            let next = bytes + 1 + lines[lines.len() - 1 - kept].len();
+            if kept > 0 && (next > limit.bytes || kept + 2 > limit.lines) {
+                break;
+            }
+            bytes = next;
+            kept += 1;
+        }
+        let mut out = Vec::new();
+        if kept < lines.len() {
+            out.push(note(lines.len() - kept));
+        }
+        out.extend(lines[lines.len() - kept..].iter().map(|l| l.to_string()));
+        return out.join("\n");
     }
     let header = text.lines().next().unwrap_or_default();
     let note = |n: usize| format!("... {n} earlier messages not listed here (all are kept and can be put back) ...");
@@ -800,24 +827,53 @@ pub fn snapshot_session(db: &Database, snapshot_id: &str) -> Result<Option<Strin
 
 /// Whether a later compaction, still in place, took this one's summary over.
 /// Putting this one back then would leave its messages listed there as well.
-pub fn newer_holds(db: &Database, snapshot_id: &str) -> Result<bool, ContextError> {
-    on_conn(db, |conn| {
-        Ok(conn
-            .query_row(
-                "SELECT 1 FROM compaction_snapshots a
-                   JOIN compaction_members m ON m.event_id = a.summary_event_id
-                   JOIN compaction_snapshots b ON b.id = m.snapshot_id
-                  WHERE a.id = ?1 AND a.undone = 0 AND b.undone = 0",
-                params![snapshot_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    })
+fn newer_holds_on(conn: &Connection, snapshot_id: &str) -> Result<bool, ContextError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM compaction_snapshots a
+               JOIN compaction_members m ON m.event_id = a.summary_event_id
+               JOIN compaction_snapshots b ON b.id = m.snapshot_id
+              WHERE a.id = ?1 AND a.undone = 0 AND b.undone = 0",
+            params![snapshot_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
-/// A summary event whose own snapshot was put back stays retired even when a
-/// later snapshot that folded it in is put back.
+/// Whether a later compaction, still in place, took this one's summary over.
+/// Putting this one back then would leave its messages listed there as well.
+pub fn newer_holds(db: &Database, snapshot_id: &str) -> Result<bool, ContextError> {
+    on_conn(db, |conn| newer_holds_on(conn, snapshot_id))
+}
+
+/// Find a legacy snapshot's summary event (preferring the latest active one).
+fn find_legacy_summary_event(conn: &Connection, session_id: &str, snapshot_id: &str) -> rusqlite::Result<Option<RawEvent>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM events WHERE session_id = ?1 AND event_type = 'compaction_summary' ORDER BY seq DESC",
+        RAW_EVENT_COLS
+    ))?;
+    let matching: Vec<RawEvent> = stmt
+        .query_map(params![session_id], map_raw)?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|e| {
+            serde_json::from_str::<serde_json::Value>(&e.payload_json)
+                .ok()
+                .and_then(|p| p["snapshot_id"].as_str().map(|s| s == snapshot_id))
+                .unwrap_or(false)
+        })
+        .collect();
+    Ok(matching
+        .iter()
+        .find(|e| !e.compacted)
+        .cloned()
+        .or_else(|| matching.into_iter().next()))
+}
+
+/// A summary event whose own snapshot was put back (or replaced by a newer
+/// owner-edited summary event) stays retired even when a later snapshot that
+/// folded it in is put back.
 fn is_retired_summary(conn: &Connection, ev: &RawEvent) -> rusqlite::Result<bool> {
     if ev.event_type != "compaction_summary" {
         return Ok(false);
@@ -827,9 +883,163 @@ fn is_retired_summary(conn: &Connection, ev: &RawEvent) -> rusqlite::Result<bool
         .and_then(|p| p["snapshot_id"].as_str().map(String::from));
     let Some(sid) = sid else { return Ok(false) };
     Ok(conn
-        .query_row("SELECT undone FROM compaction_snapshots WHERE id = ?1", params![sid], |r| r.get::<_, i64>(0))
+        .query_row(
+            "SELECT undone, summary_event_id FROM compaction_snapshots WHERE id = ?1",
+            params![sid],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
         .optional()?
-        .is_some_and(|u| u != 0))
+        .is_some_and(|(u, current_id)| u != 0 || current_id.as_deref().is_some_and(|cur| cur != ev.id)))
+}
+
+/// Result of editing a compaction summary via append-only superseding event.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct EditedSummary {
+    pub snapshot_id: String,
+    pub session_id: String,
+    pub summary_event_id: String,
+    pub text: String,
+    pub redacted: bool,
+}
+
+/// Edit an active compaction summary by retiring the old `compaction_summary`
+/// event (`compacted = 1`) and appending a new `compaction_summary` event onto
+/// the hash chain. Never mutates existing `events.payload_json` or original
+/// blobs, so the hash chain and `restore()` remain byte-for-byte intact.
+pub fn edit_compaction_summary(
+    db: &Database,
+    snapshot_id: &str,
+    expected_session_id: Option<&str>,
+    new_text: &str,
+    principal: &Principal,
+) -> Result<EditedSummary, ContextError> {
+    if !principal.is_owner() {
+        return Err(ContextError::Forbidden("Only the owner can edit a summary.".into()));
+    }
+    if new_text.trim().is_empty() {
+        return Err(ContextError::InvalidInput("Summary text cannot be empty.".into()));
+    }
+    if new_text.len() > MAX_SUMMARY_EDIT_BYTES {
+        return Err(ContextError::InvalidInput(format!(
+            "Summary text must be at most {} bytes.",
+            MAX_SUMMARY_EDIT_BYTES
+        )));
+    }
+    let by = principal.label();
+    on_conn(db, |conn| {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let snap = snapshot_row(&tx, snapshot_id)?
+            .ok_or_else(|| ContextError::NotFound("No tucked-away messages with that id.".into()))?;
+        if let Some(expected) = expected_session_id {
+            if expected != snap.session_id {
+                return Err(conflict(
+                    "session_mismatch",
+                    "These messages were tucked away in a different chat. Open that chat to edit the summary.",
+                ));
+            }
+        }
+        if snap.undone {
+            return Err(conflict("already_undone", "These messages have already been put back."));
+        }
+        if newer_holds_on(&tx, snapshot_id)? {
+            return Err(conflict(
+                "summary_not_active",
+                "A newer compaction already folded this summary in. Edit the newer summary instead.",
+            ));
+        }
+        let old_sev = if let Some(sev_id) = snap.summary_event_id.as_deref() {
+            raw_event(&tx, sev_id)?
+        } else {
+            find_legacy_summary_event(&tx, &snap.session_id, snapshot_id)?
+        }
+        .ok_or_else(|| conflict("summary_not_active", "The summary for these messages is missing."))?;
+        if old_sev.compacted {
+            return Err(conflict("summary_not_active", "This summary is no longer active."));
+        }
+
+        verify_chain(&tx, &snap.session_id)?;
+
+        let normalized = new_text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut redacted = false;
+        let mut clean_lines = Vec::new();
+        for line in normalized.split('\n') {
+            let cleaned = crate::sandbox::redact_persisted(line);
+            if cleaned != line {
+                redacted = true;
+            }
+            clean_lines.push(cleaned);
+        }
+        let clean_text = clean_lines.join("\n").trim().to_string();
+        if clean_text.is_empty() {
+            return Err(ContextError::InvalidInput("Summary text cannot be empty.".into()));
+        }
+        let edited_lines: Vec<String> = clean_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+
+        let old_payload: serde_json::Value = serde_json::from_str(&old_sev.payload_json).unwrap_or_else(|_| serde_json::json!({}));
+        let old_text = old_payload["text"].as_str().unwrap_or("");
+        let old_summary_tokens = crate::providers::approx_tokens(old_text);
+        let new_summary_tokens = crate::providers::approx_tokens(&clean_text);
+        let tokens_after = old_payload["tokens_after"]
+            .as_i64()
+            .map(|t| (t - old_summary_tokens + new_summary_tokens).max(new_summary_tokens))
+            .unwrap_or(new_summary_tokens);
+
+        let summary = serde_json::json!({
+            "kind": "owner_edited",
+            "method": SUMMARY_EDIT_METHOD,
+            "lines": edited_lines,
+        });
+
+        let mut new_payload = match old_payload {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        new_payload.insert("text".into(), serde_json::Value::String(clean_text.clone()));
+        new_payload.insert("summary".into(), summary.clone());
+        new_payload.insert("edited".into(), serde_json::Value::Bool(true));
+        new_payload.insert("edited_by".into(), serde_json::Value::String(by.clone()));
+        new_payload.insert("edited_at".into(), serde_json::Value::String(Utc::now().to_rfc3339()));
+        new_payload.insert("replaces_summary_event_id".into(), serde_json::Value::String(old_sev.id.clone()));
+        new_payload.insert("tokens_after".into(), serde_json::json!(tokens_after));
+
+        let n = tx.execute(
+            "UPDATE events SET compacted = 1 WHERE id = ?1 AND compacted = 0",
+            params![old_sev.id],
+        )?;
+        if n != 1 {
+            return Err(conflict("changed", "This summary changed while editing. Try again."));
+        }
+        let new_ev = append_event_on(
+            &tx,
+            &snap.session_id,
+            "system",
+            &by,
+            "compaction_summary",
+            serde_json::Value::Object(new_payload),
+            false,
+        )?;
+        let n = tx.execute(
+            "UPDATE compaction_snapshots SET summary_event_id = ?1, summary_json = ?2 WHERE id = ?3 AND undone = 0",
+            params![new_ev.id, summary.to_string(), snapshot_id],
+        )?;
+        if n != 1 {
+            return Err(conflict("changed", "This summary changed while editing. Try again."));
+        }
+        tx.commit()?;
+
+        Ok(EditedSummary {
+            snapshot_id: snapshot_id.to_string(),
+            session_id: snap.session_id,
+            summary_event_id: new_ev.id,
+            text: clean_text,
+            redacted,
+        })
+    })
 }
 
 /// Put a compaction back. Owner only. Verifies every blob (sha256, and that
@@ -910,20 +1120,11 @@ pub fn restore(db: &Database, snapshot_id: &str, principal: &Principal) -> Resul
             members = stmt
                 .query_map(params![snap.session_id, snap.through_seq], map_raw)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {} FROM events WHERE session_id = ?1 AND event_type = 'compaction_summary' ORDER BY seq ASC",
-                RAW_EVENT_COLS
-            ))?;
-            summary_event = stmt
-                .query_map(params![snap.session_id], map_raw)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .find(|e| {
-                    serde_json::from_str::<serde_json::Value>(&e.payload_json)
-                        .ok()
-                        .and_then(|p| p["snapshot_id"].as_str().map(|s| s == snapshot_id))
-                        .unwrap_or(false)
-                });
+            summary_event = if let Some(sev_id) = snap.summary_event_id.as_deref() {
+                raw_event(conn, sev_id)?
+            } else {
+                find_legacy_summary_event(conn, &snap.session_id, snapshot_id)?
+            };
         }
         out.chain_events_verified = verify_chain(conn, &snap.session_id)?;
 
