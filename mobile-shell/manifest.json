@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "status": "plan_only_not_wired",
+  "status": "android_partially_wired",
   "scheme": "harness://intent/",
   "security": {
     "tokens_in_urls": false,
@@ -63,7 +63,7 @@
       "uri_template": "harness://intent/quick_ask",
       "auto_execute": false,
       "native_required": true,
-      "wired": false
+      "wired": true
     },
     {
       "id": "android_tile",
@@ -72,7 +72,7 @@
       "uri_template": "harness://intent/quick_ask",
       "auto_execute": false,
       "native_required": true,
-      "wired": false
+      "wired": true
     },
     {
       "id": "share_sheet",
@@ -83,6 +83,8 @@
       "source_trust": "untrusted_share",
       "auto_submit": false,
       "native_required": true,
+      "android_wired": true,
+      "ios_wired": false,
       "wired": false
     },
     {

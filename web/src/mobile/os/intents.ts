@@ -184,9 +184,9 @@ const HIDDEN_TEXT_REPLACE_REGEX = new RegExp(HIDDEN_TEXT_CLASS, 'gu');
  */
 const ABSOLUTE_PATH_PATTERNS: readonly RegExp[] = [
   /file:\/\/[^\s"'<>]+/gi,
-  /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:\\[^\r\n"'<>:*?|]+)*/g,
+  /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:\\[^\\\r\n"'<>:*?|\s]+)*/g,
   /[A-Za-z]:\\{1,2}(?:[^\\/:*?"<>|\r\n]+\\{1,2})+[^\\/:*?"<>|\r\n\s,;]*/g,
-  /\/(?:Users|home|var|private|etc|opt|tmp|usr|root|storage|sdcard)(?:\/[^\s"'<>]+)+/gi,
+  /\/(?:Users|home|var|private|etc|opt|tmp|usr|root|storage|sdcard)(?:\/[^/\s"'<>]+)+/gi,
 ];
 
 const DEFINITION_BY_ACTION = new Map<string, IntentDefinition>(
@@ -862,4 +862,109 @@ export function validateNotificationPayload(payload: unknown): PushPayloadValida
   }
 
   return { ok: true };
+}
+
+export const MAX_ENVELOPE_JSON_LENGTH = 4096;
+
+export type OsIntentEnvelopeResult =
+  | {
+      ok: true;
+      kind: 'intent_uri';
+      intent: ParsedIntentUri;
+      autoExecute: false;
+    }
+  | {
+      ok: true;
+      kind: 'share';
+      share: SanitizedSharePayload;
+      autoExecute: false;
+      autoSubmit: false;
+      autoFetch: false;
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
+
+/**
+ * Strictly re-validate an envelope delivered from native Android/iOS code via
+ * `window.__harnessReceiveOsIntent` (defense in depth). Accepts either a JSON
+ * string (bounded by `MAX_ENVELOPE_JSON_LENGTH`) or a plain object.
+ */
+export function parseOsIntentEnvelope(raw: unknown): OsIntentEnvelopeResult {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    if (raw.length === 0 || raw.length > MAX_ENVELOPE_JSON_LENGTH) {
+      return { ok: false, reason: 'OS intent envelope is empty or too long.' };
+    }
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return { ok: false, reason: 'OS intent envelope could not be parsed.' };
+    }
+  }
+
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, reason: 'OS intent envelope must be an object.' };
+  }
+
+  const record = obj as Record<string, unknown>;
+  const envelopeType = record.envelope_type;
+
+  if (envelopeType === 'intent_uri') {
+    if (typeof record.uri !== 'string') {
+      return { ok: false, reason: 'intent_uri envelope must include a uri string.' };
+    }
+    if (record.auto_execute !== undefined && record.auto_execute !== false) {
+      return { ok: false, reason: 'intent_uri envelope may not request auto_execute.' };
+    }
+    const parsed = parseIntentUri(record.uri);
+    if (!parsed.ok) {
+      return { ok: false, reason: parsed.reason };
+    }
+    if (record.action !== undefined && record.action !== parsed.action) {
+      return { ok: false, reason: 'intent_uri action does not match uri.' };
+    }
+    return {
+      ok: true,
+      kind: 'intent_uri',
+      intent: parsed,
+      autoExecute: false,
+    };
+  }
+
+  if (envelopeType === 'share') {
+    if (record.source_trust !== 'untrusted_share') {
+      return { ok: false, reason: 'share envelope must carry source_trust="untrusted_share".' };
+    }
+    if (record.auto_execute !== undefined && record.auto_execute !== false) {
+      return { ok: false, reason: 'share envelope may not request auto_execute.' };
+    }
+    if (record.auto_submit !== undefined && record.auto_submit !== false) {
+      return { ok: false, reason: 'share envelope may not request auto_submit.' };
+    }
+    if (record.auto_fetch !== undefined && record.auto_fetch !== false) {
+      return { ok: false, reason: 'share envelope may not request auto_fetch.' };
+    }
+    const kind = record.kind;
+    if (kind !== 'text' && kind !== 'url' && kind !== 'file_ref') {
+      return { ok: false, reason: 'share envelope kind must be text, url, or file_ref.' };
+    }
+    const sanitized = sanitizeSharePayload({
+      kind,
+      title: typeof record.title === 'string' ? record.title : undefined,
+      text: typeof record.text === 'string' ? record.text : undefined,
+      url: typeof record.url === 'string' ? record.url : undefined,
+    });
+    return {
+      ok: true,
+      kind: 'share',
+      share: sanitized,
+      autoExecute: false,
+      autoSubmit: false,
+      autoFetch: false,
+    };
+  }
+
+  return { ok: false, reason: 'Unknown OS intent envelope type.' };
 }

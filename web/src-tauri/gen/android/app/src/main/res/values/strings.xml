@@ -1,4 +1,14 @@
 <resources>
     <string name="app_name">"Harness"</string>
     <string name="main_activity_title">"Harness"</string>
+    <string name="shortcut_quick_ask_short">Quick Ask</string>
+    <string name="shortcut_quick_ask_long">Open a new Local Only chat</string>
+    <string name="shortcut_approve_short">Approvals</string>
+    <string name="shortcut_approve_long">Review pending approvals</string>
+    <string name="shortcut_share_short">Share</string>
+    <string name="shortcut_share_long">Share text or a link to TOOL</string>
+    <string name="shortcut_watch_later_short">Watch Later</string>
+    <string name="shortcut_watch_later_long">Save a link for later</string>
+    <string name="tile_quick_ask_label">Quick Ask</string>
+    <string name="notification_generic_text">Something is waiting in TOOL</string>
 </resources>

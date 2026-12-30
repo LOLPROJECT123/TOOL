@@ -189,3 +189,72 @@ test('a refusal from before a sign-out is not shown', async () => {
   await view.settle();
   assert.match(status(view), /Not signed in\./);
 });
+
+test('consumes pending OS intent envelope safely and cleans up handler on unmount', async () => {
+  gateway();
+  globalThis.window.__harnessPendingOsIntent = JSON.stringify({
+    envelope_type: 'intent_uri',
+    uri: 'harness://intent/quick_ask?privacy=local_only',
+    action: 'quick_ask',
+    auto_execute: false,
+  });
+  const view = await show();
+  assert.equal(globalThis.window.__harnessPendingOsIntent, undefined);
+  assert.equal(typeof globalThis.window.__harnessReceiveOsIntent, 'function');
+  assert.match(words(view.tree), /Opened from OS intent \(quick_ask\)\. No action was run automatically\./);
+
+  globalThis.window.__harnessReceiveOsIntent({
+    envelope_type: 'intent_uri',
+    uri: 'harness://intent/quick_ask?token=secret',
+    action: 'quick_ask',
+  });
+  await view.settle();
+  assert.match(words(view.tree), /Ignored OS intent:/);
+
+  view.unmount();
+  assert.equal(globalThis.window.__harnessReceiveOsIntent, undefined);
+  assert.equal(globalThis.window.__harnessNotifyOsIntent, undefined);
+});
+
+test('pulls pending OS intent envelope from native bridge on mount and warm notify', async () => {
+  gateway();
+  let queued = JSON.stringify({
+    envelope_type: 'intent_uri',
+    uri: 'harness://intent/approve_pending',
+    action: 'approve_pending',
+    auto_execute: false,
+  });
+  globalThis.window.__harnessOsIntentBridge = {
+    takePendingIntentJson() {
+      const next = queued;
+      queued = null;
+      return next;
+    },
+  };
+  try {
+    const view = await show();
+    assert.equal(queued, null);
+    assert.equal(typeof globalThis.window.__harnessNotifyOsIntent, 'function');
+    assert.match(words(view.tree), /Opened from OS intent \(approve_pending\)\. No action was run automatically\./);
+
+    queued = JSON.stringify({
+      envelope_type: 'share',
+      kind: 'text',
+      title: 'Hello',
+      text: 'Shared text',
+      source_trust: 'untrusted_share',
+      auto_execute: false,
+      auto_submit: false,
+      auto_fetch: false,
+    });
+    globalThis.window.__harnessNotifyOsIntent();
+    await view.settle();
+    assert.equal(queued, null);
+    assert.match(words(view.tree), /Shared item received for preview\./);
+
+    view.unmount();
+    assert.equal(globalThis.window.__harnessNotifyOsIntent, undefined);
+  } finally {
+    delete globalThis.window.__harnessOsIntentBridge;
+  }
+});
