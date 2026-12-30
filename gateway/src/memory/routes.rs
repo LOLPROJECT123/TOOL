@@ -9,8 +9,7 @@ use super::{validate_scope_id, MemoryItem, MemoryProvenance, MemoryScope, NewMem
 use crate::api::AppState;
 use crate::principal::{json_error, OwnerOnly};
 use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -166,11 +165,6 @@ impl MemoryItemDto {
     }
 }
 
-fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, Response> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("Invalid JSON body: {e}")))
-}
-
 fn map_supersede_error(err: &anyhow::Error) -> Response {
     let msg = err.to_string();
     let status = if msg.contains("invalid memory scope id") {
@@ -209,16 +203,20 @@ struct SupersedeReq {
 }
 
 /// `POST /api/memory/supersede`
-async fn supersede_handler(_o: OwnerOnly, State(state): State<AppState>, body: Bytes) -> Response {
-    if body.len() > MAX_SUPERSEDE_BYTES {
-        return json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Supersede payload exceeds 64 KiB limit.",
-        );
-    }
-    let req: SupersedeReq = match parse_json(&body) {
+async fn supersede_handler(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    payload: Result<Json<SupersedeReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
         Ok(r) => r,
-        Err(resp) => return resp,
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Supersede payload exceeds 64 KiB limit.",
+            );
+        }
+        Err(rej) => return json_error(StatusCode::BAD_REQUEST, &format!("Invalid JSON body: {rej}")),
     };
     if req.old_id.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "old_id must not be empty.");
@@ -407,16 +405,20 @@ struct ImportReq {
 }
 
 /// `POST /api/memory/import`
-async fn import_handler(_o: OwnerOnly, State(state): State<AppState>, body: Bytes) -> Response {
-    if body.len() > MAX_IMPORT_BYTES {
-        return json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Import payload exceeds 1 MiB limit.",
-        );
-    }
-    let req: ImportReq = match parse_json(&body) {
+async fn import_handler(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    payload: Result<Json<ImportReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
         Ok(r) => r,
-        Err(resp) => return resp,
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Import payload exceeds 1 MiB limit.",
+            );
+        }
+        Err(rej) => return json_error(StatusCode::BAD_REQUEST, &format!("Invalid JSON body: {rej}")),
     };
     let target_scope = match req.scope.into_scope() {
         Ok(s) => s,
