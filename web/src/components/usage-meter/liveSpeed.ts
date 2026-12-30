@@ -32,10 +32,10 @@ export function formatLiveSpeed(tokPerSec: number | null | undefined): string | 
   if (
     typeof tokPerSec !== 'number' ||
     !Number.isFinite(tokPerSec) ||
-    tokPerSec <= 0 ||
+    tokPerSec < 0.05 ||
     tokPerSec > MAX_SANE_LIVE_TOK_PER_SEC
   ) {
     return null;
   }
-  return `~${tokPerSec >= 100 ? Math.round(tokPerSec) : tokPerSec.toFixed(1)} tok/s (live est.)`;
+  return `~${tokPerSec >= 99.95 ? Math.round(tokPerSec) : tokPerSec.toFixed(1)} tok/s (live est.)`;
 }

@@ -77,8 +77,11 @@ test('estimateLiveTokPerSec uses UTF-8 byte length rather than JS string length'
 test('formatLiveSpeed formats < 100 with one decimal, >= 100 as integer, and rejects invalid values', () => {
   assert.equal(formatLiveSpeed(42.34), '~42.3 tok/s (live est.)');
   assert.equal(formatLiveSpeed(99.94), '~99.9 tok/s (live est.)');
+  assert.equal(formatLiveSpeed(99.96), '~100 tok/s (live est.)');
   assert.equal(formatLiveSpeed(100), '~100 tok/s (live est.)');
   assert.equal(formatLiveSpeed(142.7), '~143 tok/s (live est.)');
+  assert.equal(formatLiveSpeed(0.04), null);
+  assert.equal(formatLiveSpeed(0.05), '~0.1 tok/s (live est.)');
   assert.equal(formatLiveSpeed(null), null);
   assert.equal(formatLiveSpeed(undefined), null);
   assert.equal(formatLiveSpeed(0), null);
@@ -111,4 +114,23 @@ test('compactSummary shows live speed only while sending with a valid liveTokPer
 
   const invalidLiveSummary = compactSummary(data, undefined, { sending: true, liveTokPerSec: null });
   assert.equal(invalidLiveSummary.pills.find((p) => p.id === 'speed')?.text, 'est. 18.5 tok/s');
+
+  const nullDataSending = compactSummary(null, undefined, { sending: true, liveTokPerSec: 25 });
+  assert.deepEqual(nullDataSending, {
+    ring: null,
+    ringKind: 'unknown',
+    pills: [
+      {
+        id: 'speed',
+        text: '~25.0 tok/s (live est.)',
+        kind: 'estimated',
+        srKind: 'Estimated',
+        title: 'Live streaming speed: ~25.0 tok/s (live est.)',
+      },
+    ],
+    hasAnyKnown: true,
+  });
+
+  const nullDataIdle = compactSummary(null, undefined, { sending: false, liveTokPerSec: 25 });
+  assert.deepEqual(nullDataIdle, { ring: null, ringKind: 'unknown', pills: [], hasAnyKnown: false });
 });

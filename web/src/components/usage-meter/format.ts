@@ -718,7 +718,24 @@ export function compactSummary(
   options?: { selectedModel?: string; selectedProvider?: string },
   live?: { sending?: boolean; liveTokPerSec?: number | null },
 ): CompactSummary {
+  const liveSpeedText = live?.sending === true ? formatLiveSpeed(live.liveTokPerSec) : null;
   if (!data) {
+    if (liveSpeedText !== null) {
+      return {
+        ring: null,
+        ringKind: 'unknown',
+        pills: [
+          {
+            id: 'speed',
+            text: liveSpeedText,
+            kind: 'estimated',
+            srKind: KIND_LABEL.estimated,
+            title: `Live streaming speed: ${liveSpeedText}`,
+          },
+        ],
+        hasAnyKnown: true,
+      };
+    }
     return { ring: null, ringKind: 'unknown', pills: [], hasAnyKnown: false };
   }
 
@@ -737,7 +754,6 @@ export function compactSummary(
     });
   }
 
-  const liveSpeedText = live?.sending === true ? formatLiveSpeed(live.liveTokPerSec) : null;
   if (liveSpeedText !== null) {
     pills.push({
       id: 'speed',
