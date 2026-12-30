@@ -9,6 +9,8 @@
 //! Note: `plan_guard` is the standalone validator and state machine. Wiring it into a
 //! live plan executor is separate future work.
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -16,6 +18,22 @@ use std::fmt;
 
 /// Hard upper bound on the number of distinct start-to-terminal paths a plan may have.
 pub const MAX_PLAN_PATHS: usize = 256;
+
+/// Hard upper bound on declared nodes (also bounds DFS recursion depth).
+pub const MAX_PLAN_NODES: usize = 256;
+
+/// Hard upper bound on declared directed edges.
+pub const MAX_PLAN_EDGES: usize = 1024;
+
+/// Hard upper bound on UTF-8 byte length of any plan identifier or step field.
+pub const MAX_TOKEN_BYTES: usize = 256;
+
+/// Hard upper bound on `max_spend_usd` and per-step `spend_usd` (in USD).
+pub const MAX_PLAN_SPEND_USD: f64 = 1_000_000.0;
+
+const MAX_IDENTITY_BYTES: usize = 128;
+const NANO_USD_PER_USD: f64 = 1_000_000_000.0;
+const NANO_USD_PER_USD_U128: u128 = 1_000_000_000;
 
 /// Mandatory positive, finite resource caps for a plan execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,10 +103,14 @@ pub enum PlanGuardError {
     DuplicateNode,
     InvalidStart,
     MissingTerminal,
+    DuplicateTerminal,
+    TerminalHasOutgoingEdge,
     DanglingEdge,
     DuplicateEdge,
     CycleDetected,
     UnreachableNode,
+    TooManyNodes { limit: usize },
+    TooManyEdges { limit: usize },
     TooManyPaths { limit: usize },
     InvalidCaps(String),
     InvalidApproval(String),
@@ -101,14 +123,18 @@ impl fmt::Display for PlanGuardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPlan => write!(f, "plan must have a non-empty plan_id, nodes, and terminals"),
-            Self::InvalidNode => write!(f, "plan node or plan_id contains an empty, padded, or control-character field"),
+            Self::InvalidNode => write!(f, "plan node or plan_id contains an empty, padded, oversized, control, or invisible format character"),
             Self::DuplicateNode => write!(f, "plan declares duplicate node id"),
             Self::InvalidStart => write!(f, "plan start node is invalid or not declared in nodes"),
             Self::MissingTerminal => write!(f, "plan is missing a valid terminal node or contains a dangling non-terminal leaf"),
+            Self::DuplicateTerminal => write!(f, "plan declares duplicate terminal node"),
+            Self::TerminalHasOutgoingEdge => write!(f, "declared terminal node must not have outgoing edges"),
             Self::DanglingEdge => write!(f, "plan edge references an undeclared node"),
             Self::DuplicateEdge => write!(f, "plan declares a duplicate directed edge"),
             Self::CycleDetected => write!(f, "plan graph contains a cycle or self-loop"),
             Self::UnreachableNode => write!(f, "plan contains a declared node unreachable from start"),
+            Self::TooManyNodes { limit } => write!(f, "plan node count exceeds maximum allowed limit of {limit}"),
+            Self::TooManyEdges { limit } => write!(f, "plan edge count exceeds maximum allowed limit of {limit}"),
             Self::TooManyPaths { limit } => write!(f, "plan path count exceeds maximum allowed limit of {limit}"),
             Self::InvalidCaps(msg) => write!(f, "invalid plan caps: {msg}"),
             Self::InvalidApproval(msg) => write!(f, "invalid plan approval: {msg}"),
@@ -126,6 +152,10 @@ impl std::error::Error for PlanGuardError {}
 pub enum PlanHalt {
     AlreadyHalted(String),
     ApprovalExpired,
+    ClockRollback {
+        last_unix: i64,
+        now_unix: i64,
+    },
     OffPlanTransition {
         from: String,
         to: String,
@@ -151,6 +181,13 @@ impl fmt::Display for PlanHalt {
         match self {
             Self::AlreadyHalted(reason) => write!(f, "plan guard already halted: {reason}"),
             Self::ApprovalExpired => write!(f, "plan approval expired during execution"),
+            Self::ClockRollback {
+                last_unix,
+                now_unix,
+            } => write!(
+                f,
+                "monotonic clock rollback detected: {now_unix} < {last_unix}"
+            ),
             Self::OffPlanTransition { from, to } => write!(f, "off-plan transition from '{from}' to '{to}'"),
             Self::OffPlanStep {
                 node,
@@ -173,8 +210,57 @@ impl fmt::Display for PlanHalt {
 
 impl std::error::Error for PlanHalt {}
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
 fn is_valid_token(s: &str) -> bool {
-    !s.is_empty() && s == s.trim() && !s.chars().any(|c| c.is_control())
+    !s.is_empty()
+        && s.len() <= MAX_TOKEN_BYTES
+        && s == s.trim()
+        && !s.chars().any(|c| c.is_control() || is_invisible_format_char(c))
+}
+
+fn is_valid_identity(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_IDENTITY_BYTES
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+fn canonical_identity(mut s: &str) -> &str {
+    while s.len() >= 6 && s[..6].eq_ignore_ascii_case("agent:") {
+        s = &s[6..];
+    }
+    s
+}
+
+fn spend_cap_to_nano(usd: f64) -> u128 {
+    let normalized = if usd == 0.0 { 0.0 } else { usd };
+    (normalized * NANO_USD_PER_USD).floor().max(0.0) as u128
+}
+
+fn spend_charge_to_nano(usd: f64) -> u128 {
+    if usd == 0.0 {
+        0
+    } else {
+        (usd * NANO_USD_PER_USD).ceil().max(1.0) as u128
+    }
+}
+
+fn format_nano_usd(nano: u128) -> String {
+    let whole = nano / NANO_USD_PER_USD_U128;
+    let frac = nano % NANO_USD_PER_USD_U128;
+    format!("{whole}.{frac:09}")
 }
 
 fn validate_caps(caps: &PlanCaps) -> Result<(), PlanGuardError> {
@@ -193,10 +279,15 @@ fn validate_caps(caps: &PlanCaps) -> Result<(), PlanGuardError> {
             "max_wall_clock_secs must be strictly positive".into(),
         ));
     }
-    if !caps.max_spend_usd.is_finite() || caps.max_spend_usd <= 0.0 {
-        return Err(PlanGuardError::InvalidCaps(
-            "max_spend_usd must be finite and strictly positive".into(),
-        ));
+    let spend = if caps.max_spend_usd == 0.0 {
+        0.0
+    } else {
+        caps.max_spend_usd
+    };
+    if !spend.is_finite() || spend <= 0.0 || spend > MAX_PLAN_SPEND_USD {
+        return Err(PlanGuardError::InvalidCaps(format!(
+            "max_spend_usd must be finite, strictly positive, and <= {MAX_PLAN_SPEND_USD}"
+        )));
     }
     Ok(())
 }
@@ -204,13 +295,24 @@ fn validate_caps(caps: &PlanCaps) -> Result<(), PlanGuardError> {
 /// Validates a [`PlanSpec`] and enumerates all distinct start-to-terminal paths in
 /// deterministic sorted-edge order.
 ///
-/// Aborts immediately and returns [`PlanGuardError::TooManyPaths`] as soon as the path
-/// count would exceed [`MAX_PLAN_PATHS`] (never materializing more than 256 paths).
+/// Enforces structural limits ([`MAX_PLAN_NODES`], [`MAX_PLAN_EDGES`], [`MAX_TOKEN_BYTES`])
+/// before allocating maps or recursing, and aborts immediately returning
+/// [`PlanGuardError::TooManyPaths`] as soon as the path count would exceed [`MAX_PLAN_PATHS`].
 pub fn enumerate_plan_paths(spec: &PlanSpec) -> Result<Vec<Vec<String>>, PlanGuardError> {
     validate_caps(&spec.caps)?;
 
     if spec.plan_id.trim().is_empty() || spec.nodes.is_empty() {
         return Err(PlanGuardError::EmptyPlan);
+    }
+    if spec.nodes.len() > MAX_PLAN_NODES {
+        return Err(PlanGuardError::TooManyNodes {
+            limit: MAX_PLAN_NODES,
+        });
+    }
+    if spec.edges.len() > MAX_PLAN_EDGES {
+        return Err(PlanGuardError::TooManyEdges {
+            limit: MAX_PLAN_EDGES,
+        });
     }
     if !is_valid_token(&spec.plan_id) {
         return Err(PlanGuardError::InvalidNode);
@@ -241,14 +343,22 @@ pub fn enumerate_plan_paths(spec: &PlanSpec) -> Result<Vec<Vec<String>>, PlanGua
         if !is_valid_token(term) || !node_map.contains_key(term.as_str()) {
             return Err(PlanGuardError::MissingTerminal);
         }
-        terminal_set.insert(term.as_str());
+        if !terminal_set.insert(term.as_str()) {
+            return Err(PlanGuardError::DuplicateTerminal);
+        }
     }
 
     let mut edge_set: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for edge in &spec.edges {
+        if !is_valid_token(&edge.from) || !is_valid_token(&edge.to) {
+            return Err(PlanGuardError::InvalidNode);
+        }
         if !node_map.contains_key(edge.from.as_str()) || !node_map.contains_key(edge.to.as_str()) {
             return Err(PlanGuardError::DanglingEdge);
+        }
+        if terminal_set.contains(edge.from.as_str()) {
+            return Err(PlanGuardError::TerminalHasOutgoingEdge);
         }
         if edge.from == edge.to {
             return Err(PlanGuardError::CycleDetected);
@@ -455,7 +565,9 @@ pub struct PlanGuard {
     used_agents: u32,
     used_tokens: u64,
     used_wall_clock_secs: u64,
-    used_spend_usd: f64,
+    used_spend_nano: u128,
+    max_spend_nano: u128,
+    last_unix: i64,
     halted: Option<String>,
     completed: bool,
 }
@@ -470,20 +582,22 @@ impl PlanGuard {
     ) -> Result<Self, PlanGuardError> {
         let _paths = enumerate_plan_paths(&spec)?;
 
-        if !is_valid_token(&approval.requester_agent_id) {
+        if !is_valid_identity(&approval.requester_agent_id)
+            || canonical_identity(&approval.requester_agent_id).is_empty()
+        {
             return Err(PlanGuardError::InvalidApproval(
-                "requester_agent_id must be non-empty, trimmed, and free of control characters"
-                    .into(),
+                "requester_agent_id must be ASCII [A-Za-z0-9_.:-], 1..=128 bytes".into(),
             ));
         }
-        if !is_valid_token(&approval.approver_id) {
+        if !is_valid_identity(&approval.approver_id)
+            || canonical_identity(&approval.approver_id).is_empty()
+        {
             return Err(PlanGuardError::InvalidApproval(
-                "approver_id must be non-empty, trimmed, and free of control characters".into(),
+                "approver_id must be ASCII [A-Za-z0-9_.:-], 1..=128 bytes".into(),
             ));
         }
-        if approval
-            .approver_id
-            .eq_ignore_ascii_case(&approval.requester_agent_id)
+        if canonical_identity(&approval.approver_id)
+            .eq_ignore_ascii_case(canonical_identity(&approval.requester_agent_id))
         {
             return Err(PlanGuardError::SelfApproval);
         }
@@ -496,6 +610,11 @@ impl PlanGuard {
             return Err(PlanGuardError::FingerprintMismatch);
         }
 
+        if approval.approved_at_unix <= 0 {
+            return Err(PlanGuardError::InvalidApproval(
+                "approved_at_unix must be strictly positive".into(),
+            ));
+        }
         if approval.approved_at_unix > now_unix {
             return Err(PlanGuardError::InvalidApproval(
                 "approved_at_unix cannot be in the future".into(),
@@ -510,6 +629,7 @@ impl PlanGuard {
             return Err(PlanGuardError::ApprovalExpired);
         }
 
+        let max_spend_nano = spend_cap_to_nano(spec.caps.max_spend_usd);
         let nodes_by_id = spec
             .nodes
             .iter()
@@ -533,7 +653,9 @@ impl PlanGuard {
             used_agents: 0,
             used_tokens: 0,
             used_wall_clock_secs: 0,
-            used_spend_usd: 0.0,
+            used_spend_nano: 0,
+            max_spend_nano,
+            last_unix: now_unix,
             halted: None,
             completed: false,
         })
@@ -558,6 +680,13 @@ impl PlanGuard {
     ) -> Result<(), PlanHalt> {
         if let Some(reason) = &self.halted {
             return Err(PlanHalt::AlreadyHalted(reason.clone()));
+        }
+
+        if now_unix < self.last_unix {
+            return self.halt(PlanHalt::ClockRollback {
+                last_unix: self.last_unix,
+                now_unix,
+            });
         }
 
         if now_unix < self.approval.approved_at_unix || now_unix >= self.approval.expires_at_unix {
@@ -607,10 +736,13 @@ impl PlanGuard {
             return self.halt(err);
         }
 
-        if !usage.spend_usd.is_finite() || usage.spend_usd < 0.0 {
-            return self.halt(PlanHalt::InvalidUsage(
-                "spend_usd must be finite and non-negative".into(),
-            ));
+        if !usage.spend_usd.is_finite()
+            || usage.spend_usd < 0.0
+            || usage.spend_usd > MAX_PLAN_SPEND_USD
+        {
+            return self.halt(PlanHalt::InvalidUsage(format!(
+                "spend_usd must be finite, non-negative, and <= {MAX_PLAN_SPEND_USD}"
+            )));
         }
 
         let Some(new_agents) = self.used_agents.checked_add(usage.agents) else {
@@ -637,12 +769,14 @@ impl PlanGuard {
                 limit: self.spec.caps.max_wall_clock_secs.to_string(),
             });
         };
-        let new_spend = self.used_spend_usd + usage.spend_usd;
-        if !new_spend.is_finite() {
-            return self.halt(PlanHalt::InvalidUsage(
-                "cumulative spend_usd overflowed to non-finite value".into(),
-            ));
-        }
+        let delta_nano = spend_charge_to_nano(usage.spend_usd);
+        let Some(new_spend_nano) = self.used_spend_nano.checked_add(delta_nano) else {
+            return self.halt(PlanHalt::CapExceeded {
+                cap: "max_spend_usd",
+                used: "overflow".into(),
+                limit: format_nano_usd(self.max_spend_nano),
+            });
+        };
 
         if new_agents > self.spec.caps.max_agents {
             return self.halt(PlanHalt::CapExceeded {
@@ -665,18 +799,19 @@ impl PlanGuard {
                 limit: self.spec.caps.max_wall_clock_secs.to_string(),
             });
         }
-        if new_spend > self.spec.caps.max_spend_usd {
+        if new_spend_nano > self.max_spend_nano {
             return self.halt(PlanHalt::CapExceeded {
                 cap: "max_spend_usd",
-                used: format!("{new_spend:.6}"),
-                limit: format!("{:.6}", self.spec.caps.max_spend_usd),
+                used: format_nano_usd(new_spend_nano),
+                limit: format_nano_usd(self.max_spend_nano),
             });
         }
 
         self.used_agents = new_agents;
         self.used_tokens = new_tokens;
         self.used_wall_clock_secs = new_wall;
-        self.used_spend_usd = new_spend;
+        self.used_spend_nano = new_spend_nano;
+        self.last_unix = now_unix;
         self.current_node = Some(next_node.to_string());
         if self.terminal_set.contains(next_node) {
             self.completed = true;
@@ -716,7 +851,11 @@ impl PlanGuard {
         self.used_wall_clock_secs
     }
 
+    pub fn used_spend_nano(&self) -> u128 {
+        self.used_spend_nano
+    }
+
     pub fn used_spend_usd(&self) -> f64 {
-        self.used_spend_usd
+        self.used_spend_nano as f64 / NANO_USD_PER_USD
     }
 }

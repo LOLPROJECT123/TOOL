@@ -613,3 +613,290 @@ fn serde_deny_unknown_fields_rejects_extra_properties() {
     }"#;
     assert!(serde_json::from_str::<PlanApproval>(approval_json).is_err());
 }
+
+#[test]
+fn rejects_oversized_node_edge_and_token_counts() {
+    // >256-node single-path linear chain must be rejected cleanly without recursing.
+    let n = MAX_PLAN_NODES + 1;
+    let nodes: Vec<PlanNode> = (0..n)
+        .map(|i| node(&format!("n{i}"), "step", "target"))
+        .collect();
+    let edges: Vec<PlanEdge> = (0..n - 1)
+        .map(|i| edge(&format!("n{i}"), &format!("n{}", i + 1)))
+        .collect();
+    let long_chain = PlanSpec {
+        plan_id: "long-chain".into(),
+        start: "n0".into(),
+        terminals: vec![format!("n{}", n - 1)],
+        nodes,
+        edges,
+        caps: default_caps(),
+    };
+    assert_eq!(
+        enumerate_plan_paths(&long_chain),
+        Err(PlanGuardError::TooManyNodes {
+            limit: MAX_PLAN_NODES
+        })
+    );
+
+    // >MAX_PLAN_EDGES rejected before graph build.
+    let mut too_many_edges = small_diamond_spec();
+    too_many_edges.edges = (0..=MAX_PLAN_EDGES)
+        .map(|i| edge(&format!("a{i}"), &format!("b{i}")))
+        .collect();
+    assert_eq!(
+        enumerate_plan_paths(&too_many_edges),
+        Err(PlanGuardError::TooManyEdges {
+            limit: MAX_PLAN_EDGES
+        })
+    );
+
+    // >MAX_TOKEN_BYTES rejected.
+    let mut oversized_token = small_diamond_spec();
+    oversized_token.nodes[0].target = "x".repeat(MAX_TOKEN_BYTES + 1);
+    assert_eq!(
+        enumerate_plan_paths(&oversized_token),
+        Err(PlanGuardError::InvalidNode)
+    );
+}
+
+#[test]
+fn rejects_unicode_format_chars_homoglyphs_and_agent_prefix_self_approval() {
+    let now = 1_700_000_000;
+    let spec = small_diamond_spec();
+
+    // Zero-width space in plan field rejected.
+    let mut zwsp_spec = spec.clone();
+    zwsp_spec.nodes[0].target = "re\u{200B}po".into();
+    assert_eq!(
+        enumerate_plan_paths(&zwsp_spec),
+        Err(PlanGuardError::InvalidNode)
+    );
+
+    // Bidi override in plan_id rejected.
+    let mut bidi_spec = spec.clone();
+    bidi_spec.plan_id = "plan\u{202E}id".into();
+    assert_eq!(
+        enumerate_plan_paths(&bidi_spec),
+        Err(PlanGuardError::InvalidNode)
+    );
+
+    // Zero-width space in approver_id rejected.
+    let mut zwsp_approver = approval_for(&spec, now);
+    zwsp_approver.approver_id = "agent\u{200B}-alpha".into();
+    assert!(matches!(
+        PlanGuard::start(spec.clone(), zwsp_approver, now).unwrap_err(),
+        PlanGuardError::InvalidApproval(_)
+    ));
+
+    // Cyrillic homoglyph 'а' (U+0430) in approver_id rejected.
+    let mut homoglyph = approval_for(&spec, now);
+    homoglyph.approver_id = "\u{0430}gent-alpha".into();
+    assert!(matches!(
+        PlanGuard::start(spec.clone(), homoglyph, now).unwrap_err(),
+        PlanGuardError::InvalidApproval(_)
+    ));
+
+    // Non-ASCII case in approver_id rejected.
+    let mut non_ascii = approval_for(&spec, now);
+    non_ascii.approver_id = "agent-αlpha".into();
+    assert!(matches!(
+        PlanGuard::start(spec.clone(), non_ascii, now).unwrap_err(),
+        PlanGuardError::InvalidApproval(_)
+    ));
+
+    // agent:<id> vs <id> rejected as SelfApproval.
+    let mut prefixed = approval_for(&spec, now);
+    prefixed.approver_id = "agent:agent-alpha".into();
+    assert_eq!(
+        PlanGuard::start(spec.clone(), prefixed, now).unwrap_err(),
+        PlanGuardError::SelfApproval
+    );
+
+    let mut prefixed_case = approval_for(&spec, now);
+    prefixed_case.requester_agent_id = "AGENT:agent-alpha".into();
+    prefixed_case.approver_id = "Agent-Alpha".into();
+    assert_eq!(
+        PlanGuard::start(spec.clone(), prefixed_case, now).unwrap_err(),
+        PlanGuardError::SelfApproval
+    );
+
+    // Bare "agent:" prefix rejected as InvalidApproval.
+    let mut bare_prefix = approval_for(&spec, now);
+    bare_prefix.approver_id = "agent:".into();
+    assert!(matches!(
+        PlanGuard::start(spec, bare_prefix, now).unwrap_err(),
+        PlanGuardError::InvalidApproval(_)
+    ));
+}
+
+#[test]
+fn nano_usd_accounting_prevents_float_drift_and_ulp_absorption() {
+    let now = 1_700_000_000;
+
+    // Absurdly large max_spend_usd = 1e16 rejected.
+    let mut huge_cap = small_diamond_spec();
+    huge_cap.caps.max_spend_usd = 1e16;
+    assert!(matches!(
+        enumerate_plan_paths(&huge_cap),
+        Err(PlanGuardError::InvalidCaps(_))
+    ));
+
+    // 0.1 + 0.1 + 0.1 <= 0.3 succeeds without IEEE-754 false rejection.
+    let mut exact_spec = small_diamond_spec();
+    exact_spec.caps.max_spend_usd = 0.3;
+    let mut guard = PlanGuard::start(exact_spec.clone(), approval_for(&exact_spec, now), now).unwrap();
+    for (i, (nid, kind, target)) in [
+        ("start", "read", "repo"),
+        ("branch_a", "analyze", "module_a"),
+        ("end", "report", "summary"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        guard
+            .advance(
+                nid,
+                kind,
+                target,
+                StepUsage {
+                    agents: 1,
+                    tokens: 10,
+                    wall_clock_secs: 1,
+                    spend_usd: 0.1,
+                },
+                now + i as i64,
+            )
+            .expect("0.1 + 0.1 + 0.1 must fit within 0.3");
+    }
+    assert!(guard.is_completed());
+    assert_eq!(guard.used_spend_nano(), 300_000_000);
+
+    // 0.7 + 0.2 + 0.1 + 0.0001 exceeds 1.0 and halts cleanly.
+    let chain = PlanSpec {
+        plan_id: "spend-chain".into(),
+        start: "n0".into(),
+        terminals: vec!["n3".into()],
+        nodes: vec![
+            node("n0", "s", "t"),
+            node("n1", "s", "t"),
+            node("n2", "s", "t"),
+            node("n3", "s", "t"),
+        ],
+        edges: vec![edge("n0", "n1"), edge("n1", "n2"), edge("n2", "n3")],
+        caps: PlanCaps {
+            max_agents: 4,
+            max_tokens: 1000,
+            max_wall_clock_secs: 60,
+            max_spend_usd: 1.0,
+        },
+    };
+    let mut g2 = PlanGuard::start(chain.clone(), approval_for(&chain, now), now).unwrap();
+    for (i, (nid, spend)) in [
+        ("n0", 0.7),
+        ("n1", 0.2),
+        ("n2", 0.1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        g2.advance(
+            nid,
+            "s",
+            "t",
+            StepUsage {
+                agents: 1,
+                tokens: 10,
+                wall_clock_secs: 1,
+                spend_usd: spend,
+            },
+            now + i as i64,
+        )
+        .unwrap();
+    }
+    let err = g2
+        .advance(
+            "n3",
+            "s",
+            "t",
+            StepUsage {
+                agents: 1,
+                tokens: 10,
+                wall_clock_secs: 1,
+                spend_usd: 0.0001,
+            },
+            now + 3,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PlanHalt::CapExceeded { cap: "max_spend_usd", .. }));
+    assert!(g2.is_halted());
+}
+
+#[test]
+fn rejects_terminal_outgoing_edge_duplicate_terminal_nonpositive_approval_and_clock_rollback() {
+    let now = 1_700_000_000;
+
+    // Duplicate terminal rejected.
+    let mut dup_term = small_diamond_spec();
+    dup_term.terminals.push("end".into());
+    assert_eq!(
+        enumerate_plan_paths(&dup_term),
+        Err(PlanGuardError::DuplicateTerminal)
+    );
+
+    // Outgoing edge from declared terminal rejected.
+    let mut term_out = small_diamond_spec();
+    term_out.terminals.push("branch_a".into());
+    assert_eq!(
+        enumerate_plan_paths(&term_out),
+        Err(PlanGuardError::TerminalHasOutgoingEdge)
+    );
+
+    // approved_at_unix <= 0 rejected.
+    let spec = small_diamond_spec();
+    let mut zero_ts = approval_for(&spec, now);
+    zero_ts.approved_at_unix = 0;
+    assert!(matches!(
+        PlanGuard::start(spec.clone(), zero_ts, now).unwrap_err(),
+        PlanGuardError::InvalidApproval(_)
+    ));
+
+    // Monotonic clock rollback halts permanently in advance.
+    let mut guard = PlanGuard::start(spec.clone(), approval_for(&spec, now), now).unwrap();
+    guard
+        .advance(
+            "start",
+            "read",
+            "repo",
+            StepUsage {
+                agents: 1,
+                tokens: 10,
+                wall_clock_secs: 1,
+                spend_usd: 0.01,
+            },
+            now + 10,
+        )
+        .unwrap();
+    let err = guard
+        .advance(
+            "branch_a",
+            "analyze",
+            "module_a",
+            StepUsage {
+                agents: 1,
+                tokens: 10,
+                wall_clock_secs: 1,
+                spend_usd: 0.01,
+            },
+            now + 9,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PlanHalt::ClockRollback {
+            last_unix,
+            now_unix
+        } if last_unix == now + 10 && now_unix == now + 9
+    ));
+    assert!(guard.is_halted());
+}
