@@ -1559,10 +1559,13 @@ export default function App() {
     }
   };
 
-  const handleSummaryEdited = async () => {
-    if (!activeSessionId) return;
-    const r = await fetch(`/api/sessions/${activeSessionId}/events?after_seq=0`);
-    if (r.ok) takeLines(activeSessionId, await r.json());
+  const handleSummaryEdited = async (_snapshotId: string, _editedText: string, sessionId?: string) => {
+    const targetSid = sessionId ?? activeSessionRef.current;
+    if (!targetSid || activeSessionRef.current !== targetSid) return;
+    const mine = ++linesSeq.current;
+    const r = await fetch(`/api/sessions/${encodeURIComponent(targetSid)}/events?after_seq=0`);
+    if (!r.ok || activeSessionRef.current !== targetSid || mine !== linesSeq.current) return;
+    takeLines(targetSid, await r.json());
   };
 
   // `/branch`: copy the open chat and go on in the copy (#110).

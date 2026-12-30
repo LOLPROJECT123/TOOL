@@ -147,3 +147,37 @@ test('submitSummaryEdit maps 409 working, 403, 413, and malformed JSON', async (
     globalThis.fetch = originalFetch;
   }
 });
+
+test('validateSummaryEdit and submitSummaryEdit reject JSON-escaping expansion over 32 KiB', async () => {
+  // 6000 NUL control chars = 6000 raw UTF-8 bytes (< 16384),
+  // but JSON-escaped as \u0000 (6 bytes each) = 36000+ bytes (> 32768).
+  const expanded = '\u0000'.repeat(6000);
+  assert.ok(utf8ByteLength(expanded) < MAX_SUMMARY_EDIT_BYTES);
+  const res = validateSummaryEdit(expanded);
+  assert.equal(res.ok, false);
+  assert.equal(res.bytes, 6000);
+  assert.match(res.error, /32768 byte limit/i);
+
+  const originalFetch = globalThis.fetch;
+  let called = false;
+  try {
+    globalThis.fetch = async () => {
+      called = true;
+      throw new Error('fetch should not be called');
+    };
+    await assert.rejects(() => submitSummaryEdit('s1', expanded, 'sess-1'), /32768 byte limit/i);
+    assert.equal(called, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('validateSummaryEdit accounts for session_id in serialized body size', () => {
+  // 5458 * 6 = 32748 bytes + '{"summary":"' (12) + '"}' (2) = 32762 (fits without session_id),
+  // adding session_id pushes it past 32768.
+  const text = '\u0000'.repeat(5458);
+  assert.equal(validateSummaryEdit(text).ok, true);
+  const withSession = validateSummaryEdit(text, 'session-123456');
+  assert.equal(withSession.ok, false);
+  assert.match(withSession.error, /32768 byte limit/i);
+});

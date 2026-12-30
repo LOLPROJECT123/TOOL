@@ -16,7 +16,7 @@ import { formatTuckBytes } from './coreHelpers';
 interface Props {
   event: EventRecord;
   onPutBack: (snapshotId: string) => Promise<void>;
-  onSummaryEdited?: (snapshotId: string, editedText: string) => Promise<void> | void;
+  onSummaryEdited?: (snapshotId: string, editedText: string, sessionId?: string) => Promise<void> | void;
 }
 
 type BlobState = {
@@ -38,6 +38,23 @@ type SaveNotice = {
   redacted: boolean;
 };
 
+// Survives <ContextTuckChip> remounting when the gateway replaces the old
+// compaction_summary event with a new append-only event id (#145).
+const MAX_RECENT_SAVE_NOTICES = 50;
+const recentSaveNotices = new Map<string, SaveNotice>();
+
+function rememberSaveNotice(notice: SaveNotice) {
+  if (recentSaveNotices.has(notice.snapshotId)) {
+    recentSaveNotices.delete(notice.snapshotId);
+  }
+  recentSaveNotices.set(notice.snapshotId, notice);
+  while (recentSaveNotices.size > MAX_RECENT_SAVE_NOTICES) {
+    const oldest = recentSaveNotices.keys().next().value;
+    if (oldest === undefined) break;
+    recentSaveNotices.delete(oldest);
+  }
+}
+
 export function ContextTuckChip({ event, onPutBack, onSummaryEdited }: Props) {
   const p = event.payload;
   const blobIds = p.blob_ids ?? [];
@@ -47,7 +64,9 @@ export function ContextTuckChip({ event, onPutBack, onSummaryEdited }: Props) {
   const [loading, setLoading] = useState(false);
   const [editState, setEditState] = useState<EditState | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saveNotice, setSaveNotice] = useState<SaveNotice | null>(null);
+  const [saveNotice, setSaveNotice] = useState<SaveNotice | null>(() =>
+    p.snapshot_id ? recentSaveNotices.get(p.snapshot_id) ?? null : null,
+  );
   const abortRef = useRef<AbortController | null>(null);
   const editAbortRef = useRef<AbortController | null>(null);
   const busyRef = useRef(false);
@@ -63,8 +82,13 @@ export function ContextTuckChip({ event, onPutBack, onSummaryEdited }: Props) {
   const editing = scopedEdit !== null;
   const draft = scopedEdit?.draft ?? '';
   const editError = scopedEdit?.error ?? null;
-  const notice = saveNotice && p.snapshot_id && saveNotice.snapshotId === p.snapshot_id ? saveNotice : null;
-  const validation = validateSummaryEdit(draft);
+  const notice =
+    saveNotice && p.snapshot_id && saveNotice.snapshotId === p.snapshot_id
+      ? saveNotice
+      : p.snapshot_id
+        ? recentSaveNotices.get(p.snapshot_id) ?? null
+        : null;
+  const validation = validateSummaryEdit(draft, event.session_id);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -151,8 +175,14 @@ export function ContextTuckChip({ event, onPutBack, onSummaryEdited }: Props) {
     }
   };
 
+  const dismissNotice = () => {
+    if (p.snapshot_id) recentSaveNotices.delete(p.snapshot_id);
+    setSaveNotice(null);
+  };
+
   const startEditing = () => {
     if (!p.snapshot_id || busy || saving) return;
+    recentSaveNotices.delete(p.snapshot_id);
     setEditState({ eventId: event.id, draft: p.text ?? '', error: null });
     setSaveNotice(null);
   };
@@ -175,14 +205,23 @@ export function ContextTuckChip({ event, onPutBack, onSummaryEdited }: Props) {
     try {
       const res = await submitSummaryEdit(targetSnapshotId, draft, event.session_id, controller.signal);
       if (!mountedRef.current || controller.signal.aborted) return;
-      const message = savedSummaryMessage(res.redacted);
-      setSaveNotice({ snapshotId: targetSnapshotId, message, redacted: res.redacted });
+      const savedNotice: SaveNotice = {
+        snapshotId: targetSnapshotId,
+        message: savedSummaryMessage(res.redacted),
+        redacted: res.redacted,
+      };
+      rememberSaveNotice(savedNotice);
+      setSaveNotice(savedNotice);
       setEditState(null);
       if (onSummaryEdited) {
-        await onSummaryEdited(targetSnapshotId, res.text);
+        try {
+          await onSummaryEdited(targetSnapshotId, res.text, res.session_id);
+        } catch {
+          // Save already succeeded on the gateway; keep the notice and closed editor.
+        }
       }
       if (mountedRef.current && res.redacted) {
-        setSaveNotice({ snapshotId: targetSnapshotId, message, redacted: true });
+        setSaveNotice(savedNotice);
       }
     } catch (e) {
       if (!mountedRef.current || controller.signal.aborted) return;
@@ -237,15 +276,20 @@ export function ContextTuckChip({ event, onPutBack, onSummaryEdited }: Props) {
         {verified ? <span title="Each stored copy matched its hash.">✓ verified</span> : <span>not verified</span>}
       </div>
       <div style={{ fontSize: '0.85em', opacity: 0.75, marginTop: 2 }}>
-        The short version below is the first words of each message, not written by AI.
+        {p.edited === true
+          ? 'The short version below was edited by you, not written by AI.'
+          : 'The short version below is the first words of each message, not written by AI.'}
       </div>
       {notice && (
         <div
           role={notice.redacted ? 'alert' : 'status'}
           aria-live="polite"
-          style={{ marginTop: 6, fontSize: '0.9em' }}
+          style={{ marginTop: 6, fontSize: '0.9em', display: 'flex', alignItems: 'center', gap: 8 }}
         >
-          {notice.message}
+          <span>{notice.message}</span>
+          <button type="button" className="btn sm" onClick={dismissNotice}>
+            Dismiss
+          </button>
         </div>
       )}
       {editing && (

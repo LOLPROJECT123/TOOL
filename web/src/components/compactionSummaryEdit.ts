@@ -25,7 +25,7 @@ export function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).byteLength;
 }
 
-export function validateSummaryEdit(text: string): SummaryValidationResult {
+export function validateSummaryEdit(text: string, sessionId?: string): SummaryValidationResult {
   const bytes = utf8ByteLength(text);
   if (text.trim().length === 0) {
     return { ok: false, error: 'Summary cannot be empty.', bytes };
@@ -34,6 +34,15 @@ export function validateSummaryEdit(text: string): SummaryValidationResult {
     return {
       ok: false,
       error: `Summary exceeds the ${MAX_SUMMARY_EDIT_BYTES} byte limit (${bytes} bytes).`,
+      bytes,
+    };
+  }
+  const payload = sessionId ? { summary: text, session_id: sessionId } : { summary: text };
+  const bodyBytes = utf8ByteLength(JSON.stringify(payload));
+  if (bodyBytes > MAX_SUMMARY_EDIT_BODY_BYTES) {
+    return {
+      ok: false,
+      error: `Encoded summary request exceeds the ${MAX_SUMMARY_EDIT_BODY_BYTES} byte limit (${bodyBytes} bytes).`,
       bytes,
     };
   }
@@ -117,7 +126,7 @@ export async function submitSummaryEdit(
   if (!snapshotId.trim()) {
     throw new Error('Missing snapshot id.');
   }
-  const validated = validateSummaryEdit(summary);
+  const validated = validateSummaryEdit(summary, sessionId);
   if (!validated.ok) {
     throw new Error(validated.error);
   }
