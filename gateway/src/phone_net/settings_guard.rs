@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -160,10 +161,31 @@ fn audit_settings(db: &Database, actor: &str, outcome: &str, reason: &str) {
     }
 }
 
-fn load_committed(db: &Database) -> PhoneAccessSettings {
-    match db.get_setting(SETTINGS_KEY) {
-        Ok(Some((val, _))) => serde_json::from_value(val).unwrap_or_default(),
-        _ => PhoneAccessSettings::default(),
+fn load_committed(db: &Database) -> anyhow::Result<PhoneAccessSettings> {
+    let raw: Option<String> = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY],
+            |row| row.get(0),
+        )
+        .optional()?)
+    })?;
+    let Some(json_str) = raw else {
+        return Ok(PhoneAccessSettings::default());
+    };
+    let parsed: PhoneAccessSettings = match serde_json::from_str(&json_str) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(cause = %e, "Stored phone_access_settings JSON is corrupt; failing closed to disabled.");
+            return Ok(PhoneAccessSettings::default());
+        }
+    };
+    match validate_fields(parsed) {
+        Ok(valid) => Ok(valid),
+        Err((_, msg)) => {
+            tracing::error!(reason = %msg, "Stored phone_access_settings failed validation; failing closed to disabled.");
+            Ok(PhoneAccessSettings::default())
+        }
     }
 }
 
@@ -175,8 +197,12 @@ fn persist_committed(db: &Database, settings: &PhoneAccessSettings) -> anyhow::R
 fn ensure_guard<'a>(
     slot: &'a mut Option<ConfirmOrRollback<PhoneAccessSettings>>,
     db: &Database,
-) -> &'a mut ConfirmOrRollback<PhoneAccessSettings> {
-    slot.get_or_insert_with(|| ConfirmOrRollback::new(load_committed(db)))
+) -> anyhow::Result<&'a mut ConfirmOrRollback<PhoneAccessSettings>> {
+    if slot.is_none() {
+        let committed = load_committed(db)?;
+        *slot = Some(ConfirmOrRollback::new(committed));
+    }
+    Ok(slot.as_mut().expect("populated above"))
 }
 
 fn lock_guard(
@@ -185,23 +211,16 @@ fn lock_guard(
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn validate_proposed(
-    db: &Database,
+fn validate_fields(
     mut proposed: PhoneAccessSettings,
 ) -> Result<PhoneAccessSettings, (StatusCode, String)> {
     if !proposed.enabled {
+        // A-4: clear optional fields when disabling so stored state is canonical.
+        proposed.interface_name = None;
+        proposed.bind_address = None;
+        proposed.prefix = None;
+        proposed.port = None;
         return Ok(proposed);
-    }
-
-    if let Some(cause) = privacy::airplane_cause(db) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            privacy::sentence(
-                cause,
-                "phone access cannot be enabled",
-                "enable phone access",
-            ),
-        ));
     }
 
     let raw_iface = proposed.interface_name.take().ok_or_else(|| {
@@ -272,6 +291,25 @@ fn validate_proposed(
     Ok(proposed)
 }
 
+fn validate_proposed(
+    db: &Database,
+    proposed: PhoneAccessSettings,
+) -> Result<PhoneAccessSettings, (StatusCode, String)> {
+    if proposed.enabled {
+        if let Some(cause) = privacy::airplane_cause(db) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                privacy::sentence(
+                    cause,
+                    "phone access cannot be enabled",
+                    "enable phone access",
+                ),
+            ));
+        }
+    }
+    validate_fields(proposed)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProposeRequest {
@@ -325,10 +363,15 @@ fn reason_str(reason: RollbackReason) -> &'static str {
     }
 }
 
-pub(crate) fn get_settings_at(state: &AppState, actor: &str, now: i64) -> Value {
+fn get_settings_locked(
+    state: &AppState,
+    actor: &str,
+    now_override: Option<i64>,
+) -> anyhow::Result<Value> {
     let (committed, effective, pending, expired_reason, last_reason) = {
         let mut slot = lock_guard(&state.offline.phone_settings);
-        let guard = ensure_guard(&mut slot, &state.db);
+        let guard = ensure_guard(&mut slot, &state.db)?;
+        let now = now_override.unwrap_or_else(now_unix);
         let expired = guard.tick(now);
         let effective = guard.effective(now).clone();
         let committed = guard.committed().clone();
@@ -344,20 +387,30 @@ pub(crate) fn get_settings_at(state: &AppState, actor: &str, now: i64) -> Value 
             &format!("pending phone access settings rolled back: {reason}"),
         );
     }
-    json!({
+    Ok(json!({
         "phone_access": "not_built",
         "listener_active": false,
         "committed": committed,
         "effective": effective,
         "pending": pending,
         "last_rollback_reason": last_reason,
-    })
+    }))
 }
 
-pub(crate) fn rollback_at(state: &AppState, actor: &str, now: i64) -> Value {
+#[cfg(test)]
+pub(crate) fn get_settings_at(state: &AppState, actor: &str, now: i64) -> Value {
+    get_settings_locked(state, actor, Some(now)).expect("load phone_access_settings")
+}
+
+fn rollback_locked(
+    state: &AppState,
+    actor: &str,
+    now_override: Option<i64>,
+) -> anyhow::Result<Value> {
     let (rolled_back, reason, committed, effective) = {
         let mut slot = lock_guard(&state.offline.phone_settings);
-        let guard = ensure_guard(&mut slot, &state.db);
+        let guard = ensure_guard(&mut slot, &state.db)?;
+        let now = now_override.unwrap_or_else(now_unix);
         let expired = guard.tick(now);
         let manual = if expired.is_none() {
             guard.rollback_now()
@@ -378,13 +431,18 @@ pub(crate) fn rollback_at(state: &AppState, actor: &str, now: i64) -> Value {
             &format!("phone access settings rolled back: {r}"),
         );
     }
-    json!({
+    Ok(json!({
         "phone_access": "not_built",
         "listener_active": false,
         "rolled_back": rolled_back,
         "committed": committed,
         "effective": effective,
-    })
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn rollback_at(state: &AppState, actor: &str, now: i64) -> Value {
+    rollback_locked(state, actor, Some(now)).expect("load phone_access_settings")
 }
 
 async fn get_settings_handler(
@@ -395,7 +453,16 @@ async fn get_settings_handler(
     if !peer_is_loopback(&request) {
         return not_here();
     }
-    Json(get_settings_at(&state, &owner.label(), now_unix())).into_response()
+    match get_settings_locked(&state, &owner.label(), None) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => {
+            tracing::error!(cause = %e, "Failed to read phone access settings from database.");
+            guard_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Phone access settings could not be read from the database.",
+            )
+        }
+    }
 }
 
 async fn propose_handler(
@@ -424,11 +491,20 @@ async fn propose_handler(
     let proposed_sha256 = proposed.canonical_sha256_hex();
     let window_secs = req.window_secs.unwrap_or(DEFAULT_WINDOW_SECS);
     let actor = owner.label();
-    let now = now_unix();
 
     let result = {
         let mut slot = lock_guard(&state.offline.phone_settings);
-        let guard = ensure_guard(&mut slot, &state.db);
+        let guard = match ensure_guard(&mut slot, &state.db) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!(cause = %e, "Failed to read phone access settings from database.");
+                return guard_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Phone access settings could not be read from the database.",
+                );
+            }
+        };
+        let now = now_unix();
         match guard.propose(proposed, &proposed_sha256, &actor, window_secs, now) {
             Ok(ticket) => Ok((
                 ticket,
@@ -505,17 +581,27 @@ async fn confirm_handler(
     }
 
     let actor = owner.label();
-    let now = now_unix();
 
     enum ConfirmOutcome {
         Confirmed(PhoneAccessSettings),
+        AirplaneBlocked(privacy::Cause),
         PersistFailed,
         Err(RollbackError, Option<u8>),
     }
 
     let outcome = {
         let mut slot = lock_guard(&state.offline.phone_settings);
-        let guard = ensure_guard(&mut slot, &state.db);
+        let guard = match ensure_guard(&mut slot, &state.db) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!(cause = %e, "Failed to read phone access settings from database.");
+                return guard_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Phone access settings could not be read from the database.",
+                );
+            }
+        };
+        let now = now_unix();
         // Snapshot before confirm so a SQLite failure restores the exact
         // previous in-memory state instead of claiming committed.
         let snapshot = guard.clone();
@@ -527,7 +613,19 @@ async fn confirm_handler(
         ) {
             Ok(()) => {
                 let committed = guard.committed().clone();
-                if let Err(e) = persist_committed(&state.db, &committed) {
+                if committed.enabled {
+                    if let Some(cause) = privacy::airplane_cause(&state.db) {
+                        *guard = snapshot;
+                        guard.rollback_now();
+                        ConfirmOutcome::AirplaneBlocked(cause)
+                    } else if let Err(e) = persist_committed(&state.db, &committed) {
+                        tracing::error!(cause = %e, "Failed to persist committed phone access settings; restoring prior state.");
+                        *guard = snapshot;
+                        ConfirmOutcome::PersistFailed
+                    } else {
+                        ConfirmOutcome::Confirmed(committed)
+                    }
+                } else if let Err(e) = persist_committed(&state.db, &committed) {
                     tracing::error!(cause = %e, "Failed to persist committed phone access settings; restoring prior state.");
                     *guard = snapshot;
                     ConfirmOutcome::PersistFailed
@@ -561,6 +659,22 @@ async fn confirm_handler(
                 })),
             )
                 .into_response()
+        }
+        ConfirmOutcome::AirplaneBlocked(cause) => {
+            audit_settings(
+                &state.db,
+                &actor,
+                "settings_rolled_back",
+                "pending phone access settings rolled back: airplane mode enabled before confirm",
+            );
+            guard_error(
+                StatusCode::FORBIDDEN,
+                &privacy::sentence(
+                    cause,
+                    "phone access cannot be enabled",
+                    "enable phone access",
+                ),
+            )
         }
         ConfirmOutcome::PersistFailed => guard_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -615,5 +729,14 @@ async fn rollback_handler(
     if !peer_is_loopback(&request) {
         return not_here();
     }
-    Json(rollback_at(&state, &owner.label(), now_unix())).into_response()
+    match rollback_locked(&state, &owner.label(), None) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => {
+            tracing::error!(cause = %e, "Failed to read phone access settings from database.");
+            guard_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Phone access settings could not be read from the database.",
+            )
+        }
+    }
 }

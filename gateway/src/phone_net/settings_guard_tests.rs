@@ -566,3 +566,173 @@ fn debug_output_never_leaks_confirm_token() {
     assert!(!guard_dbg.contains(&ticket.confirm_token));
     assert!(ticket_dbg.contains("[REDACTED]"));
 }
+
+#[tokio::test]
+async fn corrupt_or_invalid_sqlite_row_fails_closed_to_disabled() {
+    let here = Some([127, 0, 0, 1]);
+
+    let tampered_values = vec![
+        // Missing required fields when enabled=true.
+        json!({ "enabled": true }),
+        // Public IP address.
+        json!({
+            "enabled": true,
+            "interface_name": "tun0",
+            "bind_address": "8.8.8.8",
+            "prefix": 24,
+            "port": 7745,
+        }),
+        // Low privileged port.
+        json!({
+            "enabled": true,
+            "interface_name": "tun0",
+            "bind_address": "10.77.84.1",
+            "prefix": 24,
+            "port": 443,
+        }),
+    ];
+
+    for bad in tampered_values {
+        let (_dir, state, app) = setup().await;
+        state.db.set_setting(SETTINGS_KEY, &bad, false).unwrap();
+        let (st, get) =
+            send(&app, Method::GET, "/api/phone-access/settings", Some(OWNER), here, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(get["committed"]["enabled"], false, "expected fail-closed for {bad}");
+        assert_eq!(get["effective"]["enabled"], false);
+        assert!(get["committed"]["interface_name"].is_null());
+        assert!(get["committed"]["bind_address"].is_null());
+        assert!(get["committed"]["prefix"].is_null());
+        assert!(get["committed"]["port"].is_null());
+    }
+
+    // Corrupt non-JSON string directly in SQLite.
+    let (_dir, state, app) = setup().await;
+    state
+        .db
+        .with_conn(|c| {
+            Ok(c.execute(
+                "INSERT INTO settings (key, value_json, pinned, updated_at) VALUES (?1, ?2, 0, '2026-01-01T00:00:00Z')",
+                rusqlite::params![SETTINGS_KEY, "{not valid json"],
+            )?)
+        })
+        .unwrap();
+    let (st, get) =
+        send(&app, Method::GET, "/api/phone-access/settings", Some(OWNER), here, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get["committed"]["enabled"], false);
+    assert_eq!(get["effective"]["enabled"], false);
+}
+
+#[tokio::test]
+async fn airplane_mode_enabled_between_propose_and_confirm_blocks_and_rolls_back() {
+    let (_dir, state, app) = setup().await;
+    let here = Some([127, 0, 0, 1]);
+
+    // Propose enabling while Airplane Mode is off.
+    let (st, prop) = send(
+        &app,
+        Method::POST,
+        "/api/phone-access/settings/propose",
+        Some(OWNER),
+        here,
+        Some(valid_enable_payload()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let change_id = prop["change_id"].as_str().unwrap().to_string();
+    let confirm_token = prop["confirm_token"].as_str().unwrap().to_string();
+    let proposed_sha256 = prop["proposed_sha256"].as_str().unwrap().to_string();
+
+    // Flip Airplane Mode ON before confirm arrives.
+    state
+        .db
+        .set_setting(
+            crate::privacy::AIRPLANE_SETTING_KEY,
+            &json!({ "enabled": true }),
+            false,
+        )
+        .unwrap();
+
+    // Confirm must fail closed with 403, roll back pending proposal, and leave committed disabled.
+    let (st, body) = send(
+        &app,
+        Method::POST,
+        "/api/phone-access/settings/confirm",
+        Some(OWNER),
+        here,
+        Some(json!({
+            "change_id": change_id,
+            "confirm_token": confirm_token,
+            "proposed_sha256": proposed_sha256,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(body["error"].as_str().unwrap().contains("Airplane Mode"));
+
+    let (st, get_after) =
+        send(&app, Method::GET, "/api/phone-access/settings", Some(OWNER), here, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get_after["committed"]["enabled"], false);
+    assert_eq!(get_after["effective"]["enabled"], false);
+    assert!(get_after["pending"].is_null());
+    assert!(state.db.get_setting(SETTINGS_KEY).unwrap().is_none());
+
+    let logs = serde_json::to_string(&state.db.list_audit_log().unwrap()).unwrap();
+    assert!(logs.contains("settings_rolled_back"));
+    assert!(!logs.contains(&confirm_token));
+}
+
+#[tokio::test]
+async fn disabled_proposal_normalizes_optional_fields_to_none() {
+    let (_dir, state, app) = setup().await;
+    let here = Some([127, 0, 0, 1]);
+
+    let (st, prop) = send(
+        &app,
+        Method::POST,
+        "/api/phone-access/settings/propose",
+        Some(OWNER),
+        here,
+        Some(json!({
+            "enabled": false,
+            "interface_name": "tun0",
+            "bind_address": "10.77.84.1",
+            "prefix": 24,
+            "port": 7745,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(prop["effective"]["enabled"], false);
+    assert!(prop["effective"]["interface_name"].is_null());
+    assert!(prop["effective"]["bind_address"].is_null());
+    assert!(prop["effective"]["prefix"].is_null());
+    assert!(prop["effective"]["port"].is_null());
+
+    // Confirm persists normalized disabled settings with all Options None.
+    let (st, conf) = send(
+        &app,
+        Method::POST,
+        "/api/phone-access/settings/confirm",
+        Some(OWNER),
+        here,
+        Some(json!({
+            "change_id": prop["change_id"].as_str().unwrap(),
+            "confirm_token": prop["confirm_token"].as_str().unwrap(),
+            "proposed_sha256": prop["proposed_sha256"].as_str().unwrap(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(conf["committed"]["enabled"], false);
+    assert!(conf["committed"]["interface_name"].is_null());
+    assert!(conf["committed"]["bind_address"].is_null());
+    assert!(conf["committed"]["prefix"].is_null());
+    assert!(conf["committed"]["port"].is_null());
+
+    let (saved_val, _) = state.db.get_setting(SETTINGS_KEY).unwrap().unwrap();
+    let saved: PhoneAccessSettings = serde_json::from_value(saved_val).unwrap();
+    assert_eq!(saved, PhoneAccessSettings::default());
+}
