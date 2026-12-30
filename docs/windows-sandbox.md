@@ -95,9 +95,18 @@ denied.", and Python writing to `os.devnull` got a `PermissionError`.
 The tests use Git for Windows 2.56.1. Older versions were not tested, and TOOL
 does not require a version.
 
-On the Windows Server test machines, with both devices allowed, git could not
-start a shell in the sandbox, so git hooks, `!` aliases and helper scripts did
-not run there. This was not tested on Windows 11.
+On Windows Server 2022 and 2025 test machines, even with both devices allowed,
+git could not start its MSYS shell in the AppContainer (`0xC0000022` or silent
+exit `66`), so git hooks, `!` aliases and helper scripts did not run there.
+TOOL prepends a plain notice to the command's error output (`GIT_SHELL_BLOCKED_NOTICE`)
+without relaxing AppContainer rights.
+
+On Windows 11 Enterprise Build 26300 (`10.0.26300`), the check
+`git_starting_a_shell_in_the_sandbox_runs_or_explains_block` reported
+`SH_IN_SANDBOX not tried: git is installed for one user, which the sandbox cannot run`.
+Because Git for Windows on that machine was a per-user install, whether a
+machine-wide install under `C:\Program Files` can start an MSYS shell in
+AppContainer on Windows 11 remains untested.
 
 ## What the app does
 
