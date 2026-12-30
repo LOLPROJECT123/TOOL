@@ -35,6 +35,10 @@
 //! marker that an answer existed, so it can still be labelled. Error and
 //! note strings never carry model output.
 
+pub mod batch;
+
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +60,11 @@ use std::collections::BTreeMap;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/decide", post(decide_handler))
+        .route(
+            "/decide/batch",
+            post(batch::batch_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(batch::MAX_BATCH_BODY_BYTES)),
+        )
         .route("/decide/calibration", get(calibration_handler))
         .route("/decide/{id}/label", post(label_handler))
 }
@@ -186,7 +195,7 @@ fn parse_extract(v: &Value) -> Result<Schema, String> {
 }
 
 /// The request body: `input` and exactly one of `choice` or `extract`.
-pub fn parse_request(body: &Value) -> Result<(String, Schema), String> {
+pub(crate) fn parse_request(body: &Value) -> Result<(String, Schema), String> {
     let obj = body.as_object().ok_or("Send a JSON object.")?;
     if let Some(k) = obj.keys().find(|k| !["input", "choice", "extract"].contains(&k.as_str())) {
         return Err(format!("Unknown field '{}'. Send input and one of choice or extract.", k));
@@ -634,7 +643,7 @@ fn labelled_points(state: &AppState) -> anyhow::Result<Vec<(f64, bool)>> {
 // Handlers
 // ---------------------------------------------------------------------------
 
-fn bad(status: StatusCode, msg: impl Into<String>) -> axum::response::Response {
+pub(crate) fn bad(status: StatusCode, msg: impl Into<String>) -> axum::response::Response {
     (status, Json(json!({ "error": msg.into(), "sent": false }))).into_response()
 }
 
