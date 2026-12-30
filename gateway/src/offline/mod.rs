@@ -10,6 +10,9 @@ use crate::phone_net::settings_guard::PhoneAccessSettings;
 pub mod confirm_rollback;
 #[cfg(test)]
 mod confirm_rollback_tests;
+pub mod mobile_intents;
+#[cfg(test)]
+mod mobile_intents_tests;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboxItem {
