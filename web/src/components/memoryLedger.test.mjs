@@ -9,6 +9,7 @@ import {
   buildExportUrl,
   buildScopeDto,
   buildSupersedePayload,
+  parseAsOfInput,
   parseAsOfResponse,
   parseContradictionsResponse,
   parseExportResponse,
@@ -235,4 +236,34 @@ test('response parsers accept valid shapes and reject malformed payloads', () =>
   assert.equal(parseImportResponse({ scope: { kind: 'global' }, imported: 2 })?.imported, 2);
   assert.equal(parseImportResponse({ scope: { kind: 'global' }, imported: -1 }), null);
   assert.equal(parseImportResponse({}), null);
+});
+
+test('regression: normalized import size, unsafe integers, and numeric as-of inputs', () => {
+  // PR1-M1: raw array slightly under 1 MiB whose normalized { scope, items } payload exceeds 1 MiB
+  const baseItem = makeItem({ scope: { kind: 'global' }, content: '' });
+  const overhead = JSON.stringify([baseItem]).length;
+  const contentLen = MAX_IMPORT_BYTES - overhead - 10;
+  const rawUnderCap = JSON.stringify([
+    makeItem({ scope: { kind: 'global' }, content: 'x'.repeat(contentLen) }),
+  ]);
+  assert.ok(Buffer.byteLength(rawUnderCap, 'utf8') < MAX_IMPORT_BYTES);
+  const expanded = validateImportJson(rawUnderCap, 'global');
+  assert.equal(expanded.ok, false);
+  assert.match(expanded.error, /Normalized import payload exceeds 1 MiB/);
+
+  // PR1-L1: unsafe integers rejected by buildAsOfUrl and buildSupersedePayload
+  assert.equal(buildAsOfUrl('global', '', 'q', 1e25).ok, false);
+  assert.equal(
+    buildSupersedePayload({ scopeKind: 'global', oldId: '1', content: 'ok', seq: 1e25 }).ok,
+    false,
+  );
+
+  // PR1-L1: parseAsOfInput rejects negative, signed, fractional, zero, and unsafe numeric strings
+  assert.equal(parseAsOfInput('1700000000'), 1700000000);
+  assert.equal(parseAsOfInput('-5'), null);
+  assert.equal(parseAsOfInput('+5'), null);
+  assert.equal(parseAsOfInput('1.5'), null);
+  assert.equal(parseAsOfInput('0'), null);
+  assert.equal(parseAsOfInput('99999999999999999999'), null);
+  assert.equal(parseAsOfInput('2026-01-01T00:00:00Z'), 1767225600);
 });

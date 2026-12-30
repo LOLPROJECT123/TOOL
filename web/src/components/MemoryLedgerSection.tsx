@@ -9,6 +9,7 @@ import {
   fetchContradictions,
   fetchExport,
   MAX_QUERY_LIMIT,
+  parseAsOfInput,
   postImport,
   postSupersede,
   scopeLabel,
@@ -31,19 +32,6 @@ function parseLimitInput(raw: string): number | null {
   const n = Number(trimmed);
   if (!Number.isInteger(n) || n < 1 || n > MAX_QUERY_LIMIT) return null;
   return n;
-}
-
-function parseAsOfInput(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^\d+$/.test(trimmed)) {
-    const n = Number(trimmed);
-    return Number.isSafeInteger(n) && n > 0 ? n : null;
-  }
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) return null;
-  const unix = Math.floor(ms / 1000);
-  return unix > 0 ? unix : null;
 }
 
 function ItemMeta({ item }: { item: MemoryItemDto }) {
@@ -69,12 +57,22 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
   const [scopeKind, setScopeKind] = useState<ScopeKind>('global');
   const [scopeId, setScopeId] = useState(activeSessionId ?? '');
   const mountedRef = useRef(true);
-  const reqSeqRef = useRef(0);
+  const contradictionsSeqRef = useRef(0);
+  const asOfSeqRef = useRef(0);
+  const supersedeSeqRef = useRef(0);
+  const exportSeqRef = useRef(0);
+  const importSeqRef = useRef(0);
+  const contradictionsAbortRef = useRef<AbortController | null>(null);
+  const asOfAbortRef = useRef<AbortController | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      contradictionsAbortRef.current?.abort();
+      asOfAbortRef.current?.abort();
+      exportAbortRef.current?.abort();
     };
   }, []);
 
@@ -114,6 +112,42 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
   const [importError, setImportError] = useState('');
   const [importNotice, setImportNotice] = useState('');
 
+  const resetReadsForScopeChange = () => {
+    contradictionsAbortRef.current?.abort();
+    contradictionsAbortRef.current = null;
+    contradictionsSeqRef.current += 1;
+    setContradictionsBusy(false);
+    setContradictionsData(null);
+    setContradictionsError('');
+
+    asOfAbortRef.current?.abort();
+    asOfAbortRef.current = null;
+    asOfSeqRef.current += 1;
+    setAsOfBusy(false);
+    setAsOfData(null);
+    setAsOfError('');
+
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+    exportSeqRef.current += 1;
+    setExportBusy(false);
+    setExportData(null);
+    setExportError('');
+    setExportNotice('');
+  };
+
+  const handleScopeKindChange = (nextKind: ScopeKind) => {
+    if (nextKind === scopeKind) return;
+    resetReadsForScopeChange();
+    setScopeKind(nextKind);
+  };
+
+  const handleScopeIdChange = (nextId: string) => {
+    if (nextId === scopeId) return;
+    resetReadsForScopeChange();
+    setScopeId(nextId);
+  };
+
   const handleLoadContradictions = async () => {
     const limit = parseLimitInput(contradictionsLimit);
     if (limit === null) {
@@ -132,17 +166,26 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
       setContradictionsData(null);
       return;
     }
-    const seq = ++reqSeqRef.current;
+    contradictionsAbortRef.current?.abort();
+    const controller = new AbortController();
+    contradictionsAbortRef.current = controller;
+    const seq = ++contradictionsSeqRef.current;
     setContradictionsBusy(true);
     setContradictionsError('');
     setContradictionsData(null);
-    const res = await fetchContradictions(urlRes.value);
-    if (!mountedRef.current || seq !== reqSeqRef.current) return;
-    setContradictionsBusy(false);
-    if (!res.ok) {
-      setContradictionsError(res.error);
-    } else {
-      setContradictionsData(res.value);
+    try {
+      const res = await fetchContradictions(urlRes.value, controller.signal);
+      if (!mountedRef.current || seq !== contradictionsSeqRef.current) return;
+      if (!res.ok) {
+        setContradictionsError(res.error);
+      } else {
+        setContradictionsData(res.value);
+      }
+    } finally {
+      if (mountedRef.current && seq === contradictionsSeqRef.current) {
+        contradictionsAbortRef.current = null;
+        setContradictionsBusy(false);
+      }
     }
   };
 
@@ -171,17 +214,26 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
       setAsOfData(null);
       return;
     }
-    const seq = ++reqSeqRef.current;
+    asOfAbortRef.current?.abort();
+    const controller = new AbortController();
+    asOfAbortRef.current = controller;
+    const seq = ++asOfSeqRef.current;
     setAsOfBusy(true);
     setAsOfError('');
     setAsOfData(null);
-    const res = await fetchAsOf(urlRes.value);
-    if (!mountedRef.current || seq !== reqSeqRef.current) return;
-    setAsOfBusy(false);
-    if (!res.ok) {
-      setAsOfError(res.error);
-    } else {
-      setAsOfData(res.value);
+    try {
+      const res = await fetchAsOf(urlRes.value, controller.signal);
+      if (!mountedRef.current || seq !== asOfSeqRef.current) return;
+      if (!res.ok) {
+        setAsOfError(res.error);
+      } else {
+        setAsOfData(res.value);
+      }
+    } finally {
+      if (mountedRef.current && seq === asOfSeqRef.current) {
+        asOfAbortRef.current = null;
+        setAsOfBusy(false);
+      }
     }
   };
 
@@ -200,17 +252,22 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
       setSupResult(null);
       return;
     }
-    const seq = ++reqSeqRef.current;
+    const seq = ++supersedeSeqRef.current;
     setSupBusy(true);
     setSupError('');
     setSupResult(null);
-    const res = await postSupersede(payloadRes.payload);
-    if (!mountedRef.current || seq !== reqSeqRef.current) return;
-    setSupBusy(false);
-    if (!res.ok) {
-      setSupError(res.error);
-    } else {
-      setSupResult(res.value);
+    try {
+      const res = await postSupersede(payloadRes.payload);
+      if (!mountedRef.current || seq !== supersedeSeqRef.current) return;
+      if (!res.ok) {
+        setSupError(res.error);
+      } else {
+        setSupResult(res.value);
+      }
+    } finally {
+      if (mountedRef.current && seq === supersedeSeqRef.current) {
+        setSupBusy(false);
+      }
     }
   };
 
@@ -225,19 +282,28 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
       setExportData(null);
       return;
     }
-    const seq = ++reqSeqRef.current;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const seq = ++exportSeqRef.current;
     setExportBusy(true);
     setExportError('');
     setExportNotice('');
     setExportData(null);
-    const res = await fetchExport(urlRes.value);
-    if (!mountedRef.current || seq !== reqSeqRef.current) return;
-    setExportBusy(false);
-    if (!res.ok) {
-      setExportError(res.error);
-    } else {
-      setExportData(res.value);
-      setExportNotice(`Exported ${res.value.count} item(s).`);
+    try {
+      const res = await fetchExport(urlRes.value, controller.signal);
+      if (!mountedRef.current || seq !== exportSeqRef.current) return;
+      if (!res.ok) {
+        setExportError(res.error);
+      } else {
+        setExportData(res.value);
+        setExportNotice(`Exported ${res.value.count} item(s).`);
+      }
+    } finally {
+      if (mountedRef.current && seq === exportSeqRef.current) {
+        exportAbortRef.current = null;
+        setExportBusy(false);
+      }
     }
   };
 
@@ -255,12 +321,16 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
     if (!exportData) return;
     const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    const suffix = exportData.scope.kind === 'global' ? 'global' : `${exportData.scope.kind}-${exportData.scope.id}`;
-    a.download = `memory-export-${suffix}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      const suffix = exportData.scope.kind === 'global' ? 'global' : `${exportData.scope.kind}-${exportData.scope.id}`;
+      const safeSuffix = suffix.replace(/[^A-Za-z0-9_.-]/g, '_');
+      a.download = `memory-export-${safeSuffix}.json`;
+      a.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   };
 
   const handleImport = async () => {
@@ -274,17 +344,22 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
       setImportNotice('');
       return;
     }
-    const seq = ++reqSeqRef.current;
+    const seq = ++importSeqRef.current;
     setImportBusy(true);
     setImportError('');
     setImportNotice('');
-    const res = await postImport(validated.payload);
-    if (!mountedRef.current || seq !== reqSeqRef.current) return;
-    setImportBusy(false);
-    if (!res.ok) {
-      setImportError(res.error);
-    } else {
-      setImportNotice(`Imported ${res.value.imported} item(s) into ${scopeLabel(res.value.scope)}.`);
+    try {
+      const res = await postImport(validated.payload);
+      if (!mountedRef.current || seq !== importSeqRef.current) return;
+      if (!res.ok) {
+        setImportError(res.error);
+      } else {
+        setImportNotice(`Imported ${res.value.imported} item(s) into ${scopeLabel(res.value.scope)}.`);
+      }
+    } finally {
+      if (mountedRef.current && seq === importSeqRef.current) {
+        setImportBusy(false);
+      }
     }
   };
 
@@ -299,7 +374,7 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
           Scope
           <select
             value={scopeKind}
-            onChange={(e) => setScopeKind(e.target.value as ScopeKind)}
+            onChange={(e) => handleScopeKindChange(e.target.value as ScopeKind)}
           >
             <option value="global">global</option>
             <option value="bot">bot</option>
@@ -310,7 +385,7 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
           <input
             placeholder={`${scopeKind} scope ID`}
             value={scopeId}
-            onChange={(e) => setScopeId(e.target.value)}
+            onChange={(e) => handleScopeIdChange(e.target.value)}
             style={{ minWidth: 200 }}
           />
         )}

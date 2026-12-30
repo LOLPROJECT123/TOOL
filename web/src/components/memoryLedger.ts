@@ -207,6 +207,27 @@ function appendScopeParams(params: URLSearchParams, scope: ScopeDto): void {
   }
 }
 
+/**
+ * Parses an as-of timestamp from either a positive safe Unix integer string
+ * (seconds) or a date/time string accepted by `Date.parse`.
+ * Numeric strings that are negative, signed, fractional, zero, or unsafe
+ * integers are rejected before calling `Date.parse`.
+ */
+export function parseAsOfInput(raw: string): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^[+-]?\d+(\.\d+)?$/.test(trimmed)) {
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  const unix = Math.floor(ms / 1000);
+  return Number.isSafeInteger(unix) && unix > 0 ? unix : null;
+}
+
 export function buildAsOfUrl(
   kind: string,
   scopeId: string | null | undefined,
@@ -220,8 +241,8 @@ export function buildAsOfUrl(
   if (!trimmedQuery) {
     return { ok: false, error: 'Search query must not be empty.' };
   }
-  if (typeof asOfUnix !== 'number' || !Number.isInteger(asOfUnix) || asOfUnix <= 0) {
-    return { ok: false, error: 'as_of_unix must be a positive integer.' };
+  if (typeof asOfUnix !== 'number' || !Number.isSafeInteger(asOfUnix) || asOfUnix <= 0) {
+    return { ok: false, error: 'as_of_unix must be a positive safe integer.' };
   }
   const lim = validateLimit(limit);
   if (!lim.ok) return lim;
@@ -337,8 +358,8 @@ export function buildSupersedePayload(input: BuildSupersedeInput): PayloadResult
     payload.thread_id = tid;
   }
   if (input.seq !== undefined) {
-    if (typeof input.seq !== 'number' || !Number.isInteger(input.seq)) {
-      return { ok: false, error: 'seq must be an integer.' };
+    if (typeof input.seq !== 'number' || !Number.isSafeInteger(input.seq)) {
+      return { ok: false, error: 'seq must be a safe integer.' };
     }
     payload.seq = input.seq;
   }
@@ -473,11 +494,11 @@ export function validateImportJson(
   if (typeof rawText !== 'string' || !rawText.trim()) {
     return { ok: false, error: 'Import JSON must not be empty.' };
   }
-  const bytes = byteLengthUtf8(rawText);
-  if (bytes > MAX_IMPORT_BYTES) {
+  const rawBytes = byteLengthUtf8(rawText);
+  if (rawBytes > 2 * MAX_IMPORT_BYTES) {
     return {
       ok: false,
-      error: `Import payload exceeds 1 MiB limit (${bytes} bytes).`,
+      error: `Import input exceeds maximum allowed size (${rawBytes} bytes).`,
     };
   }
 
@@ -538,12 +559,21 @@ export function validateImportJson(
     items.push(item);
   }
 
+  const payload: ImportRequest = {
+    scope: targetScope,
+    items,
+  };
+  const payloadBytes = byteLengthUtf8(JSON.stringify(payload));
+  if (payloadBytes > MAX_IMPORT_BYTES) {
+    return {
+      ok: false,
+      error: `Normalized import payload exceeds 1 MiB limit (${payloadBytes} bytes).`,
+    };
+  }
+
   return {
     ok: true,
-    payload: {
-      scope: targetScope,
-      items,
-    },
+    payload,
   };
 }
 
