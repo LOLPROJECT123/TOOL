@@ -255,7 +255,7 @@ fn airplane_mode_forces_cloud_fallback_false_and_filters_providers() {
         );
     }
 
-    for rejected in ["", "   ", "claude", "gemini", "openrouter"] {
+    for rejected in ["", "   ", "claude", "gemini", "openrouter", "unknown_engine", "openai_compat"] {
         assert!(
             check_airplane_acceptance(&airplane, rejected).is_err(),
             "expected provider '{rejected}' to be rejected in airplane mode"
@@ -282,4 +282,48 @@ fn airplane_mode_forces_cloud_fallback_false_and_filters_providers() {
     )
     .unwrap();
     assert!(check_airplane_acceptance(&denied, "local_builtin").is_err());
+}
+
+#[test]
+fn acceptance_rejects_invalid_provider_and_enforces_no_cloud_fallback() {
+    let online = evaluate_phone_npu_budget(
+        ThermalState::Nominal,
+        BatteryState { percent: 80, charging: false },
+        8192,
+        false,
+        true,
+    )
+    .unwrap();
+    for bad in ["", "   ", "claude\n", "oll\0ama", "\t"] {
+        let err = check_airplane_acceptance(&online, bad).unwrap_err();
+        assert_eq!(err, "provider must be a non-empty valid identifier");
+    }
+
+    let no_cloud = evaluate_phone_npu_budget(
+        ThermalState::Nominal,
+        BatteryState { percent: 80, charging: false },
+        8192,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(!no_cloud.airplane_mode);
+    assert!(!no_cloud.cloud_fallback_allowed);
+    assert!(check_airplane_acceptance(&no_cloud, "ollama").is_ok());
+    for bad in ["claude", "gemini", "unknown_engine", "openai_compat"] {
+        assert!(
+            check_airplane_acceptance(&no_cloud, bad).is_err(),
+            "expected '{bad}' to be rejected when cloud_fallback_allowed is false"
+        );
+    }
+
+    let mut zero_window = online.clone();
+    zero_window.admitted = true;
+    zero_window.effective_window_tokens = 0;
+    assert!(check_airplane_acceptance(&zero_window, "local_builtin").is_err());
+
+    let long_provider = "x".repeat(200);
+    let err = check_airplane_acceptance(&no_cloud, &long_provider).unwrap_err();
+    assert!(err.contains(&"x".repeat(64)));
+    assert!(!err.contains(&"x".repeat(65)));
 }

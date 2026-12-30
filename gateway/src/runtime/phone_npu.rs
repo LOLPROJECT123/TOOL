@@ -3,6 +3,8 @@
 //! Enforces thermal and battery caps on top of `SmallWindowProfile` and verifies
 //! airplane-mode requests only route to local providers.
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 use crate::runtime::small_window::{is_local_provider, SmallWindowProfile};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -163,25 +165,31 @@ pub fn evaluate_phone_npu_budget(
 }
 
 /// Verify that a request can be accepted under the decision's admission and airplane-mode rules.
+///
+/// Callers must still pass `(provider, endpoint)` through `providers::privacy_refusal` to ensure
+/// HTTP local-engine labels (`ollama`, `llamacpp`, `lmstudio`, `vllm`, `basalt`, `magnitude`)
+/// point to loopback endpoints.
 pub fn check_airplane_acceptance(
     decision: &PhoneNpuDecision,
     provider: &str,
 ) -> Result<(), String> {
-    if !decision.admitted {
+    if !decision.admitted || decision.effective_window_tokens == 0 {
         return Err(
             "phone-NPU lane rejected the request under current thermal or battery limits".into(),
         );
     }
 
     let normalized = provider.trim().to_ascii_lowercase();
-    if decision.airplane_mode && (normalized.is_empty() || !is_local_provider(&normalized)) {
+    if normalized.is_empty() || provider.chars().any(char::is_control) {
+        return Err("provider must be a non-empty valid identifier".into());
+    }
+
+    if (decision.airplane_mode || !decision.cloud_fallback_allowed)
+        && !is_local_provider(&normalized)
+    {
+        let safe: String = normalized.chars().take(64).collect();
         return Err(format!(
-            "airplane mode only allows local providers; rejected '{}'",
-            if normalized.is_empty() {
-                "<empty>"
-            } else {
-                &normalized
-            }
+            "offline policy only allows local providers; rejected '{safe}'"
         ));
     }
 
