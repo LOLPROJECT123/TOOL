@@ -237,6 +237,7 @@ async fn edit_summary(
             });
         }
     }
+    let _gate = crate::chat_queue::lock(&state, &sid).await;
     let writing = state.agents.runs.is_working(&sid);
     match state.db.get_session(&sid) {
         Ok(Some(s)) if writing || s.status == "running" => {

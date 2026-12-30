@@ -670,9 +670,15 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
         // An earlier summary being folded in hands its lines on whole (#145).
         let mut carried: Vec<String> = Vec::new();
         let mut first_seq = raws.first().map(|r| r.seq).unwrap_or(0);
+        let mut includes_owner_edit = false;
         for r in &raws {
             let payload: serde_json::Value = serde_json::from_str(&r.payload_json).unwrap_or(serde_json::Value::Null);
             if r.event_type == "compaction_summary" {
+                if payload["summary"]["kind"].as_str() == Some("owner_edited")
+                    || payload["edited"].as_bool() == Some(true)
+                {
+                    includes_owner_edit = true;
+                }
                 if let Some(earlier) = payload["summary"]["lines"].as_array() {
                     // The same check as new lines: a secret known only by now.
                     carried.extend(earlier.iter().filter_map(|l| l.as_str().map(redacted_flat)));
@@ -697,17 +703,31 @@ pub fn compact_range(db: &Database, session_id: &str, plan: &CompactPlan<'_>) ->
         let blob_ids: Vec<String> = blobs.iter().map(|b| b.id.clone()).collect();
         let digest = range_digest(&blobs.iter().map(|b| b.sha256.clone()).collect::<Vec<_>>());
         let bytes_offloaded: i64 = blobs.iter().map(|b| b.size).sum();
+        let (summary_kind, summary_method, header_note) = if includes_owner_edit {
+            (
+                "mixed",
+                "mixed: carries forward owner-edited summary text and extractive first 140 characters of new messages, secrets redacted; not written by a model",
+                "Mixed summary (includes owner-edited summary text; new messages use extractive first words), secrets redacted, not written by a model.",
+            )
+        } else {
+            (
+                "extractive",
+                SUMMARY_METHOD,
+                "Extractive summary: the first words of each, secrets redacted, not written by a model.",
+            )
+        };
         let text = format!(
-            "[Earlier messages #{}-#{} ({} messages) tucked away to save space. Extractive summary: the first words of each, secrets redacted, not written by a model. The originals are kept on this computer and the owner can put them back.]\n{}",
+            "[Earlier messages #{}-#{} ({} messages) tucked away to save space. {} The originals are kept on this computer and the owner can put them back.]\n{}",
             first_seq,
             through_seq,
             lines.len(),
+            header_note,
             listed_lines(&lines)
         );
 
         let summary = serde_json::json!({
-            "kind": "extractive",
-            "method": SUMMARY_METHOD,
+            "kind": summary_kind,
+            "method": summary_method,
             "lines": lines,
         });
 
@@ -941,6 +961,19 @@ pub fn edit_compaction_summary(
         if snap.undone {
             return Err(conflict("already_undone", "These messages have already been put back."));
         }
+        let session_status: Option<String> = tx
+            .query_row("SELECT status FROM sessions WHERE id = ?1", params![snap.session_id], |r| r.get(0))
+            .optional()?;
+        match session_status.as_deref() {
+            None => return Err(ContextError::NotFound("Session not found".into())),
+            Some("running") => {
+                return Err(conflict(
+                    "working",
+                    "This chat is still working on a reply. Wait for it, or press Stop first.",
+                ))
+            }
+            Some(_) => {}
+        }
         if newer_holds_on(&tx, snapshot_id)? {
             return Err(conflict(
                 "summary_not_active",
@@ -960,16 +993,9 @@ pub fn edit_compaction_summary(
         verify_chain(&tx, &snap.session_id)?;
 
         let normalized = new_text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut redacted = false;
-        let mut clean_lines = Vec::new();
-        for line in normalized.split('\n') {
-            let cleaned = crate::sandbox::redact_persisted(line);
-            if cleaned != line {
-                redacted = true;
-            }
-            clean_lines.push(cleaned);
-        }
-        let clean_text = clean_lines.join("\n").trim().to_string();
+        let redacted_all = crate::egress::as_shown(&normalized);
+        let redacted = redacted_all != normalized;
+        let clean_text = redacted_all.trim().to_string();
         if clean_text.is_empty() {
             return Err(ContextError::InvalidInput("Summary text cannot be empty.".into()));
         }

@@ -704,8 +704,58 @@ fn edit_summary_subsequent_compaction_carries_edited_lines_and_blocks_old_edit()
         lines.iter().any(|l| l.as_str().unwrap_or("").contains("Carried decision: use WAL mode")),
         "expected carried edited line in {lines:?}"
     );
+    assert_eq!(b.summary["kind"], "mixed");
+    assert!(
+        b.summary["method"].as_str().unwrap_or("").contains("owner-edited"),
+        "expected mixed method metadata, got {:?}",
+        b.summary["method"]
+    );
+    let b_sev = summary_event(&db, &sid, &b.snapshot_id);
+    assert!(
+        b_sev.payload["text"].as_str().unwrap_or("").contains("Mixed summary"),
+        "expected mixed header in {:?}",
+        b_sev.payload["text"]
+    );
     let err = edit_compaction_summary(&db, &a.snapshot_id, None, "Too late", &owner()).unwrap_err();
     assert_eq!(conflict_code(err), "summary_not_active");
+}
+
+#[test]
+fn edit_summary_redacts_multiline_pem_private_key() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let res = force_compact(&db, &sid);
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0123456789abcdef\n9876543210fedcba\n-----END RSA PRIVATE KEY-----";
+    let input = format!("Server note\n{pem}\nAfter key");
+
+    let edited = edit_compaction_summary(&db, &res.snapshot_id, None, &input, &owner()).unwrap();
+    assert!(edited.redacted, "expected redacted=true for multi-line PEM");
+    assert!(!edited.text.contains("MIIEowIBAAKCAQEA0123456789abcdef"), "PEM body leaked: {}", edited.text);
+    assert!(!edited.text.contains("9876543210fedcba"), "PEM body leaked: {}", edited.text);
+
+    let sev = events(&db, &sid).into_iter().find(|e| e.id == edited.summary_event_id).unwrap();
+    let stored_lines = sev.payload["summary"]["lines"].as_array().unwrap();
+    for line in stored_lines {
+        let s = line.as_str().unwrap();
+        assert!(!s.contains("MIIEowIBAAKCAQEA0123456789abcdef"), "PEM leaked in summary.lines: {s}");
+        assert!(!s.contains("9876543210fedcba"), "PEM leaked in summary.lines: {s}");
+    }
+}
+
+#[test]
+fn edit_summary_refuses_running_session_inside_transaction() {
+    let (_d, db) = open();
+    let sid = session(&db);
+    for i in 0..10 {
+        msg(&db, &sid, i);
+    }
+    let res = force_compact(&db, &sid);
+    db.with_conn(|c| Ok(c.execute("UPDATE sessions SET status = 'running' WHERE id = ?1", params![sid])?)).unwrap();
+    let err = edit_compaction_summary(&db, &res.snapshot_id, None, "should fail", &owner()).unwrap_err();
+    assert_eq!(conflict_code(err), "working");
 }
 
 #[test]

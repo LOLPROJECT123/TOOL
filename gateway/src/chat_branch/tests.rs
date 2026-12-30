@@ -487,3 +487,73 @@ async fn the_owner_is_told_that_skills_are_off_in_the_copy() {
     assert_eq!(v["notes"], json!([SKILLS_OFF]));
     assert_eq!(count(&e, &format!("SELECT COUNT(*) FROM skill_pack_sessions WHERE session_id = '{bid}'")), 0);
 }
+
+#[tokio::test]
+async fn branching_after_editing_a_compaction_summary_preserves_edited_and_retires_old() {
+    let e = env();
+    let sid = talk(&e, 10);
+    let snap = tuck(&e, &sid).await;
+    let (st, v) = call(
+        &e.app,
+        "PUT",
+        &format!("/api/compaction/{snap}/summary"),
+        ROOT,
+        Some(json!({ "summary": "Edited summary after compaction" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (bid, _) = copy_of(&e, &sid).await;
+    chain_holds(&e, &bid);
+    let evs = e.db.list_events_since(&bid, 0).unwrap();
+    let branch_summaries: Vec<_> = evs.iter().filter(|ev| ev.event_type == "compaction_summary").collect();
+    assert_eq!(branch_summaries.len(), 2);
+    assert!(branch_summaries[0].compacted, "superseded summary must stay compacted");
+    assert!(!branch_summaries[1].compacted, "edited summary must be active");
+    assert_eq!(branch_summaries[1].payload["text"], "Edited summary after compaction");
+    let copied_snap = branch_summaries[1].payload["snapshot_id"].as_str().unwrap().to_string();
+    assert_ne!(copied_snap, snap);
+    assert_eq!(
+        count(&e, &format!("SELECT COUNT(*) FROM compaction_snapshots WHERE session_id = '{bid}'")),
+        1
+    );
+    let (st, v) = put_back(&e, &copied_snap).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let restored = prompt(&e, &bid);
+    assert_eq!(restored.len(), 10);
+}
+
+#[tokio::test]
+async fn mid_history_fork_between_original_summary_and_edit_keeps_original_active() {
+    let e = env();
+    let sid = talk(&e, 10);
+    let snap = tuck(&e, &sid).await;
+    let orig_idx = e.db.list_events_since(&sid, 0).unwrap().len();
+    let (st, v) = call(
+        &e.app,
+        "PUT",
+        &format!("/api/compaction/{snap}/summary"),
+        ROOT,
+        Some(json!({ "summary": "Later edit not in fork" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, v) = branch(&e, &sid, json!({ "fork_at_event_index": orig_idx })).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let bid = v["branch_id"].as_str().unwrap();
+    chain_holds(&e, bid);
+    let evs = e.db.list_events_since(bid, 0).unwrap();
+    let branch_summaries: Vec<_> = evs.iter().filter(|ev| ev.event_type == "compaction_summary").collect();
+    assert_eq!(branch_summaries.len(), 1);
+    assert!(!branch_summaries[0].compacted, "original summary must stay active in mid-history fork");
+    let sent = prompt(&e, bid);
+    assert!(
+        sent.iter().any(|m| m.contains("Earlier messages")),
+        "expected original summary in prompt, got {sent:?}"
+    );
+    let copied_snap = branch_summaries[0].payload["snapshot_id"].as_str().unwrap().to_string();
+    let (st, v) = put_back(&e, &copied_snap).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(prompt(&e, bid).len(), 10);
+}
