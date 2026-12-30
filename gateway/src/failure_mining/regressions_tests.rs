@@ -1,5 +1,5 @@
 use super::*;
-use crate::failure_mining::{cases, taxonomy};
+use crate::failure_mining::{cases, chat_turns, taxonomy};
 use serde_json::json;
 
 const TWELVE_CATEGORIES: &[&str] = &[
@@ -18,7 +18,7 @@ const TWELVE_CATEGORIES: &[&str] = &[
 ];
 
 fn make_case(id: &str, type_id: &str, input: Value) -> cases::Case {
-    let expected = taxonomy::get(type_id)
+    let expected = chat_turns::get(type_id)
         .map(|t| t.expected)
         .unwrap_or("Expected outcome for unknown type.")
         .to_string();
@@ -80,23 +80,35 @@ fn twelve_category_regression_suite_round_trips_and_verifies() {
 }
 
 #[test]
-fn export_redacts_secrets_recursively_and_deterministically() {
+fn chat_turns_type_round_trips_and_verifies() {
+    let c = make_case("chat-01", "chat_reply_failed", json!({ "status": "failed" }));
+    let pack = build_regression_pack(&[c], "2026-12-30T18:00:00Z").expect("build chat_turns pack");
+    assert_eq!(pack.case_count, 1);
+    assert_eq!(pack.distinct_types, vec!["chat_reply_failed".to_string()]);
+    assert_eq!(verify_regression_pack(&pack), Ok(()));
+}
+
+#[test]
+fn export_redacts_secrets_recursively_including_keys_and_timestamps() {
     let api_key = synthetic_api_key();
     let bearer = synthetic_bearer();
     let pem = synthetic_pem();
 
-    let mut c1 = make_case(
-        "b-case",
-        "provider_error",
+    let mut input_map = serde_json::Map::new();
+    input_map.insert(format!("key {api_key}"), json!("val"));
+    input_map.insert(
+        "nested".to_string(),
         json!({
-            "nested": {
-                "auth": bearer,
-                "items": [api_key, { "pem": pem }]
-            }
+            "auth": bearer,
+            "items": [api_key, { "pem": pem }]
         }),
     );
+
+    let mut c1 = make_case("b-case", "provider_error", Value::Object(input_map));
     c1.draft.expected = format!("Do not leak {api_key}");
     c1.draft.origin_id = format!("origin {api_key}");
+    c1.draft.origin_at = format!("2026-12-30T12:00:00Z {api_key}");
+    c1.created_at = format!("2026-12-30T12:01:00Z {api_key}");
 
     let c2 = make_case("a-case", "timeout", json!({ "note": "plain" }));
 
@@ -109,32 +121,100 @@ fn export_redacts_secrets_recursively_and_deterministically() {
     assert_eq!(p1.cases[1].id, "b-case");
 
     let serialized = serde_json::to_string(&p1).expect("serialize");
-    assert!(!serialized.contains(&api_key), "API key must be redacted");
+    assert!(!serialized.contains(&api_key), "API key must be redacted everywhere including keys/timestamps");
     assert!(!serialized.contains("9f8e7d6c5b4a32109f8e7d6c5b4a3210"), "Bearer token must be redacted");
     assert!(!serialized.contains("MIIabc123+/"), "PEM body must be redacted");
     assert_eq!(verify_regression_pack(&p1), Ok(()));
 }
 
 #[test]
-fn verify_rejects_unredacted_secret_even_with_valid_digest() {
-    let mut pack = build_regression_pack(
+fn build_fails_closed_for_secrets_in_id_or_exported_at() {
+    let api_key = synthetic_api_key();
+    let exported_with_secret = format!("2026-12-30T18:00:00Z {api_key}");
+    assert_eq!(
+        build_regression_pack(&[], &exported_with_secret),
+        Err(PackError::UnredactedContent { case_id: String::new() })
+    );
+
+    let id_with_secret = format!("case {api_key}");
+    assert_eq!(
+        build_regression_pack(
+            &[make_case(&id_with_secret, "provider_error", json!({}))],
+            "2026-12-30T18:00:00Z"
+        ),
+        Err(PackError::UnredactedContent { case_id: id_with_secret })
+    );
+}
+
+#[test]
+fn verify_rejects_unredacted_secret_in_any_field_even_with_valid_digest() {
+    let api_key = synthetic_api_key();
+    let base = build_regression_pack(
         &[make_case("c-1", "provider_error", json!({ "ok": true }))],
         "2026-12-30T18:00:00Z",
     )
     .expect("build pack");
 
-    let api_key = synthetic_api_key();
-    pack.cases[0].input = json!({ "leaked": api_key });
-    pack.sha256 = compute_pack_sha256(&pack);
-
+    // Secret in input value.
+    let mut p = base.clone();
+    p.cases[0].input = json!({ "leaked": api_key });
+    p.sha256 = compute_pack_sha256(&p);
     assert_eq!(
-        verify_regression_pack(&pack),
+        verify_regression_pack(&p),
         Err(PackError::UnredactedContent { case_id: "c-1".to_string() })
+    );
+
+    // Secret in JSON object key.
+    let mut p = base.clone();
+    let mut map = serde_json::Map::new();
+    map.insert(format!("k {api_key}"), json!(1));
+    p.cases[0].input = Value::Object(map);
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::UnredactedContent { case_id: "c-1".to_string() })
+    );
+
+    // Secret in id.
+    let mut p = base.clone();
+    let secret_id = format!("id {api_key}");
+    p.cases[0].id = secret_id.clone();
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::UnredactedContent { case_id: secret_id })
+    );
+
+    // Secret in origin_at.
+    let mut p = base.clone();
+    p.cases[0].origin_at = format!("2026-12-30T12:00:00Z {api_key}");
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::UnredactedContent { case_id: "c-1".to_string() })
+    );
+
+    // Secret in created_at.
+    let mut p = base.clone();
+    p.cases[0].created_at = format!("2026-12-30T12:01:00Z {api_key}");
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::UnredactedContent { case_id: "c-1".to_string() })
+    );
+
+    // Secret in exported_at.
+    let mut p = base;
+    p.exported_at = format!("2026-12-30T18:00:00Z {api_key}");
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::UnredactedContent { case_id: String::new() })
     );
 }
 
 #[test]
-fn verify_rejects_tampering_and_bad_digest_formats() {
+fn verify_rejects_tampering_unsorted_cases_and_bad_digest_formats() {
     let base = build_regression_pack(
         &[
             make_case("c-1", "wrong_answer", json!({ "ans": 41 })),
@@ -156,9 +236,11 @@ fn verify_rejects_tampering_and_bad_digest_formats() {
     mutated_ts.exported_at = "2026-12-31T00:00:00Z".to_string();
     assert_eq!(verify_regression_pack(&mutated_ts), Err(PackError::DigestMismatch));
 
+    // Reordering cases with a freshly computed digest must still fail canonical sort check.
     let mut reordered = base.clone();
     reordered.cases.swap(0, 1);
-    assert_eq!(verify_regression_pack(&reordered), Err(PackError::DigestMismatch));
+    reordered.sha256 = compute_pack_sha256(&reordered);
+    assert_eq!(verify_regression_pack(&reordered), Err(PackError::CasesNotSorted));
 
     let mut mutated_types = base.clone();
     mutated_types.distinct_types.reverse();
@@ -175,15 +257,69 @@ fn verify_rejects_tampering_and_bad_digest_formats() {
 }
 
 #[test]
-fn build_and_verify_reject_structural_errors() {
+fn build_clips_and_verify_rejects_oversized_fields_and_input() {
+    let huge = "a".repeat(MAX_FIELD_BYTES + 200);
+    let mut c = make_case("big-1", "wrong_answer", json!({ "text": huge }));
+    c.draft.expected = huge.clone();
+
+    let built = build_regression_pack(&[c], "2026-12-30T18:00:00Z").expect("build clips fields");
+    assert_eq!(built.cases[0].expected.len(), MAX_FIELD_BYTES);
     assert_eq!(
-        build_regression_pack(&[], "   "),
+        built.cases[0].input["text"].as_str().map(str::len),
+        Some(MAX_FIELD_BYTES)
+    );
+    assert_eq!(verify_regression_pack(&built), Ok(()));
+
+    // Oversized expected field on verify.
+    let mut p = built.clone();
+    p.cases[0].expected = huge.clone();
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::FieldTooLarge { case_id: "big-1".to_string(), field: "expected" })
+    );
+
+    // Oversized JSON object key on verify.
+    let mut p = built.clone();
+    let mut map = serde_json::Map::new();
+    map.insert(huge, json!(1));
+    p.cases[0].input = Value::Object(map);
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::FieldTooLarge { case_id: "big-1".to_string(), field: "input" })
+    );
+
+    // Total serialized input > 64 KiB even though every leaf fits in MAX_FIELD_BYTES.
+    let chunk = "x".repeat(512);
+    let many_chunks: Vec<Value> = (0..140).map(|_| json!(chunk)).collect();
+    let mut p = built;
+    p.cases[0].input = Value::Array(many_chunks);
+    p.sha256 = compute_pack_sha256(&p);
+    assert_eq!(
+        verify_regression_pack(&p),
+        Err(PackError::FieldTooLarge { case_id: "big-1".to_string(), field: "input" })
+    );
+}
+
+#[test]
+fn build_and_verify_reject_structural_and_timestamp_errors() {
+    assert_eq!(build_regression_pack(&[], "   "), Err(PackError::InvalidTimestamp));
+    assert_eq!(build_regression_pack(&[], "not-a-timestamp"), Err(PackError::InvalidTimestamp));
+    assert_eq!(
+        build_regression_pack(&[], " 2026-12-30T18:00:00Z "),
         Err(PackError::InvalidTimestamp)
     );
-    assert_eq!(
-        build_regression_pack(&[make_case("  ", "wrong_answer", json!({}))], "2026-12-30T18:00:00Z"),
-        Err(PackError::EmptyCaseId)
-    );
+
+    // Empty, padded, and control-char case IDs.
+    for bad_id in ["", "  ", " c-1", "c-1 ", "c\n1", "c\0id"] {
+        assert_eq!(
+            build_regression_pack(&[make_case(bad_id, "wrong_answer", json!({}))], "2026-12-30T18:00:00Z"),
+            Err(PackError::EmptyCaseId),
+            "bad id {bad_id:?}"
+        );
+    }
+
     assert_eq!(
         build_regression_pack(
             &[
@@ -215,6 +351,10 @@ fn build_and_verify_reject_structural_errors() {
     assert_eq!(verify_regression_pack(&bad_schema), Ok(()));
     bad_schema.schema_version = SCHEMA_VERSION + 1;
     assert_eq!(verify_regression_pack(&bad_schema), Err(PackError::UnsupportedSchema(SCHEMA_VERSION + 1)));
+
+    let mut bad_ts = build_regression_pack(&[], "2026-12-30T18:00:00Z").expect("empty pack");
+    bad_ts.exported_at = "2026-12-30".to_string();
+    assert_eq!(verify_regression_pack(&bad_ts), Err(PackError::InvalidTimestamp));
 
     let mut bad_count = build_regression_pack(&[], "2026-12-30T18:00:00Z").expect("empty pack");
     bad_count.case_count = 1;
