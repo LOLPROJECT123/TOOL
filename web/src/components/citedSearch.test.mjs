@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   SEARCH_CHANNELS,
   buildCitedSearchPayload,
+  formatCitation,
   parseSearchChannels,
   parseSearchChannelsEnvelope,
   parseSearchResponse,
@@ -144,9 +145,65 @@ describe('the cited search panel', () => {
     assert.match(seen, /1 match in Local Workspace \(files\)/);
     p.view.unmount();
   });
+
+  it('shows measured coverage telemetry and file cap notice when present', async () => {
+    const p = await panel({
+      [SEARCH]: () => ({
+        ...found([HIT]),
+        files_searched: 500,
+        skipped_files: 3,
+        file_cap_reached: true,
+      }),
+    });
+    await p.search();
+    assert.match(p.text(), /500 files searched · 3 skipped/);
+    assert.match(p.text(), /File cap reached \(500 files max\)/);
+    p.view.unmount();
+  });
+
+  it('copies a formatted citation and handles unavailable clipboard', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    let copied = null;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async (text) => {
+            copied = text;
+          },
+        },
+      },
+    });
+    try {
+      const p = await panel();
+      await p.search();
+      button(p.view.tree, 'Copy citation').props.onClick();
+      await p.view.settle();
+      assert.equal(copied, '[1] notes.md:2 — a thing');
+      assert.match(p.text(), /Copied/);
+      p.view.unmount();
+
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {},
+      });
+      const p2 = await panel();
+      await p2.search();
+      button(p2.view.tree, 'Copy citation').props.onClick();
+      await p2.view.settle();
+      assert.match(p2.text(), /Clipboard is unavailable/);
+      p2.view.unmount();
+    } finally {
+      if (original) {
+        Object.defineProperty(globalThis, 'navigator', original);
+      } else {
+        delete globalThis.navigator;
+      }
+    }
+  });
 });
 
-const ALLOWED_REQUEST_KEYS = new Set(['query', 'channel', 'max_results']);
+const ALLOWED_REQUEST_KEYS = new Set(['query', 'channel', 'max_results', 'path_prefix']);
 
 const SAMPLE_CHANNELS_ENVELOPE = {
   local_only: true,
@@ -359,5 +416,59 @@ describe('buildCitedSearchPayload', () => {
       const res = buildCitedSearchPayload('query', 'local_workspace', badMax);
       assert.equal(res.ok, false, `expected failure for max_results=${String(badMax)}`);
     }
+  });
+
+  it('validates optional path_prefix and rejects it on non-local channels', () => {
+    assert.deepEqual(buildCitedSearchPayload('q', 'local_workspace', '5', '  src/search  '), {
+      ok: true,
+      payload: {
+        query: 'q',
+        channel: 'local_workspace',
+        max_results: 5,
+        path_prefix: 'src/search',
+      },
+    });
+    const blank = buildCitedSearchPayload('q', 'local_workspace', null, '   ');
+    assert.equal(blank.ok, true);
+    assert.equal('path_prefix' in blank.payload, false);
+
+    for (const bad of ['../secret', 'a/../b', '.', 'a/./b', '/etc', 'src/', 'a\\b', 'C:foo', 'a//b', 'a/\0b', 'a'.repeat(257)]) {
+      assert.equal(buildCitedSearchPayload('q', 'local_workspace', null, bad).ok, false, `expected failure for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(buildCitedSearchPayload('q', 'local_searxng_loopback', null, 'src').ok, false);
+    assert.equal(buildCitedSearchPayload('q', 'web_research_mcp', null, 'src').ok, false);
+  });
+});
+
+describe('coverage parsing and formatCitation', () => {
+  it('parses optional coverage fields and rejects malformed ones', () => {
+    const withCoverage = parseSearchResponse({
+      ...SAMPLE_RESPONSE,
+      files_searched: 12,
+      skipped_files: 2,
+      file_cap_reached: true,
+    });
+    assert.equal(withCoverage.files_searched, 12);
+    assert.equal(withCoverage.skipped_files, 2);
+    assert.equal(withCoverage.file_cap_reached, true);
+
+    const legacy = parseSearchResponse(SAMPLE_RESPONSE);
+    assert.equal('files_searched' in legacy, false);
+    assert.equal('skipped_files' in legacy, false);
+    assert.equal('file_cap_reached' in legacy, false);
+
+    for (const bad of [
+      { ...SAMPLE_RESPONSE, files_searched: -1 },
+      { ...SAMPLE_RESPONSE, files_searched: 1.5 },
+      { ...SAMPLE_RESPONSE, skipped_files: '2' },
+      { ...SAMPLE_RESPONSE, file_cap_reached: 'true' },
+    ]) {
+      assert.equal(parseSearchResponse(bad), null);
+    }
+  });
+
+  it('formats local and URL citations', () => {
+    assert.equal(formatCitation(SAMPLE_RESPONSE.hits[0]), '[1] architecture.md:2 — Vane cited search returns exact file and line citations.');
+    assert.equal(formatCitation(SAMPLE_RESPONSE.hits[1]), '[2] https://example.com — External hit snippet.');
   });
 });
