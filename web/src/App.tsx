@@ -1559,6 +1559,15 @@ export default function App() {
     }
   };
 
+  const handleSummaryEdited = async (_snapshotId: string, _editedText: string, sessionId?: string) => {
+    const targetSid = sessionId ?? activeSessionRef.current;
+    if (!targetSid || activeSessionRef.current !== targetSid) return;
+    const mine = ++linesSeq.current;
+    const r = await fetch(`/api/sessions/${encodeURIComponent(targetSid)}/events?after_seq=0`);
+    if (!r.ok || activeSessionRef.current !== targetSid || mine !== linesSeq.current) return;
+    takeLines(targetSid, await r.json());
+  };
+
   // `/branch`: copy the open chat and go on in the copy (#110).
   const branchChat = async (name: string): Promise<BranchResult> => {
     const from = activeSessionId;
@@ -1909,7 +1918,11 @@ export default function App() {
                   <div key={ev.id} className={`msg ${ev.actor_kind}`}>
                     <div className="msg-bubble">
                       {ev.event_type === 'compaction_summary' && ev.payload?.snapshot_id && !ev.compacted ? (
-                        <ContextTuckChip event={ev} onPutBack={handleUndoCompact} />
+                        <ContextTuckChip
+                          event={ev}
+                          onPutBack={handleUndoCompact}
+                          onSummaryEdited={handleSummaryEdited}
+                        />
                       ) : ev.actor_kind === 'assistant' ? (
                         <MarkdownRenderer content={ev.payload?.text ?? ''} />
                       ) : (
