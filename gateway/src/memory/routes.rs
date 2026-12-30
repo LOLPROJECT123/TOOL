@@ -30,7 +30,7 @@ pub const MAX_IMPORT_ITEMS: usize = 500;
 /// Default result limit for `as-of` and `contradictions` queries.
 pub const DEFAULT_QUERY_LIMIT: usize = 50;
 /// Maximum allowed result limit for `as-of` and `contradictions` queries.
-pub const MAX_QUERY_LIMIT: usize = 100;
+pub const MAX_QUERY_LIMIT: usize = 50;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -101,10 +101,69 @@ fn validate_limit(limit: Option<usize>) -> Result<usize, Response> {
     if lim == 0 || lim > MAX_QUERY_LIMIT {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
-            "limit must be between 1 and 100.",
+            "limit must be between 1 and 50.",
         ));
     }
     Ok(lim)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeDto {
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+impl ScopeDto {
+    fn into_scope(self) -> Result<MemoryScope, Response> {
+        parse_scope(&self.kind, self.id.as_deref())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryItemDto {
+    id: String,
+    scope: ScopeDto,
+    category: String,
+    title: String,
+    content: String,
+    tags: Vec<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    seq: Option<i64>,
+    created_at: String,
+    #[serde(default)]
+    provenance: MemoryProvenance,
+    #[serde(default)]
+    content_sha256: String,
+    #[serde(default)]
+    superseded_by: Option<String>,
+    #[serde(default)]
+    superseded_at: Option<i64>,
+}
+
+impl MemoryItemDto {
+    fn into_item(self) -> Result<MemoryItem, Response> {
+        let scope = self.scope.into_scope()?;
+        Ok(MemoryItem {
+            id: self.id,
+            scope,
+            category: self.category,
+            title: self.title,
+            content: self.content,
+            tags: self.tags,
+            thread_id: self.thread_id,
+            seq: self.seq,
+            created_at: self.created_at,
+            provenance: self.provenance,
+            content_sha256: self.content_sha256,
+            superseded_by: self.superseded_by,
+            superseded_at: self.superseded_at,
+        })
+    }
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, Response> {
@@ -133,7 +192,7 @@ fn map_supersede_error(err: &anyhow::Error) -> Response {
 #[serde(deny_unknown_fields)]
 struct SupersedeReq {
     old_id: String,
-    scope: MemoryScope,
+    scope: ScopeDto,
     #[serde(default = "default_category")]
     category: String,
     #[serde(default)]
@@ -167,20 +226,21 @@ async fn supersede_handler(_o: OwnerOnly, State(state): State<AppState>, body: B
     if req.content.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "content must not be empty.");
     }
-    if let Err(_) = req.scope.validate() {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid memory scope_id.");
-    }
+    let scope = match req.scope.into_scope() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     if let Some(ref tid) = req.thread_id {
         if validate_scope_id(tid).is_err() {
             return json_error(StatusCode::BAD_REQUEST, "Invalid thread_id.");
         }
     }
-    let allow = match ReadAllowList::only(req.scope.clone()) {
+    let allow = match ReadAllowList::only(scope.clone()) {
         Ok(a) => a,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     let replacement = NewMemory {
-        scope: req.scope,
+        scope,
         category: req.category,
         title: req.title,
         content: req.content,
@@ -342,8 +402,8 @@ async fn export_handler(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportReq {
-    scope: MemoryScope,
-    items: Vec<MemoryItem>,
+    scope: ScopeDto,
+    items: Vec<MemoryItemDto>,
 }
 
 /// `POST /api/memory/import`
@@ -358,20 +418,34 @@ async fn import_handler(_o: OwnerOnly, State(state): State<AppState>, body: Byte
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if req.scope.validate().is_err() {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid memory scope_id.");
-    }
+    let target_scope = match req.scope.into_scope() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     if req.items.len() > MAX_IMPORT_ITEMS {
         return json_error(
             StatusCode::BAD_REQUEST,
             "Import exceeds maximum of 500 items.",
         );
     }
-    for (idx, item) in req.items.iter().enumerate() {
-        if item.scope != req.scope {
+    let mut items = Vec::with_capacity(req.items.len());
+    for (idx, dto) in req.items.into_iter().enumerate() {
+        let item = match dto.into_item() {
+            Ok(it) => it,
+            Err(resp) => return resp,
+        };
+        if item.scope != target_scope {
             return json_error(
                 StatusCode::CONFLICT,
                 &format!("Item {idx} scope does not match target scope."),
+            );
+        }
+        if item.superseded_by.is_some() || item.superseded_at.is_some() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Item {idx} is superseded/retired and cannot be imported as an active memory."
+                ),
             );
         }
         let expected = sha256_hex(&item.content);
@@ -381,16 +455,17 @@ async fn import_handler(_o: OwnerOnly, State(state): State<AppState>, body: Byte
                 &format!("Item {idx} content_sha256 mismatch."),
             );
         }
+        items.push(item);
     }
     match state
         .durable
         .memory_store()
-        .import_scoped(&req.scope, &req.items)
+        .import_scoped(&target_scope, &items)
     {
         Ok(imported) => (
             StatusCode::CREATED,
             Json(json!({
-                "scope": req.scope,
+                "scope": target_scope,
                 "imported": imported,
             })),
         )

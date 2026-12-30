@@ -436,8 +436,8 @@ async fn validation_rejects_bad_params_unknown_fields_and_caps() {
         assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 
-    // limit == 0 or limit > 100
-    for lim in [0, 101] {
+    // limit == 0 or limit > 50
+    for lim in [0, 51, 101] {
         let (st, _) = call(
             &e.app,
             "GET",
@@ -536,4 +536,120 @@ async fn validation_rejects_bad_params_unknown_fields_and_caps() {
     );
     let (st, _) = call_raw(&e.app, "POST", "/api/memory/supersede", ROOT, Some(big_sup)).await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn nested_unknown_fields_and_superseded_import_rejected() {
+    let e = env();
+    let sid = "sess-audit";
+    let scope = MemoryScope::Session(sid.into());
+    let old_id = remember_item(&e.store, scope.clone(), "k", "old value");
+
+    // D-1: {"kind":"global","scope_id":"sess-123"} rejected with 400 on supersede and import.
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/supersede",
+        ROOT,
+        Some(json!({
+            "old_id": old_id,
+            "scope": { "kind": "global", "scope_id": "sess-123" },
+            "content": "should fail"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "nested unknown field in supersede scope: {v}");
+
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/import",
+        ROOT,
+        Some(json!({
+            "scope": { "kind": "global", "scope_id": "sess-123" },
+            "items": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "nested unknown field in import scope: {v}");
+
+    // D-1: unknown field inside items[0] rejected with 400 on import.
+    let active_item = remember_item(&e.store, scope.clone(), "other", "active value");
+    let (st, exported_active) = call(
+        &e.app,
+        "GET",
+        &format!("/api/memory/export?scope_kind=session&scope_id={sid}"),
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exported_active}");
+    let mut bad_item = exported_active["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == active_item)
+        .unwrap()
+        .clone();
+    bad_item["extra_nested_field"] = json!("nope");
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/import",
+        ROOT,
+        Some(json!({
+            "scope": { "kind": "session", "id": sid },
+            "items": [bad_item]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "nested unknown field in items[0]: {v}");
+
+    // D-3: importing a superseded/retired item exported with include_superseded=true is rejected with 400.
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/supersede",
+        ROOT,
+        Some(json!({
+            "old_id": old_id,
+            "scope": { "kind": "session", "id": sid },
+            "title": "k",
+            "content": "new value"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    let (st, exported_all) = call(
+        &e.app,
+        "GET",
+        &format!("/api/memory/export?scope_kind=session&scope_id={sid}&include_superseded=true"),
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exported_all}");
+    let superseded_item = exported_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == old_id)
+        .expect("exported items with include_superseded=true should contain old_id")
+        .clone();
+    assert!(superseded_item["superseded_by"].is_string());
+    assert!(superseded_item["superseded_at"].is_i64());
+
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/import",
+        ROOT,
+        Some(json!({
+            "scope": { "kind": "session", "id": sid },
+            "items": [superseded_item]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "superseded item import must fail with 400: {v}");
 }
