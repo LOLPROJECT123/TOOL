@@ -4,6 +4,7 @@
 //! It happens only against a window that is really known, never calls a model,
 //! and keeps every original (`runtime::offload`).
 
+pub mod prune;
 pub mod routes;
 pub mod store;
 
