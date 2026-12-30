@@ -10,6 +10,7 @@
 //! [`store`] (#52); this in-memory index remains as the reference prototype.
 
 pub mod curated;
+pub mod routes;
 mod store;
 pub mod suggest;
 pub use store::*;
@@ -433,3 +434,6 @@ mod tests {
         assert!(coco_r3 > base_r3, "expected cocomem to beat LIMIT-200 baseline on older memories");
     }
 }
+
+#[cfg(test)]
+mod routes_tests;

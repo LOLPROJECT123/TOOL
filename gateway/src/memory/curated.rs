@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
             "/memory/curated/suggest",
             post(super::suggest::suggest_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)),
         )
+        .merge(super::routes::routes())
 }
 
 pub(super) fn error_response(e: CurationError) -> Response {
