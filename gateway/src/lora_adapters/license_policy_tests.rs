@@ -279,3 +279,112 @@ fn evaluate_manifest_catches_intermediate_and_adapter_exclusions_and_empty_chain
         .iter()
         .any(|f| f.code == "vendor_exclusion" && f.severity == PolicySeverity::Block));
 }
+
+#[test]
+fn infer_vendor_router_org_and_bedrock_prefixes() {
+    assert_eq!(
+        infer_vendor("openrouter", "anthropic/claude-sonnet-4"),
+        VendorFamily::Anthropic
+    );
+    assert_eq!(
+        infer_vendor("bedrock", "us.anthropic.claude-3-7-sonnet"),
+        VendorFamily::Anthropic
+    );
+    assert_eq!(
+        infer_vendor("vllm", "meta-llama/Llama-3.3-70B-Instruct"),
+        VendorFamily::Meta
+    );
+    assert_eq!(infer_vendor("claude", "custom"), VendorFamily::Anthropic);
+    assert_eq!(infer_vendor("custom", "chatgpt-4o-latest"), VendorFamily::OpenAi);
+    assert_eq!(infer_vendor("openrouter", "openai/gpt5"), VendorFamily::OpenAi);
+    assert_eq!(infer_vendor("openrouter", "google/gemini-2.5-pro"), VendorFamily::Google);
+    assert_eq!(infer_vendor("ollama", "qwen2.5:7b"), VendorFamily::Other);
+    assert_eq!(infer_vendor("llamacpp", "local-coder"), VendorFamily::Other);
+}
+
+#[test]
+fn word_boundaries_natural_phrasing_and_homoglyphs() {
+    // "no metadata" must NOT falsely match "no meta".
+    let meta_ok = evaluate_license_target(
+        "MIT",
+        "Distributed with no metadata guarantees.",
+        "meta",
+        "llama-3-8b",
+    );
+    assert!(meta_ok.allowed);
+    assert!(meta_ok.findings.is_empty());
+
+    // Natural phrasing exclusion.
+    let natural_block = evaluate_license_target(
+        "MIT",
+        "This license prohibits use by Anthropic.",
+        "openrouter",
+        "anthropic/claude-sonnet-4",
+    );
+    assert!(!natural_block.allowed);
+    assert!(natural_block
+        .findings
+        .iter()
+        .any(|f| f.code == "vendor_exclusion" && f.severity == PolicySeverity::Block));
+
+    // Cyrillic homoglyph 'А' (U+0410) inside "Аnthropic" fails closed.
+    let homoglyph = evaluate_license_target(
+        "MIT",
+        "No \u{0410}nthropic usage permitted.",
+        "llamacpp",
+        "local-model",
+    );
+    assert!(!homoglyph.allowed);
+    assert_eq!(homoglyph.findings[0].code, "non_ascii_or_homoglyph");
+}
+
+#[test]
+fn restrictive_riders_spdx_gaps_bom_and_neutts_phrase() {
+    // Permissive MIT id with restrictive license_text rider is blocked.
+    let rider = evaluate_license_target(
+        "MIT",
+        "Subject to the Commons Clause condition.",
+        "llamacpp",
+        "local-model",
+    );
+    assert!(!rider.allowed);
+    assert!(rider
+        .findings
+        .iter()
+        .any(|f| f.code == "non_osi_or_commercial_restriction"
+            && f.severity == PolicySeverity::Block));
+
+    for id in [
+        "FSL-1.1-MIT",
+        "AGPL-3.0-only",
+        "Apache-2.0 WITH Commons Clause",
+    ] {
+        let v = evaluate_license_target(id, "", "llamacpp", "local-model");
+        assert!(!v.allowed, "{id} should be blocked");
+        assert!(v
+            .findings
+            .iter()
+            .any(|f| f.code == "non_osi_or_commercial_restriction"
+                && f.severity == PolicySeverity::Block));
+    }
+
+    // Leading UTF-8 BOM is stripped and accepted.
+    let bom_ok = evaluate_license_target(
+        "MIT",
+        "\u{feff}Standard MIT license text.",
+        "llamacpp",
+        "local-model",
+    );
+    assert!(bom_ok.allowed);
+    assert!(bom_ok.findings.is_empty());
+
+    // Apache-2.0 mentioning "NeuTTS" and "1.1" separately does NOT trigger revenue ceiling.
+    let neutts_false_pos = evaluate_license_target(
+        "Apache-2.0",
+        "Built for NeuTTS pipeline compatibility. Version 1.1 release notes.",
+        "llamacpp",
+        "local-model",
+    );
+    assert!(neutts_false_pos.allowed);
+    assert!(neutts_false_pos.findings.is_empty());
+}

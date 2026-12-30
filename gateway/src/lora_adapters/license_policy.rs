@@ -59,35 +59,66 @@ fn matches_model_token(model: &str, prefix: &str) -> bool {
     }
 }
 
+fn is_gpt_numeric(model: &str) -> bool {
+    match model.strip_prefix("gpt") {
+        Some(rest) => rest.as_bytes().first().is_some_and(u8::is_ascii_digit),
+        None => false,
+    }
+}
+
 /// Infer the vendor family from the target provider and model identifiers.
 ///
-/// Care is taken with local runtimes and short prefixes (for example,
-/// `"ollama"` is not `OpenAi`, and `"llamacpp"` provider is not `Meta`).
+/// Inspects both the full normalized model string (handling router/org/Bedrock
+/// prefixes like `anthropic/claude-...`, `us.anthropic.claude-...`,
+/// `meta-llama/...`) and its last `/` segment. Keeps local runtimes such as
+/// `"ollama"` and `"llamacpp"` mapped to `VendorFamily::Other` unless the
+/// model identifier itself names a hosted vendor.
 pub fn infer_vendor(target_provider: &str, target_model: &str) -> VendorFamily {
     let provider = target_provider.trim().to_ascii_lowercase();
     let model = target_model.trim().to_ascii_lowercase();
+    let leaf = model.rsplit('/').next().unwrap_or(&model);
 
-    if provider == "anthropic" || model.starts_with("claude") {
+    if provider == "anthropic"
+        || provider == "claude"
+        || model.starts_with("anthropic/")
+        || model.starts_with("anthropic.")
+        || model.contains(".anthropic.")
+        || leaf.starts_with("claude")
+    {
         return VendorFamily::Anthropic;
     }
     if provider == "openai"
-        || model.starts_with("gpt-")
-        || model.starts_with("gpt4")
-        || matches_model_token(&model, "o1")
-        || matches_model_token(&model, "o3")
-        || matches_model_token(&model, "o4")
+        || model.starts_with("openai/")
+        || model.starts_with("openai.")
+        || model.contains(".openai.")
+        || leaf.starts_with("gpt-")
+        || is_gpt_numeric(leaf)
+        || leaf.starts_with("chatgpt-")
+        || matches_model_token(leaf, "o1")
+        || matches_model_token(leaf, "o3")
+        || matches_model_token(leaf, "o4")
     {
         return VendorFamily::OpenAi;
     }
-    if provider == "google" || provider == "gemini" || model.starts_with("gemini") {
+    if provider == "google"
+        || provider == "gemini"
+        || model.starts_with("google/")
+        || model.starts_with("google.")
+        || model.contains(".google.")
+        || leaf.starts_with("gemini")
+    {
         return VendorFamily::Google;
     }
     if provider == "meta"
-        || model == "llama"
-        || model.starts_with("llama-")
-        || model.starts_with("llama2")
-        || model.starts_with("llama3")
-        || model.starts_with("llama4")
+        || model.starts_with("meta-llama/")
+        || model.starts_with("meta/")
+        || model.starts_with("meta.")
+        || model.contains(".meta.")
+        || leaf == "llama"
+        || leaf.starts_with("llama-")
+        || leaf.starts_with("llama2")
+        || leaf.starts_with("llama3")
+        || leaf.starts_with("llama4")
     {
         return VendorFamily::Meta;
     }
@@ -117,11 +148,12 @@ fn normalize_words(s: &str) -> String {
     out
 }
 
+/// Word-boundary-safe phrase match over `normalize_words` output.
 fn contains_phrase(haystack: &str, phrase: &str) -> bool {
     if haystack.is_empty() || phrase.is_empty() {
         return false;
     }
-    haystack.split_whitespace().collect::<Vec<_>>().join(" ").contains(phrase)
+    format!(" {haystack} ").contains(&format!(" {phrase} "))
 }
 
 fn has_hidden_or_control_line(s: &str) -> bool {
@@ -133,19 +165,39 @@ fn has_hidden_or_control_text(s: &str) -> bool {
         .any(|c| !matches!(c, '\n' | '\r' | '\t') && (c.is_control() || is_hidden_char(c)))
 }
 
-fn is_non_osi_or_commercial_restricted(license_id: &str) -> bool {
-    let id = license_id.trim().to_ascii_lowercase();
-    let blocked = [
-        "busl",
-        "commons-clause",
-        "mitnc",
-        "cc-by-nc",
-        "non-commercial",
+fn has_mixed_script_word(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        let has_ascii = word.chars().any(|c| c.is_ascii_alphanumeric());
+        let has_non_ascii = word.chars().any(|c| !c.is_ascii());
+        has_ascii && has_non_ascii
+    })
+}
+
+fn is_non_osi_or_commercial_restricted(norm_id: &str, norm_text: &str) -> bool {
+    const BLOCKED: &[&str] = &[
+        "business source license",
+        "commons clause",
+        "non commercial",
         "noncommercial",
+        "functional source license",
+        "server side public license",
+        "elastic license",
+        "for research use only",
+        "busl",
+        "fsl",
+        "polyform",
+        "mitnc",
+        "cc by nc",
+        "cc by nd",
         "sspl",
-        "elastic-2.0",
+        "licenseref",
+        "elastic",
+        "agpl",
+        "gpl",
     ];
-    blocked.iter().any(|needle| id.contains(needle))
+    BLOCKED
+        .iter()
+        .any(|needle| contains_phrase(norm_id, needle) || contains_phrase(norm_text, needle))
 }
 
 fn check_vendor_exclusion(
@@ -158,26 +210,50 @@ fn check_vendor_exclusion(
             "no anthropic",
             "loyal puli",
             "excludes anthropic",
+            "exclude anthropic",
             "prohibits anthropic",
+            "prohibits use by anthropic",
+            "may not be used by anthropic",
             "excluding anthropic",
+            "anthropic is excluded",
+            "not for anthropic",
+            "excluded entity anthropic",
         ],
         VendorFamily::OpenAi => &[
             "no openai",
             "excludes openai",
+            "exclude openai",
             "prohibits openai",
+            "prohibits use by openai",
+            "may not be used by openai",
             "excluding openai",
+            "openai is excluded",
+            "not for openai",
+            "excluded entity openai",
         ],
         VendorFamily::Google => &[
             "no google",
             "excludes google",
+            "exclude google",
             "prohibits google",
+            "prohibits use by google",
+            "may not be used by google",
             "excluding google",
+            "google is excluded",
+            "not for google",
+            "excluded entity google",
         ],
         VendorFamily::Meta => &[
             "no meta",
             "excludes meta",
+            "exclude meta",
             "prohibits meta",
+            "prohibits use by meta",
+            "may not be used by meta",
             "excluding meta",
+            "meta is excluded",
+            "not for meta",
+            "excluded entity meta",
         ],
         VendorFamily::Other => return None,
     };
@@ -195,8 +271,10 @@ pub fn evaluate_license_target(
     target_provider: &str,
     target_model: &str,
 ) -> PolicyVerdict {
+    let clean_license_text = license_text.strip_prefix('\u{feff}').unwrap_or(license_text);
+
     if has_hidden_or_control_line(license_id)
-        || has_hidden_or_control_text(license_text)
+        || has_hidden_or_control_text(clean_license_text)
         || has_hidden_or_control_line(target_provider)
         || has_hidden_or_control_line(target_model)
     {
@@ -210,10 +288,25 @@ pub fn evaluate_license_target(
         }]);
     }
 
+    if !license_id.is_ascii()
+        || !target_provider.is_ascii()
+        || !target_model.is_ascii()
+        || has_mixed_script_word(clean_license_text)
+    {
+        return PolicyVerdict::from_findings(vec![PolicyFinding {
+            code: "non_ascii_or_homoglyph",
+            severity: PolicySeverity::Block,
+            message: "Non-ASCII identifier or mixed-script homoglyph word detected in license or target input."
+                .into(),
+            revenue_ceiling_usd: None,
+            requires_security_review: false,
+        }]);
+    }
+
     let mut findings = Vec::new();
     let vendor = infer_vendor(target_provider, target_model);
     let norm_id = normalize_words(license_id);
-    let norm_text = normalize_words(license_text);
+    let norm_text = normalize_words(clean_license_text);
 
     if let Some(matched) = check_vendor_exclusion(vendor, &norm_id, &norm_text) {
         findings.push(PolicyFinding {
@@ -228,14 +321,9 @@ pub fn evaluate_license_target(
         });
     }
 
-    let lower_id = license_id.trim().to_ascii_lowercase();
-    let lower_text = license_text.to_ascii_lowercase();
-    let mentions_neutts = lower_id.contains("neutts") || lower_text.contains("neutts");
-    let mentions_neutts_ver = lower_id.contains("1.1")
-        || lower_text.contains("1.1")
-        || lower_id.contains("open license")
-        || lower_text.contains("open license");
-    if mentions_neutts && mentions_neutts_ver {
+    if contains_phrase(&norm_id, "neutts open license")
+        || contains_phrase(&norm_text, "neutts open license")
+    {
         findings.push(PolicyFinding {
             code: "revenue_ceiling",
             severity: PolicySeverity::Warn,
@@ -245,6 +333,8 @@ pub fn evaluate_license_target(
         });
     }
 
+    let lower_id = license_id.trim().to_ascii_lowercase();
+    let lower_text = clean_license_text.to_ascii_lowercase();
     if lower_id.contains("glm-5.4")
         || lower_id.contains("glm 5.4")
         || lower_text.contains("glm-5.4")
@@ -260,7 +350,7 @@ pub fn evaluate_license_target(
         });
     }
 
-    if is_non_osi_or_commercial_restricted(license_id) {
+    if is_non_osi_or_commercial_restricted(&norm_id, &norm_text) {
         findings.push(PolicyFinding {
             code: "non_osi_or_commercial_restriction",
             severity: PolicySeverity::Block,
