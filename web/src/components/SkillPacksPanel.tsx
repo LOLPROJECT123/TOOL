@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 import {
+  formatLicenseBasisChangeNote,
   formatLicenseChangeNotice,
   hasVersionLicenseChanged,
   summarizeLicenseHistory,
@@ -23,6 +24,7 @@ interface VersionSummary {
   commit: string;
   license: string;
   license_changed_from_active?: boolean;
+  license_basis_changed?: boolean;
 }
 
 interface Skill {
@@ -61,10 +63,12 @@ interface Detail {
   files: { path: string; size: number; body: string }[];
   changes: {
     against_version_id: string | null;
+    baseline_version_no?: number | null;
     added: string[];
     removed: string[];
     changed: string[];
     license_changed?: boolean;
+    license_basis_changed?: boolean;
     previous_license?: string | null;
     previous_license_basis?: string | null;
   };
@@ -360,9 +364,17 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
     const skill = skills.find((s) => s.name === d.name);
     const activeNo = skill?.versions.find((v) => v.id === skill.active_version_id)?.version_no;
     const goingBack = activeNo !== undefined && d.version_no < activeNo;
-    const licenseNotice = hasVersionLicenseChanged(d.changes)
-      ? formatLicenseChangeNotice(d.license, d.changes.previous_license, d.changes.previous_license_basis)
-      : null;
+    const licenseNotice =
+      !d.active && hasVersionLicenseChanged(d.changes)
+        ? formatLicenseChangeNotice(d.license, d.changes.previous_license, d.changes.previous_license_basis, {
+            currentVersionNo: d.version_no,
+            baselineVersionNo: d.changes.baseline_version_no,
+          })
+        : null;
+    const licenseBasisNote =
+      !d.active && !hasVersionLicenseChanged(d.changes)
+        ? formatLicenseBasisChangeNote(d.license_basis, d.changes.previous_license_basis, d.changes.license_basis_changed)
+        : null;
     const licenseHistory = d.license_history
       ? [...d.license_history].sort((a, b) => a.version_no - b.version_no)
       : [];
@@ -393,6 +405,9 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
           <div style={{ ...warning, margin: '8px 0', fontWeight: 600 }} role="alert">
             {licenseNotice}
           </div>
+        )}
+        {licenseBasisNote && (
+          <div style={{ ...small, margin: '6px 0' }}>{licenseBasisNote}</div>
         )}
         {d.changes.against_version_id && !d.active && (
           <p>

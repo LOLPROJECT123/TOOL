@@ -2836,3 +2836,75 @@ async fn license_history_falls_back_to_preceding_version_when_none_active() {
     assert_eq!(hist[0]["state"], json!("rejected"));
     assert_eq!(hist[1]["state"], json!("candidate"));
 }
+
+#[tokio::test]
+async fn license_history_prefers_preceding_approved_over_rejected_intermediate() {
+    let e = env();
+    let repo = Repo::new(&e, "lic-skiprej");
+    let c1 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-skiprej", "v1")), ("LICENSE", MIT)]);
+    let c2 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-skiprej", "v2")), ("LICENSE", APACHE)]);
+    let c3 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-skiprej", "v3")), ("LICENSE", APACHE)]);
+
+    // v1 approved (not active), v2 rejected with Apache-2.0, v3 candidate with Apache-2.0.
+    let v1 = import_ok(&e, "lic-skiprej", &c1, "skill").await;
+    let (st, _) = decide(&e, &v1, "approve").await;
+    assert_eq!(st, StatusCode::OK);
+
+    let v2 = import_ok(&e, "lic-skiprej", &c2, "skill").await;
+    let (st, _) = decide(&e, &v2, "reject").await;
+    assert_eq!(st, StatusCode::OK);
+
+    let v3 = import_ok(&e, "lic-skiprej", &c3, "skill").await;
+
+    // Must compare v3 against v1 (last approved), NOT v2 (rejected).
+    assert_eq!(v3["changes"]["baseline_version_no"], json!(1));
+    assert_eq!(v3["changes"]["license_changed"], json!(true));
+    assert_eq!(v3["changes"]["previous_license"], json!("MIT"));
+    assert_eq!(v3["changes"]["previous_license_basis"], v1["license_basis"]);
+}
+
+#[tokio::test]
+async fn license_history_populates_baseline_version_no_for_rollback() {
+    let e = env();
+    let repo = Repo::new(&e, "lic-rb");
+    let c1 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-rb", "v1")), ("LICENSE", MIT)]);
+    let c2 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-rb", "v2")), ("LICENSE", APACHE)]);
+
+    let v1 = import_ok(&e, "lic-rb", &c1, "skill").await;
+    let (st, _) = decide(&e, &v1, "approve").await;
+    assert_eq!(st, StatusCode::OK);
+
+    let v2 = import_ok(&e, "lic-rb", &c2, "skill").await;
+    approve_and_activate(&e, &v2).await;
+
+    let v1_detail = version_of(&e, v1["id"].as_str().unwrap()).await;
+    assert_eq!(v1_detail["changes"]["baseline_version_no"], json!(2));
+    assert_eq!(v1_detail["changes"]["license_changed"], json!(true));
+    assert_eq!(v1_detail["changes"]["previous_license"], json!("Apache-2.0"));
+}
+
+#[tokio::test]
+async fn license_history_tracks_license_basis_changed() {
+    let e = env();
+    let repo = Repo::new(&e, "lic-basis");
+    let c1 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-basis", "v1")), ("LICENSE", MIT)]);
+    let c2 = repo.commit(&[("skill/SKILL.md", &skill_md("lic-basis", "v2")), ("skill/LICENSE", MIT)]);
+
+    let v1 = import_ok(&e, "lic-basis", &c1, "skill").await;
+    approve_and_activate(&e, &v1).await;
+    let v2 = import_ok(&e, "lic-basis", &c2, "skill").await;
+
+    assert_eq!(v2["changes"]["license_changed"], json!(false));
+    assert_eq!(v2["changes"]["license_basis_changed"], json!(true));
+    assert_eq!(v2["changes"]["previous_license_basis"], json!("repository license file LICENSE"));
+    assert_eq!(v2["license_basis"], json!("license file LICENSE"));
+
+    let skill = list_skill(&e, "lic-basis").await;
+    let vers = skill["versions"].as_array().unwrap();
+    let v1_list = vers.iter().find(|x| x["id"] == v1["id"]).unwrap();
+    let v2_list = vers.iter().find(|x| x["id"] == v2["id"]).unwrap();
+    assert_eq!(v1_list["license_changed_from_active"], json!(false));
+    assert_eq!(v1_list["license_basis_changed"], json!(false));
+    assert_eq!(v2_list["license_changed_from_active"], json!(false));
+    assert_eq!(v2_list["license_basis_changed"], json!(true));
+}

@@ -36,10 +36,16 @@ export function hasVersionLicenseChanged(
   return changes?.license_changed === true;
 }
 
+export interface LicenseChangeNoticeOptions {
+  currentVersionNo?: number;
+  baselineVersionNo?: number | null;
+}
+
 export function formatLicenseChangeNotice(
   current: string,
   previous: string | null | undefined,
   previousBasis?: string | null,
+  options?: LicenseChangeNoticeOptions,
 ): string | null {
   if (!previous) return null;
   const prevTrimmed = previous.trim();
@@ -49,7 +55,28 @@ export function formatLicenseChangeNotice(
   }
   const basis = previousBasis?.trim();
   const prevLabel = basis ? `${prevTrimmed} (${basis})` : prevTrimmed;
+  if (
+    options?.currentVersionNo !== undefined &&
+    options.baselineVersionNo != null &&
+    options.currentVersionNo < options.baselineVersionNo
+  ) {
+    return `License differs from the active version (v${options.baselineVersionNo}: ${prevLabel} → this version: ${currTrimmed}).`;
+  }
   return `License changed from ${prevLabel} to ${currTrimmed}. Review the updated license before approving or using this version.`;
+}
+
+export function formatLicenseBasisChangeNote(
+  currentBasis: string,
+  previousBasis: string | null | undefined,
+  licenseBasisChanged?: boolean,
+): string | null {
+  if (licenseBasisChanged !== true || !previousBasis) return null;
+  const prevTrimmed = previousBasis.trim();
+  const currTrimmed = currentBasis.trim();
+  if (!prevTrimmed || normLicense(prevTrimmed) === normLicense(currTrimmed)) {
+    return null;
+  }
+  return `License source/basis changed from ${prevTrimmed} to ${currTrimmed}.`;
 }
 
 export function summarizeLicenseHistory(

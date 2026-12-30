@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { button, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 import {
+  formatLicenseBasisChangeNote,
   formatLicenseChangeNotice,
   hasVersionLicenseChanged,
   summarizeLicenseHistory,
@@ -60,6 +61,30 @@ describe('formatLicenseChangeNotice', () => {
     assert.equal(
       blankBasis,
       'License changed from MIT to ISC. Review the updated license before approving or using this version.',
+    );
+  });
+
+  it('uses rollback wording when viewing an older version than the active baseline', () => {
+    const rollback = formatLicenseChangeNotice('MIT', 'Apache-2.0', 'license file LICENSE', {
+      currentVersionNo: 1,
+      baselineVersionNo: 2,
+    });
+    assert.equal(
+      rollback,
+      'License differs from the active version (v2: Apache-2.0 (license file LICENSE) → this version: MIT).',
+    );
+  });
+});
+
+describe('formatLicenseBasisChangeNote', () => {
+  it('reports basis change only when flag is true and bases differ case-insensitively', () => {
+    assert.equal(formatLicenseBasisChangeNote('license file LICENSE', 'repository license file LICENSE', false), null);
+    assert.equal(formatLicenseBasisChangeNote('license file LICENSE', 'repository license file LICENSE', undefined), null);
+    assert.equal(formatLicenseBasisChangeNote('license file LICENSE', '  LICENSE FILE LICENSE ', true), null);
+    assert.equal(formatLicenseBasisChangeNote('license file LICENSE', null, true), null);
+    assert.equal(
+      formatLicenseBasisChangeNote('license file LICENSE', 'repository license file LICENSE', true),
+      'License source/basis changed from repository license file LICENSE to license file LICENSE.',
     );
   });
 });
@@ -231,5 +256,148 @@ describe('SkillPacksPanel license alerts and history', () => {
 
     assert.doesNotMatch(text, /License changed/);
     assert.doesNotMatch(text, /Per-version license history/);
+  });
+
+  it('suppresses alert banner when active and shows rollback/basis wording when inactive', async () => {
+    const v1 = {
+      id: 'v1',
+      version_no: 1,
+      state: 'approved',
+      blocked: false,
+      block_count: 0,
+      warn_count: 0,
+      description: 'Older',
+      commit: '1111111111abcdef',
+      license: 'MIT',
+      license_changed_from_active: true,
+    };
+    const v2 = {
+      id: 'v2',
+      version_no: 2,
+      state: 'approved',
+      blocked: false,
+      block_count: 0,
+      warn_count: 0,
+      description: 'Active',
+      commit: '2222222222abcdef',
+      license: 'Apache-2.0',
+      license_changed_from_active: false,
+    };
+    const v3 = {
+      id: 'v3',
+      version_no: 3,
+      state: 'candidate',
+      blocked: false,
+      block_count: 0,
+      warn_count: 0,
+      description: 'Basis shifted',
+      commit: '3333333333abcdef',
+      license: 'Apache-2.0',
+      license_changed_from_active: false,
+      license_basis_changed: true,
+    };
+
+    gateway({
+      'GET /api/skill-packs': () => ({ skills: [{ name: 'tidy', approx_tokens: 10, active_version_id: 'v2', versions: [v3, v2, v1] }] }),
+      'GET /api/skill-packs/versions/v2': () => ({
+        ...v2,
+        name: 'tidy',
+        active: true,
+        source_repo: 'repo',
+        source_path: 'skill',
+        license_basis: 'license file LICENSE',
+        content_sha256: 'aaa',
+        findings_sha256: 'bbb',
+        findings: [],
+        origin: 'third_party',
+        approx_tokens: 10,
+        files: [],
+        changes: {
+          against_version_id: 'v2',
+          baseline_version_no: 1,
+          added: [],
+          removed: [],
+          changed: [],
+          license_changed: true,
+          previous_license: 'MIT',
+          previous_license_basis: 'repository license file LICENSE',
+        },
+        license_history: [
+          entry(1, 'MIT', { id: 'v1', commit: '1111111111abcdef', license_basis: 'repository license file LICENSE' }),
+          entry(2, 'Apache-2.0', { id: 'v2', commit: '2222222222abcdef', license_basis: 'license file LICENSE' }),
+        ],
+      }),
+      'GET /api/skill-packs/versions/v1': () => ({
+        ...v1,
+        name: 'tidy',
+        active: false,
+        source_repo: 'repo',
+        source_path: 'skill',
+        license_basis: 'repository license file LICENSE',
+        content_sha256: 'aaa',
+        findings_sha256: 'bbb',
+        findings: [],
+        origin: 'third_party',
+        approx_tokens: 10,
+        files: [],
+        changes: {
+          against_version_id: 'v2',
+          baseline_version_no: 2,
+          added: [],
+          removed: [],
+          changed: [],
+          license_changed: true,
+          previous_license: 'Apache-2.0',
+          previous_license_basis: 'license file LICENSE',
+        },
+        license_history: [],
+      }),
+      'GET /api/skill-packs/versions/v3': () => ({
+        ...v3,
+        name: 'tidy',
+        active: false,
+        source_repo: 'repo',
+        source_path: 'skill',
+        license_basis: 'license file LICENSE',
+        content_sha256: 'aaa',
+        findings_sha256: 'bbb',
+        findings: [],
+        origin: 'third_party',
+        approx_tokens: 10,
+        files: [],
+        changes: {
+          against_version_id: 'v2',
+          baseline_version_no: 2,
+          added: [],
+          removed: [],
+          changed: [],
+          license_changed: false,
+          license_basis_changed: true,
+          previous_license: 'Apache-2.0',
+          previous_license_basis: 'repository license file LICENSE',
+        },
+        license_history: [],
+      }),
+      'GET /api/skill-packs/versions/v2/benchmark-runs': () => ({ runs: [], unreadable: 0, more: false }),
+      'GET /api/skill-packs/versions/v1/benchmark-runs': () => ({ runs: [], unreadable: 0, more: false }),
+      'GET /api/skill-packs/versions/v3/benchmark-runs': () => ({ runs: [], unreadable: 0, more: false }),
+    });
+
+    const screen = mount(SkillPacksPanel, { activeSessionId: null });
+    button(await screen.settle(), 'Version 2').props.onClick();
+    const activeText = words(await screen.settle());
+    assert.doesNotMatch(activeText, /Review the updated license before approving/);
+    assert.doesNotMatch(activeText, /License differs from the active version/);
+    assert.match(activeText, /Per-version license history \(2\)/);
+
+    button(await screen.settle(), 'Version 1').props.onClick();
+    const rollbackText = words(await screen.settle());
+    assert.match(rollbackText, /License differs from the active version \(v2: Apache-2\.0 \(license file LICENSE\) → this version: MIT\)\./);
+
+    button(await screen.settle(), 'Version 3').props.onClick();
+    const basisText = words(await screen.settle());
+    screen.unmount();
+    assert.match(basisText, /License source\/basis changed from repository license file LICENSE to license file LICENSE\./);
+    assert.doesNotMatch(basisText, /Review the updated license before approving/);
   });
 });
