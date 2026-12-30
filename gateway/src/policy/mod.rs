@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+pub mod plan_guard;
+#[cfg(test)]
+mod plan_guard_tests;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HighStakesDomain {
