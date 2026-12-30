@@ -40,7 +40,8 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             cache_write_tokens INTEGER,
             prefix_status TEXT,
             prefix_index INTEGER,
-            prefix_reason TEXT
+            prefix_reason TEXT,
+            prefix_sha256 TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_context_requests_session ON context_requests(session_id, user_seq);
         -- The Context tab reads one chat's audit rows by time.
@@ -56,6 +57,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         ("declined", "INTEGER NOT NULL DEFAULT 0"),
         ("decline_category", "TEXT"),
         ("cut_off", "INTEGER NOT NULL DEFAULT 0"),
+        ("prefix_sha256", "TEXT"),
     ] {
         let exists: bool =
             conn.prepare("SELECT 1 FROM pragma_table_info('context_requests') WHERE name = ?1")?.exists(params![col])?;
@@ -124,8 +126,8 @@ pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
             "INSERT INTO context_requests (session_id, user_seq, created_at, provider, model_asked, model_served,
                 context_limit, parts_json, total_bytes, adds_up, summary_seqs, replied, input_tokens,
                 cached_tokens, cache_write_tokens, prefix_status, prefix_index, prefix_reason, limit_stated, format,
-                served_tracked, declined, decline_category, cut_off)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1, ?21, ?22, ?23)",
+                served_tracked, declined, decline_category, cut_off, prefix_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1, ?21, ?22, ?23, ?24)",
             params![
                 r.session_id,
                 r.user_seq,
@@ -150,6 +152,7 @@ pub fn insert(db: &Database, r: &NewRequest, max_rows: i64) -> Result<()> {
                 r.declined,
                 r.decline_category,
                 r.cut_off,
+                r.composition.prefix_sha256,
             ],
         )?;
         Ok(())
@@ -188,6 +191,8 @@ pub struct RequestRow {
     pub prefix_status: Option<String>,
     pub prefix_index: Option<i64>,
     pub prefix_reason: Option<String>,
+    /// Opaque SHA-256 hex digest of the leading static parts.
+    pub prefix_sha256: Option<String>,
     /// A first request after an earlier one that was compared: the gateway
     /// restarted (or forgot this chat), so there was nothing to compare with.
     pub after_restart: bool,
@@ -197,7 +202,8 @@ const COLS: &str = "user_seq, created_at, provider, model_asked, model_served, c
     total_bytes, adds_up, replied, input_tokens, cached_tokens, cache_write_tokens, prefix_status,
     prefix_index, prefix_reason,
     EXISTS(SELECT 1 FROM context_requests e WHERE e.session_id = r.session_id AND e.id < r.id
-        AND e.prefix_status IS NOT NULL), limit_stated, format, served_tracked, declined, decline_category, cut_off";
+        AND e.prefix_status IS NOT NULL), limit_stated, format, served_tracked, declined, decline_category, cut_off,
+    prefix_sha256";
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
     let status: Option<String> = r.get(13)?;
@@ -230,6 +236,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
         prefix_status: status,
         prefix_index: r.get(14)?,
         prefix_reason: r.get(15)?,
+        prefix_sha256: r.get(23)?,
     })
 }
 

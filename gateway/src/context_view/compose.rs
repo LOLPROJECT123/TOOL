@@ -12,6 +12,7 @@ use anyhow::Result;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// Fixed labels; nothing else is ever stored as a part name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -66,6 +67,10 @@ pub struct Composition {
     pub adds_up: bool,
     /// Event numbers of the tucked-away summaries in this request.
     pub summary_seqs: Vec<i64>,
+    /// Lowercase SHA-256 hex digest of the leading static parts
+    /// (`BaseInstructions`, `Preamble`, `Skills`, `Notes`), length-prefixed
+    /// and NUL-delimited. `None` when none of those static parts are present.
+    pub prefix_sha256: Option<String>,
 }
 
 /// The same rule of thumb as `providers::approx_tokens`, from a length.
@@ -90,7 +95,78 @@ pub fn finish(pieces: &[(Part, u64)], total_bytes: u64, summary_seqs: Vec<i64>) 
         total_bytes,
         adds_up: sum == total_bytes,
         summary_seqs,
+        prefix_sha256: None,
     }
+}
+
+fn part_label(part: Part) -> &'static str {
+    match part {
+        Part::BaseInstructions => "base_instructions",
+        Part::Preamble => "preamble",
+        Part::Skills => "skills",
+        Part::Notes => "notes",
+        Part::Summaries => "summaries",
+        Part::ToolPointers => "tool_pointers",
+        Part::EarlierUser => "earlier_user",
+        Part::EarlierReplies => "earlier_replies",
+        Part::ToolOutput => "tool_output",
+        Part::CurrentMessage => "current_message",
+        Part::Other => "other",
+    }
+}
+
+fn is_static_prefix_part(part: Part) -> bool {
+    matches!(part, Part::BaseInstructions | Part::Preamble | Part::Skills | Part::Notes)
+}
+
+/// Computes a lowercase SHA-256 hex digest of the leading static parts
+/// (`BaseInstructions`, `Preamble`, `Skills`, `Notes`) using length-prefixed,
+/// NUL-delimited framing so moving text between parts produces a different hash.
+/// Returns `None` when no static prefix parts are supplied.
+pub fn compute_prefix_sha256(parts: &[(Part, &[u8])]) -> Option<String> {
+    let mut hasher = Sha256::new();
+    let mut any = false;
+    for (part, bytes) in parts {
+        if !is_static_prefix_part(*part) {
+            continue;
+        }
+        any = true;
+        hasher.update(part_label(*part).as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(b"\0");
+        hasher.update(bytes);
+        hasher.update(b"\0");
+    }
+    if !any {
+        return None;
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn prefix_digest(base: &str, messages: &[ChatMessage], kinds: &[Vec<(Part, u64)>]) -> Option<String> {
+    let mut static_parts: Vec<(Part, &[u8])> = Vec::new();
+    if !base.is_empty() {
+        static_parts.push((Part::BaseInstructions, base.as_bytes()));
+    }
+    for (m, segments) in messages.iter().zip(kinds) {
+        let mut offset = 0usize;
+        let raw = m.content.as_bytes();
+        for (part, len) in segments {
+            let end = offset.saturating_add(*len as usize).min(raw.len());
+            if is_static_prefix_part(*part) {
+                static_parts.push((*part, &raw[offset..end]));
+            }
+            offset = end;
+        }
+    }
+    compute_prefix_sha256(&static_parts)
 }
 
 /// One event of the history: enough to name its part, without its text.
@@ -280,5 +356,8 @@ pub fn compose(
     let events = history_events(db, session_id, sent.messages.len())?;
     let (kinds, summaries) = classify(&sent.messages, injected, &events, &user_event.id);
     let (pieces, total) = lay_out(&sent, history, &kinds);
-    Ok(finish(&pieces, total, summaries))
+    let base = crate::providers::explanation_system_prompt(&sent.explanation_level);
+    let mut comp = finish(&pieces, total, summaries);
+    comp.prefix_sha256 = prefix_digest(base, &sent.messages, &kinds);
+    Ok(comp)
 }

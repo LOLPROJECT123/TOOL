@@ -7,6 +7,8 @@ For the open chat, the Context tab shows what each request to the model was made
 - **Bytes** are measured on the message list that is sent, after truncation and secret redaction. They count message text, not the surrounding JSON.
 - **Tokens per part** are an estimate from the byte count.
 - **Input, cache read and cache write tokens** are the provider's figures, or "not reported".
+- **Cache hit ratio** (`cache_hit_ratio`) is `cached_tokens / input_tokens`, clamped to `0.0..=1.0` and rounded to 4 decimal places. It is `null` whenever the provider omitted cache read tokens, omitted input tokens, or reported `0` input tokens. Nothing is guessed or filled in as `0.0`.
+- **Prefix changed** (`prefix_changed`) compares the SHA-256 digest of a turn's leading static parts (base instructions, preamble, skills, and notes) against the immediately preceding recorded turn in the same chat, including across page boundaries. It is `null` for the first turn or when either turn is an older row without a digest, `false` when the digests match, and `true` when they differ. Only the opaque 64-character hex digest is stored; none of the prompt, instruction, preamble, skill, or note text is saved.
 - **Does not add up** means the parts and the separately measured total differ. Nothing is adjusted.
 - **Model named in the reply** is the name the provider sent back, shown beside the model you asked for. If the provider sent none, the tab says "answering model not reported". A longer dated name is shown as sent; TOOL does not call it a different model. Rows from earlier versions kept the name only when it differed.
 - **Declined** means the provider refused the request. No reply was kept, nothing was sent to another model, and only the provider's category is recorded.
@@ -31,7 +33,7 @@ A reply also keeps the size of the system text TOOL put in the request (the inst
 
 ## What is stored
 
-One row per request: sizes, counts, part labels, provider and model names, the refusal category if any, and reported usage. No prompt, reply, note, skill or file text.
+One row per request: sizes, counts, part labels, provider and model names, the refusal category if any, an opaque SHA-256 digest of the leading static parts, and reported usage. No prompt, reply, note, skill or file text.
 
 ## Limits
 

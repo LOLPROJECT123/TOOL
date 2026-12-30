@@ -103,6 +103,30 @@ fn copied_through(state: &AppState, session_id: &str) -> i64 {
 
 pub const COPIED: &str = "Copied from another chat. Actions are recorded there.";
 
+/// Whether this turn's static prefix digest differs from the immediately
+/// preceding turn's. `None` on the first turn or when either row lacks a hash.
+pub fn prefix_changed(request: Option<&store::RequestRow>, previous: Option<&store::RequestRow>) -> Option<bool> {
+    let curr = request?.prefix_sha256.as_deref()?;
+    let prev = previous?.prefix_sha256.as_deref()?;
+    Some(curr != prev)
+}
+
+/// Ratio of cached read tokens to input tokens, rounded to 4 decimal places.
+/// `None` unless the provider reported both `cached_tokens` and `input_tokens > 0`.
+pub fn cache_hit_ratio(request: Option<&store::RequestRow>) -> Option<f64> {
+    let r = request?;
+    let input = r.input_tokens?;
+    if input <= 0 {
+        return None;
+    }
+    let cached = r.cached_tokens?;
+    if cached < 0 {
+        return None;
+    }
+    let ratio = (cached as f64 / input as f64).clamp(0.0, 1.0);
+    Some((ratio * 10_000.0).round() / 10_000.0)
+}
+
 /// The database lock is taken for one step at a time, never for the page.
 pub fn turns_page(state: &AppState, sid: &str, before: i64, limit: i64, max_rows: i64) -> anyhow::Result<Value> {
     let db = &state.db;
@@ -148,6 +172,8 @@ pub fn turns_page(state: &AppState, sid: &str, before: i64, limit: i64, max_rows
         let (actions, more_actions) =
             if is_copy { (Vec::new(), false) } else { records.window(ts, until, now) };
         let note = if is_copy { Some(COPIED) } else { evidence::note_for(&actions) };
+        let prefix_changed = prefix_changed(request.as_ref(), previous.as_ref());
+        let cache_hit_ratio = cache_hit_ratio(request.as_ref());
         out.push(json!({
             "seq": seq,
             "at": ts,
@@ -155,6 +181,8 @@ pub fn turns_page(state: &AppState, sid: &str, before: i64, limit: i64, max_rows
             // a failed write).
             "request": request,
             "previous": previous,
+            "prefix_changed": prefix_changed,
+            "cache_hit_ratio": cache_hit_ratio,
             "note": note,
             "actions": actions,
             "more_actions": more_actions,

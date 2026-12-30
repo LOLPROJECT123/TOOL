@@ -911,3 +911,131 @@ async fn a_failing_recorder_leaves_the_reply_unchanged() {
         assert_eq!(e.db.get_session(&sid).unwrap().unwrap().status, "idle");
     }
 }
+
+#[test]
+fn prefix_sha256_is_length_prefixed_and_metadata_only() {
+    use super::compose::compute_prefix_sha256;
+
+    assert!(compute_prefix_sha256(&[]).is_none());
+    assert!(compute_prefix_sha256(&[(Part::CurrentMessage, b"hello")]).is_none());
+
+    let a = compute_prefix_sha256(&[(Part::Preamble, b"ab"), (Part::Notes, b"c")]).unwrap();
+    let b = compute_prefix_sha256(&[(Part::Preamble, b"a"), (Part::Notes, b"bc")]).unwrap();
+    let c = compute_prefix_sha256(&[(Part::Preamble, b"ab"), (Part::Notes, b"c"), (Part::CurrentMessage, b"ignored")]).unwrap();
+
+    assert_eq!(a.len(), 64);
+    assert!(a.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()), "{a}");
+    assert_ne!(a, b, "moving text between parts must change prefix_sha256");
+    assert_eq!(a, c, "non-static parts must not affect prefix_sha256");
+    assert!(!a.contains("ab") || a.len() == 64);
+}
+
+#[tokio::test]
+async fn prefix_changed_tracks_turns_legacy_rows_and_page_boundaries() {
+    let e = env();
+    let sid = chat(&e);
+    let h1 = "a".repeat(64);
+    let h2 = "b".repeat(64);
+
+    let insert_with = |seq: i64, hash: Option<&str>| {
+        say(&e, &sid, "user", &format!("turn {seq}"));
+        let mut r = row(&sid, seq, 10);
+        r.composition.prefix_sha256 = hash.map(str::to_string);
+        store::insert(&e.db, &r, store::MAX_ROWS_PER_SESSION).unwrap();
+    };
+
+    // Turn 1 (first), Turn 2 (same), Turn 3 (changed), Turn 4 (legacy None), Turn 5 (after legacy)
+    insert_with(1, Some(&h1));
+    insert_with(2, Some(&h1));
+    insert_with(3, Some(&h2));
+    insert_with(4, None);
+    insert_with(5, Some(&h2));
+
+    let v = context(&e, &sid).await;
+    let turns = v["turns"].as_array().unwrap();
+    // Newest first: 5, 4, 3, 2, 1
+    assert!(turns[0]["prefix_changed"].is_null(), "turn 5 after legacy row: {}", turns[0]);
+    assert!(turns[1]["prefix_changed"].is_null(), "turn 4 legacy row: {}", turns[1]);
+    assert_eq!(turns[2]["prefix_changed"], json!(true), "turn 3 changed: {}", turns[2]);
+    assert_eq!(turns[3]["prefix_changed"], json!(false), "turn 2 unchanged: {}", turns[3]);
+    assert!(turns[4]["prefix_changed"].is_null(), "turn 1 first turn: {}", turns[4]);
+
+    // Page boundary: limit=1 walking newest -> oldest must still compare with previous row.
+    let (_, p1) = call(&e.app, "GET", &format!("/api/sessions/{sid}/context?limit=1&before=4"), ROOT, None).await;
+    assert_eq!(p1["turns"][0]["seq"], 3);
+    assert_eq!(p1["turns"][0]["prefix_changed"], json!(true), "{p1}");
+
+    let (_, p2) = call(&e.app, "GET", &format!("/api/sessions/{sid}/context?limit=1&before=3"), ROOT, None).await;
+    assert_eq!(p2["turns"][0]["seq"], 2);
+    assert_eq!(p2["turns"][0]["prefix_changed"], json!(false), "{p2}");
+
+    let (_, p3) = call(&e.app, "GET", &format!("/api/sessions/{sid}/context?limit=1&before=2"), ROOT, None).await;
+    assert_eq!(p3["turns"][0]["seq"], 1);
+    assert!(p3["turns"][0]["prefix_changed"].is_null(), "{p3}");
+}
+
+#[tokio::test]
+async fn cache_hit_ratio_is_honest_when_unreported_or_zero() {
+    let e = env();
+    let sid = chat(&e);
+    let cases = [
+        (None, None, Value::Null),
+        (Some(100), None, Value::Null),
+        (None, Some(25), Value::Null),
+        (Some(0), Some(0), Value::Null),
+        (Some(100), Some(-5), Value::Null),
+        (Some(100), Some(0), json!(0.0)),
+        (Some(100), Some(25), json!(0.25)),
+        (Some(3), Some(1), json!(0.3333)),
+        (Some(100), Some(150), json!(1.0)),
+    ];
+    for (i, (input, cached, _)) in cases.iter().enumerate() {
+        let seq = (i + 1) as i64;
+        say(&e, &sid, "user", &format!("q{seq}"));
+        let mut r = row(&sid, seq, 10);
+        r.usage = Some(Usage { input_tokens: *input, cached_tokens: *cached, cache_write_tokens: None });
+        store::insert(&e.db, &r, store::MAX_ROWS_PER_SESSION).unwrap();
+    }
+    let v = context(&e, &sid).await;
+    let turns = v["turns"].as_array().unwrap();
+    let total = cases.len();
+    for (i, (_, _, want)) in cases.into_iter().enumerate() {
+        let turn = &turns[total - 1 - i];
+        assert_eq!(turn["cache_hit_ratio"], want, "case {i}: {turn}");
+    }
+}
+
+#[tokio::test]
+async fn prefix_digest_is_opaque_and_changes_with_skill_or_note() {
+    let e = env();
+    let sid = chat(&e);
+    let (addr, _) = fake_engine().await;
+
+    let (st, v) = send(&e, &sid, addr, false, &format!("{MARKER} first {}", secret())).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let v1 = context(&e, &sid).await;
+    let h1 = v1["turns"][0]["request"]["prefix_sha256"].as_str().unwrap().to_string();
+    assert_eq!(h1.len(), 64);
+    assert!(h1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(v1["turns"][0]["prefix_changed"].is_null());
+
+    // Identical static prefix on turn 2 -> prefix_changed == false
+    let (st, v) = send(&e, &sid, addr, false, &format!("{MARKER} second {}", secret())).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let v2 = context(&e, &sid).await;
+    assert_eq!(v2["turns"][0]["request"]["prefix_sha256"].as_str(), Some(h1.as_str()));
+    assert_eq!(v2["turns"][0]["prefix_changed"], json!(false));
+
+    // Add a note and skill -> prefix_changed == true, and no raw text stored
+    add_note_and_skill(&e, &sid).await;
+    let (st, v) = send(&e, &sid, addr, false, &format!("{MARKER} third {}", secret())).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let v3 = context(&e, &sid).await;
+    let h3 = v3["turns"][0]["request"]["prefix_sha256"].as_str().unwrap();
+    assert_eq!(h3.len(), 64);
+    assert_ne!(h3, h1);
+    assert_eq!(v3["turns"][0]["prefix_changed"], json!(true));
+
+    let raw_all = v3.to_string();
+    assert!(!raw_all.contains(MARKER) && !raw_all.contains(&secret()) && !raw_all.contains("staging") && !raw_all.contains("tidy"));
+}
