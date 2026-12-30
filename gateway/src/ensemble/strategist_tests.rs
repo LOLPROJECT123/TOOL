@@ -48,7 +48,7 @@ fn config_validation_enforces_bounds() {
 fn local_only_blocks_third_party_provider_case_insensitively() {
     let mut lp = StrategistLoop::new(default_config()).unwrap();
     let mut prop = local_proposal("summarize diff", 0);
-    prop.provider = "  OpenAI ".to_string();
+    prop.provider = "OpenAI".to_string();
 
     let err = lp.admit_step(&prop).unwrap_err();
     assert_eq!(err, StrategistError::LocalOnlyViolation("openai".to_string()));
@@ -57,16 +57,38 @@ fn local_only_blocks_third_party_provider_case_insensitively() {
 }
 
 #[test]
+fn local_only_fails_closed_on_unknown_cloud_providers() {
+    for provider in ["anthropic", "groq", "custom_cloud"] {
+        let mut lp = StrategistLoop::new(default_config()).unwrap();
+        let mut prop = local_proposal("summarize diff", 0);
+        prop.provider = provider.to_string();
+        assert_eq!(
+            lp.admit_step(&prop),
+            Err(StrategistError::LocalOnlyViolation(provider.to_string()))
+        );
+    }
+}
+
+#[test]
 fn self_verification_forbidden_on_admit_and_record_outcome() {
     let mut lp = StrategistLoop::new(default_config()).unwrap();
 
     // Case-insensitive match refused at admit_step
     let mut self_prop = local_proposal("edit file", 10);
-    self_prop.verifier_id = Some("  WORKER-A ".to_string());
+    self_prop.verifier_id = Some("WORKER-A".to_string());
     assert_eq!(
         lp.admit_step(&self_prop),
         Err(StrategistError::SelfVerificationForbidden)
     );
+    assert_eq!(lp.steps_executed(), 0);
+
+    // Missing verifier refused at admit_step when require_independent_verifier is true
+    let mut missing_prop = local_proposal("edit file", 10);
+    missing_prop.verifier_id = None;
+    assert!(matches!(
+        lp.admit_step(&missing_prop),
+        Err(StrategistError::InvalidProposal(_))
+    ));
     assert_eq!(lp.steps_executed(), 0);
 
     // Valid admit with independent verifier
@@ -82,12 +104,98 @@ fn self_verification_forbidden_on_admit_and_record_outcome() {
         lp.record_outcome(admitted.seq, StepOutcome::Passed, 10, Some("Worker-A")),
         Err(StrategistError::SelfVerificationForbidden)
     );
+    // Verifier swap refused on Passed; step remains pending
+    assert_eq!(
+        lp.record_outcome(admitted.seq, StepOutcome::Passed, 10, Some("verifier-c")),
+        Err(StrategistError::SelfVerificationForbidden)
+    );
     // Independent verifier succeeds
     let status = lp
         .record_outcome(admitted.seq, StepOutcome::Passed, 10, Some("verifier-b"))
         .unwrap();
     assert_eq!(status, LoopStatus::Running);
     assert_eq!(lp.spent_nano_usd(), 10);
+}
+
+#[test]
+fn unicode_case_pair_and_hidden_chars_rejected() {
+    let mut lp = StrategistLoop::new(default_config()).unwrap();
+
+    let mut unicode_self = local_proposal("edit file", 0);
+    unicode_self.worker_id = "worker-α".to_string();
+    unicode_self.verifier_id = Some("worker-Α".to_string());
+    assert_eq!(
+        lp.admit_step(&unicode_self),
+        Err(StrategistError::SelfVerificationForbidden)
+    );
+
+    let mut hidden_id = local_proposal("edit file", 0);
+    hidden_id.worker_id = "worker\u{200b}-a".to_string();
+    assert!(matches!(
+        lp.admit_step(&hidden_id),
+        Err(StrategistError::InvalidProposal(_))
+    ));
+
+    let mut padded_id = local_proposal("edit file", 0);
+    padded_id.provider = " ollama ".to_string();
+    assert!(matches!(
+        lp.admit_step(&padded_id),
+        Err(StrategistError::InvalidProposal(_))
+    ));
+}
+
+#[test]
+fn oversized_inputs_rejected_and_path_fingerprint_normalized() {
+    let mut lp = StrategistLoop::new(default_config()).unwrap();
+
+    let mut big_summary = local_proposal("ok", 0);
+    big_summary.action_summary = "a".repeat(MAX_ACTION_SUMMARY_BYTES + 1);
+    assert!(matches!(
+        lp.admit_step(&big_summary),
+        Err(StrategistError::InvalidProposal(_))
+    ));
+
+    let mut big_path = local_proposal("ok", 0);
+    big_path.target_files = vec!["a".repeat(MAX_TARGET_FILE_BYTES + 1)];
+    assert!(matches!(
+        lp.admit_step(&big_path),
+        Err(StrategistError::InvalidProposal(_))
+    ));
+
+    let mut p1 = local_proposal("patch", 0);
+    p1.target_files = vec!["./src//a.rs".to_string()];
+    let mut p2 = local_proposal("patch", 0);
+    p2.target_files = vec!["src/a.rs".to_string()];
+    assert_eq!(
+        StrategistLoop::compute_fingerprint(&p1),
+        StrategistLoop::compute_fingerprint(&p2)
+    );
+}
+
+#[test]
+fn budget_overshoot_preserves_prior_pause_reason() {
+    let mut cfg = default_config();
+    cfg.max_consecutive_failures = 1;
+    cfg.max_budget_nano_usd = 100;
+    let mut lp = StrategistLoop::new(cfg).unwrap();
+
+    let s1 = lp.admit_step(&local_proposal("fail and overshoot", 50)).unwrap();
+    let status = lp
+        .record_outcome(
+            s1.seq,
+            StepOutcome::Failed {
+                reason: "boom".to_string(),
+            },
+            150,
+            Some("verifier-b"),
+        )
+        .unwrap();
+    assert_eq!(
+        status,
+        LoopStatus::PausedForHuman {
+            reason: "consecutive_failures:1".to_string()
+        }
+    );
 }
 
 #[test]

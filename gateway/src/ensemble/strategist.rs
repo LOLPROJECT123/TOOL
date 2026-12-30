@@ -6,7 +6,10 @@
 //! Trace entries are redacted via [`crate::sandbox::redact_persisted`] and
 //! bounded by [`MAX_SUMMARY_BYTES`] and [`MAX_TRACE_EVENTS`].
 
-use crate::providers::is_third_party_api;
+#![cfg_attr(not(test), allow(dead_code))]
+
+use crate::pr_feedback::classify::is_hidden;
+use crate::runtime::small_window::is_local_provider;
 use crate::sandbox::redact_persisted;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +24,9 @@ pub const MAX_ALLOWED_STEPS: usize = 12;
 pub const MAX_ALLOWED_CONSECUTIVE_FAILURES: usize = 3;
 pub const MAX_TRACE_EVENTS: usize = 64;
 pub const MAX_TARGET_FILES: usize = 64;
+pub const MAX_TARGET_FILE_BYTES: usize = 1024;
+pub const MAX_ACTION_SUMMARY_BYTES: usize = 8192;
+pub const MAX_DETAIL_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 1024;
 pub const MAX_IDENT_CHARS: usize = 128;
 pub const REPEAT_FAILURE_LIMIT: usize = 2;
@@ -152,6 +158,7 @@ pub struct TraceEntry {
 #[derive(Debug, Clone)]
 struct PendingStep {
     worker_id: String,
+    expected_verifier: Option<String>,
     fingerprint: String,
     reserved_cost_nano_usd: u128,
 }
@@ -218,7 +225,7 @@ impl StrategistLoop {
         let mut files: Vec<String> = proposal
             .target_files
             .iter()
-            .map(|p| p.trim().replace('\\', "/"))
+            .map(|p| normalize_target_path(p))
             .filter(|p| !p.is_empty())
             .collect();
         files.sort();
@@ -238,29 +245,27 @@ impl StrategistLoop {
             return Err(StrategistError::LoopNotRunning(status_label(&self.status)));
         }
 
-        let worker_id = proposal.worker_id.trim();
-        let provider_raw = proposal.provider.trim();
-        let model_id = proposal.model_id.trim();
-        let action_summary = proposal.action_summary.trim();
+        let worker_id = validate_ident(&proposal.worker_id, "worker_id")?;
+        let provider_raw = validate_ident(&proposal.provider, "provider")?;
+        let model_id = validate_ident(&proposal.model_id, "model_id")?;
 
-        if worker_id.is_empty() || worker_id.chars().count() > MAX_IDENT_CHARS {
-            return Err(StrategistError::InvalidProposal(
-                "worker_id must be non-empty and within length limit".to_string(),
-            ));
-        }
-        if provider_raw.is_empty() || provider_raw.chars().count() > MAX_IDENT_CHARS {
-            return Err(StrategistError::InvalidProposal(
-                "provider must be non-empty and within length limit".to_string(),
-            ));
-        }
-        if model_id.is_empty() || model_id.chars().count() > MAX_IDENT_CHARS {
-            return Err(StrategistError::InvalidProposal(
-                "model_id must be non-empty and within length limit".to_string(),
-            ));
-        }
-        if action_summary.is_empty() {
+        if proposal.action_summary.trim().is_empty() {
             return Err(StrategistError::InvalidProposal(
                 "action_summary must be non-empty".to_string(),
+            ));
+        }
+        if proposal.action_summary.len() > MAX_ACTION_SUMMARY_BYTES {
+            return Err(StrategistError::InvalidProposal(format!(
+                "action_summary exceeds maximum of {MAX_ACTION_SUMMARY_BYTES} bytes"
+            )));
+        }
+        if proposal
+            .action_summary
+            .chars()
+            .any(|c| c.is_control() || is_hidden(c))
+        {
+            return Err(StrategistError::InvalidProposal(
+                "action_summary contains forbidden control or hidden characters".to_string(),
             ));
         }
         if proposal.target_files.len() > MAX_TARGET_FILES {
@@ -268,26 +273,42 @@ impl StrategistLoop {
                 "target_files exceeds maximum of {MAX_TARGET_FILES}"
             )));
         }
-        if let Some(ref verifier) = proposal.verifier_id {
-            if verifier.trim().chars().count() > MAX_IDENT_CHARS {
+        for file in &proposal.target_files {
+            if file.len() > MAX_TARGET_FILE_BYTES {
+                return Err(StrategistError::InvalidProposal(format!(
+                    "target_files entry exceeds maximum of {MAX_TARGET_FILE_BYTES} bytes"
+                )));
+            }
+            if file.chars().any(|c| c.is_control() || is_hidden(c)) {
                 return Err(StrategistError::InvalidProposal(
-                    "verifier_id exceeds length limit".to_string(),
+                    "target_files entry contains forbidden control or hidden characters"
+                        .to_string(),
                 ));
             }
         }
+        let action_summary = proposal.action_summary.trim();
 
         let provider_norm = provider_raw.to_ascii_lowercase();
-        if self.config.local_only && is_third_party_api(&provider_norm) {
+        if self.config.local_only && !is_local_provider(&provider_norm) {
             return Err(StrategistError::LocalOnlyViolation(provider_norm));
         }
 
-        if self.config.require_independent_verifier {
-            if let Some(verifier) = proposal.verifier_id.as_deref().map(str::trim) {
-                if !verifier.is_empty() && verifier.eq_ignore_ascii_case(worker_id) {
-                    return Err(StrategistError::SelfVerificationForbidden);
-                }
+        let expected_verifier = if self.config.require_independent_verifier {
+            let Some(ref raw_verifier) = proposal.verifier_id else {
+                return Err(StrategistError::InvalidProposal(
+                    "verifier_id is required when independent verification is enabled".to_string(),
+                ));
+            };
+            let verifier = validate_ident(raw_verifier, "verifier_id")?;
+            if verifier.to_lowercase() == worker_id.to_lowercase() {
+                return Err(StrategistError::SelfVerificationForbidden);
             }
-        }
+            Some(verifier.to_string())
+        } else if let Some(ref raw_verifier) = proposal.verifier_id {
+            Some(validate_ident(raw_verifier, "verifier_id")?.to_string())
+        } else {
+            None
+        };
 
         if self.steps_executed >= self.config.max_steps {
             let reason = format!("step_cap_reached:{}", self.config.max_steps);
@@ -356,6 +377,7 @@ impl StrategistLoop {
             seq,
             PendingStep {
                 worker_id: worker_id.to_string(),
+                expected_verifier,
                 fingerprint: fingerprint.clone(),
                 reserved_cost_nano_usd: proposal.estimated_cost_nano_usd,
             },
@@ -392,13 +414,21 @@ impl StrategistLoop {
             return Err(StrategistError::UnknownStep(step_seq));
         };
 
+        if let Some(raw_verifier) = verifier_id {
+            validate_ident(raw_verifier, "verifier_id")?;
+        }
+
         if matches!(outcome, StepOutcome::Passed) && self.config.require_independent_verifier {
-            let valid_verifier = verifier_id
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .is_some_and(|v| !v.eq_ignore_ascii_case(&pending_ref.worker_id));
-            if !valid_verifier {
+            let Some(verifier) = verifier_id else {
                 return Err(StrategistError::SelfVerificationForbidden);
+            };
+            if verifier.to_lowercase() == pending_ref.worker_id.to_lowercase() {
+                return Err(StrategistError::SelfVerificationForbidden);
+            }
+            if let Some(ref expected) = pending_ref.expected_verifier {
+                if verifier.to_lowercase() != expected.to_lowercase() {
+                    return Err(StrategistError::SelfVerificationForbidden);
+                }
             }
         }
 
@@ -443,7 +473,7 @@ impl StrategistLoop {
             }
         };
 
-        if budget_overshoot {
+        if budget_overshoot && matches!(self.status, LoopStatus::Running) {
             self.status = LoopStatus::PausedForHuman {
                 reason: "budget_exceeded".to_string(),
             };
@@ -522,8 +552,52 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn validate_ident<'a>(raw: &'a str, field: &str) -> Result<&'a str, StrategistError> {
+    if raw.is_empty() {
+        return Err(StrategistError::InvalidProposal(format!(
+            "{field} must be non-empty"
+        )));
+    }
+    if raw.trim() != raw {
+        return Err(StrategistError::InvalidProposal(format!(
+            "{field} must not have leading or trailing whitespace"
+        )));
+    }
+    if raw.chars().count() > MAX_IDENT_CHARS {
+        return Err(StrategistError::InvalidProposal(format!(
+            "{field} exceeds length limit ({MAX_IDENT_CHARS})"
+        )));
+    }
+    if raw.chars().any(|c| c.is_control() || is_hidden(c)) {
+        return Err(StrategistError::InvalidProposal(format!(
+            "{field} contains forbidden control or hidden characters"
+        )));
+    }
+    Ok(raw)
+}
+
+fn normalize_target_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    let normalized = parts.join("/");
+    if replaced.starts_with('/') && !normalized.is_empty() {
+        format!("/{normalized}")
+    } else if replaced.starts_with('/') {
+        "/".to_string()
+    } else {
+        normalized
+    }
+}
+
 fn sanitize_detail(raw: &str) -> String {
-    let redacted = redact_persisted(raw);
+    let capped = truncate_utf8_bytes(raw, MAX_DETAIL_INPUT_BYTES);
+    let redacted = redact_persisted(&capped);
     truncate_utf8_bytes(&redacted, MAX_SUMMARY_BYTES)
 }
 
