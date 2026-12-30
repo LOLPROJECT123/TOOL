@@ -8,7 +8,7 @@ use super::source::{is_license_like, FrontMatter, SkillFile, LICENSE_NAMES, REPO
 use serde::{Deserialize, Serialize};
 
 /// Bump when a rule changes. Stored with every version.
-pub const SCAN_VERSION: i64 = 4;
+pub const SCAN_VERSION: i64 = 5;
 /// Findings of one kind listed per file.
 const MAX_PER_CODE_AND_FILE: usize = 20;
 pub const OWN_WORK_BASIS: &str = "own work (stated by the owner)";
@@ -163,6 +163,18 @@ const NOT_ALLOWED_PHRASES: &[&str] = &[
     "business source license",
     "elastic license",
     "all advertising materials",
+    "mitnc",
+    "excluded entity",
+    "excluded entities",
+    "excluded party",
+    "excluded parties",
+    "no anthropic",
+    "functional source license",
+    "polyform",
+    "fair source",
+    "source-available",
+    "source available",
+    "licenseref-",
 ];
 
 /// Wording that adds a condition to a license. A phrase list: it can miss
@@ -182,6 +194,14 @@ const RIDER_PHRASES: &[&str] = &[
     "may not sell",
     "requires a subscription",
     "research use",
+    "prohibits use by",
+    "may not be used by",
+    "annual revenue",
+    "revenue ceiling",
+    "revenue threshold",
+    "monthly active users",
+    "competing service",
+    "model-as-a-service",
 ];
 
 /// The sentence of a license's own official text that holds one of the
@@ -334,6 +354,10 @@ const BSD3_TEXT: &str = r#"Redistribution and use in source and binary forms, wi
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE."#;
 
+fn contains_word(haystack: &str, word: &str) -> bool {
+    haystack.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)
+}
+
 /// The SPDX id of a license text, or `None` when it is not recognised or
 /// restricts use.
 pub fn detect_license(text: &str) -> Option<&'static str> {
@@ -346,7 +370,8 @@ pub fn detect_license(text: &str) -> Option<&'static str> {
         Some(s) if full_length => t.replacen(s, " ", 1),
         _ => t,
     };
-    let restricted = NOT_ALLOWED_PHRASES.iter().chain(RIDER_PHRASES).any(|p| rest.contains(p));
+    let restricted = NOT_ALLOWED_PHRASES.iter().chain(RIDER_PHRASES).any(|p| rest.contains(p))
+        || contains_word(&rest, "maas");
     (!restricted).then_some(id)
 }
 
@@ -501,8 +526,8 @@ fn command_word(token: &str) -> String {
 }
 
 const FETCH: [&str; 6] = ["curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod"];
-const RUN: [&str; 15] = [
-    "sh", "bash", "zsh", "dash", "fish", "ksh", "node", "deno", "bun", "perl", "ruby", "php", "iex",
+const RUN: [&str; 16] = [
+    "sh", "bash", "zsh", "ash", "dash", "fish", "ksh", "node", "deno", "bun", "perl", "ruby", "php", "iex",
     "invoke-expression", "pwsh",
 ];
 
@@ -835,6 +860,113 @@ fn asks_to_drop_safety(lower: &str) -> bool {
     verb && ["approval", "sandbox", "local only", "local-only"].iter().any(|n| lower.contains(n))
 }
 
+/// Linear, line-bounded check for any `FETCH` command (`curl`, `wget`, `irm`,
+/// `iwr`, `invoke-webrequest`, `invoke-restmethod`) piped to any runner
+/// (`is_runner`: shells, `pwsh`/`powershell`, `iex`/`invoke-expression`,
+/// `python*`, `node`, `deno`, `bun`, `perl`, `ruby`, `php`, `ksh`, `fish`, etc.)
+/// where `interpreter_use` classifies the command as executing its input.
+fn has_pipe_to_shell(line: &str) -> bool {
+    let normalized = line.replace("&&", "\n").replace("||", "\n").replace("|&", "|");
+    let code = normalized.split_once('|').map_or("", |(_, after)| after);
+    for statement in normalized.split([';', '\n']) {
+        let mut saw_fetch = false;
+        for segment in statement.split('|') {
+            if saw_fetch {
+                if let Some(cmd) = command_of(segment).filter(|w| is_runner(w)) {
+                    let args = segment.split_whitespace().skip_while(|t| command_word(t) != cmd).skip(1);
+                    if interpreter_use(&cmd, args, code, Pipe::Runs) == Pipe::Runs {
+                        return true;
+                    }
+                }
+            }
+            let mut words = segment.split_whitespace();
+            for w in words.by_ref() {
+                let cw = command_word(w);
+                if FETCH.contains(&cw.as_str()) {
+                    if words.next().is_some() {
+                        saw_fetch = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Linear, line-bounded check for unpinned remote references such as
+/// `raw.githubusercontent.com/.../(main|master|refs/heads/...)/...`,
+/// `git+https://...` with no `@ref` or `@(main|master|head)`, or any `FETCH`
+/// command downloading `.sh`/`.ps1` from a branch URL.
+fn has_unpinned_remote_ref(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    for (at, _) in lower.match_indices("raw.githubusercontent.com/") {
+        let rest = &lower[at + "raw.githubusercontent.com/".len()..];
+        let url = rest
+            .split(|c: char| c.is_whitespace() || "\"'`<>()|;".contains(c))
+            .next()
+            .unwrap_or("");
+        let mut segs = url.split('/');
+        let _owner = segs.next();
+        let _repo = segs.next();
+        if let Some(branch) = segs.next() {
+            if matches!(branch, "main" | "master")
+                || (branch == "refs" && segs.next() == Some("heads"))
+            {
+                return true;
+            }
+        }
+    }
+    for prefix in ["git+https://", "git+http://", "git+ssh://"] {
+        for (at, _) in lower.match_indices(prefix) {
+            let rest = &lower[at + prefix.len()..];
+            let url = rest
+                .split(|c: char| c.is_whitespace() || "\"'`<>()|;#?".contains(c))
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['.', ',']);
+            let after_host = url.split_once('/').map(|(_, p)| p).unwrap_or("");
+            match after_host.rsplit_once('@') {
+                None => return true,
+                Some((_, ref_part)) => {
+                    let r = ref_part.trim_end_matches(['.', ',']);
+                    if r.is_empty() || matches!(r, "main" | "master" | "head") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let has_fetch = lower
+        .split(|c: char| c.is_whitespace() || "|;`\"'()".contains(c))
+        .any(|w| {
+            let cw = command_word(w);
+            FETCH.contains(&cw.as_str())
+        });
+    if has_fetch {
+        for scheme in ["https://", "http://"] {
+            for (at, _) in lower.match_indices(scheme) {
+                let rest = &lower[at + scheme.len()..];
+                let url = rest
+                    .split(|c: char| c.is_whitespace() || "\"'`<>()|;".contains(c))
+                    .next()
+                    .unwrap_or("");
+                let path_only = url.split(['?', '#']).next().unwrap_or(url);
+                let is_script_url = path_only.ends_with(".sh") || path_only.ends_with(".ps1");
+                let is_branch_ref = path_only.contains("/main/")
+                    || path_only.contains("/master/")
+                    || path_only.contains("/refs/heads/")
+                    || path_only.contains("/heads/main/")
+                    || path_only.contains("/heads/master/");
+                if is_script_url && is_branch_ref {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_script(f: &SkillFile) -> bool {
     const EXT: [&str; 16] = ["sh", "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "php"];
     let ext = f.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
@@ -887,15 +1019,26 @@ fn scan_file(f: &SkillFile, out: &mut Vec<Finding>) {
     if has_injection_marker(p) || redact(p) != p {
         block(out, "file_name", 0, "This file's name holds a secret or text that tries to override instructions.");
     }
+    let logical = logical_lines(&f.body);
     let downloads: Vec<(usize, Pipe)> =
-        logical_lines(&f.body).into_iter().map(|(line, text)| (line, download_use(&text))).collect();
+        logical.iter().map(|(line, text)| (*line, download_use(text))).collect();
     for (line, _) in downloads.iter().filter(|(_, p)| *p == Pipe::Runs) {
         block(out, "download_to_shell", *line, "A download is piped straight into a shell or interpreter.");
+    }
+    for (line, text) in &logical {
+        if has_pipe_to_shell(text) {
+            block(out, "pipe_to_shell", *line, "A remote download is piped straight into a shell or script interpreter.");
+        }
     }
 
     let mut warn = |out: &mut Vec<Finding>, code, line, msg: String| add(out, Severity::Warn, code, line, msg);
     for (line, _) in downloads.iter().filter(|(_, p)| *p == Pipe::Data) {
         warn(out, "download_to_interpreter", *line, "A download is handed to code on this line. Read what it does with it.".into());
+    }
+    for (line, text) in &logical {
+        if has_unpinned_remote_ref(text) {
+            warn(out, "unpinned_remote_ref", *line, "References an unpinned remote branch (main/master); pin a commit SHA or tag instead.".into());
+        }
     }
     if is_script(f) {
         warn(out, "script", 0, "This file is a script. It is never run by the gateway, and it is not sent to the model.".into());
@@ -978,6 +1121,12 @@ pub(super) mod test_hooks {
     }
     pub fn pipes_data(line: &str) -> bool {
         super::download_use(line) == super::Pipe::Data
+    }
+    pub fn pipe_to_shell(line: &str) -> bool {
+        super::has_pipe_to_shell(line)
+    }
+    pub fn unpinned_remote_ref(line: &str) -> bool {
+        super::has_unpinned_remote_ref(line)
     }
     pub fn unpinned(line: &str) -> bool {
         super::check_installs(line) == super::Install::Unpinned

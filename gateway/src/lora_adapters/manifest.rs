@@ -114,6 +114,24 @@ fn gguf_path(what: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_rejected_spdx(spdx: &str) -> bool {
+    let s = spdx.trim().to_ascii_lowercase();
+    s.contains("licenseref-")
+        || s.contains("mitnc")
+        || s.contains("fsl-")
+        || s.contains("polyform-")
+        || s.contains("busl-")
+        || s.contains("commons-clause")
+        || s.contains("sspl")
+        || s.contains("cc-by-nc")
+        || s.contains("cc-by-nd")
+        || s.contains("excluded")
+        || s.contains("no-anthropic")
+        || s.contains("revenue")
+        || s.contains("noncommercial")
+        || s.contains("non-commercial")
+}
+
 impl Manifest {
     /// Bounds only; the files and licenses are checked separately.
     pub fn validate(&self) -> Result<(), String> {
@@ -173,6 +191,12 @@ impl Manifest {
         for link in chain {
             one_line("A license link name", &link.name, 200)?;
             one_line("A license id", &link.spdx, 64)?;
+            if is_rejected_spdx(&link.spdx) {
+                return Err(format!(
+                    "The license id {:?} for {:?} is not allowed (entity-exclusion, non-OSI, LicenseRef, or revenue-capped licenses are rejected).",
+                    link.spdx, link.name
+                ));
+            }
             if link.text.len() > MAX_LICENSE_TEXT_BYTES {
                 return Err(format!("The license text of {:?} is longer than 64 KiB.", link.name));
             }
