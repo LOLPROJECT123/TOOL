@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), allow(dead_code))]
 //! Strict universal search query parser & filter evaluator for Mobile Library (#138).
 
+use crate::images::redact_delimited_secrets;
+use crate::library::should_skip_name;
 use crate::pr_feedback::classify::is_hidden;
-use crate::sandbox::redact_persisted;
+use crate::sandbox::git_guard::is_git_name;
 use std::fmt;
 
 pub const MAX_QUERY_BYTES: usize = 512;
@@ -173,43 +175,105 @@ pub fn parse_library_query(raw: &str) -> Result<LibraryQuery, QueryError> {
     })
 }
 
+fn is_reserved_dos_name(seg: &str) -> bool {
+    let stem = seg
+        .trim_end_matches(['.', ' '])
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn is_safe_rel_path(path: &str) -> bool {
-    if path.chars().any(|c| c.is_control() || is_hidden(c)) {
+    if path.is_empty()
+        || path.trim() != path
+        || path.starts_with(['/', '\\'])
+        || path.ends_with(['/', '\\'])
+        || path.contains(':')
+        || path.chars().any(|c| c.is_control() || is_hidden(c))
+    {
         return false;
     }
     for seg in path.split(['/', '\\']) {
-        if seg == ".." || seg.eq_ignore_ascii_case(".git") {
+        if seg.is_empty() || seg == "." {
+            return false;
+        }
+        let trimmed = seg.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty()
+            || is_reserved_dos_name(seg)
+            || is_git_name(seg)
+            || should_skip_name(seg)
+        {
             return false;
         }
     }
     true
 }
 
-pub fn sanitize_snippet(raw: &str) -> String {
-    let redacted = redact_persisted(raw);
+fn strip_hidden_and_controls(raw: &str) -> String {
     let mut out = String::new();
-    let mut count = 0usize;
-    for c in redacted.chars() {
-        if count >= MAX_SNIPPET_CHARS {
-            break;
-        }
+    for c in raw.chars() {
         if c.is_control() {
             out.push(' ');
-            count += 1;
-        } else if is_hidden(c) {
-            continue;
-        } else {
+        } else if !is_hidden(c) {
             out.push(c);
-            count += 1;
         }
     }
     out
 }
 
+fn clean_and_redact(raw: &str) -> String {
+    let stripped = strip_hidden_and_controls(raw);
+    redact_delimited_secrets(&stripped)
+}
+
+fn searchable_text(raw: &str) -> String {
+    clean_and_redact(raw)
+        .replace("[REDACTED_SECRET]", "\n")
+        .replace("[REDACTED_CANARY]", "\n")
+        .replace("[REDACTED_EMAIL]", "\n")
+        .replace("[REDACTED]", "\n")
+        .to_lowercase()
+}
+
+pub fn sanitize_snippet(raw: &str) -> String {
+    clean_and_redact(raw)
+        .chars()
+        .take(MAX_SNIPPET_CHARS)
+        .collect()
+}
+
 fn extract_extension(name_or_path: &str) -> Option<String> {
     let file_name = name_or_path.rsplit(['/', '\\']).next().unwrap_or(name_or_path);
     let (stem, ext) = file_name.rsplit_once('.')?;
-    if stem.is_empty() || ext.is_empty() {
+    if stem.trim_matches('.').is_empty() || ext.is_empty() {
         return None;
     }
     Some(ext.to_ascii_lowercase())
@@ -234,8 +298,8 @@ pub fn matches_item(query: &LibraryQuery, item: &SearchableItem) -> bool {
     }
 
     if !query.extensions.is_empty() {
-        let candidate = item.rel_path.as_deref().unwrap_or(&item.title);
-        match extract_extension(candidate) {
+        let candidate = clean_and_redact(item.rel_path.as_deref().unwrap_or(&item.title));
+        match extract_extension(&candidate) {
             Some(ext) if query.extensions.contains(&ext) => {}
             _ => return false,
         }
@@ -258,9 +322,9 @@ pub fn matches_item(query: &LibraryQuery, item: &SearchableItem) -> bool {
     }
 
     if !query.terms.is_empty() {
-        let title = redact_persisted(&item.title).to_lowercase();
-        let subtitle = redact_persisted(&item.subtitle).to_lowercase();
-        let snippet = redact_persisted(&item.snippet).to_lowercase();
+        let title = searchable_text(&item.title);
+        let subtitle = searchable_text(&item.subtitle);
+        let snippet = searchable_text(&item.snippet);
         for term in &query.terms {
             if !title.contains(term) && !subtitle.contains(term) && !snippet.contains(term) {
                 return false;

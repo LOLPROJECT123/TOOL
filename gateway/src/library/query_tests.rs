@@ -187,3 +187,54 @@ fn sanitize_snippet_replaces_controls_strips_hidden_and_truncates_utf8_safely() 
     assert!(!cleaned.contains('\u{202E}'));
     assert!(cleaned.starts_with("line1  line2 é"));
 }
+
+#[test]
+fn hidden_split_secret_is_redacted_and_unsearchable() {
+    let split = "token=sk-proj-\u{E0001}abcdefghijklmnop12345 end";
+    let cleaned = sanitize_snippet(split);
+    assert!(!cleaned.contains("abcdefghijklmnop12345"));
+    assert!(cleaned.contains("[REDACTED_SECRET]"));
+
+    let item = sample_item("files", Some("notes/tok.md"), "tok.md", split, Some(48));
+    let q_secret = parse_library_query("abcdefghijklmnop12345").unwrap();
+    assert!(!matches_item(&q_secret, &item));
+
+    let q_oracle = parse_library_query("redacted_secret").unwrap();
+    assert!(!matches_item(&q_oracle, &item));
+}
+
+#[test]
+fn jwt_extension_oracle_and_all_dot_stems_are_rejected() {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def";
+    let item = sample_item("chats", None, jwt, "session note", None);
+    let q_jwt_ext = parse_library_query("ext:abc123def").unwrap();
+    assert!(!matches_item(&q_jwt_ext, &item));
+
+    assert_eq!(extract_extension("..rs"), None);
+    let dotdot_rs = sample_item("files", Some("notes/..rs"), "..rs", "", Some(10));
+    let q_rs = parse_library_query("ext:rs").unwrap();
+    assert!(!matches_item(&q_rs, &dotdot_rs));
+}
+
+#[test]
+fn is_safe_rel_path_blocks_windows_git_and_sensitive_bypasses() {
+    for bad in [
+        "",
+        "/etc/passwd",
+        "C:\\foo",
+        "a.txt:$DATA",
+        ".git.",
+        "GIT~1",
+        ".. /a",
+        ".env",
+        "id_rsa",
+        "certs/server.pem",
+        "CON.txt",
+        "nul",
+        " lead.txt",
+        "trail.txt ",
+        "a/./b.txt",
+    ] {
+        assert!(!is_safe_rel_path(bad), "expected unsafe path: {bad:?}");
+    }
+}
