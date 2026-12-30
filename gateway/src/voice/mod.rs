@@ -13,6 +13,7 @@
 //!   fails if the target exists).
 //! - Measured latency (`metric_source: "measured"`) only on real runs.
 
+pub mod policy;
 pub mod recording;
 
 use crate::sandbox::resolve_confined_path;
