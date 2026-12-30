@@ -23,6 +23,9 @@ export function noMatches(query: string, channel: SearchChannel): string {
 
 export const MIN_MAX_RESULTS = 1;
 export const MAX_MAX_RESULTS = 50;
+export const MAX_PATH_PREFIX_BYTES = 256;
+
+const UTF8 = new TextEncoder();
 
 export interface SearchChannelInfo {
   name: string;
@@ -42,6 +45,7 @@ export interface CitedSearchRequest {
   query: string;
   channel: SearchChannel;
   max_results?: number;
+  path_prefix?: string;
 }
 
 export interface CitedSearchHit {
@@ -58,6 +62,15 @@ export interface CitedSearchResponse {
   hits: CitedSearchHit[];
   elapsed_ms: number;
   metric_source: string;
+  files_searched?: number;
+  skipped_files?: number;
+  file_cap_reached?: boolean;
+}
+
+export function formatCitation(hit: CitedSearchHit): string {
+  return hit.line_number > 0
+    ? `${hit.citation_id} ${hit.source}:${hit.line_number} — ${hit.snippet}`
+    : `${hit.citation_id} ${hit.source} — ${hit.snippet}`;
 }
 
 export type BuildCitedSearchResult =
@@ -134,6 +147,10 @@ export function parseSearchChannelsEnvelope(raw: unknown): SearchChannelsEnvelop
   };
 }
 
+function isNonNegativeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
 /**
  * Strictly parses the `POST /api/search/cited` JSON response.
  * Returns `null` when malformed so unreadable replies are never fabricated.
@@ -147,7 +164,11 @@ export function parseSearchResponse(raw: unknown): CitedSearchResponse | null {
     return null;
   }
   if (typeof raw.metric_source !== 'string') return null;
-  return {
+  if (raw.files_searched !== undefined && !isNonNegativeInt(raw.files_searched)) return null;
+  if (raw.skipped_files !== undefined && !isNonNegativeInt(raw.skipped_files)) return null;
+  if (raw.file_cap_reached !== undefined && typeof raw.file_cap_reached !== 'boolean') return null;
+
+  const parsed: CitedSearchResponse = {
     query: raw.query,
     channel_used: raw.channel_used,
     hits: raw.hits.map((h) => ({
@@ -160,6 +181,10 @@ export function parseSearchResponse(raw: unknown): CitedSearchResponse | null {
     elapsed_ms: raw.elapsed_ms,
     metric_source: raw.metric_source,
   };
+  if (raw.files_searched !== undefined) parsed.files_searched = raw.files_searched;
+  if (raw.skipped_files !== undefined) parsed.skipped_files = raw.skipped_files;
+  if (raw.file_cap_reached !== undefined) parsed.file_cap_reached = raw.file_cap_reached;
+  return parsed;
 }
 
 function parseStrictInt(raw: string | number): number | null {
@@ -176,14 +201,43 @@ function isBlank(v: string | number | null | undefined): boolean {
   return v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
 }
 
+function validatePathPrefix(raw: string): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Subfolder prefix must not be empty.' };
+  }
+  if (UTF8.encode(trimmed).length > MAX_PATH_PREFIX_BYTES) {
+    return { ok: false, error: `Subfolder prefix must be at most ${MAX_PATH_PREFIX_BYTES} bytes.` };
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return { ok: false, error: 'Subfolder prefix must not contain control characters.' };
+    }
+  }
+  if (trimmed.includes('\\') || trimmed.includes(':')) {
+    return { ok: false, error: "Subfolder prefix must use forward slashes and must not contain ':'." };
+  }
+  if (trimmed.startsWith('/') || trimmed.endsWith('/')) {
+    return { ok: false, error: "Subfolder prefix must not start or end with '/'." };
+  }
+  for (const segment of trimmed.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      return { ok: false, error: "Subfolder prefix must not contain empty, '.', or '..' segments." };
+    }
+  }
+  return { ok: true, value: trimmed };
+}
+
 /**
  * Builds a strict `POST /api/search/cited` payload matching `#[serde(deny_unknown_fields)]`.
- * Never includes any endpoint field. Omits `max_results` when blank.
+ * Never includes any endpoint field. Omits `max_results` and `path_prefix` when blank.
  */
 export function buildCitedSearchPayload(
   query: string,
   channel: string,
   maxResults?: string | number | null,
+  pathPrefix?: string | null,
 ): BuildCitedSearchResult {
   if (typeof query !== 'string') {
     return { ok: false, error: 'Search query must not be empty.' };
@@ -210,6 +264,18 @@ export function buildCitedSearchPayload(
       };
     }
     payload.max_results = parsed;
+  }
+
+  if (!isBlank(pathPrefix)) {
+    if (channel !== 'local_workspace') {
+      return {
+        ok: false,
+        error: 'Subfolder prefix is only supported for Local Workspace (files).',
+      };
+    }
+    const validated = validatePathPrefix(String(pathPrefix));
+    if (!validated.ok) return validated;
+    payload.path_prefix = validated.value;
   }
 
   return { ok: true, payload };

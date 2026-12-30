@@ -3,9 +3,11 @@ import {
   MAX_MAX_RESULTS,
   MIN_MAX_RESULTS,
   buildCitedSearchPayload,
+  formatCitation,
   noMatches,
   parseSearchChannelsEnvelope,
   parseSearchResponse,
+  type CitedSearchHit,
   type CitedSearchResponse,
   type SearchChannel,
   type SearchChannelInfo,
@@ -55,14 +57,21 @@ export function CitedSearchPanel() {
   const [query, setQuery] = useState('');
   const [channel, setChannel] = useState<SearchChannel>('local_workspace');
   const [maxResults, setMaxResults] = useState('');
+  const [pathPrefix, setPathPrefix] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [result, setResult] = useState<CitedSearchResponse | null>(null);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
     };
   }, []);
 
@@ -137,7 +146,7 @@ export function CitedSearchPanel() {
     e.preventDefault();
     if (busyRef.current) return;
 
-    const built = buildCitedSearchPayload(query, channel, maxResults);
+    const built = buildCitedSearchPayload(query, channel, maxResults, pathPrefix);
     // Nothing was sent: the results already shown stay.
     if (!built.ok) {
       setSearchError(built.error);
@@ -147,6 +156,8 @@ export function CitedSearchPanel() {
     busyRef.current = true;
     setSearching(true);
     setSearchError(null);
+    setCopyError(null);
+    setCopiedIdx(null);
     setResult(null);
 
     try {
@@ -183,6 +194,38 @@ export function CitedSearchPanel() {
       }
     }
   };
+
+  const handleCopyCitation = async (hit: CitedSearchHit, idx: number) => {
+    const text = formatCitation(hit);
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+    if (!clipboard || typeof clipboard.writeText !== 'function') {
+      setCopyError('Clipboard is unavailable in this browser.');
+      return;
+    }
+    try {
+      await clipboard.writeText(text);
+      if (!mountedRef.current) return;
+      setCopyError(null);
+      setCopiedIdx(idx);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopiedIdx(null);
+      }, 1500);
+    } catch {
+      if (!mountedRef.current) return;
+      setCopyError('Could not copy citation to clipboard.');
+    }
+  };
+
+  const coverageParts: string[] = [];
+  if (result?.files_searched !== undefined) {
+    coverageParts.push(`${result.files_searched} file${result.files_searched === 1 ? '' : 's'} searched`);
+  }
+  if (result?.skipped_files !== undefined) {
+    coverageParts.push(`${result.skipped_files} skipped`);
+  }
 
   return (
     <div className="card" style={{ marginBottom: 20 }}>
@@ -303,10 +346,41 @@ export function CitedSearchPanel() {
             onChange={(e) => setMaxResults(e.target.value)}
             placeholder={`Max (${MIN_MAX_RESULTS}–${MAX_MAX_RESULTS})`}
           />
+          <input
+            className="text-input"
+            style={{ maxWidth: 230 }}
+            type="text"
+            aria-label="Subfolder prefix"
+            value={pathPrefix}
+            onChange={(e) => setPathPrefix(e.target.value)}
+            placeholder={
+              channel === 'local_workspace'
+                ? 'Case-exact subfolder (e.g. src/search)'
+                : 'Local files only'
+            }
+            disabled={channel !== 'local_workspace' && pathPrefix.trim() === ''}
+          />
           <button type="submit" className="btn primary" disabled={searching}>
             {searching ? 'Searching…' : 'Search'}
           </button>
         </div>
+        {channel !== 'local_workspace' && pathPrefix.trim() !== '' && (
+          <div
+            className="control-group"
+            style={{ marginTop: 0, marginBottom: 10, gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
+          >
+            <span className="muted-sm">
+              Subfolder prefix applies to Local Workspace (files) only (case-exact relative subfolder). Switch back or clear it before searching.
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setPathPrefix('')}
+            >
+              Clear prefix
+            </button>
+          </div>
+        )}
       </form>
 
       {searchError && (
@@ -323,7 +397,7 @@ export function CitedSearchPanel() {
         <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
           <div
             className="control-group"
-            style={{ marginBottom: 10, justifyContent: 'space-between', flexWrap: 'wrap' }}
+            style={{ marginBottom: coverageParts.length > 0 || result.file_cap_reached ? 6 : 10, justifyContent: 'space-between', flexWrap: 'wrap' }}
           >
             <span className="mono" style={{ fontSize: 12.5 }}>
               {`${result.hits.length} match${result.hits.length === 1 ? '' : 'es'} in ${CHANNEL_LABELS[result.channel_used]}`}
@@ -332,6 +406,34 @@ export function CitedSearchPanel() {
               {result.elapsed_ms} ms{result.metric_source === 'measured' ? ', measured' : ''}
             </span>
           </div>
+
+          {(coverageParts.length > 0 || result.file_cap_reached) && (
+            <div
+              className="control-group"
+              style={{ marginBottom: 10, gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+            >
+              {coverageParts.length > 0 && (
+                <span className="muted-sm" role="status">
+                  {coverageParts.join(' · ')}
+                </span>
+              )}
+              {result.file_cap_reached && (
+                <span className="badge warn" role="status">
+                  File cap reached (500 files max)
+                </span>
+              )}
+            </div>
+          )}
+
+          {copyError && (
+            <div
+              className="badge warn"
+              role="alert"
+              style={{ marginBottom: 10, whiteSpace: 'normal', display: 'inline-block' }}
+            >
+              {copyError}
+            </div>
+          )}
 
           {result.hits.length === 0 ? (
             <p className="muted-sm" style={{ margin: 0 }}>
@@ -354,17 +456,35 @@ export function CitedSearchPanel() {
                       display: 'flex',
                       flexWrap: 'wrap',
                       gap: 8,
-                      alignItems: 'baseline',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
                       marginBottom: 4,
                     }}
                   >
-                    <strong className="mono" style={{ fontSize: 12.5 }}>
-                      {hit.citation_id}
-                    </strong>
-                    <span className="mono" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
-                      {hit.source}
-                      {hit.line_number > 0 ? `:${hit.line_number}` : ''}
-                    </span>
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        alignItems: 'baseline',
+                      }}
+                    >
+                      <strong className="mono" style={{ fontSize: 12.5 }}>
+                        {hit.citation_id}
+                      </strong>
+                      <span className="mono" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
+                        {hit.source}
+                        {hit.line_number > 0 ? `:${hit.line_number}` : ''}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      aria-label={`Copy citation ${hit.citation_id}`}
+                      onClick={() => void handleCopyCitation(hit, idx)}
+                    >
+                      {copiedIdx === idx ? 'Copied' : 'Copy citation'}
+                    </button>
                   </div>
                   <div
                     style={{

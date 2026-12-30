@@ -58,6 +58,9 @@ pub struct CitedSearchRequest {
     pub channel: SearchChannel,
     #[serde(default)]
     pub max_results: Option<usize>,
+    /// Optional workspace-relative POSIX subfolder or file prefix (LocalWorkspace only).
+    #[serde(default)]
+    pub path_prefix: Option<String>,
 }
 
 fn default_channel() -> SearchChannel {
@@ -80,6 +83,16 @@ pub struct CitedSearchResponse {
     pub hits: Vec<CitedSearchHit>,
     pub elapsed_ms: f64,
     pub metric_source: String, // "measured"
+    /// Number of eligible files read and searched (LocalWorkspace only; omitted for remote channels).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_searched: Option<usize>,
+    /// Number of files inside the searched scope that were skipped (sensitive, oversized, or unreadable;
+    /// LocalWorkspace only; omitted for remote channels).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_files: Option<usize>,
+    /// True when the LocalWorkspace walk encountered another eligible file after reaching `MAX_CITED_FILES`.
+    #[serde(default)]
+    pub file_cap_reached: bool,
 }
 
 /// Server-side meta-search endpoints (from gateway environment at call time, never the request).
@@ -277,16 +290,74 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
 const MAX_CITED_FILES: usize = 500;
 /// Files larger than this are not read.
 const MAX_CITED_BYTES: u64 = 512 * 1024;
+/// Maximum byte length of a `path_prefix` filter.
+const MAX_PATH_PREFIX_BYTES: usize = 256;
+
+/// Validates a workspace-relative POSIX subfolder or file prefix (e.g. `src/search`).
+/// Rejects empty/whitespace strings, control characters (including NUL), backslashes,
+/// drive colons, leading/trailing/empty slashes, `.` and `..` segments, and values over 256 bytes.
+pub fn validate_path_prefix(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("path_prefix must not be empty"));
+    }
+    if trimmed.len() > MAX_PATH_PREFIX_BYTES {
+        return Err(anyhow!(
+            "path_prefix must be at most {} bytes",
+            MAX_PATH_PREFIX_BYTES
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("path_prefix must not contain control characters"));
+    }
+    if trimmed.contains('\\') || trimmed.contains(':') {
+        return Err(anyhow!(
+            "path_prefix must use forward slashes and must not contain ':'"
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err(anyhow!(
+            "path_prefix must not start or end with '/'"
+        ));
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(anyhow!(
+                "path_prefix must not contain empty, '.', or '..' segments"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Measured output of a local workspace cited search walk.
+struct WorkspaceSearchOutput {
+    hits: Vec<CitedSearchHit>,
+    files_searched: usize,
+    skipped_files: usize,
+    file_cap_reached: bool,
+}
 
 /// What one cited search has read so far.
 struct Cited {
     terms: Vec<String>,
+    path_prefix: Option<String>,
     files: usize,
+    skipped_files: usize,
+    file_cap_reached: bool,
     /// Score, source, line number and snippet.
     scored: Vec<(usize, String, usize, String)>,
 }
 
 impl Cited {
+    fn matches_prefix(&self, rel: &Path) -> bool {
+        let Some(prefix) = self.path_prefix.as_deref() else {
+            return true;
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        norm == prefix || norm.starts_with(&format!("{prefix}/"))
+    }
+
     fn score(&mut self, rel: &str, content: &str) {
         let terms = &self.terms;
         let count = |line: &str| {
@@ -317,16 +388,48 @@ impl project_files::Search for Cited {
         ControlFlow::Continue(!left_out)
     }
 
-    fn folder(&mut self, _rel: &Path) -> bool {
-        true
+    fn folder(&mut self, rel: &Path) -> bool {
+        let Some(prefix) = self.path_prefix.as_deref() else {
+            return true;
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        if norm.is_empty() || norm == "." {
+            return true;
+        }
+        norm == prefix
+            || prefix.starts_with(&format!("{norm}/"))
+            || norm.starts_with(&format!("{prefix}/"))
+    }
+
+    fn reads(&self, rel: &Path) -> bool {
+        if !self.matches_prefix(rel) {
+            return false;
+        }
+        !rel.file_name().is_some_and(|n| is_sensitive_file_name(&n.to_string_lossy()))
+    }
+
+    fn unopened(&mut self, rel: &Path, _size: u64) -> ControlFlow<()> {
+        if self.matches_prefix(rel) {
+            self.skipped_files += 1;
+        }
+        ControlFlow::Continue(())
     }
 
     fn file(&mut self, rel: &Path, file: std::fs::File) -> ControlFlow<()> {
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        if !self.matches_prefix(rel) {
+            return ControlFlow::Continue(());
+        }
         let sensitive = rel.file_name().is_some_and(|n| is_sensitive_file_name(&n.to_string_lossy()));
         // The size is that of the open file, and the read stops at the limit
         // too: the file may grow meanwhile.
         if sensitive || !file.metadata().is_ok_and(|m| m.len() <= MAX_CITED_BYTES) {
+            self.skipped_files += 1;
             return ControlFlow::Continue(());
+        }
+        if self.files >= MAX_CITED_FILES {
+            self.file_cap_reached = true;
+            return ControlFlow::Break(());
         }
         self.files += 1;
         #[cfg(test)]
@@ -334,23 +437,24 @@ impl project_files::Search for Cited {
         let mut content = String::new();
         let read = file.take(MAX_CITED_BYTES + 1).read_to_string(&mut content);
         if read.is_ok() && content.len() as u64 <= MAX_CITED_BYTES {
-            self.score(&rel.to_string_lossy().replace('\\', "/"), &content);
+            self.score(&norm, &content);
+        } else {
+            self.files -= 1;
+            self.skipped_files += 1;
         }
-        match self.files >= MAX_CITED_FILES {
-            true => ControlFlow::Break(()),
-            false => ControlFlow::Continue(()),
-        }
+        ControlFlow::Continue(())
     }
 }
 
-/// The hits of a workspace. Each file is opened from the folder that lists it
-/// and links are passed over. A workspace that is not there has no hits; `Err`
-/// is one that TOOL does not open.
+/// The hits and measured coverage of a workspace. Each file is opened from the
+/// folder that lists it and links are passed over. A workspace that is not there
+/// has no hits; `Err` is one that TOOL does not open.
 fn search_workspace_blocking(
     workspace: &Path,
     query: &str,
     max_results: usize,
-) -> std::result::Result<Vec<CitedSearchHit>, String> {
+    path_prefix: Option<&str>,
+) -> std::result::Result<WorkspaceSearchOutput, String> {
     let terms: Vec<String> = query
         .split_whitespace()
         .map(|t| t.to_ascii_lowercase())
@@ -358,14 +462,33 @@ fn search_workspace_blocking(
         .collect();
 
     if !workspace.is_dir() {
-        return Ok(Vec::new());
+        return Ok(WorkspaceSearchOutput {
+            hits: Vec::new(),
+            files_searched: 0,
+            skipped_files: 0,
+            file_cap_reached: false,
+        });
     }
     let top = match project_files::open_folder(workspace, ".") {
         Ok(top) => top,
         Err(project_files::NotOpened::Refused(why)) => return Err(why),
-        Err(project_files::NotOpened::Failed(_)) => return Ok(Vec::new()),
+        Err(project_files::NotOpened::Failed(_)) => {
+            return Ok(WorkspaceSearchOutput {
+                hits: Vec::new(),
+                files_searched: 0,
+                skipped_files: 0,
+                file_cap_reached: false,
+            });
+        }
     };
-    let mut cited = Cited { terms, files: 0, scored: Vec::new() };
+    let mut cited = Cited {
+        terms,
+        path_prefix: path_prefix.map(str::to_string),
+        files: 0,
+        skipped_files: 0,
+        file_cap_reached: false,
+        scored: Vec::new(),
+    };
     // A folder that cannot be listed has no hits.
     let _ = project_files::walk_folder(top, project_files::Order::WhereListed, &mut cited);
 
@@ -377,13 +500,18 @@ fn search_workspace_blocking(
     });
     scored.truncate(max_results);
 
-    Ok(scored
-        .into_iter()
-        .enumerate()
-        .map(|(i, (score, source, line_number, snippet))| {
-            CitedSearchHit { citation_id: format!("[{}]", i + 1), source, line_number, snippet, score }
-        })
-        .collect())
+    Ok(WorkspaceSearchOutput {
+        hits: scored
+            .into_iter()
+            .enumerate()
+            .map(|(i, (score, source, line_number, snippet))| {
+                CitedSearchHit { citation_id: format!("[{}]", i + 1), source, line_number, snippet, score }
+            })
+            .collect(),
+        files_searched: cited.files,
+        skipped_files: cited.skipped_files,
+        file_cap_reached: cited.file_cap_reached,
+    })
 }
 
 /// Execute cited search strictly on the requested channel (never fakes one channel using another).
@@ -398,6 +526,15 @@ pub async fn run_cited_search(
     if query.is_empty() {
         return Err(anyhow!("Search query must not be empty"));
     }
+    let path_prefix = match req.path_prefix.as_deref() {
+        Some(_) if req.channel != SearchChannel::LocalWorkspace => {
+            return Err(anyhow!(
+                "path_prefix is only supported for the local_workspace search channel"
+            ));
+        }
+        Some(raw) => Some(validate_path_prefix(raw)?),
+        None => None,
+    };
     validate_search_channel(&req.channel, local_only, endpoints)?;
     let max_results = req.max_results.unwrap_or(10).clamp(1, 50);
 
@@ -405,8 +542,8 @@ pub async fn run_cited_search(
         SearchChannel::LocalWorkspace => {
             let ws = workspace.to_path_buf();
             let q = query.clone();
-            let hits = tokio::task::spawn_blocking(move || {
-                search_workspace_blocking(&ws, &q, max_results)
+            let out = tokio::task::spawn_blocking(move || {
+                search_workspace_blocking(&ws, &q, max_results, path_prefix.as_deref())
             })
             .await
             .map_err(|e| anyhow!("Workspace search task failed: {}", e))?
@@ -416,9 +553,12 @@ pub async fn run_cited_search(
             Ok(CitedSearchResponse {
                 query,
                 channel_used: SearchChannel::LocalWorkspace,
-                hits,
+                hits: out.hits,
                 elapsed_ms,
                 metric_source: "measured".into(),
+                files_searched: Some(out.files_searched),
+                skipped_files: Some(out.skipped_files),
+                file_cap_reached: out.file_cap_reached,
             })
         }
         SearchChannel::LocalSearxngLoopback | SearchChannel::RustXngSidecar => {
@@ -473,6 +613,9 @@ pub async fn run_cited_search(
                 hits,
                 elapsed_ms,
                 metric_source: "measured".into(),
+                files_searched: None,
+                skipped_files: None,
+                file_cap_reached: false,
             })
         }
         SearchChannel::WebResearchMcp => Err(anyhow!(
@@ -491,6 +634,7 @@ mod tests {
             query: query.into(),
             channel,
             max_results: Some(5),
+            path_prefix: None,
         }
     }
 
@@ -581,13 +725,13 @@ mod tests {
             ["-----END ", "PRIVATE KEY", "-----"].concat(),
         );
         std::fs::write(ws.path().join("notes.md"), text).unwrap();
-        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50, None).unwrap().hits;
         let shown: Vec<(usize, &str)> = hits.iter().map(|h| (h.line_number, h.snippet.as_str())).collect();
         // Line 3 holds the word only in hidden text.
         let wanted = vec![(1, "needle first"), (6, "token [REDACTED_SECRET] needle")];
         assert!(shown == wanted, "{} hits, or one is not the shown line", shown.len());
         // A hit on hidden text takes no place under the limit.
-        let first_two: Vec<usize> = search_workspace_blocking(ws.path(), "needle", 2).unwrap().iter().map(|h| h.line_number).collect();
+        let first_two: Vec<usize> = search_workspace_blocking(ws.path(), "needle", 2, None).unwrap().hits.iter().map(|h| h.line_number).collect();
         assert!(first_two == [1, 6], "a hidden hit took a place");
     }
 
@@ -604,7 +748,7 @@ mod tests {
             std::fs::write(ws.path().join(format!("f{n:03}.txt")), text).unwrap();
         }
         let started = std::time::Instant::now();
-        let hits = search_workspace_blocking(ws.path(), "needle", 500).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 500, None).unwrap().hits;
         println!("500 files of 16 KB, a hit in each: {:?}", started.elapsed());
         assert!(hits.len() == 500, "{} hits", hits.len());
         assert!(hits.iter().all(|h| h.snippet == "token [REDACTED_SECRET] needle"), "a line is not marked");
@@ -618,7 +762,7 @@ mod tests {
         std::fs::write(ws.path().join("server.pem"), "needle pem\n").unwrap();
         std::fs::write(ws.path().join("id_ed25519"), "needle key\n").unwrap();
         std::fs::write(ws.path().join("notes.md"), "needle in notes\n").unwrap();
-        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50, None).unwrap().hits;
         let sources: Vec<_> = hits.iter().map(|h| h.source.as_str()).collect();
         assert_eq!(sources, vec!["notes.md"], "got {sources:?}");
     }
@@ -651,7 +795,7 @@ mod tests {
         assert!(make_dir_link(outside.path(), &link), "could not create dir link/junction");
         assert!(std::fs::metadata(link.join("leak.txt")).is_ok(), "link should resolve");
 
-        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50, None).unwrap().hits;
         let sources: Vec<_> = hits.iter().map(|h| h.source.as_str()).collect();
         assert_eq!(sources, vec!["inside.md"], "walk followed a link: {sources:?}");
     }
@@ -664,7 +808,7 @@ mod tests {
         std::fs::create_dir(ws.path().join("real")).unwrap();
         std::fs::write(ws.path().join("real").join("a.md"), "needle\n").unwrap();
         assert!(make_dir_link(&ws.path().join("real"), &ws.path().join("alias")));
-        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50, None).unwrap().hits;
         let sources: Vec<_> = hits.iter().map(|h| h.source.as_str()).collect();
         assert_eq!(sources, vec!["real/a.md"], "link was walked: {sources:?}");
     }
@@ -676,12 +820,12 @@ mod tests {
         std::fs::write(outside.path().join("creds.txt"), "needle outside\n").unwrap();
         let ws = tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path().join("creds.txt"), ws.path().join("notes.txt")).unwrap();
-        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50, None).unwrap().hits;
         assert!(hits.is_empty(), "file symlink followed: {hits:?}");
     }
 
     fn sources(ws: &Path) -> Vec<String> {
-        search_workspace_blocking(ws, "needle", 1000).unwrap().into_iter().map(|h| h.source).collect()
+        search_workspace_blocking(ws, "needle", 1000, None).unwrap().hits.into_iter().map(|h| h.source).collect()
     }
 
     /// A name becomes a link between its listing and its opening, on unix also
@@ -732,7 +876,7 @@ mod tests {
                     }
                 }
             });
-            let found: Vec<String> = search_workspace_blocking(ws.path(), "needle", 50).unwrap().into_iter().map(|h| h.snippet).collect();
+            let found: Vec<String> = search_workspace_blocking(ws.path(), "needle", 50, None).unwrap().hits.into_iter().map(|h| h.snippet).collect();
             assert!(ran.get(), "{step:?} {folder}");
             // What was open already is read; nothing else is found.
             let wanted: &[&str] = if step == Step::Checked { &["needle inside"] } else { &[] };
@@ -753,7 +897,7 @@ mod tests {
                 std::fs::write(&file, "needle another\n").unwrap();
             }
         });
-        let hits = search_workspace_blocking(ws.path(), "needle", 50).unwrap();
+        let hits = search_workspace_blocking(ws.path(), "needle", 50, None).unwrap().hits;
         assert_eq!(hits.iter().map(|h| h.snippet.as_str()).collect::<Vec<_>>(), ["needle first"]);
     }
 
@@ -892,5 +1036,172 @@ mod tests {
         assert_eq!(res.channel_used, SearchChannel::RustXngSidecar);
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].source, "https://docs.rs/tokio");
+        assert_eq!(res.files_searched, None);
+        assert_eq!(res.skipped_files, None);
+        assert!(!res.file_cap_reached);
+    }
+
+    #[test]
+    fn validate_path_prefix_accepts_safe_relative_paths_and_rejects_unsafe_ones() {
+        for ok in ["src", "src/search", "a/b/c.rs", "docs/notes.md", "  src/api  "] {
+            let parsed = validate_path_prefix(ok).unwrap();
+            assert_eq!(parsed, ok.trim());
+        }
+        let too_long = "a".repeat(MAX_PATH_PREFIX_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            "../secret",
+            "a/../b",
+            ".",
+            "a/./b",
+            "/etc",
+            "src/",
+            "a\\b",
+            "C:foo",
+            "a//b",
+            "src/\0bad",
+            "src/\nfoo",
+            too_long.as_str(),
+        ] {
+            assert!(validate_path_prefix(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn path_prefix_filters_local_workspace_and_is_rejected_on_remote_channels() {
+        let ws = tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src/nested")).unwrap();
+        std::fs::create_dir_all(ws.path().join("other")).unwrap();
+        std::fs::create_dir_all(ws.path().join("src2")).unwrap();
+        std::fs::write(ws.path().join("src/a.rs"), "needle in src\n").unwrap();
+        std::fs::write(ws.path().join("src/nested/b.rs"), "needle in nested\n").unwrap();
+        std::fs::write(ws.path().join("src/.env"), "needle in secret\n").unwrap();
+        std::fs::write(ws.path().join("other/c.rs"), "needle in other\n").unwrap();
+        std::fs::write(ws.path().join("src2/d.rs"), "needle in src2\n").unwrap();
+        let none = SearchEndpoints::default();
+
+        // Single dir prefix excludes sibling `src2` and `other`.
+        let r1 = CitedSearchRequest {
+            query: "needle".into(),
+            channel: SearchChannel::LocalWorkspace,
+            max_results: Some(10),
+            path_prefix: Some("src".into()),
+        };
+        let res1 = run_cited_search(ws.path(), &r1, true, &none).await.unwrap();
+        let srcs1: Vec<_> = res1.hits.iter().map(|h| h.source.as_str()).collect();
+        assert_eq!(srcs1, vec!["src/a.rs", "src/nested/b.rs"]);
+        assert_eq!(res1.files_searched, Some(2));
+        assert_eq!(res1.skipped_files, Some(1));
+        assert!(!res1.file_cap_reached);
+
+        // Nested dir prefix.
+        let r2 = CitedSearchRequest {
+            path_prefix: Some("src/nested".into()),
+            ..r1.clone()
+        };
+        let res2 = run_cited_search(ws.path(), &r2, true, &none).await.unwrap();
+        assert_eq!(res2.hits.iter().map(|h| h.source.as_str()).collect::<Vec<_>>(), vec!["src/nested/b.rs"]);
+        assert_eq!(res2.files_searched, Some(1));
+        assert_eq!(res2.skipped_files, Some(0));
+
+        // Exact file prefix.
+        let r3 = CitedSearchRequest {
+            path_prefix: Some("src/a.rs".into()),
+            ..r1.clone()
+        };
+        let res3 = run_cited_search(ws.path(), &r3, true, &none).await.unwrap();
+        assert_eq!(res3.hits.iter().map(|h| h.source.as_str()).collect::<Vec<_>>(), vec!["src/a.rs"]);
+        assert_eq!(res3.files_searched, Some(1));
+
+        // Prefix with no matching files.
+        let r4 = CitedSearchRequest {
+            path_prefix: Some("missing".into()),
+            ..r1.clone()
+        };
+        let res4 = run_cited_search(ws.path(), &r4, true, &none).await.unwrap();
+        assert!(res4.hits.is_empty());
+        assert_eq!(res4.files_searched, Some(0));
+        assert_eq!(res4.skipped_files, Some(0));
+        assert!(!res4.file_cap_reached);
+
+        // Non-local channels reject path_prefix.
+        for ch in [SearchChannel::LocalSearxngLoopback, SearchChannel::WebResearchMcp] {
+            let bad = CitedSearchRequest {
+                query: "needle".into(),
+                channel: ch,
+                max_results: Some(5),
+                path_prefix: Some("src".into()),
+            };
+            let err = run_cited_search(ws.path(), &bad, false, &none).await.unwrap_err().to_string();
+            assert!(err.contains("path_prefix"), "unexpected error: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn coverage_reports_exact_counts_and_file_cap_reached() {
+        let ws = tempdir().unwrap();
+        for n in 0..500 {
+            std::fs::write(ws.path().join(format!("f{n:03}.txt")), "needle\n").unwrap();
+        }
+        std::fs::write(ws.path().join("z.key"), "needle\n").unwrap();
+        let none = SearchEndpoints::default();
+
+        // Exactly 500 eligible files + 1 skipped sensitive file: cap not exceeded.
+        let exact = run_cited_search(ws.path(), &req("needle", SearchChannel::LocalWorkspace), true, &none)
+            .await
+            .unwrap();
+        assert_eq!(exact.files_searched, Some(500));
+        assert_eq!(exact.skipped_files, Some(1));
+        assert!(!exact.file_cap_reached);
+
+        // Adding a 501st eligible file triggers file_cap_reached = true.
+        std::fs::write(ws.path().join("f500.txt"), "needle\n").unwrap();
+        let capped = run_cited_search(ws.path(), &req("needle", SearchChannel::LocalWorkspace), true, &none)
+            .await
+            .unwrap();
+        assert_eq!(capped.files_searched, Some(500));
+        assert!(capped.file_cap_reached);
+    }
+
+    #[tokio::test]
+    async fn skipped_files_counts_in_prefix_sensitive_once_and_excludes_out_of_prefix() {
+        let ws = tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::create_dir_all(ws.path().join("other")).unwrap();
+        std::fs::write(ws.path().join("src/ok.rs"), "needle ok\n").unwrap();
+        std::fs::write(ws.path().join("src/.env"), "needle secret\n").unwrap();
+        std::fs::write(ws.path().join("other/.env"), "needle outside secret\n").unwrap();
+        std::fs::write(ws.path().join("other/skip.key"), "needle outside key\n").unwrap();
+        std::fs::write(ws.path().join(".env"), "needle root secret\n").unwrap();
+
+        let r = CitedSearchRequest {
+            query: "needle".into(),
+            channel: SearchChannel::LocalWorkspace,
+            max_results: Some(10),
+            path_prefix: Some("src".into()),
+        };
+        let res = run_cited_search(ws.path(), &r, true, &SearchEndpoints::default())
+            .await
+            .unwrap();
+        assert_eq!(res.hits.iter().map(|h| h.source.as_str()).collect::<Vec<_>>(), vec!["src/ok.rs"]);
+        assert_eq!(res.files_searched, Some(1));
+        assert_eq!(res.skipped_files, Some(1), "only src/.env should count, exactly once");
+        assert!(!res.file_cap_reached);
+
+        // Directly verify unopened() counts in-prefix unreadable files and ignores out-of-prefix files.
+        use project_files::Search;
+        let mut cited = Cited {
+            terms: vec!["needle".into()],
+            path_prefix: Some("src".into()),
+            files: 0,
+            skipped_files: 0,
+            file_cap_reached: false,
+            scored: Vec::new(),
+        };
+        let _ = cited.unopened(Path::new("other/locked.rs"), 10);
+        assert_eq!(cited.skipped_files, 0);
+        let _ = cited.unopened(Path::new("src/locked.rs"), 10);
+        assert_eq!(cited.skipped_files, 1);
     }
 }
