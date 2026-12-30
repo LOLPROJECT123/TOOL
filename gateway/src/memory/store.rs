@@ -30,7 +30,9 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, params_from_iter, types::Value, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -158,6 +160,30 @@ impl ReadAllowList {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProvenance {
+    #[default]
+    Asserted,
+    Inferred,
+}
+
+impl MemoryProvenance {
+    fn as_str(self) -> &'static str {
+        match self {
+            MemoryProvenance::Asserted => "asserted",
+            MemoryProvenance::Inferred => "inferred",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "inferred" => MemoryProvenance::Inferred,
+            _ => MemoryProvenance::Asserted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MemoryItem {
     pub id: String,
@@ -169,6 +195,21 @@ pub struct MemoryItem {
     pub thread_id: Option<String>,
     pub seq: Option<i64>,
     pub created_at: String,
+    #[serde(default)]
+    pub provenance: MemoryProvenance,
+    #[serde(default)]
+    pub content_sha256: String,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub superseded_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContradictionPair {
+    pub title: String,
+    pub first: MemoryItem,
+    pub second: MemoryItem,
 }
 
 #[derive(Debug, Clone)]
@@ -225,7 +266,8 @@ pub struct MemoryStore {
 }
 
 const SELECT_COLS: &str = "m.rid, m.id, m.scope_kind, m.scope_id, m.category, m.title, m.content, \
-     m.tags_json, m.thread_id, m.seq, m.ts_unix, m.created_at";
+     m.tags_json, m.thread_id, m.seq, m.ts_unix, m.created_at, \
+     m.provenance, m.content_sha256, m.superseded_by, m.superseded_at";
 
 struct Row {
     rid: i64,
@@ -237,6 +279,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     let kind: String = r.get(2)?;
     let sid: String = r.get(3)?;
     let tags_json: String = r.get(7)?;
+    let provenance: String = r.get(12)?;
     Ok(Row {
         rid: r.get(0)?,
         ts_unix: r.get(10)?,
@@ -250,8 +293,58 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
             thread_id: r.get(8)?,
             seq: r.get(9)?,
             created_at: r.get(11)?,
+            provenance: MemoryProvenance::parse(&provenance),
+            content_sha256: r.get(13)?,
+            superseded_by: r.get(14)?,
+            superseded_at: r.get(15)?,
         },
     })
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn migrate_supersession_and_provenance(conn: &Connection) -> Result<()> {
+    let mut cols: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(memory_items)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for r in rows {
+            cols.insert(r?);
+        }
+    }
+    for (name, ddl) in [
+        (
+            "provenance",
+            "ALTER TABLE memory_items ADD COLUMN provenance TEXT NOT NULL DEFAULT 'asserted'",
+        ),
+        (
+            "content_sha256",
+            "ALTER TABLE memory_items ADD COLUMN content_sha256 TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "superseded_by",
+            "ALTER TABLE memory_items ADD COLUMN superseded_by TEXT",
+        ),
+        (
+            "superseded_at",
+            "ALTER TABLE memory_items ADD COLUMN superseded_at INTEGER",
+        ),
+    ] {
+        if !cols.contains(name) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_memories_superseded ON memory_items(superseded_by, superseded_at);",
+    )?;
+    Ok(())
 }
 
 /// Quote one token as an FTS5 string so operators and column filters in
@@ -309,36 +402,125 @@ impl MemoryStore {
                 created_at TEXT NOT NULL,
                 source TEXT NOT NULL,
                 source_id TEXT NOT NULL,
+                provenance TEXT NOT NULL DEFAULT 'asserted',
+                content_sha256 TEXT NOT NULL DEFAULT '',
+                superseded_by TEXT,
+                superseded_at INTEGER,
                 UNIQUE (source, source_id)
             );
             CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory_items(scope_kind, scope_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_memory_thread ON memory_items(scope_kind, scope_id, thread_id, seq);
             CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(toks, tokenize = 'unicode61 remove_diacritics 0');",
         )?;
+        migrate_supersession_and_provenance(&conn)?;
         curation::migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    /// Store a memory in `m.scope`. Text is redacted before it is stored or
-    /// indexed.
+    /// Store a memory in `m.scope` with default [`MemoryProvenance::Asserted`].
+    /// Text is redacted before it is stored or indexed.
     pub fn remember(&self, m: NewMemory) -> Result<MemoryItem> {
+        self.remember_with_provenance(m, MemoryProvenance::Asserted)
+    }
+
+    /// Store a memory in `m.scope` with explicit [`MemoryProvenance`]. Text is
+    /// redacted before it is stored, hashed (SHA-256), or indexed.
+    pub fn remember_with_provenance(
+        &self,
+        m: NewMemory,
+        provenance: MemoryProvenance,
+    ) -> Result<MemoryItem> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = Uuid::new_v4().to_string();
-        let item = insert_item(&tx, m, "native", &id, Utc::now())?
+        let item = insert_item_with_provenance(&tx, m, "native", &id, Utc::now(), provenance)?
             .ok_or_else(|| anyhow!("memory id collision"))?;
         tx.commit()?;
         Ok(item)
     }
 
-    /// Newest items in the permitted scopes.
+    /// Atomically replace an active, visible memory item in `allow` with a new
+    /// item in the exact same scope. Cross-scope supersession is refused.
+    pub fn supersede(
+        &self,
+        allow: &ReadAllowList,
+        old_id: &str,
+        replacement: NewMemory,
+        provenance: MemoryProvenance,
+    ) -> Result<MemoryItem> {
+        replacement.scope.validate()?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (filter, mut vals) = allow.sql_filter();
+        vals.insert(0, Value::Text(old_id.to_string()));
+        let existing: Option<(String, String, Option<String>, bool)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT m.scope_kind, m.scope_id, m.superseded_by, \
+                 EXISTS (SELECT 1 FROM memory_curation c WHERE c.item_id = m.id) \
+                 FROM memory_items m \
+                 WHERE m.id = ? AND {filter}"
+            ))?;
+            let mut rows = stmt.query(params_from_iter(vals))?;
+            match rows.next()? {
+                Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
+                None => None,
+            }
+        };
+        let (old_kind, old_sid, old_superseded_by, is_curated) = existing
+            .ok_or_else(|| anyhow!("memory item not found or not visible in allowed scopes"))?;
+        if is_curated {
+            return Err(anyhow!(
+                "curated memory items cannot be superseded directly; use propose/decide instead"
+            ));
+        }
+        if old_superseded_by.is_some() {
+            return Err(anyhow!("memory item is already superseded"));
+        }
+        let old_scope = MemoryScope::from_row(&old_kind, &old_sid)?;
+        if old_scope != replacement.scope {
+            return Err(anyhow!("cross-scope supersession is refused"));
+        }
+        let now = Utc::now();
+        let new_id = Uuid::new_v4().to_string();
+        let created_at = now.to_rfc3339();
+        let new_item = insert_item_keyed(
+            &tx,
+            replacement,
+            "native",
+            &new_id,
+            &new_id,
+            now,
+            &created_at,
+            provenance,
+        )?
+        .ok_or_else(|| anyhow!("memory id collision"))?;
+        let updated = tx.execute(
+            "UPDATE memory_items SET superseded_by = ?1, superseded_at = ?2 \
+             WHERE id = ?3 AND scope_kind = ?4 AND scope_id = ?5 AND superseded_by IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM memory_curation c WHERE c.item_id = memory_items.id)",
+            params![
+                new_item.id,
+                now.timestamp(),
+                old_id,
+                old_scope.kind(),
+                old_scope.id()
+            ],
+        )?;
+        if updated != 1 {
+            return Err(anyhow!("failed to supersede memory item"));
+        }
+        tx.commit()?;
+        Ok(new_item)
+    }
+
+    /// Newest active (non-superseded) items in the permitted scopes.
     pub fn list(&self, allow: &ReadAllowList, limit: usize) -> Result<Vec<MemoryItem>> {
         let conn = self.conn.lock().unwrap();
         let (filter, vals) = allow.sql_filter();
         let sql = format!(
-            "SELECT {SELECT_COLS} FROM memory_items m WHERE {filter} \
+            "SELECT {SELECT_COLS} FROM memory_items m WHERE {filter} AND m.superseded_by IS NULL \
              ORDER BY m.created_at DESC, m.rid DESC LIMIT {}",
             limit.min(i64::MAX as usize)
         );
@@ -351,13 +533,36 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// BM25 recall restricted to `allow`. Statistics (document count, average
-    /// length, document frequency, newest timestamp) come from permitted rows
-    /// only.
+    /// BM25 recall restricted to active (non-superseded) rows in `allow`.
+    /// Statistics (document count, average length, document frequency, newest
+    /// timestamp) come from permitted active rows only.
     pub fn recall(
         &self,
         allow: &ReadAllowList,
         query: &str,
+        limit: usize,
+        include_neighbors: bool,
+    ) -> Result<Vec<ScoredMemory>> {
+        self.recall_filtered(allow, query, None, limit, include_neighbors)
+    }
+
+    /// Point-in-time BM25 recall restricted to `allow`, returning rows that
+    /// existed at `as_of_unix` and had not yet been superseded at `as_of_unix`.
+    pub fn recall_as_of(
+        &self,
+        allow: &ReadAllowList,
+        query: &str,
+        as_of_unix: i64,
+        limit: usize,
+    ) -> Result<Vec<ScoredMemory>> {
+        self.recall_filtered(allow, query, Some(as_of_unix), limit, false)
+    }
+
+    fn recall_filtered(
+        &self,
+        allow: &ReadAllowList,
+        query: &str,
+        as_of_unix: Option<i64>,
         limit: usize,
         include_neighbors: bool,
     ) -> Result<Vec<ScoredMemory>> {
@@ -379,7 +584,17 @@ impl MemoryStore {
         }
 
         let conn = self.conn.lock().unwrap();
-        let (filter, fvals) = allow.sql_filter();
+        let (base_filter, mut fvals) = allow.sql_filter();
+        let filter = match as_of_unix {
+            None => format!("{base_filter} AND m.superseded_by IS NULL"),
+            Some(ts) => {
+                fvals.push(Value::Integer(ts));
+                fvals.push(Value::Integer(ts));
+                format!(
+                    "{base_filter} AND m.ts_unix <= ? AND (m.superseded_by IS NULL OR m.superseded_at > ?)"
+                )
+            }
+        };
 
         let (n, total_len, max_ts): (i64, i64, i64) = conn.query_row(
             &format!(
@@ -426,7 +641,7 @@ impl MemoryStore {
              ORDER BY m.rid DESC LIMIT {CANDIDATE_CAP}"
         ))?;
         let rows = stmt.query_map(params_from_iter(vals), |r| {
-            Ok((read_row(r)?, r.get::<_, String>(12)?))
+            Ok((read_row(r)?, r.get::<_, String>(16)?))
         })?;
 
         let q_lower = query.trim().to_lowercase();
@@ -470,8 +685,8 @@ impl MemoryStore {
             let (prev_context, next_context) = match (include_neighbors, &item.thread_id, item.seq)
             {
                 (true, Some(thread), Some(seq)) => (
-                    neighbour(&conn, &item.scope, thread, seq - 1)?,
-                    neighbour(&conn, &item.scope, thread, seq + 1)?,
+                    neighbour(&conn, &item.scope, thread, seq - 1, as_of_unix)?,
+                    neighbour(&conn, &item.scope, thread, seq + 1, as_of_unix)?,
                 ),
                 _ => (None, None),
             };
@@ -484,6 +699,155 @@ impl MemoryStore {
             });
         }
         Ok(out)
+    }
+
+    /// Find active (non-superseded) items within `allow` that share the same
+    /// `(scope_kind, scope_id, lower(trim(title)))` (non-empty title) but have
+    /// distinct `content_sha256`.
+    pub fn find_contradictions(
+        &self,
+        allow: &ReadAllowList,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContradictionPair>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = limit.min(MAX_LIMIT);
+        let conn = self.conn.lock().unwrap();
+        let (filter, mut vals) = allow.sql_filter();
+        let mut sql = format!(
+            "SELECT {SELECT_COLS} FROM memory_items m \
+             WHERE {filter} AND m.superseded_by IS NULL AND trim(m.title) <> ''"
+        );
+        if let Some(cat) = category {
+            sql.push_str(" AND m.category = ?");
+            vals.push(Value::Text(cat.to_string()));
+        }
+        sql.push_str(&format!(
+            " ORDER BY m.scope_kind ASC, m.scope_id ASC, lower(trim(m.title)) ASC, \
+              m.ts_unix ASC, m.rid ASC LIMIT {CANDIDATE_CAP}"
+        ));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), read_row)?;
+
+        let mut grouped: BTreeMap<(String, String, String), Vec<MemoryItem>> = BTreeMap::new();
+        for r in rows {
+            let item = r?.item;
+            if !allow.permits(&item.scope) {
+                continue;
+            }
+            let key = (
+                item.scope.kind().to_string(),
+                item.scope.id().to_string(),
+                item.title.trim().to_lowercase(),
+            );
+            grouped.entry(key).or_default().push(item);
+        }
+
+        let mut pairs = Vec::new();
+        for ((_, _, key_title), items) in grouped {
+            if items.len() < 2 {
+                continue;
+            }
+            let hashes: Vec<String> = items
+                .iter()
+                .map(|it| {
+                    if it.content_sha256.is_empty() {
+                        sha256_hex(&it.content)
+                    } else {
+                        it.content_sha256.clone()
+                    }
+                })
+                .collect();
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    if hashes[i] != hashes[j] {
+                        pairs.push(ContradictionPair {
+                            title: key_title.clone(),
+                            first: items[i].clone(),
+                            second: items[j].clone(),
+                        });
+                        if pairs.len() >= limit {
+                            return Ok(pairs);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// Export items strictly within `allow`.
+    pub fn export_scoped(
+        &self,
+        allow: &ReadAllowList,
+        include_superseded: bool,
+    ) -> Result<Vec<MemoryItem>> {
+        let conn = self.conn.lock().unwrap();
+        let (filter, vals) = allow.sql_filter();
+        let active = if include_superseded {
+            ""
+        } else {
+            " AND m.superseded_by IS NULL"
+        };
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM memory_items m WHERE {filter}{active} \
+             ORDER BY m.ts_unix ASC, m.rid ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), read_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?.item);
+        }
+        Ok(out)
+    }
+
+    /// Re-import items into `target_scope`, preserving `provenance`, forcing
+    /// `scope` to `target_scope`, re-redacting all text, recomputing
+    /// `content_sha256`, and ignoring incoming `superseded_by`/`superseded_at`.
+    pub fn import_scoped(
+        &self,
+        target_scope: &MemoryScope,
+        items: &[MemoryItem],
+    ) -> Result<usize> {
+        target_scope.validate()?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut imported = 0usize;
+        for src in items {
+            let when = DateTime::parse_from_rfc3339(&src.created_at)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let new_id = Uuid::new_v4().to_string();
+            let created_at = when.to_rfc3339();
+            let m = NewMemory {
+                scope: target_scope.clone(),
+                category: src.category.clone(),
+                title: src.title.clone(),
+                content: src.content.clone(),
+                tags: src.tags.clone(),
+                thread_id: src.thread_id.clone(),
+                seq: src.seq,
+            };
+            if insert_item_keyed(
+                &tx,
+                m,
+                "import",
+                &new_id,
+                &new_id,
+                when,
+                &created_at,
+                src.provenance,
+            )?
+            .is_some()
+            {
+                imported += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(imported)
     }
 
     pub fn backfill_project_memories(&self) -> Result<BackfillReport> {
@@ -546,7 +910,16 @@ impl MemoryStore {
                         seq: None,
                     };
                     let new_id = Uuid::new_v4().to_string();
-                    match insert_item_keyed(&tx, m, source, &id, &new_id, when, &created_at)? {
+                    match insert_item_keyed(
+                        &tx,
+                        m,
+                        source,
+                        &id,
+                        &new_id,
+                        when,
+                        &created_at,
+                        MemoryProvenance::Asserted,
+                    )? {
                         Some(_) => report.copied += 1,
                         None => report.already_present += 1,
                     }
@@ -571,13 +944,46 @@ fn neighbour(
     scope: &MemoryScope,
     thread: &str,
     seq: i64,
+    as_of_unix: Option<i64>,
 ) -> Result<Option<String>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT m.content FROM memory_items m WHERE m.scope_kind = ? AND m.scope_id = ? \
-         AND m.thread_id = ? AND m.seq = ? AND {} ORDER BY m.rid DESC LIMIT 1",
-        curation::VISIBLE_SQL
-    ))?;
-    let mut rows = stmt.query(params![scope.kind(), scope.id(), thread, seq, Utc::now().timestamp()])?;
+    let now = Utc::now().timestamp();
+    let (sql, vals) = match as_of_unix {
+        None => (
+            format!(
+                "SELECT m.content FROM memory_items m WHERE m.scope_kind = ? AND m.scope_id = ? \
+                 AND m.thread_id = ? AND m.seq = ? AND {} AND m.superseded_by IS NULL \
+                 ORDER BY m.rid DESC LIMIT 1",
+                curation::VISIBLE_SQL
+            ),
+            vec![
+                Value::Text(scope.kind().to_string()),
+                Value::Text(scope.id().to_string()),
+                Value::Text(thread.to_string()),
+                Value::Integer(seq),
+                Value::Integer(now),
+            ],
+        ),
+        Some(ts) => (
+            format!(
+                "SELECT m.content FROM memory_items m WHERE m.scope_kind = ? AND m.scope_id = ? \
+                 AND m.thread_id = ? AND m.seq = ? AND {} AND m.ts_unix <= ? \
+                 AND (m.superseded_by IS NULL OR m.superseded_at > ?) \
+                 ORDER BY m.rid DESC LIMIT 1",
+                curation::VISIBLE_SQL
+            ),
+            vec![
+                Value::Text(scope.kind().to_string()),
+                Value::Text(scope.id().to_string()),
+                Value::Text(thread.to_string()),
+                Value::Integer(seq),
+                Value::Integer(now),
+                Value::Integer(ts),
+                Value::Integer(ts),
+            ],
+        ),
+    };
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(vals))?;
     Ok(match rows.next()? {
         Some(r) => Some(r.get(0)?),
         None => None,
@@ -591,8 +997,19 @@ fn insert_item(
     id: &str,
     when: DateTime<Utc>,
 ) -> Result<Option<MemoryItem>> {
+    insert_item_with_provenance(tx, m, source, id, when, MemoryProvenance::Asserted)
+}
+
+fn insert_item_with_provenance(
+    tx: &rusqlite::Transaction<'_>,
+    m: NewMemory,
+    source: &str,
+    id: &str,
+    when: DateTime<Utc>,
+    provenance: MemoryProvenance,
+) -> Result<Option<MemoryItem>> {
     let created_at = when.to_rfc3339();
-    insert_item_keyed(tx, m, source, id, id, when, &created_at)
+    insert_item_keyed(tx, m, source, id, id, when, &created_at, provenance)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,27 +1021,35 @@ fn insert_item_keyed(
     id: &str,
     when: DateTime<Utc>,
     created_at: &str,
+    provenance: MemoryProvenance,
 ) -> Result<Option<MemoryItem>> {
     m.scope.validate()?;
     if let Some(t) = &m.thread_id {
         validate_scope_id(t)?;
     }
+    let content = redact_persisted(&m.content);
+    let content_sha256 = sha256_hex(&content);
     let item = MemoryItem {
         id: id.to_string(),
         scope: m.scope,
         category: redact_persisted(&m.category),
         title: redact_persisted(&m.title),
-        content: redact_persisted(&m.content),
+        content,
         tags: m.tags.iter().map(|t| redact_persisted(t)).collect(),
         thread_id: m.thread_id,
         seq: m.seq,
         created_at: created_at.to_string(),
+        provenance,
+        content_sha256,
+        superseded_by: None,
+        superseded_at: None,
     };
     let toks = index_tokens(&item.title, &item.content, &item.tags);
     let changed = tx.execute(
         "INSERT OR IGNORE INTO memory_items (id, scope_kind, scope_id, category, title, content, \
-         tags_json, thread_id, seq, doc_len, ts_unix, created_at, source, source_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         tags_json, thread_id, seq, doc_len, ts_unix, created_at, source, source_id, \
+         provenance, content_sha256, superseded_by, superseded_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL)",
         params![
             item.id,
             item.scope.kind(),
@@ -639,7 +1064,9 @@ fn insert_item_keyed(
             when.timestamp(),
             item.created_at,
             source,
-            source_id
+            source_id,
+            item.provenance.as_str(),
+            item.content_sha256
         ],
     )?;
     if changed == 0 {
