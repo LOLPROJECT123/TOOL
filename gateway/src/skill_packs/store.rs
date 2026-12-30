@@ -344,14 +344,24 @@ pub fn list(db: &Database) -> Result<Vec<Value>, Refusal> {
                 Some(id) => skill_tokens(&files(c, id)?),
                 None => 0,
             };
+            let active_ver: Option<&VersionRow> =
+                active.as_deref().and_then(|aid| versions.iter().find(|v| v.id == aid));
             let versions: Vec<Value> = versions
                 .iter()
                 .map(|v| {
                     let count = |s: Severity| v.findings.iter().filter(|f| f.severity == s).count();
+                    let license_changed_from_active = active_ver.is_some_and(|a| {
+                        a.id != v.id && !v.license.trim().eq_ignore_ascii_case(a.license.trim())
+                    });
+                    let license_basis_changed = active_ver.is_some_and(|a| {
+                        a.id != v.id && !v.license_basis.trim().eq_ignore_ascii_case(a.license_basis.trim())
+                    });
                     json!({
                         "id": v.id, "version_no": v.version_no, "state": v.state, "blocked": v.blocked,
                         "block_count": count(Severity::Block), "warn_count": count(Severity::Warn),
                         "description": v.description, "commit": v.commit, "license": v.license,
+                        "license_changed_from_active": license_changed_from_active,
+                        "license_basis_changed": license_basis_changed,
                         "created_at": v.created_at,
                     })
                 })
@@ -387,10 +397,79 @@ pub fn detail(db: &Database, id: &str) -> Result<Value, Refusal> {
             .filter(|f| theirs.iter().any(|o| o.path == f.path && o.sha256 != f.sha256))
             .map(|f| f.path.as_str())
             .collect();
+        let baseline: Option<VersionRow> = match active.as_deref() {
+            Some(a) if a != id => Some(version(c, a)?),
+            _ => {
+                let prev_approved: Option<VersionRow> = c
+                    .query_row(
+                        &format!(
+                            "SELECT {VERSION_COLS} FROM skill_pack_versions
+                             WHERE name = ?1 AND version_no < ?2 AND state = 'approved'
+                             ORDER BY version_no DESC LIMIT 1"
+                        ),
+                        params![v.name, v.version_no],
+                        version_row,
+                    )
+                    .optional()?;
+                match prev_approved {
+                    Some(b) => Some(b),
+                    None => c
+                        .query_row(
+                            &format!(
+                                "SELECT {VERSION_COLS} FROM skill_pack_versions
+                                 WHERE name = ?1 AND version_no < ?2
+                                 ORDER BY version_no DESC LIMIT 1"
+                            ),
+                            params![v.name, v.version_no],
+                            version_row,
+                        )
+                        .optional()?,
+                }
+            }
+        };
+        let baseline_version_no = baseline.as_ref().map(|b| b.version_no);
+        let license_changed =
+            baseline.as_ref().is_some_and(|b| !v.license.trim().eq_ignore_ascii_case(b.license.trim()));
+        let license_basis_changed = baseline
+            .as_ref()
+            .is_some_and(|b| !v.license_basis.trim().eq_ignore_ascii_case(b.license_basis.trim()));
+        let previous_license = baseline.as_ref().map(|b| b.license.clone());
+        let previous_license_basis = baseline.as_ref().map(|b| b.license_basis.clone());
+        let license_history: Vec<Value> = c
+            .prepare(
+                "SELECT version_no, id, commit_sha, license, license_basis, state, blocked, created_at
+                 FROM skill_pack_versions
+                 WHERE name = ?1
+                 ORDER BY version_no ASC",
+            )?
+            .query_map(params![v.name], |r| {
+                Ok(json!({
+                    "version_no": r.get::<_, i64>(0)?,
+                    "id": r.get::<_, String>(1)?,
+                    "commit": r.get::<_, String>(2)?,
+                    "license": r.get::<_, String>(3)?,
+                    "license_basis": r.get::<_, String>(4)?,
+                    "state": r.get::<_, String>(5)?,
+                    "blocked": r.get::<_, i64>(6)? != 0,
+                    "created_at": r.get::<_, String>(7)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         let origin = if v.license_basis == scan::OWN_WORK_BASIS { "own_work" } else { "third_party" };
         let mut out = serde_json::to_value(&v).map_err(|e| Refusal::Internal(e.to_string()))?;
         out["files"] = json!(mine);
-        out["changes"] = json!({ "against_version_id": active, "added": added, "removed": removed, "changed": changed });
+        out["changes"] = json!({
+            "against_version_id": active,
+            "baseline_version_no": baseline_version_no,
+            "added": added,
+            "removed": removed,
+            "changed": changed,
+            "license_changed": license_changed,
+            "license_basis_changed": license_basis_changed,
+            "previous_license": previous_license,
+            "previous_license_basis": previous_license_basis,
+        });
+        out["license_history"] = json!(license_history);
         out["active"] = json!(active.as_deref() == Some(id));
         out["origin"] = json!(origin);
         out["approx_tokens"] = json!(skill_tokens(&mine));

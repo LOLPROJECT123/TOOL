@@ -1,5 +1,12 @@
 import { useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
+import {
+  formatLicenseBasisChangeNote,
+  formatLicenseChangeNotice,
+  hasVersionLicenseChanged,
+  summarizeLicenseHistory,
+  type LicenseHistoryEntry,
+} from './skillLicenseMeta';
 
 // Skills (#41). Owner-only screen.
 // A skill is a folder with SKILL.md in a git repository in your workspace,
@@ -16,6 +23,8 @@ interface VersionSummary {
   description: string;
   commit: string;
   license: string;
+  license_changed_from_active?: boolean;
+  license_basis_changed?: boolean;
 }
 
 interface Skill {
@@ -52,7 +61,18 @@ interface Detail {
   origin: 'own_work' | 'third_party';
   approx_tokens: number;
   files: { path: string; size: number; body: string }[];
-  changes: { against_version_id: string | null; added: string[]; removed: string[]; changed: string[] };
+  changes: {
+    against_version_id: string | null;
+    baseline_version_no?: number | null;
+    added: string[];
+    removed: string[];
+    changed: string[];
+    license_changed?: boolean;
+    license_basis_changed?: boolean;
+    previous_license?: string | null;
+    previous_license_basis?: string | null;
+  };
+  license_history?: LicenseHistoryEntry[];
 }
 
 interface ChatSkill {
@@ -93,6 +113,7 @@ const post = (url: string, body?: unknown, method = 'POST') =>
   });
 
 const danger = { color: 'var(--danger, #b42318)' };
+const warning = { color: 'var(--warn, #9a6700)' };
 const small = { fontSize: 12, opacity: 0.8 };
 
 interface RunArm {
@@ -343,6 +364,21 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
     const skill = skills.find((s) => s.name === d.name);
     const activeNo = skill?.versions.find((v) => v.id === skill.active_version_id)?.version_no;
     const goingBack = activeNo !== undefined && d.version_no < activeNo;
+    const licenseNotice =
+      !d.active && hasVersionLicenseChanged(d.changes)
+        ? formatLicenseChangeNotice(d.license, d.changes.previous_license, d.changes.previous_license_basis, {
+            currentVersionNo: d.version_no,
+            baselineVersionNo: d.changes.baseline_version_no,
+          })
+        : null;
+    const licenseBasisNote =
+      !d.active && !hasVersionLicenseChanged(d.changes)
+        ? formatLicenseBasisChangeNote(d.license_basis, d.changes.previous_license_basis, d.changes.license_basis_changed)
+        : null;
+    const licenseHistory = d.license_history
+      ? [...d.license_history].sort((a, b) => a.version_no - b.version_no)
+      : [];
+    const licenseSummary = summarizeLicenseHistory(licenseHistory);
     return (
       <div style={{ borderTop: '2px solid var(--border)', marginTop: 10, paddingTop: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
@@ -365,11 +401,37 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
           About {d.approx_tokens} tokens per message (approximate). Not evaluated yet.
         </div>
         <SkillVersionRuns key={d.id} versionId={d.id} />
+        {licenseNotice && (
+          <div style={{ ...warning, margin: '8px 0', fontWeight: 600 }} role="alert">
+            {licenseNotice}
+          </div>
+        )}
+        {licenseBasisNote && (
+          <div style={{ ...small, margin: '6px 0' }}>{licenseBasisNote}</div>
+        )}
         {d.changes.against_version_id && !d.active && (
           <p>
             Compared with the version in use: added {d.changes.added.join(', ') || 'none'}; removed{' '}
             {d.changes.removed.join(', ') || 'none'}; changed {d.changes.changed.join(', ') || 'none'}.
           </p>
+        )}
+        {licenseHistory.length > 0 && (
+          <details style={{ margin: '8px 0' }}>
+            <summary>Per-version license history ({licenseHistory.length})</summary>
+            {licenseSummary.distinctLicenses.length > 1 && (
+              <div style={{ ...warning, ...small, margin: '4px 0' }}>
+                Licenses seen across versions: {licenseSummary.distinctLicenses.join(' → ')}
+              </div>
+            )}
+            <ul style={{ margin: '4px 0', paddingLeft: 18 }}>
+              {licenseHistory.map((h) => (
+                <li key={h.id} style={small}>
+                  v{h.version_no} · {h.commit.slice(0, 10)} · {h.license} ({h.license_basis}) · {STATE_LABEL[h.state]}
+                  {h.blocked ? ' · Blocked' : ''}
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
         {findings(d, 'block', 'Blocked')}
         {findings(d, 'warn', 'Check these')}
@@ -508,6 +570,9 @@ export function SkillPacksPanel({ activeSessionId }: { activeSessionId: string |
                   </button>{' '}
                   {v.blocked && v.state === 'candidate' ? <span style={danger}>Blocked</span> : STATE_LABEL[v.state]}
                   {v.id === s.active_version_id ? ' · in use' : ''}
+                  {v.license_changed_from_active === true && (
+                    <span style={{ ...warning, marginLeft: 6, fontWeight: 600 }}>License changed</span>
+                  )}
                   <span style={small}>
                     {' '}
                     · {v.commit.slice(0, 10)} · {v.license} · {v.block_count} blocked, {v.warn_count} to check
