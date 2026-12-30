@@ -6,11 +6,24 @@ import { cacheLabel, firstTokenLabel, prefixLabel, speedLabel } from '../../comp
 import type { EventRecord } from '../../types';
 import type { Chat } from './useChat';
 import { replyMarks } from './normalize';
+import { selectedTextWithin } from './quoteToComposer';
 import { replyCost } from '../../components/meterText';
 
-function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: string) => Promise<void> }) {
+function Message({
+  event,
+  onPutBack,
+  onSummaryEdited,
+  onQuote,
+}: {
+  event: EventRecord;
+  onPutBack: (id: string) => Promise<void>;
+  onSummaryEdited?: (snapshotId: string, editedText: string, sessionId?: string) => Promise<void> | void;
+  onQuote?: (text: string) => void;
+}) {
+  const bubbleRef = useRef<HTMLDivElement>(null);
   const p = event.payload;
   const text = typeof p?.text === 'string' ? p.text : '';
+  if (event.event_type === 'compaction_summary' && event.compacted) return null;
   const tucked = event.event_type === 'compaction_summary' && p?.snapshot_id && !event.compacted;
   const mine = event.actor_kind === 'user';
   if (!tucked && !text) return null;
@@ -18,9 +31,9 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
   return (
     <li className={mine ? 'm-msg m-mine' : 'm-msg'}>
       <span className="m-hidden">{mine ? 'You:' : `${event.actor_kind}:`}</span>
-      <div className="m-bubble">
+      <div className="m-bubble" ref={bubbleRef}>
         {tucked ? (
-          <ContextTuckChip event={event} onPutBack={onPutBack} />
+          <ContextTuckChip event={event} onPutBack={onPutBack} onSummaryEdited={onSummaryEdited} />
         ) : event.actor_kind === 'assistant' ? (
           <MarkdownRenderer content={text} />
         ) : (
@@ -42,13 +55,26 @@ function Message({ event, onPutBack }: { event: EventRecord; onPutBack: (id: str
             </span>
           )}
           <CopyButton text={text} className="m-text-button" />
+          {onQuote && (
+            <button
+              type="button"
+              className="m-text-button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const chosen = selectedTextWithin(bubbleRef.current, window.getSelection()) ?? text;
+                onQuote(chosen);
+              }}
+            >
+              Quote
+            </button>
+          )}
         </div>
       )}
     </li>
   );
 }
 
-export function Messages({ chat }: { chat: Chat }) {
+export function Messages({ chat, onQuote }: { chat: Chat; onQuote?: (text: string) => void }) {
   const end = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const { events, streamingText, metrics, sending, unsaved = [] } = chat;
@@ -76,7 +102,13 @@ export function Messages({ chat }: { chat: Chat }) {
       )}
       <ol className="m-messages">
         {events.map((ev) => (
-          <Message key={ev.id} event={ev} onPutBack={chat.undoCompact} />
+          <Message
+            key={ev.id}
+            event={ev}
+            onPutBack={chat.undoCompact}
+            onSummaryEdited={() => chat.readLines()}
+            onQuote={onQuote}
+          />
         ))}
         {unsaved.map((reply) => (
           <li key={reply.n} className="m-msg">
