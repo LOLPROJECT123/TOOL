@@ -104,7 +104,10 @@ async fn export_handler(_o: OwnerOnly, State(state): State<AppState>) -> Respons
     blocking(move || {
         let list = match cases::list(&state.db) {
             Ok(list) => list,
-            Err(e) => return internal(e),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to read saved regression cases for export");
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read saved regression cases.");
+            }
         };
         let exported_at = chrono::Utc::now().to_rfc3339();
         let pack = match super::regressions::build_regression_pack(&list, &exported_at) {

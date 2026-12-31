@@ -116,20 +116,24 @@ export function FailuresPanel() {
     const seq = ++exportSeq.current;
     setExporting(true);
     setExportError(null);
+    setExportedPack(null);
     setCopyStatus(null);
     try {
       const res = await fetch('/api/failures/cases/export');
       if (seq !== exportSeq.current) return;
       if (!res.ok) {
-        setExportError(await errorText(res));
+        const msg = await errorText(res);
+        if (seq !== exportSeq.current) return;
+        setExportError(msg);
         return;
       }
-      const data = (await res.json()) as RegressionPack;
+      const data = (await res.json().catch(() => null)) as RegressionPack | null;
       if (seq !== exportSeq.current) return;
       if (
         !data ||
         typeof data.case_count !== 'number' ||
         !Array.isArray(data.distinct_types) ||
+        !Array.isArray(data.cases) ||
         typeof data.sha256 !== 'string'
       ) {
         setExportError('The gateway returned an invalid regression pack.');
@@ -187,6 +191,10 @@ export function FailuresPanel() {
         body: JSON.stringify({ table: finding.table, row_id: finding.row_id, type_id: finding.type_id, digest }),
       });
       if (!res.ok) return setError(await errorText(res));
+      exportSeq.current += 1;
+      setExportedPack(null);
+      setCopyStatus(null);
+      setExportError(null);
       close();
       setNotice('Saved as a regression case. It stays on this computer.');
       await load();
