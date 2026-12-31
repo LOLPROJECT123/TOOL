@@ -107,14 +107,15 @@ function formatBlockerDetail(blocker: GateBlocker): string {
 function isMergeGateResponse(v: unknown): v is MergeGateResponse {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
-  if (typeof o.advisory_only !== 'boolean' || typeof o.executed !== 'boolean') return false;
+  if (o.advisory_only !== true || o.executed !== false) return false;
   const verdict = o.verdict;
   if (typeof verdict !== 'object' || verdict === null || Array.isArray(verdict)) return false;
   const vd = verdict as Record<string, unknown>;
   return (
     typeof vd.ready === 'boolean' &&
     typeof vd.evidence_digest === 'string' &&
-    Array.isArray(vd.blockers)
+    Array.isArray(vd.blockers) &&
+    vd.blockers.every((b) => typeof b === 'object' && b !== null && !Array.isArray(b))
   );
 }
 
@@ -666,7 +667,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <strong>{gateResult.verdict.ready ? 'Ready' : 'Blocked'}</strong>
+                  <strong>{gateResult.verdict.ready ? 'Ready (advisory only)' : 'Blocked (advisory only)'}</strong>
                   <span className="mono">digest {gateResult.verdict.evidence_digest.slice(0, 16)}</span>
                 </div>
                 {gateResult.verdict.blockers.length > 0 && (
