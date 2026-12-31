@@ -22,6 +22,7 @@ pub fn routes() -> Router<AppState> {
         .route("/failures", get(report_handler))
         .route("/failures/draft", get(draft_handler))
         .route("/failures/cases", get(list_handler).post(save_handler))
+        .route("/failures/cases/export", get(export_handler))
 }
 
 /// The scan reads many rows, so it runs off the request threads.
@@ -97,4 +98,27 @@ async fn list_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response 
         Ok(list) => Json(json!({ "cases": list, "limit": MAX_CASES })).into_response(),
         Err(e) => internal(e),
     }
+}
+
+async fn export_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
+    blocking(move || {
+        let list = match cases::list(&state.db) {
+            Ok(list) => list,
+            Err(e) => return internal(e),
+        };
+        let exported_at = chrono::Utc::now().to_rfc3339();
+        let pack = match super::regressions::build_regression_pack(&list, &exported_at) {
+            Ok(pack) => pack,
+            Err(e) => {
+                tracing::warn!(error = ?std::mem::discriminant(&e), "regression pack build failed");
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to build regression pack.");
+            }
+        };
+        if let Err(e) = super::regressions::verify_regression_pack(&pack) {
+            tracing::warn!(error = ?std::mem::discriminant(&e), "regression pack verification failed");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to verify regression pack.");
+        }
+        (StatusCode::OK, Json(pack)).into_response()
+    })
+    .await
 }

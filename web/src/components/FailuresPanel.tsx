@@ -54,6 +54,15 @@ interface SavedCase extends Draft {
   created_at: string;
 }
 
+interface RegressionPack {
+  schema_version: number;
+  exported_at: string;
+  case_count: number;
+  distinct_types: string[];
+  cases: SavedCase[];
+  sha256: string;
+}
+
 async function errorText(res: Response): Promise<string> {
   try {
     const d = await res.json();
@@ -79,6 +88,11 @@ export function FailuresPanel() {
   const [open, setOpen] = useState<{ finding: Finding; draft: Draft; digest: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportedPack, setExportedPack] = useState<{ pack: RegressionPack; json: string } | null>(null);
+  const [copyStatus, setCopyStatus] = useState<string | null>(null);
+  const exportSeq = useRef(0);
 
   // The review opens below the lists, so bring it into view and focus it.
   const reviewRef = useRef<HTMLElement>(null);
@@ -96,6 +110,53 @@ export function FailuresPanel() {
   const load = async () => {
     setError(null);
     await Promise.all([found.again(), saved.again()]);
+  };
+
+  const exportPack = async () => {
+    const seq = ++exportSeq.current;
+    setExporting(true);
+    setExportError(null);
+    setCopyStatus(null);
+    try {
+      const res = await fetch('/api/failures/cases/export');
+      if (seq !== exportSeq.current) return;
+      if (!res.ok) {
+        setExportError(await errorText(res));
+        return;
+      }
+      const data = (await res.json()) as RegressionPack;
+      if (seq !== exportSeq.current) return;
+      if (
+        !data ||
+        typeof data.case_count !== 'number' ||
+        !Array.isArray(data.distinct_types) ||
+        typeof data.sha256 !== 'string'
+      ) {
+        setExportError('The gateway returned an invalid regression pack.');
+        return;
+      }
+      setExportedPack({ pack: data, json: JSON.stringify(data, null, 2) });
+    } catch {
+      if (seq !== exportSeq.current) return;
+      setExportError('The gateway could not be reached.');
+    } finally {
+      if (seq === exportSeq.current) setExporting(false);
+    }
+  };
+
+  const copyPackJson = async () => {
+    if (!exportedPack) return;
+    setCopyStatus(null);
+    if (!navigator.clipboard?.writeText) {
+      setCopyStatus('Clipboard copy is not available in this browser.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(exportedPack.json);
+      setCopyStatus('Copied JSON to clipboard.');
+    } catch {
+      setCopyStatus('Could not copy JSON to clipboard.');
+    }
   };
 
   const nameOf = (id: string) => report?.types.find((t) => t.id === id)?.name ?? id;
@@ -247,6 +308,33 @@ export function FailuresPanel() {
         )}
         <section style={{ marginTop: 16 }}>
           <h4>Saved regression cases ({cases?.length ?? 'unknown'})</h4>
+          <div style={{ marginBottom: 8 }}>
+            <button className="btn sm" onClick={() => void exportPack()} disabled={exporting}>
+              {exporting ? 'Exporting…' : 'Export regression pack'}
+            </button>
+          </div>
+          {exportError && (
+            <p role="alert" style={danger}>
+              {exportError}
+            </p>
+          )}
+          {exportedPack && (
+            <div style={{ marginBottom: 12 }}>
+              <p style={small}>
+                Cases: {exportedPack.pack.case_count} · Distinct types: {exportedPack.pack.distinct_types.length} ·
+                SHA-256: {exportedPack.pack.sha256.slice(0, 16)}
+              </p>
+              <button className="btn sm" onClick={() => void copyPackJson()}>
+                Copy JSON
+              </button>
+              {copyStatus && (
+                <span role="status" style={{ ...small, marginLeft: 8 }}>
+                  {copyStatus}
+                </span>
+              )}
+              <pre style={{ ...wrap, maxHeight: 300, overflow: 'auto', marginTop: 8 }}>{exportedPack.json}</pre>
+            </div>
+          )}
           {cases?.length === 0 && <p style={small}>Nothing is saved. Nothing is saved unless you choose it.</p>}
           {cases?.map((c) => (
             <details key={c.id} style={{ marginBottom: 6 }}>
