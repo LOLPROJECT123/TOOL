@@ -74,6 +74,51 @@ const notConfirmed =
 const NOT_READ =
   'Only finished checks are read, and at most the first 100 checks and 100 comments. The summary a reviewer sends with a review (for example with “Request changes”) is not fetched.';
 
+interface GateBlocker {
+  code: string;
+  [key: string]: unknown;
+}
+
+interface MergeGateVerdict {
+  ready: boolean;
+  head_sha: string;
+  blockers: GateBlocker[];
+  passed_required_checks: number;
+  total_required_checks: number;
+  evidence_digest: string;
+}
+
+interface MergeGateResponse {
+  advisory_only: boolean;
+  executed: boolean;
+  verdict: MergeGateVerdict;
+}
+
+function formatBlockerDetail(blocker: GateBlocker): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(blocker)) {
+    if (key === 'code') continue;
+    const text = value === null || value === undefined ? 'none' : typeof value === 'string' ? value : String(value);
+    parts.push(`${key}: ${text}`);
+  }
+  return parts.join(', ');
+}
+
+function isMergeGateResponse(v: unknown): v is MergeGateResponse {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (o.advisory_only !== true || o.executed !== false) return false;
+  const verdict = o.verdict;
+  if (typeof verdict !== 'object' || verdict === null || Array.isArray(verdict)) return false;
+  const vd = verdict as Record<string, unknown>;
+  return (
+    typeof vd.ready === 'boolean' &&
+    typeof vd.evidence_digest === 'string' &&
+    Array.isArray(vd.blockers) &&
+    vd.blockers.every((b) => typeof b === 'object' && b !== null && !Array.isArray(b))
+  );
+}
+
 async function errorText(res: Response): Promise<string> {
   try {
     const d = await res.json();
@@ -106,6 +151,14 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
   const [rawJson, setRawJson] = useState('');
   const [fetchSessionId, setFetchSessionId] = useState(activeSessionId ?? '');
   const [manifestId, setManifestId] = useState('');
+
+  const [gateOpen, setGateOpen] = useState(false);
+  const [gateJson, setGateJson] = useState('');
+  const [gateBusy, setGateBusy] = useState(false);
+  const [gateError, setGateError] = useState('');
+  const [gateResult, setGateResult] = useState<MergeGateResponse | null>(null);
+  const gateBusyRef = useRef(false);
+  const gateSeqRef = useRef(0);
 
   const read = useRead<{ items: Item[]; counts?: Counts | null }>('/api/pr-feedback/items', (body) => lists(body, 'items'));
   const items = read.data?.items ?? [];
@@ -243,6 +296,56 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
   const dismiss = (it: Item) => decide(it, { decision: 'dismiss' }, () => 'Dismissed.');
   const toOwner = (it: Item) =>
     post(`/api/pr-feedback/items/${encodeURIComponent(it.id)}/route`, { to: 'owner' }, () => 'Sent to your inbox.');
+
+  const submitMergeGate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (gateBusyRef.current) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(gateJson);
+    } catch {
+      setGateError('Merge evidence must be valid JSON.');
+      setGateResult(null);
+      return;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      setGateError('Merge evidence must be a JSON object.');
+      setGateResult(null);
+      return;
+    }
+    const seq = ++gateSeqRef.current;
+    gateBusyRef.current = true;
+    setGateBusy(true);
+    setGateError('');
+    setGateResult(null);
+    try {
+      const res = await fetch('/api/pr-feedback/merge-gate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      if (seq !== gateSeqRef.current) return;
+      if (!res.ok) {
+        setGateError(await errorText(res));
+        return;
+      }
+      const data: unknown = await res.json().catch(() => null);
+      if (seq !== gateSeqRef.current) return;
+      if (!isMergeGateResponse(data)) {
+        setGateError('The gateway returned an unexpected merge readiness response.');
+        return;
+      }
+      setGateResult(data);
+    } catch {
+      if (seq !== gateSeqRef.current) return;
+      setGateError('Could not reach the gateway to check merge readiness.');
+    } finally {
+      if (seq === gateSeqRef.current) {
+        gateBusyRef.current = false;
+        setGateBusy(false);
+      }
+    }
+  };
 
   const total = items.length;
   const closed = (it: Item) => it.status === 'dismissed' || it.status === 'approved';
@@ -507,6 +610,85 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
           )}
         </div>
       )}
+      <div
+        style={{
+          border: '1px solid var(--border)',
+          borderRadius: 8,
+          padding: 12,
+          marginBottom: 12,
+          background: 'var(--bg-surface-subtle)',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            className="btn sm"
+            type="button"
+            onClick={() => setGateOpen((open) => !open)}
+            aria-expanded={gateOpen}
+          >
+            Merge readiness check (advisory)
+          </button>
+          <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            Advisory check only — nothing is merged or pushed.
+          </span>
+        </div>
+        {gateOpen && (
+          <form onSubmit={(e) => void submitMergeGate(e)} style={{ display: 'grid', gap: 8, marginTop: 10 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              Advisory check only — nothing is merged or pushed. Paste a <code>MergeEvidence</code> JSON object to
+              evaluate readiness against the gateway&rsquo;s merge gate.
+            </div>
+            <textarea
+              className="text-input mono"
+              rows={6}
+              value={gateJson}
+              onChange={(e) => setGateJson(e.target.value)}
+              aria-label="Merge evidence JSON"
+              placeholder='{"repo":"owner/name","pr_number":1,"head_sha":"...","expected_head_sha":"...","required_checks":["ci"],"observed_checks":[{"name":"ci","conclusion":"success"}],"mergeable":"clean","unresolved_change_requests":0,"unresolved_suspicious_count":0,"owner_approval_head_sha":"...","local_git_clean":true}'
+              disabled={gateBusy}
+            />
+            <div>
+              <button className="btn sm primary" type="submit" disabled={gateBusy}>
+                {gateBusy ? 'Checking…' : 'Check merge readiness'}
+              </button>
+            </div>
+            <div role="alert">{gateError && <div style={{ color: 'var(--danger, #b42318)', fontSize: 12 }}>{gateError}</div>}</div>
+            {gateResult && (
+              <div
+                role="status"
+                style={{
+                  border: '1px solid var(--border)',
+                  borderRadius: 6,
+                  padding: 10,
+                  fontSize: 12,
+                  background: 'var(--bg-surface)',
+                  display: 'grid',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <strong>{gateResult.verdict.ready ? 'Ready (advisory only)' : 'Blocked (advisory only)'}</strong>
+                  <span className="mono">digest {gateResult.verdict.evidence_digest.slice(0, 16)}</span>
+                </div>
+                {gateResult.verdict.blockers.length > 0 && (
+                  <ul style={{ margin: 0, paddingLeft: 18 }}>
+                    {gateResult.verdict.blockers.map((blocker, idx) => {
+                      const code = typeof blocker.code === 'string' ? blocker.code : 'unknown_blocker';
+                      const detail = formatBlockerDetail(blocker);
+                      return (
+                        <li key={`${code}-${idx}`}>
+                          <span className="mono">{code}</span>
+                          {detail ? `: ${detail}` : ''}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
+          </form>
+        )}
+      </div>
       {counts && (
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
           {Object.entries(counts.by_class).map(([k, n]) => (

@@ -279,6 +279,7 @@ async fn every_route_is_owner_only_through_the_middleware() {
         ("GET", "/api/pr-feedback/items".into(), None),
         ("POST", format!("/api/pr-feedback/items/{}/route", id), Some(json!({ "to": "owner" }))),
         ("POST", format!("/api/pr-feedback/items/{}/decide", id), Some(json!({ "decision": "dismiss" }))),
+        ("POST", "/api/pr-feedback/merge-gate".into(), Some(ready_merge_evidence())),
     ];
     for (who, tok) in [("agent", &agent_tok), ("helper", &helper_tok), ("phone", &phone_tok)] {
         for (m, uri, body) in &reqs {
@@ -317,6 +318,7 @@ async fn handlers_refuse_non_owners_without_the_middleware() {
             ("GET", "/api/pr-feedback/items", String::new()),
             ("POST", "/api/pr-feedback/items/x/route", json!({ "to": "owner" }).to_string()),
             ("POST", "/api/pr-feedback/items/x/decide", json!({ "decision": "dismiss" }).to_string()),
+            ("POST", "/api/pr-feedback/merge-gate", ready_merge_evidence().to_string()),
         ] {
             let mut req = Request::builder().method(m).uri(uri).header("content-type", "application/json").body(Body::from(body)).unwrap();
             req.extensions_mut().insert(p.clone());
@@ -741,4 +743,92 @@ fn cleaning_and_validation_units() {
     assert!(valid_repo("octo/demo") && !valid_repo("octo/../x") && !valid_repo("../x") && !valid_repo("a/b/c"));
     assert!(valid_branch("harness/agent-x") && !valid_branch("-x") && !valid_branch("a..b") && !valid_branch("a b"));
     assert!(is_sha(SHA_A) && !is_sha("HEAD"));
+}
+
+fn ready_merge_evidence() -> Value {
+    json!({
+        "repo": "octo/demo",
+        "pr_number": 38,
+        "head_sha": SHA_A,
+        "expected_head_sha": SHA_A,
+        "required_checks": ["ci"],
+        "observed_checks": [{ "name": "ci", "conclusion": "success" }],
+        "mergeable": "clean",
+        "unresolved_change_requests": 0,
+        "unresolved_suspicious_count": 0,
+        "owner_approval_head_sha": SHA_A,
+        "local_git_clean": true
+    })
+}
+
+async fn call_raw(app: &Router, uri: &str, token: &str, raw_body: String) -> (StatusCode, Value, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {}", token))
+        .header("content-type", "application/json")
+        .body(Body::from(raw_body))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text.clone()));
+    (status, parsed, text)
+}
+
+#[tokio::test]
+async fn merge_gate_returns_advisory_ready_and_blocked_verdicts() {
+    let e = env();
+    let (st, v) = call(&e.app, "POST", "/api/pr-feedback/merge-gate", ROOT, Some(ready_merge_evidence())).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["advisory_only"], true);
+    assert_eq!(v["executed"], false);
+    assert_eq!(v["verdict"]["ready"], true);
+    assert_eq!(v["verdict"]["blockers"], json!([]));
+    assert!(v["verdict"]["evidence_digest"].as_str().is_some_and(|d| d.len() == 64));
+
+    let blocked_cases = [
+        ("sha_mismatch", {
+            let mut ev = ready_merge_evidence();
+            ev["expected_head_sha"] = json!(SHA_B);
+            ev
+        }),
+        ("missing_check", {
+            let mut ev = ready_merge_evidence();
+            ev["observed_checks"] = json!([]);
+            ev
+        }),
+        ("stale_approval", {
+            let mut ev = ready_merge_evidence();
+            ev["owner_approval_head_sha"] = json!(SHA_B);
+            ev
+        }),
+    ];
+    for (name, ev) in blocked_cases {
+        let (st, v) = call(&e.app, "POST", "/api/pr-feedback/merge-gate", ROOT, Some(ev)).await;
+        assert_eq!(st, StatusCode::OK, "{name}: {v}");
+        assert_eq!(v["advisory_only"], true, "{name}: {v}");
+        assert_eq!(v["executed"], false, "{name}: {v}");
+        assert_eq!(v["verdict"]["ready"], false, "{name}: {v}");
+        assert!(!v["verdict"]["blockers"].as_array().unwrap().is_empty(), "{name}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn merge_gate_rejects_malformed_json_and_oversized_payloads() {
+    let e = env();
+    let sentinel = "SENTINEL_UNTRUSTED_BAD_JSON_FIELD_987654";
+    let (st, v, raw) = call_raw(&e.app, "/api/pr-feedback/merge-gate", ROOT, format!("{{\"{sentinel}\": broken")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "Could not parse merge evidence JSON.");
+    assert!(!raw.contains(sentinel), "malformed input echoed back: {raw}");
+
+    let pad = "a".repeat(256 * 1024 + 1024);
+    let big = json!({ "repo": "octo/demo", "pad": pad }).to_string();
+    let (st, v, raw) = call_raw(&e.app, "/api/pr-feedback/merge-gate", ROOT, big).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    assert_eq!(v["error"], "Merge evidence payload exceeds 256 KB.");
+    assert!(!raw.contains("aaaa"), "oversized input echoed back");
 }

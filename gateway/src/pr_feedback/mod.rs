@@ -811,10 +811,42 @@ pub fn routes() -> Router<AppState> {
         .route("/pr-feedback/items", get(list_handler))
         .route("/pr-feedback/items/{id}/route", post(route_handler))
         .route("/pr-feedback/items/{id}/decide", post(decide_handler))
+        .route(
+            "/pr-feedback/merge-gate",
+            post(merge_gate_handler).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
 }
 
 fn err(e: E) -> Response {
     json_error(e.0, &e.1)
+}
+
+async fn merge_gate_handler(
+    _o: OwnerOnly,
+    body: Result<Json<merge_gate::MergeEvidence>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(evidence) = match body {
+        Ok(v) => v,
+        Err(ref r)
+            if matches!(r, axum::extract::rejection::JsonRejection::BytesRejection(_))
+                || r.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+        {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Merge evidence payload exceeds 256 KB.");
+        }
+        Err(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "Could not parse merge evidence JSON.");
+        }
+    };
+    let verdict = merge_gate::evaluate_merge_gate(&evidence);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "advisory_only": true,
+            "executed": false,
+            "verdict": verdict,
+        })),
+    )
+        .into_response()
 }
 
 async fn ingest_handler(_o: OwnerOnly, State(state): State<AppState>, Json(snap): Json<Snapshot>) -> Response {
