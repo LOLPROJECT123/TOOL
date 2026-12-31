@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { EventRecord } from '../types';
 import { addedLines, newestReply } from './addedByTool';
+import {
+  type CompactionMetrics,
+  compactionSummaryLine,
+  formatCompressionRatio,
+  formatTokensDelta,
+  parseCompactionMetrics,
+} from './compactionMetrics';
 import { shortenedMarks } from './shortened';
 
 // Context tab (#48). Owner-only screen: what each request was made of, what
@@ -312,30 +319,106 @@ function ActionTable({ actions }: { actions: Action[] }) {
   );
 }
 
+function CompactionMetricsSummary({
+  metrics,
+  error,
+}: {
+  metrics: CompactionMetrics | null;
+  error: string;
+}) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <h4>Compaction metrics</h4>
+      {error && <p role="alert">{error}</p>}
+      {!metrics && !error && <p>Loading compaction metrics…</p>}
+      {metrics && (
+        <>
+          <p>{compactionSummaryLine(metrics)}</p>
+          <ul>
+            <li>Total compactions: {n(metrics.total_snapshots)}</li>
+            <li>
+              Active vs restored: {n(metrics.active_snapshots)} active, {n(metrics.restored_snapshots)} restored ({metrics.reconciled ? 'reconciled' : 'not reconciled'})
+            </li>
+            <li>Owner-edited summaries: {n(metrics.edited_summaries_count)}</li>
+            <li>
+              Events compacted: {n(metrics.total_events_compacted)} · Blobs stored: {n(metrics.total_blobs_stored)} ({n(metrics.total_bytes_offloaded)} bytes)
+            </li>
+            <li>Token change: {formatTokensDelta(metrics.tokens_saved_total)}</li>
+            <li>Compression ratio: {formatCompressionRatio(metrics.compression_ratio)}</li>
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
 function ContextForChat({ sessionId }: { sessionId: string }) {
   const [page, setPage] = useState<TurnsPage | null>(null);
   const [tucked, setTucked] = useState<Tucked[]>([]);
   const [moreTucked, setMoreTucked] = useState<number | null>(null);
+  const [metrics, setMetrics] = useState<CompactionMetrics | null>(null);
+  const [metricsError, setMetricsError] = useState('');
   const [error, setError] = useState('');
+  const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const base = `/api/sessions/${encodeURIComponent(sessionId)}/context`;
 
   const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+
     setError('');
-    try {
-      const [turns, t] = await Promise.all([
-        getJson<TurnsPage>(base),
-        getJson<{ tucked: Tucked[]; next_before: number | null }>(`${base}/tucked`),
-      ]);
-      setPage(turns);
-      setTucked(t.tucked);
-      setMoreTucked(t.next_before);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    setMetrics(null);
+    setMetricsError('');
+
+    const loadContext = async () => {
+      try {
+        const [turns, t] = await Promise.all([
+          getJson<TurnsPage>(base),
+          getJson<{ tucked: Tucked[]; next_before: number | null }>(`${base}/tucked`),
+        ]);
+        if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+        setPage(turns);
+        setTucked(t.tucked);
+        setMoreTucked(t.next_before);
+      } catch (e) {
+        if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    };
+
+    const loadMetrics = async () => {
+      try {
+        const res = await fetch(`${base}/compaction-metrics`, { signal: controller.signal });
+        const body = await res.json().catch(() => null);
+        if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+        if (!res.ok) {
+          setMetricsError(body?.error ?? `Compaction metrics unavailable (HTTP ${res.status}).`);
+          return;
+        }
+        const parsed = parseCompactionMetrics(body);
+        if (!parsed) {
+          setMetricsError('Compaction metrics unavailable (unexpected response format).');
+          return;
+        }
+        setMetrics(parsed);
+      } catch (e) {
+        if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+        if (e instanceof DOMException && e.name === 'AbortError') return;
+        setMetricsError(e instanceof Error ? e.message : String(e));
+      }
+    };
+
+    await Promise.all([loadContext(), loadMetrics()]);
   }, [base]);
 
   useEffect(() => {
     void load();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load]);
 
   const older = async () => {
@@ -408,6 +491,7 @@ function ContextForChat({ sessionId }: { sessionId: string }) {
 
       <div className="card">
         <h3 className="card-title">What was tucked away?</h3>
+        <CompactionMetricsSummary metrics={metrics} error={metricsError} />
         {page && tucked.length === 0 && <p>Nothing has been tucked away in this chat.</p>}
         {tucked.length > 0 && (
           <>
