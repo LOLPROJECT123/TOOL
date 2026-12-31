@@ -1,7 +1,56 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 import { SuggestNotes } from './SuggestNotes';
 import { MemoryLedgerSection } from './MemoryLedgerSection';
+
+interface DreamProposalItem {
+  id: string;
+  state: string;
+  title: string;
+  content: string;
+  privacy_class: string;
+}
+
+interface DreamRunReport {
+  proposals: DreamProposalItem[];
+  skipped_temporary: number;
+  skipped_secret: number;
+  skipped_duplicate: number;
+  skipped_empty: number;
+  skipped_over_limit: number;
+}
+
+function isDreamProposalItem(v: unknown): v is DreamProposalItem {
+  if (!v || typeof v !== 'object') return false;
+  const p = v as Record<string, unknown>;
+  return (
+    typeof p.id === 'string' &&
+    p.state === 'Proposed' &&
+    typeof p.title === 'string' &&
+    typeof p.content === 'string' &&
+    typeof p.privacy_class === 'string'
+  );
+}
+
+function isDreamRunReport(v: unknown): v is DreamRunReport {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    Array.isArray(r.proposals) &&
+    r.proposals.every(isDreamProposalItem) &&
+    typeof r.skipped_temporary === 'number' &&
+    typeof r.skipped_secret === 'number' &&
+    typeof r.skipped_duplicate === 'number' &&
+    typeof r.skipped_empty === 'number' &&
+    typeof r.skipped_over_limit === 'number'
+  );
+}
+
+function dreamPrivacyLabel(raw: string): string {
+  if (raw === 'api_ok') return 'API allowed';
+  if (raw === 'local_only') return 'Local Only';
+  return 'Privacy unknown';
+}
 
 // Curated memory (#35). Owner-only screen.
 // Notes reach the AI only after you approve them here. Nothing is written
@@ -99,6 +148,95 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
   const [busy, setBusy] = useState(false);
   const [showDone, setShowDone] = useState(false);
   const [form, setForm] = useState({ title: '', content: '', thisChatOnly: true });
+  const [dreamPreview, setDreamPreview] = useState<DreamRunReport | null>(null);
+  const [dreamBusy, setDreamBusy] = useState(false);
+  const [dreamError, setDreamError] = useState('');
+  const [dreamSentIds, setDreamSentIds] = useState<string[]>([]);
+  const dreamReqSeq = useRef(0);
+  const dreamAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    dreamReqSeq.current += 1;
+    dreamAbort.current?.abort();
+    dreamAbort.current = null;
+    setDreamPreview(null);
+    setDreamBusy(false);
+    setDreamError('');
+    setDreamSentIds([]);
+    return () => {
+      dreamAbort.current?.abort();
+    };
+  }, [activeSessionId]);
+
+  const previewDream = async () => {
+    if (!activeSessionId) return;
+    dreamAbort.current?.abort();
+    const controller = new AbortController();
+    dreamAbort.current = controller;
+    const seq = ++dreamReqSeq.current;
+    setDreamBusy(true);
+    setDreamError('');
+    setDreamPreview(null);
+    setDreamSentIds([]);
+    try {
+      const res = await fetch('/api/memory/curated/dream-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: activeSessionId }),
+        signal: controller.signal,
+      });
+      if (seq !== dreamReqSeq.current) return;
+      if (!res.ok) {
+        setDreamError(await errorText(res));
+        return;
+      }
+      const d = await res.json().catch(() => null);
+      if (seq !== dreamReqSeq.current) return;
+      if (!d || d.propose_only !== true || d.stored !== false || !isDreamRunReport(d.report)) {
+        setDreamError('Unexpected response from dream preview.');
+        return;
+      }
+      setDreamPreview(d.report);
+    } catch (e) {
+      if (controller.signal.aborted || seq !== dreamReqSeq.current) return;
+      setDreamError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === dreamReqSeq.current) {
+        setDreamBusy(false);
+      }
+    }
+  };
+
+  const sendDreamToReview = async (candidate: DreamProposalItem) => {
+    const seq = dreamReqSeq.current;
+    const sid = activeSessionId;
+    if (!sid) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await fetch('/api/memory/curated/propose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: candidate.title,
+          content: candidate.content,
+          session_id: sid,
+        }),
+      });
+      if (!res.ok) {
+        if (seq === dreamReqSeq.current) setError(await errorText(res));
+      } else if (seq === dreamReqSeq.current) {
+        setDreamSentIds((prev) => (prev.includes(candidate.id) ? prev : [...prev, candidate.id]));
+        setNotice('Saved for review. Approve it below to start using it.');
+      }
+    } catch (e) {
+      if (seq === dreamReqSeq.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      await load();
+    }
+  };
 
   const run = async (what: () => Promise<Response>, done: string) => {
     setBusy(true);
@@ -226,6 +364,56 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
       {readNote([['the notes', saved]])}
 
       <SuggestNotes activeSessionId={activeSessionId} onDone={() => void load()} />
+
+      {activeSessionId && (
+        <div style={{ borderTop: '1px solid var(--border)', padding: '10px 0', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <strong>Preview dream diffs (propose-only)</strong>
+          <span style={{ fontSize: 12, opacity: 0.85 }}>
+            Scans this chat locally with no model call and writes nothing until you send a candidate to review.
+          </span>
+          <div className="control-group">
+            <button type="button" className="btn sm" disabled={dreamBusy || busy} onClick={() => void previewDream()}>
+              {dreamBusy ? 'Previewing…' : 'Preview dream diffs'}
+            </button>
+          </div>
+          {dreamError && <div style={{ color: 'var(--danger, #b42318)' }}>{dreamError}</div>}
+          {dreamPreview && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 12, opacity: 0.8 }}>
+                Skipped — temporary: {dreamPreview.skipped_temporary}, secret: {dreamPreview.skipped_secret}, duplicate:{' '}
+                {dreamPreview.skipped_duplicate}, empty: {dreamPreview.skipped_empty}, over limit:{' '}
+                {dreamPreview.skipped_over_limit}
+              </div>
+              {dreamPreview.proposals.length === 0 ? (
+                <div style={{ fontSize: 12 }}>No new candidate notes found.</div>
+              ) : (
+                dreamPreview.proposals.map((p) => {
+                  const sent = dreamSentIds.includes(p.id);
+                  return (
+                    <div key={p.id} style={{ borderTop: '1px solid var(--border)', padding: '8px 0' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <strong>{p.title || 'Candidate note'}</strong>
+                        <span style={{ fontSize: 12, opacity: 0.8 }}>{dreamPrivacyLabel(p.privacy_class)}</span>
+                      </div>
+                      <div style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{p.content}</div>
+                      <div className="control-group">
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={busy || sent}
+                          onClick={() => void sendDreamToReview(p)}
+                        >
+                          {sent ? 'Sent to review' : 'Send to review'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, margin: '8px 0' }}>
         <input
