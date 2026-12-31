@@ -10,6 +10,7 @@
 //! [`store`] (#52); this in-memory index remains as the reference prototype.
 
 pub mod curated;
+pub mod dream_proposal;
 pub mod routes;
 mod store;
 pub mod suggest;
