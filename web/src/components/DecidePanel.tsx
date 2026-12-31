@@ -50,6 +50,7 @@ export const DecidePanel: React.FC = () => {
   const askSeq = useRef(0);
   const askBusy = useRef(false);
   const labelBusy = useRef(false);
+  const labelSeq = useRef(0);
   const calSeq = useRef(0);
 
   const loadCalibration = useCallback(async () => {
@@ -107,6 +108,8 @@ export const DecidePanel: React.FC = () => {
 
     askBusy.current = true;
     const mine = ++askSeq.current;
+    labelSeq.current += 1;
+    labelBusy.current = false;
     setAsking(true);
     setResult(null);
 
@@ -145,7 +148,7 @@ export const DecidePanel: React.FC = () => {
   const handleLabel = async (correct: boolean) => {
     if (!result || result.abstained || !result.id || labelBusy.current) return;
     const targetId = result.id;
-    const mineAsk = askSeq.current;
+    const mineLabel = ++labelSeq.current;
     labelBusy.current = true;
     setLabelState({ saving: true, savedLabel: null, error: null });
 
@@ -155,29 +158,30 @@ export const DecidePanel: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ correct }),
       });
-      void loadCalibration();
-      if (mineAsk !== askSeq.current) return;
+      if (mineLabel !== labelSeq.current) return;
       if (!res.ok) {
         const msg = await readErrorMessage(res);
-        if (mineAsk !== askSeq.current) return;
+        if (mineLabel !== labelSeq.current) return;
         setLabelState({ saving: false, savedLabel: null, error: msg });
         return;
       }
+      void loadCalibration();
       setLabelState({
         saving: false,
         savedLabel: correct ? 'right' : 'wrong',
         error: null,
       });
     } catch {
-      void loadCalibration();
-      if (mineAsk !== askSeq.current) return;
+      if (mineLabel !== labelSeq.current) return;
       setLabelState({
         saving: false,
         savedLabel: null,
         error: 'Could not save your mark.',
       });
     } finally {
-      labelBusy.current = false;
+      if (mineLabel === labelSeq.current) {
+        labelBusy.current = false;
+      }
     }
   };
 
@@ -207,6 +211,8 @@ export const DecidePanel: React.FC = () => {
               setInput(e.target.value);
               askSeq.current++;
               askBusy.current = false;
+              labelSeq.current += 1;
+              labelBusy.current = false;
               setAsking(false);
               setAskError(null);
               setResult(null);
@@ -228,6 +234,8 @@ export const DecidePanel: React.FC = () => {
               setLabelsRaw(e.target.value);
               askSeq.current++;
               askBusy.current = false;
+              labelSeq.current += 1;
+              labelBusy.current = false;
               setAsking(false);
               setAskError(null);
               setResult(null);

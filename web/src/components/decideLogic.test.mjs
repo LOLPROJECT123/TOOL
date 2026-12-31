@@ -8,6 +8,7 @@ import {
   MAX_LABELS,
   parseCalibration,
   parseChoiceLabels,
+  parseDecision,
 } from './decideLogic.ts';
 
 describe('parseChoiceLabels', () => {
@@ -187,5 +188,115 @@ describe('formatPct', () => {
     assert.equal(formatPct(0), '0%');
     assert.equal(formatPct(0.846), '85%');
     assert.equal(formatPct(1), '100%');
+  });
+});
+
+describe('parseDecision', () => {
+  it('parses a valid choice answer', () => {
+    const raw = {
+      id: 'dec_abc123',
+      value: 'bug',
+      p_null: 0.15,
+      abstained: false,
+      abstain_reason: null,
+      latency_ms: 42,
+      provider: 'ollama',
+      model: 'local-small',
+      p_source: 'model-stated',
+    };
+    assert.deepEqual(parseDecision(raw), raw);
+  });
+
+  it('parses a valid abstained answer with null latency_ms', () => {
+    const raw = {
+      id: 'dec_def456',
+      value: null,
+      p_null: 0.8,
+      abstained: true,
+      abstain_reason: 'unsure',
+      provider: 'ollama',
+      model: 'local-small',
+      p_source: 'model-stated',
+    };
+    assert.deepEqual(parseDecision(raw), {
+      ...raw,
+      latency_ms: null,
+    });
+  });
+
+  it('returns null for malformed or missing fields', () => {
+    assert.equal(parseDecision(null), null);
+    assert.equal(parseDecision([]), null);
+    assert.equal(parseDecision({}), null);
+    assert.equal(
+      parseDecision({
+        id: '',
+        value: 'bug',
+        p_null: 0.1,
+        abstained: false,
+        abstain_reason: null,
+        latency_ms: 10,
+        provider: 'ollama',
+        model: 'local-small',
+        p_source: 'model-stated',
+      }),
+      null,
+    );
+    assert.equal(
+      parseDecision({
+        id: 'dec_1',
+        value: 123,
+        p_null: 0.1,
+        abstained: false,
+        abstain_reason: null,
+        latency_ms: 10,
+        provider: 'ollama',
+        model: 'local-small',
+        p_source: 'model-stated',
+      }),
+      null,
+    );
+    assert.equal(
+      parseDecision({
+        id: 'dec_1',
+        value: 'bug',
+        p_null: Number.NaN,
+        abstained: false,
+        abstain_reason: null,
+        latency_ms: 10,
+        provider: 'ollama',
+        model: 'local-small',
+        p_source: 'model-stated',
+      }),
+      null,
+    );
+    assert.equal(
+      parseDecision({
+        id: 'dec_1',
+        value: 'bug',
+        p_null: 0.1,
+        abstained: 'no',
+        abstain_reason: null,
+        latency_ms: 10,
+        provider: 'ollama',
+        model: 'local-small',
+        p_source: 'model-stated',
+      }),
+      null,
+    );
+    assert.equal(
+      parseDecision({
+        id: 'dec_1',
+        value: 'bug',
+        p_null: 0.1,
+        abstained: false,
+        abstain_reason: null,
+        latency_ms: 'fast',
+        provider: 'ollama',
+        model: 'local-small',
+        p_source: 'model-stated',
+      }),
+      null,
+    );
   });
 });
