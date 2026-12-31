@@ -14,6 +14,7 @@
 //! * `store.rs`: runs and trials in SQLite.
 //! * `routes.rs`: owner-only HTTP routes.
 
+pub mod ab_efficiency;
 pub mod budget;
 pub mod grade;
 pub mod plan;
