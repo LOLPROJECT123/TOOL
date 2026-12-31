@@ -290,9 +290,80 @@ async fn npu_budget_rejects_invalid_query_params() {
         "requested_window_tokens=0",
         "requested_window_tokens=10000001",
         "unknown_param=1",
+        "provider=",
+        "provider=%00ollama",
+        "provider=%E2%80%8Bollama",
     ] {
         let (status, body) = get_npu_budget(&app, query, Some(OWNER), here).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(body["error"].is_string(), "{query}: {body}");
+    }
+    let long_provider = format!("provider={}", "a".repeat(65));
+    let (status, body) = get_npu_budget(&app, &long_provider, Some(OWNER), here).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn npu_budget_persisted_airplane_mode_overrides_query_params() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = app_state(dir.path());
+    state
+        .db
+        .set_setting(
+            crate::privacy::AIRPLANE_SETTING_KEY,
+            &serde_json::json!({ "enabled": true }),
+            true,
+        )
+        .unwrap();
+    let app = crate::api::build_router(state);
+    let (status, body) = get_npu_budget(
+        &app,
+        "airplane_mode=false&allow_cloud_fallback=true",
+        Some(OWNER),
+        Some([127, 0, 0, 1]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["decision"]["airplane_mode"], true);
+    assert_eq!(body["decision"]["cloud_fallback_allowed"], false);
+}
+
+#[tokio::test]
+async fn npu_budget_rejects_agent_and_phone_tokens_on_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::api::build_router(app_state(dir.path()));
+    let issue_token = |uri: &'static str, body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let request = Request::post(uri)
+                .header("host", "127.0.0.1:7700")
+                .header("authorization", format!("Bearer {OWNER}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            answer["token"].as_str().unwrap().to_string()
+        }
+    };
+    let agent = issue_token(
+        "/api/principals/agents",
+        serde_json::json!({ "session_id": "s1", "agent_id": "a1" }),
+    )
+    .await;
+    let phone = issue_token(
+        "/api/principals/devices",
+        serde_json::json!({ "name": "phone", "scopes": ["read_approvals"] }),
+    )
+    .await;
+    let here = Some([127, 0, 0, 1]);
+    for other in [agent.as_str(), phone.as_str()] {
+        let (status, _) = get_npu_budget(&app, "", Some(other), here).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }
 

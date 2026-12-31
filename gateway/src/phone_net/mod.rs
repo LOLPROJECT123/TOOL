@@ -135,7 +135,7 @@ async fn npu_budget(
     }
     let Query(q) = match Query::<NpuBudgetQuery>::try_from_uri(request.uri()) {
         Ok(q) => q,
-        Err(err) => return err.into_response(),
+        Err(_) => return bad_request("Invalid NPU budget query parameters."),
     };
     let thermal = match parse_thermal_state(q.thermal.as_deref()) {
         Ok(t) => t,
@@ -150,6 +150,22 @@ async fn npu_budget(
     if requested_window_tokens == 0 || requested_window_tokens > MAX_WINDOW_TOKENS {
         return bad_request("requested_window_tokens must be between 1 and 10000000.");
     }
+    let provider = match q.provider.as_deref() {
+        Some(raw) => {
+            if raw
+                .chars()
+                .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
+            {
+                return bad_request("provider contains invalid control or hidden characters.");
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_PROVIDER_LEN {
+                return bad_request("provider must be between 1 and 64 bytes.");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let gateway_local_only = crate::privacy::local_only_locked(&state.db);
     let effective_allow_cloud = q.allow_cloud_fallback.unwrap_or(false) && !gateway_local_only;
@@ -167,16 +183,10 @@ async fn npu_budget(
         Err(err) => return bad_request(err.to_string()),
     };
 
-    let provider_check = q.provider.as_deref().map(|raw| {
-        let sanitized: String = raw
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_PROVIDER_LEN)
-            .collect();
-        let res = check_airplane_acceptance(&decision, raw);
+    let provider_check = provider.map(|provider| {
+        let res = check_airplane_acceptance(&decision, provider);
         json!({
-            "provider": sanitized,
+            "provider": provider,
             "accepted": res.is_ok(),
             "reason": res.err(),
         })
