@@ -464,18 +464,25 @@ async fn dream_preview_handler(
         }
     }
     sources.reverse();
-    let existing_approved_shas: std::collections::BTreeSet<String> =
-        match state.durable.memory_store().list_curated(OWNER_ID, 500) {
-            Ok(notes) => notes
-                .into_iter()
-                .filter(|n| n.state == CurationState::Approved)
-                .map(|n| sha256_hex(&normalize_for_dedup(&n.content)))
-                .collect(),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read approved notes for dream preview");
-                std::collections::BTreeSet::new()
+    let approved_contents = match state.durable.memory_store().approved_contents(OWNER_ID) {
+        Ok(contents) => contents,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read approved notes for dream preview");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read approved notes.");
+        }
+    };
+    let mut existing_approved_shas = std::collections::BTreeSet::new();
+    for content in approved_contents {
+        let norm = normalize_for_dedup(&content);
+        existing_approved_shas.insert(sha256_hex(&norm));
+        if norm.len() > super::dream_proposal::MAX_NOTE_BYTES {
+            let mut end = super::dream_proposal::MAX_NOTE_BYTES;
+            while end > 0 && !norm.is_char_boundary(end) {
+                end -= 1;
             }
-        };
+            existing_approved_shas.insert(sha256_hex(norm[..end].trim_end()));
+        }
+    }
     let report = super::dream_proposal::generate_dream_proposals(&sources, &existing_approved_shas);
     Json(json!({
         "propose_only": true,

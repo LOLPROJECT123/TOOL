@@ -20,6 +20,38 @@ interface DreamRunReport {
   skipped_over_limit: number;
 }
 
+function isDreamProposalItem(v: unknown): v is DreamProposalItem {
+  if (!v || typeof v !== 'object') return false;
+  const p = v as Record<string, unknown>;
+  return (
+    typeof p.id === 'string' &&
+    p.state === 'Proposed' &&
+    typeof p.title === 'string' &&
+    typeof p.content === 'string' &&
+    typeof p.privacy_class === 'string'
+  );
+}
+
+function isDreamRunReport(v: unknown): v is DreamRunReport {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    Array.isArray(r.proposals) &&
+    r.proposals.every(isDreamProposalItem) &&
+    typeof r.skipped_temporary === 'number' &&
+    typeof r.skipped_secret === 'number' &&
+    typeof r.skipped_duplicate === 'number' &&
+    typeof r.skipped_empty === 'number' &&
+    typeof r.skipped_over_limit === 'number'
+  );
+}
+
+function dreamPrivacyLabel(raw: string): string {
+  if (raw === 'api_ok') return 'API allowed';
+  if (raw === 'local_only') return 'Local Only';
+  return 'Privacy unknown';
+}
+
 // Curated memory (#35). Owner-only screen.
 // Notes reach the AI only after you approve them here. Nothing is written
 // in the background: notes come from you, from an agent you gave the
@@ -158,13 +190,13 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
         setDreamError(await errorText(res));
         return;
       }
-      const d = await res.json();
+      const d = await res.json().catch(() => null);
       if (seq !== dreamReqSeq.current) return;
-      if (!d || d.propose_only !== true || d.stored !== false || !d.report || !Array.isArray(d.report.proposals)) {
+      if (!d || d.propose_only !== true || d.stored !== false || !isDreamRunReport(d.report)) {
         setDreamError('Unexpected response from dream preview.');
         return;
       }
-      setDreamPreview(d.report as DreamRunReport);
+      setDreamPreview(d.report);
     } catch (e) {
       if (controller.signal.aborted || seq !== dreamReqSeq.current) return;
       setDreamError(e instanceof Error ? e.message : String(e));
@@ -176,7 +208,9 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
   };
 
   const sendDreamToReview = async (candidate: DreamProposalItem) => {
-    if (!activeSessionId) return;
+    const seq = dreamReqSeq.current;
+    const sid = activeSessionId;
+    if (!sid) return;
     setBusy(true);
     setError('');
     setNotice('');
@@ -187,17 +221,17 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
         body: JSON.stringify({
           title: candidate.title,
           content: candidate.content,
-          session_id: activeSessionId,
+          session_id: sid,
         }),
       });
       if (!res.ok) {
-        setError(await errorText(res));
-      } else {
+        if (seq === dreamReqSeq.current) setError(await errorText(res));
+      } else if (seq === dreamReqSeq.current) {
         setDreamSentIds((prev) => (prev.includes(candidate.id) ? prev : [...prev, candidate.id]));
         setNotice('Saved for review. Approve it below to start using it.');
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (seq === dreamReqSeq.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
       await load();
@@ -359,7 +393,7 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
                     <div key={p.id} style={{ borderTop: '1px solid var(--border)', padding: '8px 0' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                         <strong>{p.title || 'Candidate note'}</strong>
-                        <span style={{ fontSize: 12, opacity: 0.8 }}>{p.privacy_class}</span>
+                        <span style={{ fontSize: 12, opacity: 0.8 }}>{dreamPrivacyLabel(p.privacy_class)}</span>
                       </div>
                       <div style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{p.content}</div>
                       <div className="control-group">

@@ -1031,3 +1031,83 @@ async fn dream_preview_deduplicates_against_approved_notes() {
     );
     assert!(v["report"]["proposals"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn dream_preview_enforces_owner_only_auth() {
+    let e = env();
+    let sid = api_chat(&e);
+
+    // Unauthenticated request -> 401
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/memory/curated/dream-preview")
+        .header("host", "127.0.0.1:7700")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "session_id": sid }).to_string()))
+        .unwrap();
+    let res = e.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Agent token with memory.propose -> 403
+    let agent_tok = agent_token(&e, &sid, &["memory.propose"]).await;
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        &agent_tok,
+        Some(json!({ "session_id": sid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Device token -> 403
+    let (st, dev) = call(
+        &e.app,
+        "POST",
+        "/api/principals/devices",
+        ROOT,
+        Some(json!({ "name": "Test Phone", "scopes": ["read_approvals"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{dev}");
+    let dev_tok = dev["token"].as_str().unwrap();
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        dev_tok,
+        Some(json!({ "session_id": sid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn dream_preview_deduplicates_long_approved_notes() {
+    let e = env();
+    let sid = api_chat(&e);
+    let prefix = "alpha ".repeat(90); // 540 bytes (> 512)
+    let approved_long = format!("{prefix}tail-approved");
+    let source_long = format!("{prefix}tail-source");
+
+    let id = propose(&e, json!({ "content": approved_long, "session_id": sid })).await;
+    assert_eq!(decide(&e, ROOT, &id, true).await, StatusCode::OK);
+
+    e.db.append_event(&sid, "user", "owner", "message", json!({ "text": source_long }), false)
+        .unwrap();
+
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        ROOT,
+        Some(json!({ "session_id": sid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        v["report"]["skipped_duplicate"].as_u64().unwrap_or(0) >= 1,
+        "expected long approved note prefix to deduplicate source: {v}"
+    );
+    assert!(v["report"]["proposals"].as_array().unwrap().is_empty());
+}

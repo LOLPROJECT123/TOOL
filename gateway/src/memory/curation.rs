@@ -792,6 +792,17 @@ impl MemoryStore {
         Ok(notes)
     }
 
+    /// Content of every currently approved note for `owner_id`.
+    pub fn approved_contents(&self, owner_id: &str) -> Result<Vec<String>, CurationError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.content FROM memory_curation c JOIN memory_items m ON m.id = c.item_id \
+             WHERE c.owner_id = ?1 AND c.state = 'approved'",
+        )?;
+        let rows = stmt.query_map(params![owner_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Notes that may go into a prompt for `owner_id` in chat `session_id`:
     /// approved, unexpired, and either accepted (all chats) or personal to
     /// this chat. A note is used only when the request's effective privacy
