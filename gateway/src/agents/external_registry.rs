@@ -119,6 +119,12 @@ pub fn evaluate_adapter_availability(
                 .to_string(),
         );
     }
+    if !tier.network_isolated {
+        reasons.push(
+            "This host's sandbox does not isolate network access, so TOOL refuses to start external agents here."
+                .to_string(),
+        );
+    }
     Some(AdapterAvailability {
         entry,
         runnable: false,

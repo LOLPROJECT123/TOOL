@@ -127,11 +127,40 @@ fn find_adapter_rejects_invalid_and_unknown_ids() {
     }
 }
 
+fn partial_tier() -> SandboxTierInfo {
+    SandboxTierInfo {
+        tier: SandboxTier::WindowsAppContainer,
+        platform: std::env::consts::OS.to_string(),
+        filesystem_confined: true,
+        network_isolated: false,
+        verified_on_platform: false,
+        notes: "test partial tier (no network isolation)".to_string(),
+        device_check: None,
+    }
+}
+
+fn assert_no_forbidden_mode_literals(reasons: &[String]) {
+    for reason in reasons {
+        assert!(
+            !reason.contains("Local Only"),
+            "reason must not contain literal 'Local Only': {}",
+            reason
+        );
+        assert!(
+            !reason.contains("Airplane Mode"),
+            "reason must not contain literal 'Airplane Mode': {}",
+            reason
+        );
+    }
+}
+
 #[test]
 fn availability_reports_reasons_for_confined_and_unconfined_tiers() {
     let pi_confined = evaluate_adapter_availability("pi", &confined_tier())
         .expect("pi availability should be returned");
+    assert_eq!(pi_confined.entry.id, "pi");
     assert!(!pi_confined.runnable);
+    assert_no_forbidden_mode_literals(&pi_confined.reasons);
     assert!(pi_confined
         .reasons
         .iter()
@@ -144,6 +173,10 @@ fn availability_reports_reasons_for_confined_and_unconfined_tiers() {
         .reasons
         .iter()
         .any(|r| r.contains("no OS sandbox for commands")));
+    assert!(!pi_confined
+        .reasons
+        .iter()
+        .any(|r| r.contains("does not isolate network access")));
     if cfg!(target_os = "windows") {
         assert!(pi_confined
             .reasons
@@ -153,7 +186,9 @@ fn availability_reports_reasons_for_confined_and_unconfined_tiers() {
 
     let zaly_confined = evaluate_adapter_availability("Zaly", &confined_tier())
         .expect("zaly availability should be returned");
+    assert_eq!(zaly_confined.entry.id, "zaly");
     assert!(!zaly_confined.runnable);
+    assert_no_forbidden_mode_literals(&zaly_confined.reasons);
     assert!(zaly_confined
         .reasons
         .iter()
@@ -166,20 +201,64 @@ fn availability_reports_reasons_for_confined_and_unconfined_tiers() {
         .reasons
         .iter()
         .any(|r| r.contains("no OS sandbox for commands")));
+    assert!(!zaly_confined
+        .reasons
+        .iter()
+        .any(|r| r.contains("does not isolate network access")));
 
     let pi_unconfined = evaluate_adapter_availability("PI", &unconfined_tier())
         .expect("pi unconfined availability should be returned");
+    assert_eq!(pi_unconfined.entry.id, "pi");
     assert!(!pi_unconfined.runnable);
+    assert_no_forbidden_mode_literals(&pi_unconfined.reasons);
     assert!(pi_unconfined
         .reasons
         .iter()
         .any(|r| r.contains("no OS sandbox for commands")));
+    assert!(pi_unconfined
+        .reasons
+        .iter()
+        .any(|r| r.contains("does not isolate network access")));
 
     let zaly_unconfined = evaluate_adapter_availability("zaly", &unconfined_tier())
         .expect("zaly unconfined availability should be returned");
+    assert_eq!(zaly_unconfined.entry.id, "zaly");
     assert!(!zaly_unconfined.runnable);
+    assert_no_forbidden_mode_literals(&zaly_unconfined.reasons);
     assert!(zaly_unconfined
         .reasons
         .iter()
         .any(|r| r.contains("no OS sandbox for commands")));
+    assert!(zaly_unconfined
+        .reasons
+        .iter()
+        .any(|r| r.contains("does not isolate network access")));
+
+    let pi_partial = evaluate_adapter_availability("pi", &partial_tier())
+        .expect("pi partial availability should be returned");
+    assert_eq!(pi_partial.entry.id, "pi");
+    assert!(!pi_partial.runnable);
+    assert_no_forbidden_mode_literals(&pi_partial.reasons);
+    assert!(!pi_partial
+        .reasons
+        .iter()
+        .any(|r| r.contains("no OS sandbox for commands")));
+    assert!(pi_partial
+        .reasons
+        .iter()
+        .any(|r| r.contains("does not isolate network access")));
+
+    let zaly_partial = evaluate_adapter_availability("ZALY", &partial_tier())
+        .expect("zaly partial availability should be returned");
+    assert_eq!(zaly_partial.entry.id, "zaly");
+    assert!(!zaly_partial.runnable);
+    assert_no_forbidden_mode_literals(&zaly_partial.reasons);
+    assert!(!zaly_partial
+        .reasons
+        .iter()
+        .any(|r| r.contains("no OS sandbox for commands")));
+    assert!(zaly_partial
+        .reasons
+        .iter()
+        .any(|r| r.contains("does not isolate network access")));
 }
