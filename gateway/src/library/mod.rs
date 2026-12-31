@@ -28,6 +28,8 @@ use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::Path;
 
+pub mod query;
+
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
