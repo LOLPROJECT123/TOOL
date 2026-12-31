@@ -194,11 +194,14 @@ async fn prune_preview(
     for item in req.items {
         if item.id.trim().is_empty()
             || item.id.len() > PRUNE_PREVIEW_MAX_ID_BYTES
-            || item.id.chars().any(char::is_control)
+            || item
+                .id
+                .chars()
+                .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
         {
             return fail(
                 StatusCode::BAD_REQUEST,
-                "Each item id must be non-empty, at most 128 bytes, and contain no control characters.",
+                "Each item id must be non-empty, at most 128 bytes, and contain no control or hidden characters.",
             );
         }
         if item.text.len() > PRUNE_PREVIEW_MAX_TEXT_BYTES {

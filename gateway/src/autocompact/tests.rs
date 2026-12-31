@@ -1832,6 +1832,7 @@ async fn prune_preview_validates_inputs_and_refuses_non_owner() {
         }),
         json!({ "target_tokens": 100, "verbatim_tail": 0, "items": [{ "id": "   ", "kind": "message", "text": "x" }] }),
         json!({ "target_tokens": 100, "verbatim_tail": 0, "items": [{ "id": "a\nb", "kind": "message", "text": "x" }] }),
+        json!({ "target_tokens": 100, "verbatim_tail": 0, "items": [{ "id": "a\u{200B}b", "kind": "message", "text": "x" }] }),
         json!({ "target_tokens": 100, "verbatim_tail": 0, "items": [{ "id": "a".repeat(129), "kind": "message", "text": "x" }] }),
         json!({ "target_tokens": 100, "verbatim_tail": 0, "items": [{ "id": "big", "kind": "message", "text": "x".repeat(65_537) }] }),
     ];
