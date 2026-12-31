@@ -16,7 +16,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const INTERRUPTED: &str = "Interrupted: the gateway stopped before this run finished.";
 
@@ -328,23 +328,36 @@ fn extract_same_model_meta(provenance: &Value) -> Result<(ArmMeta, ArmMeta), (St
 struct TaskAcc {
     /// True only when every graded trial for this task in this arm passed.
     passed: bool,
+    graded_trials: u64,
+    non_graded: u64,
     total_tokens: u64,
     cost_usd: f64,
 }
 
-fn aggregate_arm_trials(trials: &[store::Trial]) -> Result<(Vec<TaskMeasurement>, Vec<TaskMeasurement>), (StatusCode, String)> {
+fn aggregate_arm_trials(
+    trials: &[store::Trial],
+    expected_trials: Option<u64>,
+) -> Result<(Vec<TaskMeasurement>, Vec<TaskMeasurement>), (StatusCode, String)> {
     let mut arm_a: BTreeMap<String, TaskAcc> = BTreeMap::new();
     let mut arm_b: BTreeMap<String, TaskAcc> = BTreeMap::new();
 
     for t in trials {
-        if t.outcome != "passed" && t.outcome != "failed" {
-            continue;
-        }
         let target = match t.arm.as_str() {
             "A" => &mut arm_a,
             "B" => &mut arm_b,
             _ => continue,
         };
+        if t.outcome != "passed" && t.outcome != "failed" {
+            let acc = target.entry(t.task_id.clone()).or_insert(TaskAcc {
+                passed: true,
+                graded_trials: 0,
+                non_graded: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+            });
+            acc.non_graded += 1;
+            continue;
+        }
         let in_tok = u64::try_from(t.input_tokens).map_err(|_| {
             (
                 StatusCode::CONFLICT,
@@ -373,6 +386,7 @@ fn aggregate_arm_trials(trials: &[store::Trial]) -> Result<(Vec<TaskMeasurement>
         match target.get_mut(&t.task_id) {
             Some(acc) => {
                 acc.passed &= passed;
+                acc.graded_trials += 1;
                 acc.total_tokens = acc.total_tokens.checked_add(trial_tokens).ok_or_else(|| {
                     (
                         StatusCode::CONFLICT,
@@ -386,6 +400,8 @@ fn aggregate_arm_trials(trials: &[store::Trial]) -> Result<(Vec<TaskMeasurement>
                     t.task_id.clone(),
                     TaskAcc {
                         passed,
+                        graded_trials: 1,
+                        non_graded: 0,
                         total_tokens: trial_tokens,
                         cost_usd: t.cost_usd,
                     },
@@ -394,8 +410,45 @@ fn aggregate_arm_trials(trials: &[store::Trial]) -> Result<(Vec<TaskMeasurement>
         }
     }
 
+    let task_ids: BTreeSet<&str> = arm_a.keys().chain(arm_b.keys()).map(String::as_str).collect();
+    for task_id in task_ids {
+        let a = arm_a.get(task_id);
+        let b = arm_b.get(task_id);
+        let non_graded_a = a.map_or(0, |x| x.non_graded);
+        let non_graded_b = b.map_or(0, |x| x.non_graded);
+        if non_graded_a > 0 || non_graded_b > 0 {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Task {task_id} has non-graded trials (arm A: {non_graded_a}, arm B: {non_graded_b}), so token totals cannot be compared fairly."
+                ),
+            ));
+        }
+        let graded_a = a.map_or(0, |x| x.graded_trials);
+        let graded_b = b.map_or(0, |x| x.graded_trials);
+        if graded_a != graded_b {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Task {task_id} has unequal graded trial counts (arm A: {graded_a}, arm B: {graded_b}), so token totals cannot be compared fairly."
+                ),
+            ));
+        }
+        if let Some(exp) = expected_trials {
+            if graded_a != exp {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Task {task_id} has {graded_a} graded trial(s) per arm, expected {exp}; incomplete or unequal trials cannot be summed fairly."
+                    ),
+                ));
+            }
+        }
+    }
+
     let finish = |map: BTreeMap<String, TaskAcc>| -> Vec<TaskMeasurement> {
         map.into_iter()
+            .filter(|(_, acc)| acc.graded_trials > 0)
             .map(|(task_id, acc)| TaskMeasurement {
                 task_id,
                 passed: acc.passed,
@@ -461,14 +514,22 @@ async fn ab_efficiency_handler(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "No run has this id.".to_string()))?;
 
-        if sum["status"] == "running" {
+        let status = sum["status"].as_str().unwrap_or("unknown");
+        if status == "running" {
             return Err((
                 StatusCode::CONFLICT,
                 "This run is still in progress. Wait for it to finish before checking an efficiency claim.".into(),
             ));
         }
+        if status != "done" {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("This run did not complete (status: {status}), so an efficiency claim cannot be evaluated."),
+            ));
+        }
 
         let (meta_a, meta_b) = extract_same_model_meta(&row.provenance)?;
+        let expected_trials = row.provenance["trials"].as_u64().filter(|&v| v > 0);
 
         let (trials, unreadable) = store::trials(&state.db, &id)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -479,7 +540,7 @@ async fn ab_efficiency_handler(
             ));
         }
 
-        let (arm_a_tasks, arm_b_tasks) = aggregate_arm_trials(&trials)?;
+        let (arm_a_tasks, arm_b_tasks) = aggregate_arm_trials(&trials, expected_trials)?;
         let report = ab_efficiency::evaluate_same_model_ab(&meta_a, &meta_b, &arm_a_tasks, &arm_b_tasks, &claim)
             .map_err(|e| match e {
                 AbError::InvalidInput(_) | AbError::TooManyTasks => (StatusCode::BAD_REQUEST, e.to_string()),

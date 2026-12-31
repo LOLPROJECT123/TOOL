@@ -1867,3 +1867,88 @@ async fn ab_efficiency_route_evaluates_stored_same_model_run() {
     assert_eq!(digest.len(), 64, "{v}");
     assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{digest}");
 }
+
+#[tokio::test]
+async fn ab_efficiency_route_rejects_incomplete_runs() {
+    let e = env();
+    let provenance = json!({
+        "suite": tasks::SUITE_NAME,
+        "suite_version": tasks::SUITE_VERSION,
+        "provider": "llamacpp",
+        "model_id": "test-model",
+        "arms": [
+            { "label": "A", "model_id": "test-model" },
+            { "label": "B", "model_id": "test-model" }
+        ]
+    });
+    for (run_id, status) in [("eval_ab_cancelled", "cancelled"), ("eval_ab_stopped", "stopped_budget")] {
+        store::insert_run(&e.db, run_id, 10, &provenance).unwrap();
+        store::finish_run(&e.db, run_id, status, Some("stopped"), 100, &[]).unwrap();
+        let (st, v) = call(
+            &e.app,
+            "GET",
+            &format!("/api/benchmark/runs/{run_id}/ab-efficiency"),
+            ROOT,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{status}: {v}");
+        assert!(v["error"].as_str().unwrap_or("").contains(status), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn ab_efficiency_route_rejects_multi_trial_error_attrition() {
+    let e = env();
+    let run_id = "eval_ab_attrition";
+    let provenance = json!({
+        "suite": tasks::SUITE_NAME,
+        "suite_version": tasks::SUITE_VERSION,
+        "provider": "llamacpp",
+        "model_id": "test-model",
+        "trials": 3,
+        "arms": [
+            { "label": "A", "model_id": "test-model" },
+            { "label": "B", "model_id": "test-model" }
+        ]
+    });
+    store::insert_run(&e.db, run_id, 6, &provenance).unwrap();
+    store::finish_run(&e.db, run_id, "done", None, 400, &[]).unwrap();
+
+    for trial in 1..=3 {
+        let ta = store::Trial {
+            format: store::TRIAL_FORMAT,
+            arm: "A".into(),
+            task_id: "t-01".into(),
+            trial,
+            outcome: "passed".into(),
+            input_tokens: 80,
+            output_tokens: 20,
+            cost_usd: 0.01,
+            ..Default::default()
+        };
+        let tb = store::Trial {
+            format: store::TRIAL_FORMAT,
+            arm: "B".into(),
+            task_id: "t-01".into(),
+            trial,
+            outcome: if trial == 1 { "passed" } else { "error" }.into(),
+            input_tokens: if trial == 1 { 80 } else { 0 },
+            output_tokens: if trial == 1 { 20 } else { 0 },
+            cost_usd: if trial == 1 { 0.01 } else { 0.0 },
+            ..Default::default()
+        };
+        store::insert_trial(&e.db, run_id, &ta, 400).unwrap();
+        store::insert_trial(&e.db, run_id, &tb, 400).unwrap();
+    }
+
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/benchmark/runs/eval_ab_attrition/ab-efficiency",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+}
