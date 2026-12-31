@@ -97,6 +97,33 @@ interface ProviderChoice {
   local: boolean;
 }
 
+interface AbArmTotals {
+  matched_tasks: number;
+  solved: number;
+  solve_rate: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  cost_per_success_usd: number | null;
+}
+
+interface AbEfficiencyReport {
+  matched_tasks: number;
+  arm_a: AbArmTotals;
+  arm_b: AbArmTotals;
+  overall_token_savings_pct: number | null;
+  token_savings_pct_ci_95: [number, number] | null;
+  solve_diff_ci_95: [number, number];
+  verdict: 'reproduced' | 'refuted' | 'inconclusive' | 'insufficient_tasks';
+  eval_digest: string;
+}
+
+const VERDICT_LABEL: Record<AbEfficiencyReport['verdict'], string> = {
+  reproduced: 'Reproduced',
+  refuted: 'Refuted',
+  inconclusive: 'Inconclusive',
+  insufficient_tasks: 'Insufficient tasks (< 20)',
+};
+
 type Change = 'strategy' | 'temperature' | 'max_tokens' | 'skill' | 'adapter';
 
 const LOCAL_ENGINES: Record<string, string> = {
@@ -205,6 +232,12 @@ export function EvalArenaPanel() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const [claimedSavingsPct, setClaimedSavingsPct] = useState('57');
+  const [maxDropPp, setMaxDropPp] = useState('5');
+  const [claimReportState, setClaimReportState] = useState<{ runId: string; report: AbEfficiencyReport } | null>(null);
+  const [claimErrorState, setClaimErrorState] = useState<{ runId: string; message: string } | null>(null);
+  const [claimBusy, setClaimBusy] = useState(false);
+
   const fail = useCallback((e: unknown) => setError(e instanceof Error ? e.message : String(e)), []);
 
   const loadRuns = useCallback(async () => {
@@ -265,6 +298,28 @@ export function EvalArenaPanel() {
 
   const running = run?.status === 'running';
   const runId = run?.id;
+  const claimReport = claimReportState && claimReportState.runId === runId ? claimReportState.report : null;
+  const claimError = claimErrorState && claimErrorState.runId === runId ? claimErrorState.message : '';
+
+  const checkClaim = async (id: string) => {
+    setClaimBusy(true);
+    setClaimErrorState(null);
+    setClaimReportState(null);
+    try {
+      const qs = new URLSearchParams({
+        claimed_savings_pct: claimedSavingsPct,
+        max_drop_pp: maxDropPp,
+      });
+      const report = await getJson<AbEfficiencyReport>(
+        `/api/benchmark/runs/${encodeURIComponent(id)}/ab-efficiency?${qs.toString()}`,
+      );
+      setClaimReportState({ runId: id, report });
+    } catch (e) {
+      setClaimErrorState({ runId: id, message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setClaimBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!running || !runId) return;
@@ -745,6 +800,77 @@ export function EvalArenaPanel() {
                   <summary>Where these numbers came from</summary>
                   <pre style={pre}>{JSON.stringify(run.provenance, null, 2)}</pre>
                 </details>
+
+                <section style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border, #333)' }}>
+                  <h4 style={{ margin: '0 0 8px' }}>Claim check (A/B efficiency)</h4>
+                  <div style={row}>
+                    {labelled(
+                      'Claimed savings %',
+                      <input
+                        className="text-input"
+                        type="number"
+                        step="any"
+                        min="0"
+                        max="100"
+                        value={claimedSavingsPct}
+                        onChange={(e) => setClaimedSavingsPct(e.target.value)}
+                      />,
+                    )}
+                    {labelled(
+                      'Max solve drop (pp)',
+                      <input
+                        className="text-input"
+                        type="number"
+                        step="any"
+                        min="0"
+                        max="100"
+                        value={maxDropPp}
+                        onChange={(e) => setMaxDropPp(e.target.value)}
+                      />,
+                    )}
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={claimBusy}
+                      onClick={() => void checkClaim(run.id)}
+                    >
+                      {claimBusy ? 'Checking…' : 'Check claim'}
+                    </button>
+                  </div>
+                  {claimError && (
+                    <p role="alert">
+                      <strong>Claim check problem:</strong> {claimError}
+                    </p>
+                  )}
+                  {claimReport && (
+                    <div role="status">
+                      <p>
+                        <strong>Verdict:</strong> {VERDICT_LABEL[claimReport.verdict]} ({claimReport.matched_tasks} matched tasks)
+                      </p>
+                      <p>
+                        <strong>Overall token savings:</strong>{' '}
+                        {claimReport.overall_token_savings_pct == null
+                          ? 'n/a'
+                          : `${claimReport.overall_token_savings_pct.toFixed(1)}%`}
+                        {claimReport.token_savings_pct_ci_95 &&
+                          ` (95% CI: [${claimReport.token_savings_pct_ci_95[0].toFixed(1)}%, ${claimReport.token_savings_pct_ci_95[1].toFixed(1)}%])`}
+                      </p>
+                      <p>
+                        <strong>Cost per success:</strong> A{' '}
+                        {claimReport.arm_a.cost_per_success_usd == null
+                          ? 'None solved'
+                          : money(claimReport.arm_a.cost_per_success_usd)}
+                        {' · '}B{' '}
+                        {claimReport.arm_b.cost_per_success_usd == null
+                          ? 'None solved'
+                          : money(claimReport.arm_b.cost_per_success_usd)}
+                      </p>
+                      <p className="mono">
+                        <strong>Digest:</strong> {claimReport.eval_digest.slice(0, 16)}
+                      </p>
+                    </div>
+                  )}
+                </section>
               </>
             )}
           </div>
