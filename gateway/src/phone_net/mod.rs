@@ -19,15 +19,27 @@ mod settings_guard_tests;
 #[cfg(test)]
 mod tests;
 
+use crate::api::AppState;
 use crate::principal::{peer_is_loopback, OwnerOnly};
+use crate::runtime::phone_npu::{
+    check_airplane_acceptance, evaluate_phone_npu_budget, BatteryState, ThermalState,
+};
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{routing::get, Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub fn routes() -> Router<crate::api::AppState> {
+const DEFAULT_BATTERY_PERCENT: u8 = 100;
+const DEFAULT_WINDOW_TOKENS: usize = 8192;
+const MAX_WINDOW_TOKENS: usize = 10_000_000;
+const MAX_PROVIDER_LEN: usize = 64;
+
+pub fn routes() -> Router<AppState> {
     let routes = Router::new()
         .route("/phone-access/networks", get(networks))
+        .route("/phone-access/npu-budget", get(npu_budget))
         .merge(settings_guard::routes());
     // A code is of no use until something listens for a phone.
     #[cfg(test)]
@@ -77,4 +89,104 @@ fn answer(read: Read) -> Value {
         "reason": reason,
         "interfaces": interfaces,
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NpuBudgetQuery {
+    thermal: Option<String>,
+    battery_percent: Option<u8>,
+    charging: Option<bool>,
+    requested_window_tokens: Option<usize>,
+    airplane_mode: Option<bool>,
+    allow_cloud_fallback: Option<bool>,
+    provider: Option<String>,
+}
+
+fn parse_thermal_state(raw: Option<&str>) -> Result<ThermalState, String> {
+    let value = raw.unwrap_or("nominal").trim().to_ascii_lowercase();
+    match value.as_str() {
+        "nominal" => Ok(ThermalState::Nominal),
+        "fair" => Ok(ThermalState::Fair),
+        "serious" => Ok(ThermalState::Serious),
+        "critical" => Ok(ThermalState::Critical),
+        _ => Err(
+            "Invalid thermal state. Expected one of: nominal, fair, serious, critical.".into(),
+        ),
+    }
+}
+
+fn bad_request(error: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": error.into() })),
+    )
+        .into_response()
+}
+
+async fn npu_budget(
+    State(state): State<AppState>,
+    _owner: OwnerOnly,
+    request: axum::extract::Request,
+) -> Response {
+    if !peer_is_loopback(&request) {
+        let error = "The phone NPU budget is shown only on the computer running TOOL.";
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": error }))).into_response();
+    }
+    let Query(q) = match Query::<NpuBudgetQuery>::try_from_uri(request.uri()) {
+        Ok(q) => q,
+        Err(err) => return err.into_response(),
+    };
+    let thermal = match parse_thermal_state(q.thermal.as_deref()) {
+        Ok(t) => t,
+        Err(err) => return bad_request(err),
+    };
+    let percent = q.battery_percent.unwrap_or(DEFAULT_BATTERY_PERCENT);
+    if percent > 100 {
+        return bad_request("battery_percent must be between 0 and 100.");
+    }
+    let charging = q.charging.unwrap_or(false);
+    let requested_window_tokens = q.requested_window_tokens.unwrap_or(DEFAULT_WINDOW_TOKENS);
+    if requested_window_tokens == 0 || requested_window_tokens > MAX_WINDOW_TOKENS {
+        return bad_request("requested_window_tokens must be between 1 and 10000000.");
+    }
+
+    let gateway_local_only = crate::privacy::local_only_locked(&state.db);
+    let effective_allow_cloud = q.allow_cloud_fallback.unwrap_or(false) && !gateway_local_only;
+    let effective_airplane =
+        q.airplane_mode.unwrap_or(false) || crate::privacy::airplane_on(&state.db);
+
+    let decision = match evaluate_phone_npu_budget(
+        thermal,
+        BatteryState { percent, charging },
+        requested_window_tokens,
+        effective_airplane,
+        effective_allow_cloud,
+    ) {
+        Ok(d) => d,
+        Err(err) => return bad_request(err.to_string()),
+    };
+
+    let provider_check = q.provider.as_deref().map(|raw| {
+        let sanitized: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_PROVIDER_LEN)
+            .collect();
+        let res = check_airplane_acceptance(&decision, raw);
+        json!({
+            "provider": sanitized,
+            "accepted": res.is_ok(),
+            "reason": res.err(),
+        })
+    });
+
+    Json(json!({
+        "read_only": true,
+        "gateway_local_only": gateway_local_only,
+        "decision": decision,
+        "provider_check": provider_check,
+    }))
+    .into_response()
 }
