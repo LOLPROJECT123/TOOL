@@ -841,3 +841,76 @@ async fn the_destination_answer_agrees_with_what_a_reply_does() {
         assert_eq!(judged["leaves"] == true, reply["type"] == "local_only", "{provider} {endpoint:?}: {reply}");
     }
 }
+
+#[tokio::test]
+async fn zero_rows_audit_reports_clean_db_for_owner() {
+    let e = env();
+    let (status, out) = call(&e.app, "GET", "/api/temp-chat/zero-rows", ROOT, None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["zero_rows_ok"], true, "{out}");
+    let checked = out["checked_tables"].as_array().unwrap();
+    assert!(!checked.is_empty(), "{out}");
+    assert!(checked.iter().any(|v| v == "sessions"), "{out}");
+    assert!(checked.iter().any(|v| v == "events"), "{out}");
+    assert_eq!(out["leaks"], json!([]), "{out}");
+}
+
+#[tokio::test]
+async fn zero_rows_audit_detects_stray_temporary_rows_without_leaking_content() {
+    let e = env();
+    let now = Utc::now().to_rfc3339();
+    e.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO sessions (id, title, workspace_id, privacy_class, model_id, provider, efficiency_mode, explanation_level, runtime_adapter, status, created_at, updated_at)
+             VALUES (?1, ?2, 'default', 'local_only', 'qwen3', 'ollama', 'Auto', 'Standard', 'native', 'active', ?3, ?3)",
+            rusqlite::params![LABEL, format!("secret {MARKER}"), now],
+        )?;
+        c.execute(
+            "INSERT INTO events (id, session_id, seq, ts, actor_kind, actor_id, event_type, payload_json, pinned, compacted, hash, prev_hash)
+             VALUES (?1, ?2, 1, ?3, 'user', 'owner', 'message', ?4, 0, 0, 'h1', '')",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), LABEL, now, format!("{{\"text\":\"{MARKER}\"}}")],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (status, out) = call(&e.app, "GET", "/api/temp-chat/zero-rows", ROOT, None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["zero_rows_ok"], false, "{out}");
+    let leaks = out["leaks"].as_array().unwrap();
+    assert_eq!(leaks.len(), 2, "{out}");
+    assert!(leaks.contains(&json!({ "table": "sessions", "count": 1 })), "{out}");
+    assert!(leaks.contains(&json!({ "table": "events", "count": 1 })), "{out}");
+    assert!(!out.to_string().contains(MARKER), "{out}");
+}
+
+#[tokio::test]
+async fn zero_rows_audit_requires_owner() {
+    let e = env();
+    let session = e.db.create_session("c", "local_only", "qwen3", "ollama", "Auto", "Standard", "native").unwrap().id;
+    let issue = IssueAgent {
+        agent_id: "worker".into(),
+        session_id: session,
+        caps: vec![crate::principal::Cap::ToolsCall],
+        max_sandbox_mode: None,
+        ttl_minutes: None,
+        max_calls: None,
+        max_depth: Some(1),
+    };
+    let (_, agent) = crate::principal::issue_agent(&e.db, &issue).unwrap();
+    let device = IssueDevice {
+        name: "Phone".into(),
+        scopes: vec![DeviceScope::ReadApprovals],
+        ttl_days: None,
+    };
+    let (_, phone) = crate::principal::issue_device(&e.db, &device).unwrap();
+
+    for token in [&agent, &phone] {
+        let (status, out) = call(&e.app, "GET", "/api/temp-chat/zero-rows", token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+        let principal: Principal = crate::principal::resolve(&e.db, ROOT, token).unwrap();
+        let bare = routes().layer(axum::Extension(principal)).with_state(e.state.clone());
+        let (status, out) = call(&bare, "GET", "/temp-chat/zero-rows", token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    }
+}

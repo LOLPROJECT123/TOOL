@@ -22,7 +22,7 @@ registerHooks({
   },
 });
 
-const { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending } = await import('./api.ts');
+const { askLeaves, askTemporary, buildAsk, checkTempChatZeroRows, localOnlyLock, parseZeroRowsAudit, problemAfterSending } = await import('./api.ts');
 
 const originalFetch = globalThis.fetch;
 
@@ -286,5 +286,77 @@ describe('a privacy refusal', () => {
   it('is passed on for a way on, but not for the refusal of a paid or outside model', async () => {
     assert.deepEqual((await answerWith(502, 'model_refused')).refused, refused);
     assert.equal((await answerWith(409, 'local_only')).refused, undefined);
+  });
+});
+
+describe('parseZeroRowsAudit', () => {
+  it('accepts a valid clean audit report', () => {
+    const raw = { zero_rows_ok: true, checked_tables: ['sessions', 'events'], leaks: [] };
+    assert.deepEqual(parseZeroRowsAudit(raw), raw);
+  });
+
+  it('accepts a valid report with leaks', () => {
+    const raw = {
+      zero_rows_ok: false,
+      checked_tables: ['sessions', 'events'],
+      leaks: [{ table: 'sessions', count: 1 }],
+    };
+    assert.deepEqual(parseZeroRowsAudit(raw), raw);
+  });
+
+  it('returns null for malformed, missing, or negative-count payloads', () => {
+    const bad = [
+      null,
+      undefined,
+      [],
+      'ok',
+      {},
+      { zero_rows_ok: 'true', checked_tables: [], leaks: [] },
+      { zero_rows_ok: true, checked_tables: 'sessions', leaks: [] },
+      { zero_rows_ok: true, checked_tables: [123], leaks: [] },
+      { zero_rows_ok: true, checked_tables: [], leaks: 'none' },
+      { zero_rows_ok: false, checked_tables: [], leaks: [null] },
+      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: '', count: 1 }] },
+      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions' }] },
+      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions', count: -1 }] },
+      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions', count: 1.5 }] },
+      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions', count: '1' }] },
+    ];
+    for (const sample of bad) {
+      assert.equal(parseZeroRowsAudit(sample), null, `expected null for ${JSON.stringify(sample)}`);
+    }
+  });
+});
+
+describe('checkTempChatZeroRows', () => {
+  it('requests /api/temp-chat/zero-rows with no-store and returns parsed audit', async () => {
+    const controller = new AbortController();
+    let seenUrl;
+    let seenInit;
+    const payload = { zero_rows_ok: true, checked_tables: ['sessions'], leaks: [] };
+    globalThis.fetch = async (url, init) => {
+      seenUrl = url;
+      seenInit = init;
+      return new Response(JSON.stringify(payload), { status: 200 });
+    };
+    const result = await checkTempChatZeroRows(controller.signal);
+    assert.equal(seenUrl, '/api/temp-chat/zero-rows');
+    assert.equal(seenInit.cache, 'no-store');
+    assert.equal(seenInit.signal, controller.signal);
+    assert.deepEqual(result, { audit: payload });
+  });
+
+  it('returns honest problem on network error, non-ok status, or malformed payload', async () => {
+    globalThis.fetch = async () => {
+      throw new TypeError('offline');
+    };
+    assert.deepEqual(await checkTempChatZeroRows(), { problem: "Can't reach Harness." });
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: 'Could not check temporary-chat storage.' }), { status: 500 });
+    assert.deepEqual(await checkTempChatZeroRows(), { problem: 'Could not check temporary-chat storage.' });
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ zero_rows_ok: 'yes' }), { status: 200 });
+    assert.deepEqual(await checkTempChatZeroRows(), { problem: 'Could not read the zero-rows check result.' });
   });
 });

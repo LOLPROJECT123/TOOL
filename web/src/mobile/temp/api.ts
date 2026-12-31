@@ -132,3 +132,59 @@ export async function askLeaves(provider: string, endpoint?: string): Promise<bo
     return true;
   }
 }
+
+export interface ZeroRowsLeak {
+  table: string;
+  count: number;
+}
+
+export interface ZeroRowsAudit {
+  zero_rows_ok: boolean;
+  checked_tables: string[];
+  leaks: ZeroRowsLeak[];
+}
+
+export type ZeroRowsResult = { audit: ZeroRowsAudit } | { problem: string };
+
+/** Strictly validates the gateway's zero-rows audit payload. */
+export function parseZeroRowsAudit(raw: unknown): ZeroRowsAudit | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.zero_rows_ok !== 'boolean') return null;
+  if (!Array.isArray(obj.checked_tables) || !obj.checked_tables.every((t) => typeof t === 'string')) {
+    return null;
+  }
+  if (!Array.isArray(obj.leaks)) return null;
+  const leaks: ZeroRowsLeak[] = [];
+  for (const entry of obj.leaks) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.table !== 'string' || rec.table.trim() === '') return null;
+    if (typeof rec.count !== 'number' || !Number.isInteger(rec.count) || rec.count < 0) return null;
+    leaks.push({ table: rec.table, count: rec.count });
+  }
+  return {
+    zero_rows_ok: obj.zero_rows_ok,
+    checked_tables: [...obj.checked_tables],
+    leaks,
+  };
+}
+
+/** Asks the gateway to verify zero temporary-chat rows exist across allowlisted tables. */
+export async function checkTempChatZeroRows(signal?: AbortSignal): Promise<ZeroRowsResult> {
+  let res: Response;
+  try {
+    res = await fetch('/api/temp-chat/zero-rows', { cache: 'no-store', signal });
+  } catch {
+    return { problem: UNREACHABLE };
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    return { problem: problemText(res.status, data, 'Could not verify saved rows.') };
+  }
+  const audit = parseZeroRowsAudit(data);
+  if (!audit) {
+    return { problem: 'Could not read the zero-rows check result.' };
+  }
+  return { audit };
+}
