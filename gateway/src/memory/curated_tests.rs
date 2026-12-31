@@ -881,3 +881,153 @@ async fn replacements_cannot_reach_less_than_the_note_they_replace() {
     assert_eq!(decide(&e, ROOT, &id, true).await, StatusCode::OK);
     assert_eq!(note(&list(&e).await, &own)["state"], "superseded");
 }
+
+#[tokio::test]
+async fn dream_preview_is_propose_only_and_writes_nothing() {
+    let e = env();
+    let sid = api_chat(&e);
+    e.db.append_event(&sid, "user", "owner", "message", json!({ "text": "Deploys go to staging first." }), false)
+        .unwrap();
+    e.db.append_event(&sid, "assistant", "model", "message", json!({ "text": "Got it, staging first." }), false)
+        .unwrap();
+
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        ROOT,
+        Some(json!({ "session_id": sid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["propose_only"], true);
+    assert_eq!(v["stored"], false);
+    assert_eq!(v["session_id"], sid);
+    let proposals = v["report"]["proposals"].as_array().unwrap();
+    assert!(!proposals.is_empty(), "expected at least one proposal: {v}");
+    for p in proposals {
+        assert_eq!(p["state"], "Proposed");
+    }
+    assert!(list(&e).await.is_empty(), "dream preview must not write to memory_store");
+}
+
+#[tokio::test]
+async fn dream_preview_skips_secrets() {
+    let e = env();
+    let sid = api_chat(&e);
+    let fake_token = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+    e.db.append_event(
+        &sid,
+        "user",
+        "owner",
+        "message",
+        json!({ "text": format!("my token is {fake_token}") }),
+        false,
+    )
+    .unwrap();
+    e.db.append_event(&sid, "user", "owner", "message", json!({ "text": "Prefer concise diffs." }), false)
+        .unwrap();
+
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        ROOT,
+        Some(json!({ "session_id": sid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        v["report"]["skipped_secret"].as_u64().unwrap_or(0) >= 1,
+        "expected secret-bearing message to be skipped: {v}"
+    );
+    let dumped = v["report"]["proposals"].to_string();
+    assert!(!dumped.contains(&fake_token), "secret leaked into dream preview");
+}
+
+#[tokio::test]
+async fn dream_preview_skips_temporary_session() {
+    let e = env();
+    for sid in ["temporary", "  TEMPORARY  "] {
+        let (st, v) = call(
+            &e.app,
+            "POST",
+            "/api/memory/curated/dream-preview",
+            ROOT,
+            Some(json!({ "session_id": sid })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["propose_only"], true);
+        assert_eq!(v["stored"], false);
+        assert_eq!(v["report"]["proposals"].as_array().unwrap().len(), 0);
+        assert_eq!(v["report"]["skipped_temporary"], 1);
+    }
+}
+
+#[tokio::test]
+async fn dream_preview_rejects_unknown_and_invalid_requests() {
+    let e = env();
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        ROOT,
+        Some(json!({ "session_id": "does-not-exist" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    for bad in ["", "   ", "bad\nid", "x".repeat(129).as_str()] {
+        let (st, _) = call(
+            &e.app,
+            "POST",
+            "/api/memory/curated/dream-preview",
+            ROOT,
+            Some(json!({ "session_id": bad })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad:?}");
+    }
+
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        ROOT,
+        Some(json!({ "session_id": "abc", "extra": true })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::BAD_REQUEST || st == StatusCode::UNPROCESSABLE_ENTITY,
+        "unexpected status {st} {v}"
+    );
+    assert_eq!(v["error"], "Invalid dream preview request.");
+}
+
+#[tokio::test]
+async fn dream_preview_deduplicates_against_approved_notes() {
+    let e = env();
+    let sid = api_chat(&e);
+    let content = "Always run cargo fmt before opening a PR.";
+    e.db.append_event(&sid, "user", "owner", "message", json!({ "text": content }), false)
+        .unwrap();
+
+    let id = propose(&e, json!({ "content": content, "session_id": sid })).await;
+    assert_eq!(decide(&e, ROOT, &id, true).await, StatusCode::OK);
+
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/memory/curated/dream-preview",
+        ROOT,
+        Some(json!({ "session_id": sid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        v["report"]["skipped_duplicate"].as_u64().unwrap_or(0) >= 1,
+        "expected approved note to be deduplicated: {v}"
+    );
+    assert!(v["report"]["proposals"].as_array().unwrap().is_empty());
+}

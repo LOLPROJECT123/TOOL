@@ -51,6 +51,10 @@ pub fn routes() -> Router<AppState> {
             "/memory/curated/suggest",
             post(super::suggest::suggest_handler).layer(axum::middleware::from_fn(crate::stops::stoppable)),
         )
+        .route(
+            "/memory/curated/dream-preview",
+            post(dream_preview_handler).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
         .merge(super::routes::routes())
 }
 
@@ -333,6 +337,153 @@ pub fn inject_reference_notes(
         history.records.insert(0, None);
     }
     used
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DreamPreviewReq {
+    session_id: String,
+}
+
+fn empty_temp_dream_report() -> super::dream_proposal::DreamRunReport {
+    super::dream_proposal::DreamRunReport {
+        proposals: Vec::new(),
+        skipped_temporary: 1,
+        skipped_secret: 0,
+        skipped_duplicate: 0,
+        skipped_empty: 0,
+        skipped_over_limit: 0,
+    }
+}
+
+fn normalize_for_dedup(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || crate::pr_feedback::classify::is_hidden(ch) {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out.to_lowercase()
+}
+
+fn sha256_hex(input: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(input.as_bytes());
+    let mut hex = String::new();
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// `POST /api/memory/curated/dream-preview`. Strictly read-only, propose-only
+/// preview of candidate memory notes for one saved chat. Performs zero DB
+/// writes, never auto-approves, and never sends text to any model.
+async fn dream_preview_handler(
+    _owner: OwnerOnly,
+    State(state): State<AppState>,
+    body: Result<Json<DreamPreviewReq>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_error(e.status(), "Invalid dream preview request."),
+    };
+    let sid = req.session_id.trim();
+    if sid.is_empty()
+        || sid.len() > 128
+        || sid
+            .chars()
+            .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
+    {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid session_id.");
+    }
+    if crate::pr_feedback::classify::normalize_for_match(sid) == crate::temp_chat::LABEL {
+        return Json(json!({
+            "propose_only": true,
+            "stored": false,
+            "session_id": sid,
+            "report": empty_temp_dream_report(),
+        }))
+        .into_response();
+    }
+    let session = match state.db.get_session(sid) {
+        Ok(Some(s)) => s,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "Session not found."),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not look up session for dream preview");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read session.");
+        }
+    };
+    if crate::pr_feedback::classify::normalize_for_match(&session.privacy_class) == crate::temp_chat::LABEL {
+        return Json(json!({
+            "propose_only": true,
+            "stored": false,
+            "session_id": sid,
+            "report": empty_temp_dream_report(),
+        }))
+        .into_response();
+    }
+    let events = match state.db.list_events_since(sid, 0) {
+        Ok(ev) => ev,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read session events for dream preview");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read session events.");
+        }
+    };
+    let privacy_class = chat_privacy(&state, sid);
+    let mut sources = Vec::new();
+    for e in events.iter().rev() {
+        if e.event_type != "message" || !matches!(e.actor_kind.as_str(), "user" | "assistant" | "agent") {
+            continue;
+        }
+        let Some(text) = e.payload["text"].as_str().filter(|t| !t.trim().is_empty()) else {
+            continue;
+        };
+        sources.push(super::dream_proposal::DreamSource {
+            session_id: sid.to_string(),
+            is_temporary: false,
+            privacy_class: privacy_class.clone(),
+            event_seq: u64::try_from(e.seq).unwrap_or(0),
+            text: text.to_string(),
+        });
+        if sources.len() >= super::dream_proposal::MAX_SOURCES_PER_RUN {
+            break;
+        }
+    }
+    sources.reverse();
+    let existing_approved_shas: std::collections::BTreeSet<String> =
+        match state.durable.memory_store().list_curated(OWNER_ID, 500) {
+            Ok(notes) => notes
+                .into_iter()
+                .filter(|n| n.state == CurationState::Approved)
+                .map(|n| sha256_hex(&normalize_for_dedup(&n.content)))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read approved notes for dream preview");
+                std::collections::BTreeSet::new()
+            }
+        };
+    let report = super::dream_proposal::generate_dream_proposals(&sources, &existing_approved_shas);
+    Json(json!({
+        "propose_only": true,
+        "stored": false,
+        "session_id": sid,
+        "report": report,
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
