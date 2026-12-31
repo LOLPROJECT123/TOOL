@@ -1,5 +1,6 @@
 use super::srt_policy::{
     evaluate_parity, is_path_allowed_for_srt, ParityBlocker, ParityCheck, SandboxBackend,
+    MAX_PATH_BYTES,
 };
 
 fn passing_check(backend: SandboxBackend) -> ParityCheck {
@@ -35,6 +36,21 @@ fn srt_bridge_without_os_host_is_blocked() {
     let verdict = evaluate_parity(&check);
     assert!(!verdict.parity_ok);
     assert_eq!(verdict.blockers, vec![ParityBlocker::SrtMissingOsHost]);
+}
+
+#[test]
+fn native_backends_without_os_confinement_are_blocked() {
+    for backend in [
+        SandboxBackend::WindowsAppContainer,
+        SandboxBackend::LinuxBubblewrap,
+        SandboxBackend::MacosSeatbelt,
+    ] {
+        let mut check = passing_check(backend);
+        check.underlying_os_confined = false;
+        let verdict = evaluate_parity(&check);
+        assert!(!verdict.parity_ok);
+        assert_eq!(verdict.blockers, vec![ParityBlocker::NoOsConfinement]);
+    }
 }
 
 #[test]
@@ -153,7 +169,45 @@ fn srt_path_blocks_unsafe_paths() {
         "src/ma\u{200b}in.rs",
         "src/ma\u{202e}in.rs",
         "src/\u{feff}.git",
+        "\\\\server\\share",
+        "//server/share",
+        "\\??\\C:\\Windows",
+        "~",
+        "~/.ssh/id_rsa",
+        "\"../secret\"",
+        "\".git\"",
+        "'/etc/passwd'",
+        "src/foo<bar>.rs",
+        "src/foo|bar.rs",
+        "src/*.rs",
+        "src/?.rs",
+        "src/foo.",
+        "src/foo ",
+        "src/dir /a",
+        "src/ dir/a",
+        "CLOCK$",
+        "clock$.txt",
+        "COM0",
+        "com0.rs",
+        "LPT0",
+        "lpt0.dat",
+        "COM\u{00B9}",
+        "com\u{00B2}.txt",
+        "COM\u{00B3}",
+        "LPT\u{00B9}",
+        "lpt\u{00B2}.log",
+        "LPT\u{00B3}",
+        "src/\u{E0001}main.rs",
+        "src/ma\u{2028}in.rs",
+        "src/ma\u{2029}in.rs",
+        "src/ma\u{00A0}in.rs",
+        "src/ma\u{3000}in.rs",
     ] {
         assert!(!is_path_allowed_for_srt(bad), "expected blocked: {bad:?}");
     }
+
+    let at_limit = "a".repeat(MAX_PATH_BYTES);
+    assert!(is_path_allowed_for_srt(&at_limit));
+    let over_limit = "a".repeat(MAX_PATH_BYTES + 1);
+    assert!(!is_path_allowed_for_srt(&over_limit));
 }

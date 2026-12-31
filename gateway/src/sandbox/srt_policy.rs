@@ -47,6 +47,8 @@ pub struct ParityVerdict {
     pub blockers: Vec<ParityBlocker>,
 }
 
+pub const MAX_PATH_BYTES: usize = 4096;
+
 /// Evaluates whether a sandbox configuration satisfies fail-closed parity
 /// requirements. Unconfined override requests are always refused.
 pub fn evaluate_parity(check: &ParityCheck) -> ParityVerdict {
@@ -54,7 +56,9 @@ pub fn evaluate_parity(check: &ParityCheck) -> ParityVerdict {
     if check.allow_unconfined_override {
         blockers.push(ParityBlocker::UnconfinedOverrideRefused);
     }
-    if check.backend == SandboxBackend::Unconfined {
+    if check.backend == SandboxBackend::Unconfined
+        || (check.backend != SandboxBackend::SrtBridge && !check.underlying_os_confined)
+    {
         blockers.push(ParityBlocker::NoOsConfinement);
     }
     if check.backend == SandboxBackend::SrtBridge && !check.underlying_os_confined {
@@ -90,8 +94,10 @@ fn is_win32_reserved_device_stem(seg: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CLOCK$"
             | "CONIN$"
             | "CONOUT$"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -101,6 +107,10 @@ fn is_win32_reserved_device_stem(seg: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -110,6 +120,9 @@ fn is_win32_reserved_device_stem(seg: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
@@ -119,7 +132,11 @@ fn is_win32_reserved_device_stem(seg: &str) -> bool {
 /// characters, traversal or empty/dot segments, Win32 reserved DOS device
 /// stems, and git metadata names.
 pub fn is_path_allowed_for_srt(rel_path: &str) -> bool {
-    if rel_path.is_empty() || rel_path.trim() != rel_path {
+    if rel_path.is_empty()
+        || rel_path.len() > MAX_PATH_BYTES
+        || rel_path.trim() != rel_path
+        || rel_path.starts_with('~')
+    {
         return false;
     }
     if rel_path.starts_with('/')
@@ -132,15 +149,22 @@ pub fn is_path_allowed_for_srt(rel_path: &str) -> bool {
     if rel_path.contains(':') {
         return false;
     }
-    if rel_path
-        .chars()
-        .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
-    {
+    if rel_path.chars().any(|c| {
+        c.is_control()
+            || crate::pr_feedback::classify::is_hidden(c)
+            || (c.is_whitespace() && c != ' ')
+            || matches!(c, '"' | '\'' | '<' | '>' | '|' | '*' | '?')
+    }) {
         return false;
     }
 
     for seg in rel_path.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
+        if seg.is_empty()
+            || seg == "."
+            || seg.starts_with(' ')
+            || seg.ends_with(' ')
+            || seg.ends_with('.')
+        {
             return false;
         }
         let trimmed = seg.trim_end_matches(['.', ' ']);
