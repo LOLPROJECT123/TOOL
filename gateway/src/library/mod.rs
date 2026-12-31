@@ -543,7 +543,7 @@ async fn search_handler(
     Query(query): Query<SearchQuery>,
 ) -> Response {
     let q = query.q.unwrap_or_default();
-    let kind = match query
+    let param_kind = match query
         .kind
         .as_deref()
         .unwrap_or("all")
@@ -551,50 +551,128 @@ async fn search_handler(
         .to_ascii_lowercase()
         .as_str()
     {
-        "files" => "files",
-        "images" => "images",
-        "chats" => "chats",
-        _ => "all",
+        "" | "all" => query::LibraryKindFilter::All,
+        "files" => query::LibraryKindFilter::Files,
+        "images" => query::LibraryKindFilter::Images,
+        "chats" => query::LibraryKindFilter::Chats,
+        _ => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Unknown kind filter." })),
+            )
+                .into_response();
+        }
     };
-    let per_kind_limit = if kind == "all" { PER_KIND_LIMIT } else { MAX_RESULTS };
+
+    let mut parsed = if q.is_empty() {
+        query::LibraryQuery {
+            kind: query::LibraryKindFilter::All,
+            extensions: Vec::new(),
+            min_bytes: None,
+            max_bytes: None,
+            terms: Vec::new(),
+        }
+    } else {
+        match query::parse_library_query(&q) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let effective_kind = match (param_kind, parsed.kind) {
+        (query::LibraryKindFilter::All, k) => k,
+        (k, query::LibraryKindFilter::All) => k,
+        (a, b) if a == b => a,
+        _ => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Conflicting kind filter." })),
+            )
+                .into_response();
+        }
+    };
+    parsed.kind = effective_kind;
+
+    let kind = match effective_kind {
+        query::LibraryKindFilter::All => "all",
+        query::LibraryKindFilter::Files => "files",
+        query::LibraryKindFilter::Images => "images",
+        query::LibraryKindFilter::Chats => "chats",
+    };
+    let per_kind_limit = if effective_kind == query::LibraryKindFilter::All {
+        PER_KIND_LIMIT
+    } else {
+        MAX_RESULTS
+    };
+    let needle = parsed.terms.first().cloned().unwrap_or_default();
     let ws = state.config.data_dir.join("workspace");
     let db = state.db.clone();
-    let q_clone = q.clone();
     let kind_owned = kind.to_string();
 
     let outcome = tokio::task::spawn_blocking(move || {
-        let mut results = Vec::new();
+        let mut raw_results = Vec::new();
         let mut errors = Vec::new();
         let mut truncated = false;
 
         if kind_owned == "all" || kind_owned == "files" {
-            match search_files(&ws, &q_clone, per_kind_limit) {
+            match search_files(&ws, &needle, per_kind_limit) {
                 Ok((items, trunc)) => {
                     truncated |= trunc;
-                    results.extend(items);
+                    raw_results.extend(items);
                 }
                 Err(e) => errors.push(e),
             }
         }
         if kind_owned == "all" || kind_owned == "images" {
-            match search_images(&db, &q_clone, per_kind_limit) {
+            match search_images(&db, &needle, per_kind_limit) {
                 Ok((items, trunc)) => {
                     truncated |= trunc;
-                    results.extend(items);
+                    raw_results.extend(items);
                 }
                 Err(e) => errors.push(e),
             }
         }
         if kind_owned == "all" || kind_owned == "chats" {
-            match search_chats(&db, &q_clone, per_kind_limit) {
+            match search_chats(&db, &needle, per_kind_limit) {
                 Ok((items, trunc, chat_errors)) => {
                     truncated |= trunc;
-                    results.extend(items);
+                    raw_results.extend(items);
                     errors.extend(chat_errors);
                 }
                 Err(e) => errors.push(e),
             }
         }
+
+        let results: Vec<SearchResultItem> = raw_results
+            .into_iter()
+            .filter(|item| {
+                let rel_path = if item.kind == "files" {
+                    item.id.strip_prefix("file:").map(|s| s.to_string())
+                } else {
+                    None
+                };
+                let searchable = query::SearchableItem {
+                    kind: item.kind.clone(),
+                    rel_path,
+                    title: item.title.clone(),
+                    subtitle: item.subtitle.clone(),
+                    snippet: item.snippet.clone(),
+                    bytes: item.bytes,
+                };
+                query::matches_item(&parsed, &searchable)
+            })
+            .map(|mut item| {
+                item.snippet = query::sanitize_snippet(&item.snippet);
+                item
+            })
+            .collect();
+
         (results, truncated, errors)
     })
     .await;
@@ -1231,5 +1309,115 @@ pub(crate) mod tests {
         assert_eq!(files_n, PER_KIND_LIMIT);
         assert_eq!(images_n, 1);
         assert_eq!(chats_n, 1);
+    }
+
+    async fn call_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", format!("Bearer {TEST_OWNER_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn search_handler_filters_by_ext_and_byte_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("small.md"), "short note").unwrap();
+        fs::write(ws.join("large.md"), "m".repeat(1200)).unwrap();
+        fs::write(ws.join("main.rs"), "fn main() {}".repeat(120)).unwrap();
+        let app = build_router(state);
+
+        let (status, body) = call_json(&app, "/api/library/search?q=ext%3Amd&kind=all").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut names: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["subtitle"].as_str().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["large.md", "small.md"]);
+
+        let (status, body) =
+            call_json(&app, "/api/library/search?q=ext%3Amd%20min_bytes%3A1024&kind=all").await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["subtitle"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["large.md"]);
+
+        let (status, body) =
+            call_json(&app, "/api/library/search?q=ext%3Amd%20max_bytes%3A100&kind=all").await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["subtitle"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["small.md"]);
+    }
+
+    #[tokio::test]
+    async fn search_handler_supports_kind_token_and_multi_term() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("both.md"), "beta appears before alpha here").unwrap();
+        fs::write(ws.join("only_alpha.md"), "alpha alone").unwrap();
+        crate::images::create_local_image(&state.db, "alpha beta pattern", None, None, None, 1)
+            .unwrap();
+        let app = build_router(state);
+
+        let (status, body) =
+            call_json(&app, "/api/library/search?q=kind%3Afiles%20alpha%20beta&kind=all").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["kind"], "files");
+        let names: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["subtitle"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["both.md"]);
+
+        let (status, body) =
+            call_json(&app, "/api/library/search?q=kind%3Afiles%20alpha&kind=files").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["kind"], "files");
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn search_handler_rejects_invalid_queries_with_400() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let app = build_router(state);
+
+        for uri in [
+            "/api/library/search?q=min_bytes%3A200%20max_bytes%3A100",
+            "/api/library/search?q=kind%3Afiles&kind=images",
+            "/api/library/search?q=hello%00world",
+            "/api/library/search?q=hello%E2%80%8Bworld",
+            "/api/library/search?q=kind%3Aaudio",
+            "/api/library/search?q=hello&kind=audio",
+        ] {
+            let (status, body) = call_json(&app, uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(body["error"].is_string(), "{uri}: {body}");
+        }
     }
 }

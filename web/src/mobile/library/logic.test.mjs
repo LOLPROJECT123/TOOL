@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSearchUrl, formatBytes, formatCount, kindLabel } from './logic.ts';
+import {
+  QUICK_FILTERS,
+  buildSearchUrl,
+  formatBytes,
+  formatCount,
+  hasQueryFilter,
+  kindLabel,
+  toggleQueryFilter,
+} from './logic.ts';
 
 test('buildSearchUrl creates relative /api URLs', () => {
   const url = buildSearchUrl('  roadmap notes  ', 'files');
@@ -26,4 +34,20 @@ test('kindLabel returns plain labels', () => {
   assert.equal(kindLabel('images'), 'Image');
   assert.equal(kindLabel('chats'), 'Chat');
   assert.equal(kindLabel('other'), 'Item');
+});
+
+test('toggleQueryFilter adds and removes tokens idempotently with clean whitespace', () => {
+  assert.deepEqual(
+    QUICK_FILTERS.map((f) => f.token),
+    ['ext:md', 'ext:rs', 'min_bytes:1024'],
+  );
+  assert.equal(toggleQueryFilter('', 'ext:md'), 'ext:md');
+  assert.equal(toggleQueryFilter('   ', 'ext:rs'), 'ext:rs');
+  assert.equal(toggleQueryFilter('roadmap   notes', 'ext:md'), 'roadmap notes ext:md');
+  assert.equal(toggleQueryFilter('roadmap  ext:md   notes', 'ext:md'), 'roadmap notes');
+  assert.equal(toggleQueryFilter('EXT:MD notes', 'ext:md'), 'notes');
+  assert.equal(toggleQueryFilter(toggleQueryFilter('notes', 'min_bytes:1024'), 'min_bytes:1024'), 'notes');
+  assert.equal(hasQueryFilter('notes ext:md', 'ext:md'), true);
+  assert.equal(hasQueryFilter('notes EXT:MD', 'ext:md'), true);
+  assert.equal(hasQueryFilter('notes ext:rs', 'ext:md'), false);
 });
