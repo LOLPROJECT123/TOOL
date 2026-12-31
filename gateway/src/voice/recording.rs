@@ -44,6 +44,9 @@ pub(crate) trait Speech: Send + Sync {
     fn settings(&self) -> VoiceSettings;
     fn installed(&self) -> bool;
     fn run(&self, model: &Path, wav: &Path) -> anyhow::Result<BoundedOutput>;
+    fn providers(&self) -> Vec<super::VoiceProviderInfo> {
+        super::list_voice_providers()
+    }
 }
 
 struct Local;
@@ -313,9 +316,75 @@ async fn take(
     }
 }
 
+pub(crate) fn license_status_str(status: super::policy::LicenseStatus) -> &'static str {
+    match status {
+        super::policy::LicenseStatus::Allowed => "allowed",
+        super::policy::LicenseStatus::Restricted => "restricted",
+        super::policy::LicenseStatus::Unknown => "unknown",
+    }
+}
+
+pub(crate) fn blocker_str(blocker: super::policy::VoiceGateBlocker) -> &'static str {
+    match blocker {
+        super::policy::VoiceGateBlocker::VoiceDisabled => "voice_disabled",
+        super::policy::VoiceGateBlocker::NotInstalled => "not_installed",
+        super::policy::VoiceGateBlocker::WrongSelection => "wrong_selection",
+        super::policy::VoiceGateBlocker::OfflineRequired => "offline_required",
+        super::policy::VoiceGateBlocker::LicenseUnknown => "license_unknown",
+        super::policy::VoiceGateBlocker::LicenseRestricted => "license_restricted",
+        super::policy::VoiceGateBlocker::ProprietaryBlocked => "proprietary_blocked",
+    }
+}
+
+pub(crate) fn evaluate_voice_gate_report(
+    providers: &[super::VoiceProviderInfo],
+    settings: &VoiceSettings,
+    local_only_lock: bool,
+) -> serde_json::Value {
+    let verdicts: Vec<serde_json::Value> = providers
+        .iter()
+        .map(|p| {
+            let verdict = super::policy::evaluate_voice_provider_gate(p, settings, local_only_lock, false);
+            let blockers: Vec<&'static str> = verdict.blockers.into_iter().map(blocker_str).collect();
+            serde_json::json!({
+                "id": p.id,
+                "display_name": p.display_name,
+                "role": p.role,
+                "license": p.license,
+                "installed": p.installed,
+                "offline_capable": p.offline_capable,
+                "allowed": verdict.allowed,
+                "license_status": license_status_str(verdict.license_status),
+                "blockers": blockers,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "enabled": settings.enabled,
+        "offline_only": settings.offline_only,
+        "local_only_lock": local_only_lock,
+        "verdicts": verdicts,
+    })
+}
+
+async fn gate(_: OwnerOnly, State(state): State<AppState>, Extension(speech): Extension<Arc<dyn Speech>>) -> Response {
+    let local_only_lock = crate::privacy::local_only_locked(&state.db);
+    match tokio::task::spawn_blocking(move || {
+        let settings = speech.settings();
+        let providers = speech.providers();
+        evaluate_voice_gate_report(&providers, &settings, local_only_lock)
+    })
+    .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "The voice gate could not be checked."),
+    }
+}
+
 pub(crate) fn routes_with(speech: Arc<dyn Speech>) -> Router<AppState> {
     Router::new()
         .route("/voice/recording", get(status).post(take).layer(DefaultBodyLimit::max(MAX_BYTES)))
+        .route("/voice/gate", get(gate))
         .layer(Extension(speech))
 }
 
