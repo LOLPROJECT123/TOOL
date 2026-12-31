@@ -18,6 +18,69 @@ interface VoiceSettings {
   offline_only: boolean;
 }
 
+type LicenseStatus = 'allowed' | 'restricted' | 'unknown';
+
+interface VoiceGateVerdict {
+  id: string;
+  display_name?: string;
+  role?: 'stt' | 'tts';
+  license?: string;
+  installed?: boolean;
+  offline_capable?: boolean;
+  allowed: boolean;
+  license_status: LicenseStatus;
+  blockers: string[];
+}
+
+interface VoiceGateReport {
+  enabled: boolean;
+  offline_only: boolean;
+  local_only_lock: boolean;
+  verdicts: VoiceGateVerdict[];
+}
+
+const BLOCKER_LABELS: Record<string, string> = {
+  voice_disabled: 'Voice turned off',
+  not_installed: 'Not installed',
+  wrong_selection: 'Not selected',
+  offline_required: 'Offline required',
+  license_unknown: 'Unknown license',
+  license_restricted: 'Restricted license',
+  proprietary_blocked: 'Proprietary blocked',
+};
+
+function isLicenseStatus(value: unknown): value is LicenseStatus {
+  return value === 'allowed' || value === 'restricted' || value === 'unknown';
+}
+
+function isVoiceGateReport(body: unknown): boolean {
+  if (!body || typeof body !== 'object') return false;
+  const b = body as Record<string, unknown>;
+  if (
+    typeof b.enabled !== 'boolean' ||
+    typeof b.offline_only !== 'boolean' ||
+    typeof b.local_only_lock !== 'boolean' ||
+    !Array.isArray(b.verdicts)
+  ) {
+    return false;
+  }
+  return b.verdicts.every((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const v = item as Record<string, unknown>;
+    return (
+      typeof v.id === 'string' &&
+      isLicenseStatus(v.license_status) &&
+      typeof v.allowed === 'boolean' &&
+      Array.isArray(v.blockers) &&
+      v.blockers.every((blocker) => typeof blocker === 'string')
+    );
+  });
+}
+
+function blockerLabel(code: string): string {
+  return BLOCKER_LABELS[code] ?? code.replace(/_/g, ' ');
+}
+
 async function errorText(res: Response): Promise<string> {
   try {
     const d = await res.json();
@@ -33,6 +96,7 @@ export const VoiceSettingsPanel: React.FC = () => {
     '/api/voice/providers',
     (b) => lists(b, 'providers') && typeof (b as { settings?: VoiceSettings }).settings?.enabled === 'boolean',
   );
+  const gate = useRead<VoiceGateReport>('/api/voice/gate', isVoiceGateReport);
   const providers = voice.data?.providers ?? [];
   // What was picked here since the read. Until the settings are read they are
   // not known, and nothing can be saved from made-up ones.
@@ -59,13 +123,15 @@ export const VoiceSettingsPanel: React.FC = () => {
       if (!res.ok) {
         setSettings(prev);
         setError(`Settings not saved: ${await errorText(res)}`);
+      } else {
+        void gate.again();
       }
     } catch (e) {
       // It may have been saved: neither the old nor the new is shown until read.
       setUnsure(true);
       setError(`Could not confirm that the settings were saved: check them. ${e instanceof Error ? e.message : String(e)}`);
       setSettings(null);
-      await voice.again();
+      await Promise.all([voice.again(), gate.again()]);
       setUnsure(false);
     }
   };
@@ -154,7 +220,21 @@ export const VoiceSettingsPanel: React.FC = () => {
           {busy ? 'Testing…' : 'Test voice'}
         </button>
       </div>
-      {readNote([['the voice settings', voice]])}
+      {readNote([['the voice settings', voice], ['the voice gate', gate]])}
+      {gate.data && !gate.problem && gate.data.verdicts.length > 0 && (
+        <ul style={{ marginTop: 8, paddingLeft: 18, fontSize: 12 }}>
+          {gate.data.verdicts.map((v) => {
+            const name = v.display_name || v.id;
+            const reasons = v.blockers.map(blockerLabel).join(', ');
+            return (
+              <li key={v.id} style={{ marginTop: 2 }}>
+                <strong>{name}</strong> — {v.allowed ? 'Allowed' : reasons || 'Blocked'} (License:{' '}
+                {v.license_status})
+              </li>
+            );
+          })}
+        </ul>
+      )}
       {error && (
         <p role="alert" style={{ marginTop: 8, fontSize: 12, color: 'var(--danger, #c0392b)' }}>
           {error}
