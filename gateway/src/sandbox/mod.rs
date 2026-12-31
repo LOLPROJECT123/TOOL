@@ -4,6 +4,9 @@ mod hidden_values;
 pub mod lifecycle;
 pub(crate) mod project_files;
 pub(crate) mod seen_files;
+pub mod srt_policy;
+#[cfg(test)]
+mod srt_policy_tests;
 /// Private git folders for sandboxed runs. Nothing calls it yet.
 mod git_private;
 /// Taking over what a run wrote there. Nothing calls it yet.
