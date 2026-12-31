@@ -1121,7 +1121,7 @@ fn tier_info(
         platform: platform.into(),
         filesystem_confined,
         network_isolated,
-        verified_on_platform: filesystem_confined && network_isolated,
+        verified_on_platform: filesystem_confined,
         notes: "test tier".into(),
         device_check: None,
     }
@@ -1167,6 +1167,7 @@ fn parity_for_tier_reports_fallback_and_missing_network_isolation() {
     assert!(blockers.contains(&"NoOsConfinement"), "{blockers:?}");
     assert!(blockers.contains(&"NetworkNotIsolated"), "{blockers:?}");
     assert!(blockers.contains(&"FilesystemNotConfined"), "{blockers:?}");
+    assert!(blockers.contains(&"HooksNotBlocked"), "{blockers:?}");
 
     let no_net = tier_info(SandboxTier::LinuxBubblewrap, "linux", true, false);
     let v_net = parity_for_tier(&no_net);
@@ -1178,6 +1179,25 @@ fn parity_for_tier_reports_fallback_and_missing_network_isolation() {
         .filter_map(|b| b.as_str())
         .collect();
     assert_eq!(net_blockers, vec!["NetworkNotIsolated"]);
+
+    let mut unverified_bwrap = tier_info(SandboxTier::LinuxBubblewrap, "linux", true, true);
+    unverified_bwrap.verified_on_platform = false;
+    let v_bwrap = parity_for_tier(&unverified_bwrap);
+    assert_eq!(v_bwrap["check"]["underlying_os_confined"], false, "{v_bwrap}");
+    assert_eq!(v_bwrap["check"]["filesystem_confined"], false, "{v_bwrap}");
+    assert_eq!(v_bwrap["check"]["network_isolated"], false, "{v_bwrap}");
+    assert_eq!(v_bwrap["check"]["hooks_blocked"], false, "{v_bwrap}");
+    assert_eq!(v_bwrap["verdict"]["parity_ok"], false, "{v_bwrap}");
+    let bwrap_blockers: Vec<&str> = v_bwrap["verdict"]["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b.as_str())
+        .collect();
+    assert!(bwrap_blockers.contains(&"NoOsConfinement"), "{bwrap_blockers:?}");
+    assert!(bwrap_blockers.contains(&"NetworkNotIsolated"), "{bwrap_blockers:?}");
+    assert!(bwrap_blockers.contains(&"FilesystemNotConfined"), "{bwrap_blockers:?}");
+    assert!(bwrap_blockers.contains(&"HooksNotBlocked"), "{bwrap_blockers:?}");
 }
 
 #[tokio::test]

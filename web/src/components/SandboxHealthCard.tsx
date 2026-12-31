@@ -53,11 +53,14 @@ const isParityResponse = (value: unknown): value is ParityResponse => {
   return (
     typeof vd.parity_ok === 'boolean' &&
     Array.isArray(vd.blockers) &&
+    vd.blockers.every((b) => typeof b === 'string') &&
+    typeof c.backend === 'string' &&
     typeof c.underlying_os_confined === 'boolean' &&
     typeof c.network_isolated === 'boolean' &&
     typeof c.filesystem_confined === 'boolean' &&
     typeof c.env_scrubbed === 'boolean' &&
-    typeof c.hooks_blocked === 'boolean'
+    typeof c.hooks_blocked === 'boolean' &&
+    (v.note === undefined || typeof v.note === 'string')
   );
 };
 
@@ -113,18 +116,21 @@ export function SandboxHealthCard() {
       const res = await fetch('/api/sandbox/parity');
       if (seq !== paritySeqRef.current) return;
       if (!res.ok) {
+        setParity(null);
         setParityError(`Confinement parity check is unavailable (error ${res.status}).`);
         return;
       }
       const data: unknown = await res.json();
       if (seq !== paritySeqRef.current) return;
       if (!isParityResponse(data)) {
+        setParity(null);
         setParityError('Confinement parity check returned an unexpected response.');
         return;
       }
       setParity(data);
     } catch {
       if (seq !== paritySeqRef.current) return;
+      setParity(null);
       setParityError('Could not load confinement parity check.');
     }
   };

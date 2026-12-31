@@ -822,14 +822,16 @@ pub(crate) fn parity_for_tier(tier: &super::SandboxTierInfo) -> serde_json::Valu
         SandboxTier::MacosSeatbelt => SandboxBackend::MacosSeatbelt,
         SandboxTier::PolicyOnlyFallback => SandboxBackend::Unconfined,
     };
+    let usable_os = tier.tier != SandboxTier::PolicyOnlyFallback
+        && tier.filesystem_confined
+        && (tier.tier != SandboxTier::LinuxBubblewrap || tier.verified_on_platform);
     let check = ParityCheck {
         backend,
-        underlying_os_confined: tier.tier != SandboxTier::PolicyOnlyFallback
-            && tier.filesystem_confined,
-        network_isolated: tier.network_isolated,
-        filesystem_confined: tier.filesystem_confined,
+        underlying_os_confined: usable_os,
+        network_isolated: tier.network_isolated && usable_os,
+        filesystem_confined: usable_os,
         env_scrubbed: true,
-        hooks_blocked: true,
+        hooks_blocked: usable_os,
         allow_unconfined_override: false,
     };
     let verdict = evaluate_parity(&check);
