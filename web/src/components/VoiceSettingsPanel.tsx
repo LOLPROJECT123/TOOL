@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 
 interface VoiceProvider {
@@ -69,6 +69,7 @@ function isVoiceGateReport(body: unknown): boolean {
     const v = item as Record<string, unknown>;
     return (
       typeof v.id === 'string' &&
+      (v.display_name === undefined || typeof v.display_name === 'string') &&
       isLicenseStatus(v.license_status) &&
       typeof v.allowed === 'boolean' &&
       Array.isArray(v.blockers) &&
@@ -107,9 +108,11 @@ export const VoiceSettingsPanel: React.FC = () => {
   const [demoResult, setDemoResult] = useState<string>('');
   const [error, setError] = useState<string>('');
   const [busy, setBusy] = useState(false);
+  const saveSeq = useRef(0);
 
   const save = async (change: Partial<VoiceSettings>) => {
     if (!settings) return;
+    const mine = ++saveSeq.current;
     const prev = edited;
     const next = { ...settings, ...change };
     setSettings(next);
@@ -120,19 +123,23 @@ export const VoiceSettingsPanel: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(next),
       });
+      if (mine !== saveSeq.current) return;
       if (!res.ok) {
+        const msg = await errorText(res);
+        if (mine !== saveSeq.current) return;
         setSettings(prev);
-        setError(`Settings not saved: ${await errorText(res)}`);
+        setError(`Settings not saved: ${msg}`);
       } else {
         void gate.again();
       }
     } catch (e) {
+      if (mine !== saveSeq.current) return;
       // It may have been saved: neither the old nor the new is shown until read.
       setUnsure(true);
       setError(`Could not confirm that the settings were saved: check them. ${e instanceof Error ? e.message : String(e)}`);
       setSettings(null);
       await Promise.all([voice.again(), gate.again()]);
-      setUnsure(false);
+      if (mine === saveSeq.current) setUnsure(false);
     }
   };
 
@@ -221,7 +228,7 @@ export const VoiceSettingsPanel: React.FC = () => {
         </button>
       </div>
       {readNote([['the voice settings', voice], ['the voice gate', gate]])}
-      {gate.data && !gate.problem && gate.data.verdicts.length > 0 && (
+      {!unsure && !gate.reading && gate.data && !gate.problem && gate.data.verdicts.length > 0 && (
         <ul style={{ marginTop: 8, paddingLeft: 18, fontSize: 12 }}>
           {gate.data.verdicts.map((v) => {
             const name = v.display_name || v.id;
