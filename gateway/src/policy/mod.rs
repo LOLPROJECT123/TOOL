@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+pub mod passport;
+#[cfg(test)]
+mod passport_tests;
 pub mod plan_guard;
 #[cfg(test)]
 mod plan_guard_tests;
