@@ -10,17 +10,26 @@ fn open_full_schema() -> Connection {
     conn.execute_batch(
         "CREATE TABLE sessions (id TEXT NOT NULL, title TEXT);
          CREATE TABLE events (id TEXT NOT NULL, session_id TEXT NOT NULL, payload TEXT);
-         CREATE TABLE memory_items (id TEXT NOT NULL, session_id TEXT NOT NULL, body TEXT);
-         CREATE TABLE memories (id TEXT NOT NULL, session_id TEXT NOT NULL, content TEXT);
-         CREATE TABLE curated_memory_notes (id TEXT NOT NULL, session_id TEXT NOT NULL, note TEXT);
-         CREATE TABLE trace_events (id TEXT NOT NULL, session_id TEXT NOT NULL, detail TEXT);",
+         CREATE TABLE event_reasoning (id TEXT NOT NULL, session_id TEXT NOT NULL, text TEXT);
+         CREATE TABLE compaction_snapshots (id TEXT NOT NULL, session_id TEXT NOT NULL, summary TEXT);
+         CREATE TABLE context_requests (id TEXT NOT NULL, session_id TEXT NOT NULL, body TEXT);
+         CREATE TABLE context_blobs (id TEXT NOT NULL, session_id TEXT NOT NULL, body TEXT);
+         CREATE TABLE trace_spans (id TEXT NOT NULL, session_id TEXT NOT NULL, detail TEXT);
+         CREATE TABLE memory_items (id TEXT NOT NULL, scope_id TEXT NOT NULL, body TEXT);
+         CREATE TABLE memory_curation (id TEXT NOT NULL, source_session_id TEXT NOT NULL, note TEXT);
+         CREATE TABLE memory_chat_privacy (id TEXT NOT NULL, session_id TEXT NOT NULL, level TEXT);
+         CREATE TABLE btw_questions (id TEXT NOT NULL, session_id TEXT NOT NULL, text TEXT);
+         CREATE TABLE rewind_checkpoints (id TEXT NOT NULL, session_id TEXT NOT NULL, label TEXT);
+         CREATE TABLE usage_ledger (id TEXT NOT NULL, session_id TEXT NOT NULL);
+         CREATE TABLE spend_ledger (id TEXT NOT NULL, session_id TEXT NOT NULL);
+         CREATE TABLE audit_log (id TEXT NOT NULL, session_id TEXT NOT NULL);",
     )
     .expect("create schema");
     conn
 }
 
 #[test]
-fn clean_tables_pass_zero_rows_check() {
+fn clean_tables_and_allowed_ledgers_pass_zero_rows_check() {
     let conn = open_full_schema();
     conn.execute(
         "INSERT INTO sessions (id, title) VALUES (?1, ?2)",
@@ -32,6 +41,21 @@ fn clean_tables_pass_zero_rows_check() {
         ["ev-1", "session-abc", "hello"],
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO usage_ledger (id, session_id) VALUES (?1, ?2)",
+        ["u-1", "temporary"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO spend_ledger (id, session_id) VALUES (?1, ?2)",
+        ["s-1", "temporary"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO audit_log (id, session_id) VALUES (?1, ?2)",
+        ["a-1", "temporary"],
+    )
+    .unwrap();
 
     let report = verify_temp_chat_zero_rows(&conn).unwrap();
     assert!(report.zero_rows_ok);
@@ -41,54 +65,51 @@ fn clean_tables_pass_zero_rows_check() {
         vec![
             "sessions",
             "events",
+            "event_reasoning",
+            "compaction_snapshots",
+            "context_requests",
+            "context_blobs",
+            "trace_spans",
             "memory_items",
-            "memories",
-            "curated_memory_notes",
-            "trace_events",
+            "memory_curation",
+            "memory_chat_privacy",
+            "btw_questions",
+            "rewind_checkpoints",
         ]
     );
 }
 
 #[test]
-fn stray_temporary_sessions_fail_closed_without_returning_content() {
+fn stray_temporary_rows_across_real_schema_fail_closed_without_content() {
     let conn = open_full_schema();
     conn.execute(
         "INSERT INTO sessions (id, title) VALUES (?1, ?2)",
-        ["temporary", "sensitive-title-must-not-leak"],
+        ["temporary", "private-title-must-not-leak"],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO sessions (id, title) VALUES (?1, ?2)",
-        [" TEMPORARY ", "another-sensitive-title"],
-    )
-    .unwrap();
-
-    let report = verify_temp_chat_zero_rows(&conn).unwrap();
-    assert!(!report.zero_rows_ok);
-    assert_eq!(
-        report.leaks,
-        vec![TableLeak {
-            table: "sessions".to_string(),
-            count: 2,
-        }]
-    );
-
-    let json = serde_json::to_string(&report).unwrap();
-    assert!(!json.contains("sensitive-title-must-not-leak"));
-    assert!(!json.contains("another-sensitive-title"));
-}
-
-#[test]
-fn stray_temporary_event_or_trace_fails_closed() {
-    let conn = open_full_schema();
     conn.execute(
         "INSERT INTO events (id, session_id, payload) VALUES (?1, ?2, ?3)",
-        ["ev-9", "temporary", "private-event-payload"],
+        ["ev-1", " TEMPORARY ", "private-event-payload"],
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO trace_events (id, session_id, detail) VALUES (?1, ?2, ?3)",
-        ["tr-3", " Temporary ", "private-trace-detail"],
+        "INSERT INTO context_requests (id, session_id, body) VALUES (?1, ?2, ?3)",
+        ["cr-1", "temporary", "private-context-body"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO trace_spans (id, session_id, detail) VALUES (?1, ?2, ?3)",
+        ["tr-1", " Temporary ", "private-trace-detail"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO memory_items (id, scope_id, body) VALUES (?1, ?2, ?3)",
+        ["mi-1", "temporary", "private-memory-body"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO memory_curation (id, source_session_id, note) VALUES (?1, ?2, ?3)",
+        ["mc-1", "temporary", "private-curation-note"],
     )
     .unwrap();
 
@@ -98,19 +119,69 @@ fn stray_temporary_event_or_trace_fails_closed() {
         report.leaks,
         vec![
             TableLeak {
+                table: "sessions".to_string(),
+                count: 1,
+            },
+            TableLeak {
                 table: "events".to_string(),
                 count: 1,
             },
             TableLeak {
-                table: "trace_events".to_string(),
+                table: "context_requests".to_string(),
+                count: 1,
+            },
+            TableLeak {
+                table: "trace_spans".to_string(),
+                count: 1,
+            },
+            TableLeak {
+                table: "memory_items".to_string(),
+                count: 1,
+            },
+            TableLeak {
+                table: "memory_curation".to_string(),
                 count: 1,
             },
         ]
     );
 
     let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("private-title-must-not-leak"));
     assert!(!json.contains("private-event-payload"));
+    assert!(!json.contains("private-context-body"));
     assert!(!json.contains("private-trace-detail"));
+    assert!(!json.contains("private-memory-body"));
+    assert!(!json.contains("private-curation-note"));
+}
+
+#[test]
+fn detects_control_nbsp_zwsp_and_tag_char_disguised_temporary_rows() {
+    let conn = open_full_schema();
+    for (idx, val) in [
+        "\ttemporary\n",
+        "\u{00A0}temporary",
+        "temporary\u{200B}",
+        "temp\u{E0001}orary",
+    ]
+    .iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO sessions (id, title) VALUES (?1, ?2)",
+            [*val, &format!("row-{idx}")],
+        )
+        .unwrap();
+    }
+
+    let report = verify_temp_chat_zero_rows(&conn).unwrap();
+    assert!(!report.zero_rows_ok);
+    assert_eq!(
+        report.leaks,
+        vec![TableLeak {
+            table: "sessions".to_string(),
+            count: 4,
+        }]
+    );
 }
 
 #[test]
@@ -184,6 +255,68 @@ fn valid_multi_profile_six_pin_manifest_returns_deterministic_digest() {
 }
 
 #[test]
+fn empty_manifest_and_zero_pin_profile_pass_and_pin_order_changes_digest() {
+    let empty_digest = validate_pin_manifest(&ProfilePinManifest {
+        profiles: BTreeMap::new(),
+    })
+    .unwrap();
+    assert_eq!(empty_digest.len(), 64);
+
+    let mut zero_pins = BTreeMap::new();
+    zero_pins.insert("blank".to_string(), Vec::new());
+    let zero_digest = validate_pin_manifest(&ProfilePinManifest {
+        profiles: zero_pins,
+    })
+    .unwrap();
+    assert_eq!(zero_digest.len(), 64);
+    assert_ne!(empty_digest, zero_digest);
+
+    let mut order_a = BTreeMap::new();
+    order_a.insert(
+        "default".to_string(),
+        vec!["home".to_string(), "agent".to_string()],
+    );
+    let mut order_b = BTreeMap::new();
+    order_b.insert(
+        "default".to_string(),
+        vec!["agent".to_string(), "home".to_string()],
+    );
+    assert_ne!(
+        validate_pin_manifest(&ProfilePinManifest { profiles: order_a }).unwrap(),
+        validate_pin_manifest(&ProfilePinManifest { profiles: order_b }).unwrap(),
+    );
+}
+
+#[test]
+fn exact_boundary_caps_pass() {
+    let max_id = "a".repeat(MAX_PROFILE_ID_CHARS);
+    let mut profiles = BTreeMap::new();
+    for i in 0..MAX_PROFILES {
+        let id = if i == 0 {
+            max_id.clone()
+        } else {
+            format!("profile_{i}")
+        };
+        profiles.insert(
+            id,
+            vec![
+                "home".to_string(),
+                "agent".to_string(),
+                "images".to_string(),
+                "library".to_string(),
+                "code".to_string(),
+                "projects".to_string(),
+            ],
+        );
+    }
+    assert_eq!(profiles.len(), MAX_PROFILES);
+    assert_eq!(profiles.values().next().unwrap().len(), MAX_PINS_PER_PROFILE);
+
+    let digest = validate_pin_manifest(&ProfilePinManifest { profiles }).unwrap();
+    assert_eq!(digest.len(), 64);
+}
+
+#[test]
 fn rejects_too_many_pins() {
     let mut profiles = BTreeMap::new();
     profiles.insert(
@@ -228,13 +361,27 @@ fn rejects_duplicate_pin() {
 }
 
 #[test]
-fn rejects_unknown_or_padded_tile() {
-    for bad_tile in ["bogus", " home ", "HOME", "home\u{200B}"] {
+fn rejects_unknown_padded_hidden_oversized_and_token_shaped_tiles() {
+    let oversized = "t".repeat(40);
+    let token_shaped = "tok_live_abc123-def456=xyz";
+    for bad_tile in [
+        "bogus",
+        " home ",
+        "HOME",
+        "home\u{200B}",
+        "home\u{E0001}",
+        oversized.as_str(),
+        token_shaped,
+    ] {
         let mut profiles = BTreeMap::new();
         profiles.insert("default".to_string(), vec![bad_tile.to_string()]);
         let err = validate_pin_manifest(&ProfilePinManifest { profiles }).unwrap_err();
         assert!(matches!(err, PinError::UnknownTile(_)));
-        assert!(!err.to_string().contains('\u{200B}'));
+        let msg = err.to_string();
+        assert!(!msg.contains('\u{200B}'));
+        assert!(!msg.contains('\u{E0001}'));
+        assert!(!msg.contains(&oversized));
+        assert!(!msg.contains(token_shaped));
     }
 }
 
@@ -248,6 +395,7 @@ fn rejects_invalid_profile_ids() {
         "has space",
         "bad\nid",
         "hidden\u{200B}id",
+        "tag\u{E0001}id",
         too_long.as_str(),
     ];
 
@@ -261,6 +409,7 @@ fn rejects_invalid_profile_ids() {
         );
         let msg = err.to_string();
         assert!(!msg.contains('\u{200B}'));
+        assert!(!msg.contains('\u{E0001}'));
         assert!(!msg.contains('\n'));
     }
 }
