@@ -151,7 +151,7 @@ export function parseZeroRowsAudit(raw: unknown): ZeroRowsAudit | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (typeof obj.zero_rows_ok !== 'boolean') return null;
-  if (!Array.isArray(obj.checked_tables) || !obj.checked_tables.every((t) => typeof t === 'string')) {
+  if (!Array.isArray(obj.checked_tables) || !obj.checked_tables.every((t) => typeof t === 'string' && t.trim() !== '')) {
     return null;
   }
   if (!Array.isArray(obj.leaks)) return null;
@@ -160,7 +160,7 @@ export function parseZeroRowsAudit(raw: unknown): ZeroRowsAudit | null {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
     const rec = entry as Record<string, unknown>;
     if (typeof rec.table !== 'string' || rec.table.trim() === '') return null;
-    if (typeof rec.count !== 'number' || !Number.isInteger(rec.count) || rec.count < 0) return null;
+    if (typeof rec.count !== 'number' || !Number.isInteger(rec.count) || rec.count < 1) return null;
     leaks.push({ table: rec.table, count: rec.count });
   }
   return {

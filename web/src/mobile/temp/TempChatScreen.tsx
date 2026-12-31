@@ -252,10 +252,17 @@ function Chat({ onLeft }: { onLeft: () => void }) {
     const { audit } = result;
     if (audit.zero_rows_ok && audit.leaks.length === 0) {
       const count = audit.checked_tables.length;
-      setAuditStatus({
-        text: `Verified: 0 saved rows across ${count} ${count === 1 ? 'table' : 'tables'}.`,
-        isError: false,
-      });
+      if (count > 0) {
+        setAuditStatus({
+          text: `Verified: 0 saved rows across ${count} ${count === 1 ? 'table' : 'tables'}.`,
+          isError: false,
+        });
+      } else {
+        setAuditStatus({
+          text: 'Zero-rows check could not verify storage: no tables were checked.',
+          isError: true,
+        });
+      }
     } else if (audit.leaks.length > 0) {
       const summary = audit.leaks.map((l) => `${l.table} (${l.count})`).join(', ');
       setAuditStatus({ text: `Found saved rows in: ${summary}.`, isError: true });
