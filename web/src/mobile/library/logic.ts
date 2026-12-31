@@ -46,23 +46,31 @@ export const QUICK_FILTERS: readonly { label: string; token: string }[] = [
   { label: '≥ 1 KB', token: 'min_bytes:1024' },
 ];
 
+function normalizeFilterToken(token: string): string {
+  const lower = token.trim().toLowerCase();
+  if (lower.startsWith('ext:')) {
+    return `ext:${lower.slice(4).replace(/^\./, '')}`;
+  }
+  return lower;
+}
+
 /** Whether a structured filter token is currently present in the query string. */
 export function hasQueryFilter(current: string, filterToken: string): boolean {
-  const target = filterToken.trim().toLowerCase();
+  const target = normalizeFilterToken(filterToken);
   if (!target) return false;
   return current
     .trim()
     .split(/\s+/)
-    .some((t) => t.toLowerCase() === target);
+    .some((t) => normalizeFilterToken(t) === target);
 }
 
 /** Idempotently add or remove a structured filter token while preserving other tokens. */
 export function toggleQueryFilter(current: string, filterToken: string): string {
   const trimmed = filterToken.trim();
   if (!trimmed) return current.trim();
-  const target = trimmed.toLowerCase();
+  const target = normalizeFilterToken(trimmed);
   const tokens = current.trim() ? current.trim().split(/\s+/) : [];
-  const filtered = tokens.filter((t) => t.toLowerCase() !== target);
+  const filtered = tokens.filter((t) => normalizeFilterToken(t) !== target);
   if (filtered.length !== tokens.length) {
     return filtered.join(' ');
   }

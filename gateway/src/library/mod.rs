@@ -292,6 +292,7 @@ pub fn search_files(
     Ok((items, truncated || stats.truncated || stats.unreadable_dirs > 0))
 }
 
+#[allow(dead_code)]
 pub fn search_images(
     db: &Database,
     query: &str,
@@ -325,7 +326,7 @@ pub fn search_images(
     Ok((items, truncated))
 }
 
-fn read_recent_event_texts(db: &Database, session_id: &str) -> Result<(Vec<String>, bool), String> {
+fn read_recent_event_texts_raw(db: &Database, session_id: &str) -> Result<(Vec<String>, bool), String> {
     let fetch_limit = (MAX_EVENTS_PER_SESSION + 1) as i64;
     let mut payloads = db
         .with_conn(|c| {
@@ -347,10 +348,10 @@ fn read_recent_event_texts(db: &Database, session_id: &str) -> Result<(Vec<Strin
     if hit_limit {
         payloads.truncate(MAX_EVENTS_PER_SESSION);
     }
-    let redacted = payloads
+    let texts = payloads
         .into_iter()
         .map(|raw| {
-            let text = serde_json::from_str::<serde_json::Value>(&raw)
+            serde_json::from_str::<serde_json::Value>(&raw)
                 .ok()
                 .and_then(|v| {
                     v.get("text")
@@ -358,11 +359,291 @@ fn read_recent_event_texts(db: &Database, session_id: &str) -> Result<(Vec<Strin
                         .and_then(|s| s.as_str())
                         .map(|s| s.to_string())
                 })
-                .unwrap_or(raw);
-            redact_delimited_secrets(&text)
+                .unwrap_or(raw)
         })
         .collect();
+    Ok((texts, hit_limit))
+}
+
+fn read_recent_event_texts(db: &Database, session_id: &str) -> Result<(Vec<String>, bool), String> {
+    let (texts, hit_limit) = read_recent_event_texts_raw(db, session_id)?;
+    let redacted = texts
+        .into_iter()
+        .map(|text| redact_delimited_secrets(&text))
+        .collect();
     Ok((redacted, hit_limit))
+}
+
+pub fn search_files_query(
+    workspace_root: &Path,
+    parsed: &query::LibraryQuery,
+    limit: usize,
+) -> Result<(Vec<SearchResultItem>, bool), String> {
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let mut total_bytes_read = 0u64;
+    let has_terms = !parsed.terms.is_empty();
+    let meta_only = query::LibraryQuery {
+        kind: parsed.kind,
+        extensions: parsed.extensions.clone(),
+        min_bytes: parsed.min_bytes,
+        max_bytes: parsed.max_bytes,
+        terms: Vec::new(),
+    };
+    let first_term = parsed.terms.first().map(|s| s.as_str()).unwrap_or("");
+
+    let reads = |path: &Path| {
+        if !has_terms || !is_text_like(path) {
+            return false;
+        }
+        let rel = path.to_string_lossy().replace('\\', "/");
+        if !query::is_safe_rel_path(&rel) {
+            return false;
+        }
+        if !parsed.extensions.is_empty() {
+            let redacted_rel = redact_delimited_secrets(&rel);
+            let ext_ok = Path::new(&redacted_rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| parsed.extensions.contains(&e.to_ascii_lowercase()))
+                .unwrap_or(false);
+            if !ext_ok {
+                return false;
+            }
+        }
+        true
+    };
+
+    let stats = walk_workspace(workspace_root, &reads, &mut |path, size, file| {
+        let rel = path.to_string_lossy().replace('\\', "/");
+        if !query::is_safe_rel_path(&rel) {
+            return;
+        }
+        let redacted_rel = redact_delimited_secrets(&rel);
+        let title = path
+            .file_name()
+            .map(|n| redact_delimited_secrets(&n.to_string_lossy()))
+            .unwrap_or_else(|| redacted_rel.clone());
+
+        // Evaluate metadata-only filters BEFORE reading file content or checking limit.
+        let meta_item = query::SearchableItem {
+            kind: "files".into(),
+            rel_path: Some(rel.clone()),
+            title: title.clone(),
+            subtitle: redacted_rel.clone(),
+            snippet: String::new(),
+            bytes: Some(size),
+        };
+        if !query::matches_item(&meta_only, &meta_item) {
+            return;
+        }
+
+        if !has_terms {
+            if items.len() >= limit {
+                truncated = true;
+                return;
+            }
+            items.push(SearchResultItem {
+                id: format!("file:{redacted_rel}"),
+                kind: "files".into(),
+                title,
+                subtitle: redacted_rel,
+                snippet: String::new(),
+                bytes: Some(size),
+                updated_at: None,
+            });
+            return;
+        }
+
+        let mut content_text = String::new();
+        let mut redacted_text = String::new();
+        if is_text_like(path) {
+            if size > MAX_FILE_READ_BYTES {
+                truncated = true;
+            } else if total_bytes_read.saturating_add(size) > MAX_TOTAL_READ_BYTES {
+                truncated = true;
+            } else if let Some(file) = file {
+                #[cfg(test)]
+                project_files::at(project_files::Step::Checked, path);
+                let mut raw_text = String::new();
+                if file.take(MAX_FILE_READ_BYTES + 1).read_to_string(&mut raw_text).is_ok() {
+                    if raw_text.len() as u64 > MAX_FILE_READ_BYTES {
+                        truncated = true;
+                    } else {
+                        total_bytes_read = total_bytes_read.saturating_add(raw_text.len() as u64);
+                        redacted_text = redact_delimited_secrets(&raw_text);
+                        content_text = raw_text;
+                    }
+                }
+            }
+        }
+
+        let searchable = query::SearchableItem {
+            kind: "files".into(),
+            rel_path: Some(rel),
+            title: title.clone(),
+            subtitle: redacted_rel.clone(),
+            snippet: content_text,
+            bytes: Some(size),
+        };
+        if !query::matches_item(parsed, &searchable) {
+            return;
+        }
+        if items.len() >= limit {
+            truncated = true;
+            return;
+        }
+
+        let preview = if redacted_text.is_empty() {
+            String::new()
+        } else {
+            let preview_needle = parsed
+                .terms
+                .iter()
+                .find(|t| redacted_text.to_ascii_lowercase().contains(&t.to_ascii_lowercase()))
+                .map(|s| s.as_str())
+                .unwrap_or(first_term);
+            query::sanitize_snippet(&make_snippet_from_redacted(&redacted_text, preview_needle))
+        };
+
+        items.push(SearchResultItem {
+            id: format!("file:{redacted_rel}"),
+            kind: "files".into(),
+            title,
+            subtitle: redacted_rel,
+            snippet: preview,
+            bytes: Some(size),
+            updated_at: None,
+        });
+    })?;
+    Ok((items, truncated || stats.truncated || stats.unreadable_dirs > 0))
+}
+
+pub fn search_images_query(
+    db: &Database,
+    parsed: &query::LibraryQuery,
+    limit: usize,
+) -> Result<(Vec<SearchResultItem>, bool), String> {
+    let images = crate::images::list_images(db).map_err(|e| format!("Could not read images: {e}"))?;
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let first_term = parsed.terms.first().map(|s| s.as_str()).unwrap_or("");
+    for img in images {
+        let redacted_prompt = redact_delimited_secrets(&img.prompt);
+        let subtitle = format!("Pattern, made on this computer · {} · {}", img.aspect, img.style);
+        let searchable = query::SearchableItem {
+            kind: "images".into(),
+            rel_path: None,
+            title: img.prompt.clone(),
+            subtitle: subtitle.clone(),
+            snippet: img.prompt.clone(),
+            bytes: Some(img.bytes),
+        };
+        if !query::matches_item(parsed, &searchable) {
+            continue;
+        }
+        if items.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let preview_needle = parsed
+            .terms
+            .iter()
+            .find(|t| redacted_prompt.to_ascii_lowercase().contains(&t.to_ascii_lowercase()))
+            .map(|s| s.as_str())
+            .unwrap_or(first_term);
+        items.push(SearchResultItem {
+            id: format!("image:{}", img.id),
+            kind: "images".into(),
+            title: redacted_prompt.clone(),
+            subtitle,
+            snippet: query::sanitize_snippet(&make_snippet_from_redacted(&redacted_prompt, preview_needle)),
+            bytes: Some(img.bytes),
+            updated_at: Some(img.updated_at),
+        });
+    }
+    Ok((items, truncated))
+}
+
+pub fn search_chats_query(
+    db: &Database,
+    parsed: &query::LibraryQuery,
+    limit: usize,
+) -> Result<(Vec<SearchResultItem>, bool, Vec<String>), String> {
+    let sessions = db
+        .list_sessions()
+        .map_err(|e| format!("Could not read chats: {e}"))?;
+    let mut truncated = sessions.len() > MAX_SESSIONS_SCANNED;
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+
+    for s in sessions.into_iter().take(MAX_SESSIONS_SCANNED) {
+        let redacted_title = redact_delimited_secrets(&s.title);
+        let subtitle = format!("{} · {}", s.provider, s.model_id);
+        let mut raw_events = Vec::new();
+        match read_recent_event_texts_raw(db, &s.id) {
+            Ok((texts, hit_limit)) => {
+                if hit_limit {
+                    truncated = true;
+                }
+                raw_events = texts;
+            }
+            Err(e) => {
+                // One unreadable chat must not fail the entire chat search.
+                errors.push(format!("Chat \"{}\" could not be searched: {e}", redacted_title));
+            }
+        }
+
+        let combined_events = raw_events.join("\n");
+        let searchable = query::SearchableItem {
+            kind: "chats".into(),
+            rel_path: None,
+            title: s.title.clone(),
+            subtitle: subtitle.clone(),
+            snippet: combined_events,
+            bytes: None,
+        };
+        if !query::matches_item(parsed, &searchable) {
+            continue;
+        }
+        if items.len() >= limit {
+            truncated = true;
+            break;
+        }
+
+        let mut snippet = String::new();
+        if !parsed.terms.is_empty() {
+            for raw_text in &raw_events {
+                let redacted_text = redact_delimited_secrets(raw_text);
+                let lower = redacted_text.to_ascii_lowercase();
+                if let Some(term) = parsed
+                    .terms
+                    .iter()
+                    .find(|t| lower.contains(&t.to_ascii_lowercase()))
+                {
+                    snippet = query::sanitize_snippet(&make_snippet_from_redacted(&redacted_text, term));
+                    break;
+                }
+            }
+        }
+        if snippet.is_empty() {
+            if let Some(newest) = raw_events.first() {
+                let redacted_newest = redact_delimited_secrets(newest);
+                snippet = query::sanitize_snippet(&make_snippet_from_redacted(&redacted_newest, ""));
+            }
+        }
+
+        items.push(SearchResultItem {
+            id: format!("chat:{}", s.id),
+            kind: "chats".into(),
+            title: redacted_title,
+            subtitle,
+            snippet,
+            bytes: None,
+            updated_at: Some(s.created_at),
+        });
+    }
+    Ok((items, truncated, errors))
 }
 
 pub fn search_chats(
@@ -610,68 +891,43 @@ async fn search_handler(
     } else {
         MAX_RESULTS
     };
-    let needle = parsed.terms.first().cloned().unwrap_or_default();
     let ws = state.config.data_dir.join("workspace");
     let db = state.db.clone();
     let kind_owned = kind.to_string();
 
     let outcome = tokio::task::spawn_blocking(move || {
-        let mut raw_results = Vec::new();
+        let mut results = Vec::new();
         let mut errors = Vec::new();
         let mut truncated = false;
 
         if kind_owned == "all" || kind_owned == "files" {
-            match search_files(&ws, &needle, per_kind_limit) {
+            match search_files_query(&ws, &parsed, per_kind_limit) {
                 Ok((items, trunc)) => {
                     truncated |= trunc;
-                    raw_results.extend(items);
+                    results.extend(items);
                 }
                 Err(e) => errors.push(e),
             }
         }
         if kind_owned == "all" || kind_owned == "images" {
-            match search_images(&db, &needle, per_kind_limit) {
+            match search_images_query(&db, &parsed, per_kind_limit) {
                 Ok((items, trunc)) => {
                     truncated |= trunc;
-                    raw_results.extend(items);
+                    results.extend(items);
                 }
                 Err(e) => errors.push(e),
             }
         }
         if kind_owned == "all" || kind_owned == "chats" {
-            match search_chats(&db, &needle, per_kind_limit) {
+            match search_chats_query(&db, &parsed, per_kind_limit) {
                 Ok((items, trunc, chat_errors)) => {
                     truncated |= trunc;
-                    raw_results.extend(items);
+                    results.extend(items);
                     errors.extend(chat_errors);
                 }
                 Err(e) => errors.push(e),
             }
         }
-
-        let results: Vec<SearchResultItem> = raw_results
-            .into_iter()
-            .filter(|item| {
-                let rel_path = if item.kind == "files" {
-                    item.id.strip_prefix("file:").map(|s| s.to_string())
-                } else {
-                    None
-                };
-                let searchable = query::SearchableItem {
-                    kind: item.kind.clone(),
-                    rel_path,
-                    title: item.title.clone(),
-                    subtitle: item.subtitle.clone(),
-                    snippet: item.snippet.clone(),
-                    bytes: item.bytes,
-                };
-                query::matches_item(&parsed, &searchable)
-            })
-            .map(|mut item| {
-                item.snippet = query::sanitize_snippet(&item.snippet);
-                item
-            })
-            .collect();
 
         (results, truncated, errors)
     })
@@ -1419,5 +1675,127 @@ pub(crate) mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
             assert!(body["error"].is_string(), "{uri}: {body}");
         }
+    }
+
+    #[tokio::test]
+    async fn search_handler_avoids_cap_starvation_on_filtered_query() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..25 {
+            fs::write(ws.join(format!("aaa_{i:02}.txt")), "noise").unwrap();
+        }
+        fs::write(ws.join("zzz_target.md"), "important note").unwrap();
+        let app = build_router(state);
+
+        let (status, body) = call_json(&app, "/api/library/search?q=ext%3Amd&kind=all").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["truncated"], false);
+        let names: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["subtitle"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["zzz_target.md"]);
+    }
+
+    #[tokio::test]
+    async fn search_handler_matches_multi_term_far_apart_in_file_and_across_chat_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let filler = "x ".repeat(150); // > 300 chars apart
+        fs::write(ws.join("long.md"), format!("alpha {filler} beta")).unwrap();
+        let s = state
+            .db
+            .create_session(
+                "Cross message chat",
+                "local_only",
+                "test-model",
+                "local",
+                "Balanced",
+                "Standard",
+                "builtin",
+            )
+            .unwrap();
+        state
+            .db
+            .append_event(
+                &s.id,
+                "user",
+                "user",
+                "message",
+                json!({ "text": "first message has alpha" }),
+                false,
+            )
+            .unwrap();
+        state
+            .db
+            .append_event(
+                &s.id,
+                "assistant",
+                "assistant",
+                "message",
+                json!({ "text": "second message has beta" }),
+                false,
+            )
+            .unwrap();
+        let app = build_router(state);
+
+        let (status, body) = call_json(&app, "/api/library/search?q=alpha%20beta&kind=all").await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"file:long.md"), "{ids:?}");
+        assert!(ids.contains(&format!("chat:{}", s.id).as_str()), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn search_handler_blocks_redacted_secret_oracle_and_hidden_split_secrets_and_redacts_file_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let secret_filename = "note sk-proj-abcdefghijklmnop12345.md";
+        fs::write(ws.join(secret_filename), "plain file body").unwrap();
+        fs::write(
+            ws.join("hidden_secret.md"),
+            "token sk-ant-\u{200B}api03-abcdefghijklmnop12345 end",
+        )
+        .unwrap();
+        let app = build_router(state);
+
+        // Neither "redacted_secret" nor the hidden-char-split secret fragment may match.
+        let (status, body) =
+            call_json(&app, "/api/library/search?q=redacted_secret&kind=files").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["results"].as_array().unwrap().is_empty(), "{body}");
+        assert_eq!(body["truncated"], false);
+
+        let (status, body) =
+            call_json(&app, "/api/library/search?q=api03-abcdef&kind=files").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["results"].as_array().unwrap().is_empty(), "{body}");
+
+        // Filename containing secret must be redacted in SearchResultItem.id as well as title/subtitle.
+        let (status, body) = call_json(&app, "/api/library/search?q=plain&kind=files").await;
+        assert_eq!(status, StatusCode::OK);
+        let item = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["snippet"].as_str().unwrap_or("").contains("plain"))
+            .expect("expected plain file result");
+        let id = item["id"].as_str().unwrap();
+        assert!(id.starts_with("file:"), "{id}");
+        assert!(!id.contains("sk-proj-"), "id leaked secret: {id}");
+        assert!(id.contains("[REDACTED_SECRET]"), "{id}");
     }
 }

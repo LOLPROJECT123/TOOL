@@ -46,8 +46,12 @@ test('toggleQueryFilter adds and removes tokens idempotently with clean whitespa
   assert.equal(toggleQueryFilter('roadmap   notes', 'ext:md'), 'roadmap notes ext:md');
   assert.equal(toggleQueryFilter('roadmap  ext:md   notes', 'ext:md'), 'roadmap notes');
   assert.equal(toggleQueryFilter('EXT:MD notes', 'ext:md'), 'notes');
+  assert.equal(toggleQueryFilter('ext:.md notes', 'ext:md'), 'notes');
+  assert.equal(toggleQueryFilter('ext:md notes', 'ext:.md'), 'notes');
   assert.equal(toggleQueryFilter(toggleQueryFilter('notes', 'min_bytes:1024'), 'min_bytes:1024'), 'notes');
   assert.equal(hasQueryFilter('notes ext:md', 'ext:md'), true);
   assert.equal(hasQueryFilter('notes EXT:MD', 'ext:md'), true);
+  assert.equal(hasQueryFilter('notes ext:.md', 'ext:md'), true);
+  assert.equal(hasQueryFilter('notes ext:md', 'ext:.md'), true);
   assert.equal(hasQueryFilter('notes ext:rs', 'ext:md'), false);
 });

@@ -306,12 +306,7 @@ export default function LibraryScreen({ openChat }: ScreenProps) {
               type="button"
               className={active ? 'm-pill m-strong' : 'm-pill'}
               aria-pressed={active}
-              onClick={() => {
-                const next = toggleQueryFilter(query, f.token);
-                setQuery(next);
-                clearSearchTimer();
-                void runSearch(next, kind);
-              }}
+              onClick={() => setQuery(toggleQueryFilter(query, f.token))}
             >
               {f.label}
             </button>
