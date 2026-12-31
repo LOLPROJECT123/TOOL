@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { budgetLine, budgetProblem, money, startLabel } from './evalBudget';
 import { levelNow } from './privacyLevel';
 
@@ -95,6 +95,70 @@ interface ProviderChoice {
   id: string;
   label: string;
   local: boolean;
+}
+
+interface AbArmTotals {
+  matched_tasks: number;
+  solved: number;
+  solve_rate: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  cost_per_success_usd: number | null;
+}
+
+interface AbEfficiencyReport {
+  matched_tasks: number;
+  arm_a: AbArmTotals;
+  arm_b: AbArmTotals;
+  overall_token_savings_pct: number | null;
+  token_savings_pct_ci_95: [number, number] | null;
+  solve_diff_ci_95: [number, number];
+  verdict: 'reproduced' | 'refuted' | 'inconclusive' | 'insufficient_tasks';
+  eval_digest: string;
+}
+
+const VERDICT_LABEL: Record<AbEfficiencyReport['verdict'], string> = {
+  reproduced: 'Reproduced',
+  refuted: 'Refuted',
+  inconclusive: 'Inconclusive',
+  insufficient_tasks: 'Insufficient tasks (< 20)',
+};
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isNumberPair(v: unknown): v is [number, number] {
+  return Array.isArray(v) && v.length === 2 && isFiniteNumber(v[0]) && isFiniteNumber(v[1]);
+}
+
+function isAbArmTotals(v: unknown): v is AbArmTotals {
+  if (!v || typeof v !== 'object') return false;
+  const o = v as Record<string, unknown>;
+  return (
+    isFiniteNumber(o.matched_tasks) &&
+    isFiniteNumber(o.solved) &&
+    isFiniteNumber(o.solve_rate) &&
+    isFiniteNumber(o.total_tokens) &&
+    isFiniteNumber(o.total_cost_usd) &&
+    (o.cost_per_success_usd === null || isFiniteNumber(o.cost_per_success_usd))
+  );
+}
+
+function isAbEfficiencyReport(raw: unknown): raw is AbEfficiencyReport {
+  if (!raw || typeof raw !== 'object') return false;
+  const o = raw as Record<string, unknown>;
+  return (
+    isFiniteNumber(o.matched_tasks) &&
+    isAbArmTotals(o.arm_a) &&
+    isAbArmTotals(o.arm_b) &&
+    (o.overall_token_savings_pct === null || isFiniteNumber(o.overall_token_savings_pct)) &&
+    (o.token_savings_pct_ci_95 === null || isNumberPair(o.token_savings_pct_ci_95)) &&
+    isNumberPair(o.solve_diff_ci_95) &&
+    typeof o.verdict === 'string' &&
+    o.verdict in VERDICT_LABEL &&
+    typeof o.eval_digest === 'string'
+  );
 }
 
 type Change = 'strategy' | 'temperature' | 'max_tokens' | 'skill' | 'adapter';
@@ -205,6 +269,22 @@ export function EvalArenaPanel() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const [claimedSavingsPct, setClaimedSavingsPct] = useState('57');
+  const [maxDropPp, setMaxDropPp] = useState('5');
+  const [claimReportState, setClaimReportState] = useState<{ runId: string; report: AbEfficiencyReport } | null>(null);
+  const [claimErrorState, setClaimErrorState] = useState<{ runId: string; message: string } | null>(null);
+  const [claimBusy, setClaimBusy] = useState(false);
+  const claimSeqRef = useRef(0);
+  const claimAbortRef = useRef<AbortController | null>(null);
+
+  const cancelClaim = useCallback(() => {
+    claimSeqRef.current += 1;
+    claimAbortRef.current?.abort();
+    claimAbortRef.current = null;
+  }, []);
+
+  useEffect(() => () => cancelClaim(), [cancelClaim]);
+
   const fail = useCallback((e: unknown) => setError(e instanceof Error ? e.message : String(e)), []);
 
   const loadRuns = useCallback(async () => {
@@ -219,9 +299,14 @@ export function EvalArenaPanel() {
     }
   }, []);
 
-  const show = useCallback(async (id: string) => {
-    setRun(await getJson<Run>(`/api/benchmark/runs/${encodeURIComponent(id)}`));
-  }, []);
+  const show = useCallback(
+    async (id: string) => {
+      cancelClaim();
+      setClaimBusy(false);
+      setRun(await getJson<Run>(`/api/benchmark/runs/${encodeURIComponent(id)}`));
+    },
+    [cancelClaim],
+  );
 
   useEffect(() => {
     void (async () => {
@@ -265,6 +350,41 @@ export function EvalArenaPanel() {
 
   const running = run?.status === 'running';
   const runId = run?.id;
+  const claimReport = claimReportState && claimReportState.runId === runId ? claimReportState.report : null;
+  const claimError = claimErrorState && claimErrorState.runId === runId ? claimErrorState.message : '';
+
+  const checkClaim = async (id: string) => {
+    cancelClaim();
+    const seq = claimSeqRef.current;
+    const controller = new AbortController();
+    claimAbortRef.current = controller;
+    setClaimBusy(true);
+    setClaimErrorState(null);
+    setClaimReportState(null);
+    try {
+      const qs = new URLSearchParams({
+        claimed_savings_pct: claimedSavingsPct,
+        max_drop_pp: maxDropPp,
+      });
+      const raw = await getJson<unknown>(
+        `/api/benchmark/runs/${encodeURIComponent(id)}/ab-efficiency?${qs.toString()}`,
+        { signal: controller.signal },
+      );
+      if (seq !== claimSeqRef.current) return;
+      if (!isAbEfficiencyReport(raw)) {
+        throw new Error('The gateway returned an invalid A/B efficiency report.');
+      }
+      setClaimReportState({ runId: id, report: raw });
+    } catch (e) {
+      if (seq !== claimSeqRef.current || (e instanceof DOMException && e.name === 'AbortError')) return;
+      setClaimErrorState({ runId: id, message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (seq === claimSeqRef.current) {
+        claimAbortRef.current = null;
+        setClaimBusy(false);
+      }
+    }
+  };
 
   useEffect(() => {
     if (!running || !runId) return;
@@ -745,6 +865,77 @@ export function EvalArenaPanel() {
                   <summary>Where these numbers came from</summary>
                   <pre style={pre}>{JSON.stringify(run.provenance, null, 2)}</pre>
                 </details>
+
+                <section style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border, #333)' }}>
+                  <h4 style={{ margin: '0 0 8px' }}>Claim check (A/B efficiency)</h4>
+                  <div style={row}>
+                    {labelled(
+                      'Claimed savings %',
+                      <input
+                        className="text-input"
+                        type="number"
+                        step="any"
+                        min="0"
+                        max="100"
+                        value={claimedSavingsPct}
+                        onChange={(e) => setClaimedSavingsPct(e.target.value)}
+                      />,
+                    )}
+                    {labelled(
+                      'Max solve drop (pp)',
+                      <input
+                        className="text-input"
+                        type="number"
+                        step="any"
+                        min="0"
+                        max="100"
+                        value={maxDropPp}
+                        onChange={(e) => setMaxDropPp(e.target.value)}
+                      />,
+                    )}
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={claimBusy}
+                      onClick={() => void checkClaim(run.id)}
+                    >
+                      {claimBusy ? 'Checking…' : 'Check claim'}
+                    </button>
+                  </div>
+                  {claimError && (
+                    <p role="alert">
+                      <strong>Claim check problem:</strong> {claimError}
+                    </p>
+                  )}
+                  {claimReport && (
+                    <div role="status">
+                      <p>
+                        <strong>Verdict:</strong> {VERDICT_LABEL[claimReport.verdict]} ({claimReport.matched_tasks} matched tasks)
+                      </p>
+                      <p>
+                        <strong>Overall token savings:</strong>{' '}
+                        {claimReport.overall_token_savings_pct == null
+                          ? 'n/a'
+                          : `${claimReport.overall_token_savings_pct.toFixed(1)}%`}
+                        {claimReport.token_savings_pct_ci_95 &&
+                          ` (95% CI: [${claimReport.token_savings_pct_ci_95[0].toFixed(1)}%, ${claimReport.token_savings_pct_ci_95[1].toFixed(1)}%])`}
+                      </p>
+                      <p>
+                        <strong>Cost per success:</strong> A{' '}
+                        {claimReport.arm_a.cost_per_success_usd == null
+                          ? 'None solved'
+                          : money(claimReport.arm_a.cost_per_success_usd)}
+                        {' · '}B{' '}
+                        {claimReport.arm_b.cost_per_success_usd == null
+                          ? 'None solved'
+                          : money(claimReport.arm_b.cost_per_success_usd)}
+                      </p>
+                      <p className="mono">
+                        <strong>Digest:</strong> {claimReport.eval_digest.slice(0, 16)}
+                      </p>
+                    </div>
+                  )}
+                </section>
               </>
             )}
           </div>

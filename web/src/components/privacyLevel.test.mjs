@@ -15,7 +15,7 @@ import {
 const stub = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === 'react') return stub('export default {}; export const { useState, useEffect, useCallback } = globalThis.standInReact;');
+    if (specifier === 'react') return stub('export default {}; export const { useState, useEffect, useCallback, useRef } = globalThis.standInReact;');
     if (specifier.endsWith('/CodexTerminalDrawer')) return stub('export const CodexTerminalDrawer = () => null;');
     return next(specifier, context);
   },
