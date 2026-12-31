@@ -916,6 +916,7 @@ async fn agents_helpers_and_phones_get_403() {
         ("GET", "/api/failures", None),
         ("GET", "/api/failures/draft?table=audit_log&row_id=x&type_id=tool_error", None),
         ("GET", "/api/failures/cases", None),
+        ("GET", "/api/failures/cases/export", None),
         ("POST", "/api/failures/cases", Some(save)),
     ] {
         for token in [&agent_token, &helper_token, &phone_token] {
@@ -1029,4 +1030,31 @@ async fn engine_start_and_side_question_rows_are_sorted() {
     assert!(r.refusals.is_empty(), "{:?}", r.refusal_findings);
     assert_eq!(count(&r, "engine_not_started"), 1);
     assert_eq!(r.unclear.len(), 1, "{:?}", r.unclear_findings);
+}
+
+#[tokio::test]
+async fn owner_can_export_verified_regression_pack() {
+    let e = env();
+    some_findings(&e).await;
+    let (_, v) = call(&e.app, "GET", "/api/failures", ROOT, None).await;
+    let f = v["findings"].as_array().unwrap().iter().find(|f| f["type_id"] == "malformed_tool_call").unwrap().clone();
+    let (st, shown) = call(&e.app, "GET", &query(&f), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{shown}");
+    let body = json!({
+        "table": f["table"],
+        "row_id": f["row_id"],
+        "type_id": f["type_id"],
+        "digest": shown["digest"],
+    });
+    let (st, saved) = call(&e.app, "POST", "/api/failures/cases", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{saved}");
+
+    let (st, exported) = call(&e.app, "GET", "/api/failures/cases/export", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{exported}");
+    let pack: super::regressions::RegressionPack = serde_json::from_value(exported).unwrap();
+    assert_eq!(pack.schema_version, super::regressions::SCHEMA_VERSION);
+    assert_eq!(pack.case_count, 1);
+    assert_eq!(pack.cases.len(), 1);
+    assert_eq!(pack.distinct_types, vec!["malformed_tool_call"]);
+    super::regressions::verify_regression_pack(&pack).unwrap();
 }
