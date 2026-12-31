@@ -40,6 +40,43 @@ export const KIND_FILTERS: readonly { id: LibraryKind; label: string }[] = [
   { id: 'chats', label: 'Chats' },
 ];
 
+export const QUICK_FILTERS: readonly { label: string; token: string }[] = [
+  { label: 'Markdown', token: 'ext:md' },
+  { label: 'Rust', token: 'ext:rs' },
+  { label: '≥ 1 KB', token: 'min_bytes:1024' },
+];
+
+function normalizeFilterToken(token: string): string {
+  const lower = token.trim().toLowerCase();
+  if (lower.startsWith('ext:')) {
+    return `ext:${lower.slice(4).replace(/^\./, '')}`;
+  }
+  return lower;
+}
+
+/** Whether a structured filter token is currently present in the query string. */
+export function hasQueryFilter(current: string, filterToken: string): boolean {
+  const target = normalizeFilterToken(filterToken);
+  if (!target) return false;
+  return current
+    .trim()
+    .split(/\s+/)
+    .some((t) => normalizeFilterToken(t) === target);
+}
+
+/** Idempotently add or remove a structured filter token while preserving other tokens. */
+export function toggleQueryFilter(current: string, filterToken: string): string {
+  const trimmed = filterToken.trim();
+  if (!trimmed) return current.trim();
+  const target = normalizeFilterToken(trimmed);
+  const tokens = current.trim() ? current.trim().split(/\s+/) : [];
+  const filtered = tokens.filter((t) => normalizeFilterToken(t) !== target);
+  if (filtered.length !== tokens.length) {
+    return filtered.join(' ');
+  }
+  return [...tokens, trimmed].join(' ');
+}
+
 export function buildSearchUrl(query: string, kind: LibraryKind): string {
   const params = new URLSearchParams();
   params.set('q', query.trim());

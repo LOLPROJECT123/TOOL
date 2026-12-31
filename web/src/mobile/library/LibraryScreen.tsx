@@ -4,13 +4,16 @@ import { getJson, messageOf, namedProblem, onSignOut, shortName } from '../shell
 import { Sheet } from '../shell/Sheet';
 import {
   KIND_FILTERS,
+  QUICK_FILTERS,
   buildSearchUrl,
   cannotOpen,
   formatBytes,
   formatCount,
+  hasQueryFilter,
   kindLabel,
   rowOf,
   targetOf,
+  toggleQueryFilter,
   type LibraryKind,
   type Picture,
   type SearchResponse,
@@ -293,6 +296,23 @@ export default function LibraryScreen({ openChat }: ScreenProps) {
           Search
         </button>
       </form>
+
+      <div style={{ display: 'flex', gap: '0.375rem', flexWrap: 'wrap' }} role="group" aria-label="Quick filters">
+        {QUICK_FILTERS.map((f) => {
+          const active = hasQueryFilter(query, f.token);
+          return (
+            <button
+              key={f.token}
+              type="button"
+              className={active ? 'm-pill m-strong' : 'm-pill'}
+              aria-pressed={active}
+              onClick={() => setQuery(toggleQueryFilter(query, f.token))}
+            >
+              {f.label}
+            </button>
+          );
+        })}
+      </div>
 
       <div style={{ display: 'flex', gap: '0.375rem', flexWrap: 'wrap' }} role="group" aria-label="Filter library">
         {KIND_FILTERS.map((f) => (
