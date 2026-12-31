@@ -812,9 +812,46 @@ async fn recheck_handler(_owner: crate::principal::OwnerOnly) -> Json<DeviceRepo
     Json(report(None, false, Vec::new()))
 }
 
+pub(crate) fn parity_for_tier(tier: &super::SandboxTierInfo) -> serde_json::Value {
+    use super::srt_policy::{evaluate_parity, ParityCheck, SandboxBackend};
+    use super::SandboxTier;
+
+    let backend = match tier.tier {
+        SandboxTier::WindowsAppContainer => SandboxBackend::WindowsAppContainer,
+        SandboxTier::LinuxBubblewrap => SandboxBackend::LinuxBubblewrap,
+        SandboxTier::MacosSeatbelt => SandboxBackend::MacosSeatbelt,
+        SandboxTier::PolicyOnlyFallback => SandboxBackend::Unconfined,
+    };
+    let usable_os = tier.tier != SandboxTier::PolicyOnlyFallback
+        && tier.filesystem_confined
+        && (tier.tier != SandboxTier::LinuxBubblewrap || tier.verified_on_platform);
+    let check = ParityCheck {
+        backend,
+        underlying_os_confined: usable_os,
+        network_isolated: tier.network_isolated && usable_os,
+        filesystem_confined: usable_os,
+        env_scrubbed: true,
+        hooks_blocked: usable_os,
+        allow_unconfined_override: false,
+    };
+    let verdict = evaluate_parity(&check);
+    serde_json::json!({
+        "tier": tier,
+        "check": check,
+        "verdict": verdict,
+        "note": "Reflects the active OS sandbox parity check for this host. Unconfined overrides are never enabled.",
+    })
+}
+
+async fn parity_handler(_owner: crate::principal::OwnerOnly) -> Json<serde_json::Value> {
+    Json(parity_for_tier(&super::active_sandbox_tier()))
+}
+
 /// Owner only.
 pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
-    Router::new().route("/sandbox/device-check", get(status_handler).post(recheck_handler))
+    Router::new()
+        .route("/sandbox/device-check", get(status_handler).post(recheck_handler))
+        .route("/sandbox/parity", get(parity_handler))
 }
 
 #[cfg(test)]
