@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { answer, elements, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
 
 // The components also import React itself, which the stand-in does not give.
-const react = 'export default {}; export const { useState, useRef, useEffect, useSyncExternalStore } = globalThis.standInReact;';
+const react = 'export default {}; export const { useState, useRef, useEffect, useCallback, useSyncExternalStore } = globalThis.standInReact;';
 registerHooks({
   resolve: (specifier, context, next) =>
     specifier === 'react' ? { url: `data:text/javascript,${encodeURIComponent(react)}`, shortCircuit: true } : next(specifier, context),
