@@ -1109,3 +1109,108 @@ async fn a_background_command_stopped_during_the_check_ends_as_stopped() {
     release.send(()).unwrap();
     assert_eq!(soon(first).await.unwrap(), WORKS);
 }
+
+fn tier_info(
+    tier: crate::sandbox::SandboxTier,
+    platform: &str,
+    filesystem_confined: bool,
+    network_isolated: bool,
+) -> crate::sandbox::SandboxTierInfo {
+    crate::sandbox::SandboxTierInfo {
+        tier,
+        platform: platform.into(),
+        filesystem_confined,
+        network_isolated,
+        verified_on_platform: filesystem_confined && network_isolated,
+        notes: "test tier".into(),
+        device_check: None,
+    }
+}
+
+#[test]
+fn parity_for_tier_accepts_confined_native_backends() {
+    use crate::sandbox::SandboxTier;
+    for (tier, platform, expected_backend) in [
+        (SandboxTier::WindowsAppContainer, "windows", "WindowsAppContainer"),
+        (SandboxTier::LinuxBubblewrap, "linux", "LinuxBubblewrap"),
+        (SandboxTier::MacosSeatbelt, "macos", "MacosSeatbelt"),
+    ] {
+        let info = tier_info(tier, platform, true, true);
+        let v = parity_for_tier(&info);
+        assert_eq!(v["check"]["backend"], expected_backend);
+        assert_eq!(v["check"]["underlying_os_confined"], true);
+        assert_eq!(v["check"]["network_isolated"], true);
+        assert_eq!(v["check"]["filesystem_confined"], true);
+        assert_eq!(v["check"]["env_scrubbed"], true);
+        assert_eq!(v["check"]["hooks_blocked"], true);
+        assert_eq!(v["check"]["allow_unconfined_override"], false);
+        assert_eq!(v["verdict"]["parity_ok"], true, "{v}");
+        assert_eq!(v["verdict"]["blockers"].as_array().unwrap().len(), 0, "{v}");
+        assert!(v["note"].as_str().unwrap().contains("never enabled"), "{v}");
+    }
+}
+
+#[test]
+fn parity_for_tier_reports_fallback_and_missing_network_isolation() {
+    use crate::sandbox::SandboxTier;
+    let fallback = tier_info(SandboxTier::PolicyOnlyFallback, "linux", false, false);
+    let v = parity_for_tier(&fallback);
+    assert_eq!(v["check"]["backend"], "Unconfined");
+    assert_eq!(v["check"]["underlying_os_confined"], false);
+    assert_eq!(v["verdict"]["parity_ok"], false, "{v}");
+    let blockers: Vec<&str> = v["verdict"]["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b.as_str())
+        .collect();
+    assert!(blockers.contains(&"NoOsConfinement"), "{blockers:?}");
+    assert!(blockers.contains(&"NetworkNotIsolated"), "{blockers:?}");
+    assert!(blockers.contains(&"FilesystemNotConfined"), "{blockers:?}");
+
+    let no_net = tier_info(SandboxTier::LinuxBubblewrap, "linux", true, false);
+    let v_net = parity_for_tier(&no_net);
+    assert_eq!(v_net["verdict"]["parity_ok"], false, "{v_net}");
+    let net_blockers: Vec<&str> = v_net["verdict"]["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b.as_str())
+        .collect();
+    assert_eq!(net_blockers, vec!["NetworkNotIsolated"]);
+}
+
+#[tokio::test]
+async fn parity_route_returns_expected_shape_for_owner_and_forbids_others() {
+    for who in [
+        Principal::Agent(agent()),
+        Principal::Device(DevicePrincipal {
+            id: "d1".into(),
+            name: "phone".into(),
+            scopes: vec![],
+            expires_at: i64::MAX,
+        }),
+    ] {
+        let app: Router = routes().layer(axum::Extension(who));
+        let req = Request::builder().method("GET").uri("/sandbox/parity").body(Body::empty()).unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    let owner = Principal::Owner(OwnerPrincipal { session_id: None });
+    let app: Router = routes().layer(axum::Extension(owner));
+    let req = Request::builder().method("GET").uri("/sandbox/parity").body(Body::empty()).unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("tier").is_some(), "{v}");
+    assert!(v["check"]["underlying_os_confined"].is_boolean(), "{v}");
+    assert!(v["check"]["network_isolated"].is_boolean(), "{v}");
+    assert!(v["check"]["filesystem_confined"].is_boolean(), "{v}");
+    assert!(v["check"]["env_scrubbed"].is_boolean(), "{v}");
+    assert!(v["check"]["hooks_blocked"].is_boolean(), "{v}");
+    assert!(v["check"]["allow_unconfined_override"].is_boolean(), "{v}");
+    assert!(v["verdict"]["parity_ok"].is_boolean(), "{v}");
+    assert!(v["verdict"]["blockers"].is_array(), "{v}");
+    assert!(v["note"].is_string(), "{v}");
+}
