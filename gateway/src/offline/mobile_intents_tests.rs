@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+
 use super::mobile_intents::{
     compute_intent_tag_hex, verify_mobile_intent, IntentError, IntentReplayGuard, IntentSource,
     MobileIntentAction, SignedMobileIntent, MAX_INTENT_ID_CHARS, MAX_NOTIFICATION_TTL_SECS,
@@ -498,4 +500,230 @@ fn rejects_uppercase_and_short_tag_hex() {
         verify_mobile_intent(&short, &material, NOW_EPOCH, &mut guard),
         Err(IntentError::InvalidTagFormat)
     );
+}
+
+#[test]
+fn hmac_material_longer_than_block_matches_sha256_hashed_material() {
+    let long_material = dynamic_hmac_material(41, 80);
+    let hashed_material = Sha256::digest(&long_material).to_vec();
+    let mut guard = IntentReplayGuard::default();
+
+    let intent = build_signed_intent(
+        1000,
+        IntentSource::Widget,
+        MobileIntentAction::QuickAsk,
+        Some("chat_9".to_string()),
+        Some("status".to_string()),
+        NOW_EPOCH - 5,
+        NOW_EPOCH + 60,
+        &long_material,
+    );
+    let hashed_tag = compute_intent_tag_hex(&intent, &hashed_material);
+    assert_eq!(intent.tag_hex, hashed_tag);
+    assert_eq!(
+        verify_mobile_intent(&intent, &long_material, NOW_EPOCH, &mut guard),
+        Ok(())
+    );
+}
+
+#[test]
+fn invalid_tags_never_poison_or_fill_replay_guard() {
+    let material = dynamic_hmac_material(43, 32);
+    let mut guard = IntentReplayGuard::with_limit(2);
+
+    let valid = build_signed_intent(
+        1100,
+        IntentSource::Widget,
+        MobileIntentAction::OpenChat,
+        None,
+        None,
+        NOW_EPOCH,
+        NOW_EPOCH + 60,
+        &material,
+    );
+
+    let mut bad_tag = valid.clone();
+    let replacement = if bad_tag.tag_hex.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    bad_tag.tag_hex.replace_range(0..1, replacement);
+
+    assert_eq!(
+        verify_mobile_intent(&bad_tag, &material, NOW_EPOCH, &mut guard),
+        Err(IntentError::InvalidSignature)
+    );
+    // Same intent_id with valid tag must still succeed.
+    assert_eq!(
+        verify_mobile_intent(&valid, &material, NOW_EPOCH, &mut guard),
+        Ok(())
+    );
+
+    // Exhausting more bad-tag attempts than max_entries must not consume capacity.
+    for seq in 1101u64..1106 {
+        let mut forged = build_signed_intent(
+            seq,
+            IntentSource::Widget,
+            MobileIntentAction::OpenChat,
+            None,
+            None,
+            NOW_EPOCH,
+            NOW_EPOCH + 60,
+            &material,
+        );
+        let flip = if forged.tag_hex.starts_with('f') {
+            "e"
+        } else {
+            "f"
+        };
+        forged.tag_hex.replace_range(0..1, flip);
+        assert_eq!(
+            verify_mobile_intent(&forged, &material, NOW_EPOCH, &mut guard),
+            Err(IntentError::InvalidSignature)
+        );
+    }
+
+    let another_valid = build_signed_intent(
+        1110,
+        IntentSource::Widget,
+        MobileIntentAction::OpenInbox,
+        None,
+        None,
+        NOW_EPOCH,
+        NOW_EPOCH + 60,
+        &material,
+    );
+    assert_eq!(
+        verify_mobile_intent(&another_valid, &material, NOW_EPOCH, &mut guard),
+        Ok(())
+    );
+}
+
+#[test]
+fn rejects_tag_char_split_payload_and_intent_id() {
+    let material = dynamic_hmac_material(47, 32);
+    let mut guard = IntentReplayGuard::default();
+
+    let suffix: String = (0..24)
+        .map(|i| (b'a' + ((i * 7) % 26)) as char)
+        .collect();
+    let split_payload = format!("{}{}{}{}", "sk", '\u{E0001}', "-", suffix);
+    let payload_intent = build_signed_intent(
+        1200,
+        IntentSource::ShareSheet,
+        MobileIntentAction::ShareText,
+        None,
+        Some(split_payload),
+        NOW_EPOCH,
+        NOW_EPOCH + 60,
+        &material,
+    );
+    assert_eq!(
+        verify_mobile_intent(&payload_intent, &material, NOW_EPOCH, &mut guard),
+        Err(IntentError::InvalidPayload)
+    );
+
+    let mut id_intent = build_signed_intent(
+        1201,
+        IntentSource::Widget,
+        MobileIntentAction::OpenChat,
+        None,
+        None,
+        NOW_EPOCH,
+        NOW_EPOCH + 60,
+        &material,
+    );
+    id_intent.intent_id = format!("id{}1", '\u{E0001}');
+    assert_eq!(
+        verify_mobile_intent(&id_intent, &material, NOW_EPOCH, &mut guard),
+        Err(IntentError::InvalidIntentId)
+    );
+}
+
+#[test]
+fn delimited_sensitive_payload_requires_valid_hmac_before_rejection() {
+    let material = dynamic_hmac_material(53, 32);
+    let mut guard = IntentReplayGuard::default();
+
+    let suffix: String = (0..24)
+        .map(|i| (b'a' + ((i * 3) % 26)) as char)
+        .collect();
+    let label = format!("{}_{}", "API", "KEY");
+    let sample_pair = format!("{}={}-{}{}", label, "sk", "proj", suffix);
+
+    let valid_signed = build_signed_intent(
+        1300,
+        IntentSource::ShareSheet,
+        MobileIntentAction::ShareText,
+        None,
+        Some(sample_pair),
+        NOW_EPOCH,
+        NOW_EPOCH + 60,
+        &material,
+    );
+
+    let mut bad_signed = valid_signed.clone();
+    let flip = if bad_signed.tag_hex.starts_with('2') {
+        "3"
+    } else {
+        "2"
+    };
+    bad_signed.tag_hex.replace_range(0..1, flip);
+
+    assert_eq!(
+        verify_mobile_intent(&bad_signed, &material, NOW_EPOCH, &mut guard),
+        Err(IntentError::InvalidSignature)
+    );
+    assert_eq!(
+        verify_mobile_intent(&valid_signed, &material, NOW_EPOCH, &mut guard),
+        Err(IntentError::SecretInPayload)
+    );
+}
+
+#[test]
+fn rejects_i64_min_ttl_overflow() {
+    let material = dynamic_hmac_material(59, 32);
+    let mut guard = IntentReplayGuard::default();
+
+    let overflow_intent = build_signed_intent(
+        1400,
+        IntentSource::Widget,
+        MobileIntentAction::OpenChat,
+        None,
+        None,
+        i64::MIN,
+        NOW_EPOCH + 60,
+        &material,
+    );
+    assert_eq!(
+        verify_mobile_intent(&overflow_intent, &material, NOW_EPOCH, &mut guard),
+        Err(IntentError::TtlTooLong)
+    );
+}
+
+#[test]
+fn none_and_empty_some_payload_produce_distinct_tags() {
+    let material = dynamic_hmac_material(61, 32);
+    let with_none = build_signed_intent(
+        1500,
+        IntentSource::Widget,
+        MobileIntentAction::OpenChat,
+        None,
+        None,
+        NOW_EPOCH,
+        NOW_EPOCH + 60,
+        &material,
+    );
+    let with_empty = build_signed_intent(
+        1500,
+        IntentSource::Widget,
+        MobileIntentAction::OpenChat,
+        None,
+        Some(String::new()),
+        NOW_EPOCH,
+        NOW_EPOCH + 60,
+        &material,
+    );
+    assert_ne!(with_none.tag_hex, with_empty.tag_hex);
 }

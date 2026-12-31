@@ -205,11 +205,6 @@ pub fn verify_mobile_intent(
         {
             return Err(IntentError::InvalidPayload);
         }
-        if crate::sandbox::redact_persisted(payload_text) != payload_text
-            || crate::images::redact_delimited_secrets(payload_text) != payload_text
-        {
-            return Err(IntentError::SecretInPayload);
-        }
     }
 
     if intent.issued_at > now_epoch_secs {
@@ -233,6 +228,16 @@ pub fn verify_mobile_intent(
     let expected_tag = compute_intent_tag_hex(intent, hmac_material);
     if !ct_eq_bytes(intent.tag_hex.as_bytes(), expected_tag.as_bytes()) {
         return Err(IntentError::InvalidSignature);
+    }
+
+    // Run content-redaction checks only after authenticating the tag so
+    // unauthenticated callers cannot probe which inputs trigger redaction.
+    if let Some(payload_text) = intent.payload_text.as_deref() {
+        if crate::sandbox::redact_persisted(payload_text) != payload_text
+            || crate::images::redact_delimited_secrets(payload_text) != payload_text
+        {
+            return Err(IntentError::SecretInPayload);
+        }
     }
 
     if guard.spent.contains_key(&intent.intent_id) {
@@ -321,24 +326,14 @@ fn is_lower_hex_tag(value: &str) -> bool {
 }
 
 fn is_control_or_hidden(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-        )
+    ch.is_control() || crate::pr_feedback::classify::is_hidden(ch)
 }
 
 fn is_valid_intent_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.trim() == value
-        && value.chars().count() <= MAX_INTENT_ID_CHARS
-        && !value
-            .chars()
-            .any(|ch| ch.is_whitespace() || is_control_or_hidden(ch))
+    (1..=MAX_INTENT_ID_CHARS).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn is_valid_target_id(value: &str) -> bool {
