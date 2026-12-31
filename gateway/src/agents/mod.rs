@@ -1,6 +1,10 @@
 pub mod external;
+pub mod external_registry;
 pub mod file_claims;
 pub mod sessions;
+
+#[cfg(test)]
+mod external_registry_tests;
 
 #[derive(Clone, Default)]
 pub struct AgentState {
