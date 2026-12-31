@@ -5,7 +5,7 @@ import {
   type CompactionMetrics,
   compactionSummaryLine,
   formatCompressionRatio,
-  formatTokensDelta,
+  formatMetricsTokenChange,
   parseCompactionMetrics,
 } from './compactionMetrics';
 import { shortenedMarks } from './shortened';
@@ -343,7 +343,7 @@ function CompactionMetricsSummary({
             <li>
               Events compacted: {n(metrics.total_events_compacted)} · Blobs stored: {n(metrics.total_blobs_stored)} ({n(metrics.total_bytes_offloaded)} bytes)
             </li>
-            <li>Token change: {formatTokensDelta(metrics.tokens_saved_total)}</li>
+            <li>Token change: {formatMetricsTokenChange(metrics)}</li>
             <li>Compression ratio: {formatCompressionRatio(metrics.compression_ratio)}</li>
           </ul>
         </>

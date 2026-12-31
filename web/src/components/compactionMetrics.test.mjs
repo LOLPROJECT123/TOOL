@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   compactionSummaryLine,
   formatCompressionRatio,
+  formatMetricsTokenChange,
   formatTokensDelta,
   parseCompactionMetrics,
 } from './compactionMetrics.ts';
@@ -118,8 +119,18 @@ describe('parseCompactionMetrics', () => {
     }
   });
 
+  it('allows zero compression_ratio when tokens_before_total > 0 and tokens_after_total == 0', () => {
+    const input = validPayload({
+      tokens_before_total: 1000,
+      tokens_after_total: 0,
+      tokens_saved_total: 1000,
+      compression_ratio: 0,
+    });
+    assert.deepEqual(parseCompactionMetrics(input), input);
+  });
+
   it('returns null for invalid compression_ratio values', () => {
-    for (const bad of [0, -0.25, Number.NaN, Number.POSITIVE_INFINITY, '0.3', undefined]) {
+    for (const bad of [-0.25, Number.NaN, Number.POSITIVE_INFINITY, '0.3', undefined]) {
       assert.equal(parseCompactionMetrics(validPayload({ compression_ratio: bad })), null);
     }
   });
@@ -134,10 +145,57 @@ describe('formatTokensDelta', () => {
 });
 
 describe('formatCompressionRatio', () => {
-  it('formats null and positive finite ratios honestly', () => {
+  it('formats null, zero, and positive finite ratios honestly', () => {
     assert.equal(formatCompressionRatio(null), 'Not enough data');
+    assert.equal(formatCompressionRatio(0), '0.00x');
     assert.equal(formatCompressionRatio(0.3), '0.30x');
     assert.equal(formatCompressionRatio(1.256), '1.26x');
+  });
+});
+
+describe('formatMetricsTokenChange', () => {
+  it('distinguishes no active token counts and unrecorded token counts from zero net change', () => {
+    const restoredOnly = parseCompactionMetrics(
+      validPayload({
+        total_snapshots: 2,
+        active_snapshots: 0,
+        restored_snapshots: 2,
+        snapshots_with_token_counts: 0,
+        tokens_before_total: 0,
+        tokens_after_total: 0,
+        tokens_saved_total: 0,
+        compression_ratio: null,
+      }),
+    );
+    assert.equal(formatMetricsTokenChange(restoredOnly), 'No active token counts');
+    assert.equal(
+      compactionSummaryLine(restoredOnly),
+      '2 compactions (0 active, 2 restored, 1 owner-edited) · reconciled · No active token counts',
+    );
+
+    const activeUnrecorded = parseCompactionMetrics(
+      validPayload({
+        total_snapshots: 1,
+        active_snapshots: 1,
+        restored_snapshots: 0,
+        snapshots_with_token_counts: 0,
+        tokens_before_total: 0,
+        tokens_after_total: 0,
+        tokens_saved_total: 0,
+        compression_ratio: null,
+        edited_summaries_count: 0,
+      }),
+    );
+    assert.equal(formatMetricsTokenChange(activeUnrecorded), 'Token counts not recorded');
+    assert.equal(
+      compactionSummaryLine(activeUnrecorded),
+      '1 compaction (1 active, 0 restored) · reconciled · Token counts not recorded',
+    );
+  });
+
+  it('delegates to formatTokensDelta when token counts are recorded', () => {
+    const m = parseCompactionMetrics(validPayload({ tokens_saved_total: 0 }));
+    assert.equal(formatMetricsTokenChange(m), 'No net token change');
   });
 });
 

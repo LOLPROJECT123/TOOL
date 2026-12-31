@@ -27,7 +27,7 @@ const isSignedInt = (x: unknown): x is number =>
   typeof x === 'number' && Number.isFinite(x) && Number.isInteger(x);
 
 const isCompressionRatio = (x: unknown): x is number | null =>
-  x === null || (typeof x === 'number' && Number.isFinite(x) && x > 0);
+  x === null || (typeof x === 'number' && Number.isFinite(x) && x >= 0);
 
 const n = (x: number): string => x.toLocaleString();
 
@@ -85,6 +85,17 @@ export function formatCompressionRatio(ratio: number | null): string {
   return `${ratio.toFixed(2)}x`;
 }
 
+/**
+ * Format token change for a metrics payload, avoiding a misleading
+ * "No net token change" when no active snapshot has token counts.
+ */
+export function formatMetricsTokenChange(m: CompactionMetrics): string {
+  if (m.snapshots_with_token_counts === 0 && m.total_snapshots > 0) {
+    return m.active_snapshots === 0 ? 'No active token counts' : 'Token counts not recorded';
+  }
+  return formatTokensDelta(m.tokens_saved_total);
+}
+
 /** Concise plain-language summary line for a session's compaction metrics. */
 export function compactionSummaryLine(m: CompactionMetrics): string {
   if (m.total_snapshots === 0) {
@@ -96,5 +107,5 @@ export function compactionSummaryLine(m: CompactionMetrics): string {
     m.edited_summaries_count > 0
       ? `, ${n(m.edited_summaries_count)} owner-edited`
       : '';
-  return `${n(m.total_snapshots)} ${noun} (${n(m.active_snapshots)} active, ${n(m.restored_snapshots)} restored${edited}) · ${status} · ${formatTokensDelta(m.tokens_saved_total)}`;
+  return `${n(m.total_snapshots)} ${noun} (${n(m.active_snapshots)} active, ${n(m.restored_snapshots)} restored${edited}) · ${status} · ${formatMetricsTokenChange(m)}`;
 }
