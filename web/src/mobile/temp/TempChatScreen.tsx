@@ -15,7 +15,7 @@ import {
 import { AIRPLANE_NOTE, AIRPLANE_WORDS, TREATED_AS_ON, airplaneOf, type AirplaneState } from '../../components/airplane';
 import { onShownAgain } from '../../components/shownAgain';
 import { Sheet } from '../shell/Sheet';
-import { askLeaves, askTemporary, buildAsk, localOnlyLock, problemAfterSending, type Reply, type Turn } from './api';
+import { askLeaves, askTemporary, buildAsk, checkTempChatZeroRows, localOnlyLock, problemAfterSending, type Reply, type Turn } from './api';
 import './temp.css';
 
 // The chat lives in this component's memory and nowhere else: nothing goes to
@@ -157,7 +157,13 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   }, [setupTry]);
 
   // Leaving the screen ends the wait.
-  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(
+    () => () => {
+      controller.current?.abort();
+      auditController.current?.abort();
+    },
+    [],
+  );
 
   const unsaved = turns.length > 0 || waiting !== null || draft.trim() !== '';
   useEffect(() => {
@@ -224,6 +230,46 @@ function Chat({ onLeft }: { onLeft: () => void }) {
   const unsure = setup ? unsureNote(privacy, setup.lock, setup.airplane) : null;
   const [lockProblem, setLockProblem] = useState('');
   const [lockSaving, setLockSaving] = useState(false);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditStatus, setAuditStatus] = useState<{ text: string; isError: boolean } | null>(null);
+  const auditController = useRef<AbortController | null>(null);
+
+  const verifyZeroRows = async () => {
+    if (auditBusy) return;
+    auditController.current?.abort();
+    const stop = new AbortController();
+    auditController.current = stop;
+    setAuditBusy(true);
+    setAuditStatus({ text: 'Checking saved rows…', isError: false });
+    const result = await checkTempChatZeroRows(stop.signal);
+    if (stop.signal.aborted || auditController.current !== stop) return;
+    auditController.current = null;
+    setAuditBusy(false);
+    if ('problem' in result) {
+      setAuditStatus({ text: result.problem, isError: true });
+      return;
+    }
+    const { audit } = result;
+    if (audit.zero_rows_ok && audit.leaks.length === 0) {
+      const count = audit.checked_tables.length;
+      if (count > 0) {
+        setAuditStatus({
+          text: `Verified: 0 saved rows across ${count} ${count === 1 ? 'table' : 'tables'}.`,
+          isError: false,
+        });
+      } else {
+        setAuditStatus({
+          text: 'Zero-rows check could not verify storage: no tables were checked.',
+          isError: true,
+        });
+      }
+    } else if (audit.leaks.length > 0) {
+      const summary = audit.leaks.map((l) => `${l.table} (${l.count})`).join(', ');
+      setAuditStatus({ text: `Found saved rows in: ${summary}.`, isError: true });
+    } else {
+      setAuditStatus({ text: 'Zero-rows check failed.', isError: true });
+    }
+  };
 
   const airplaneRead = useRef<AirplaneState>('loading');
   const readLock = async () => {
@@ -348,7 +394,15 @@ function Chat({ onLeft }: { onLeft: () => void }) {
             <button type="button" className="m-pill" onClick={() => setSheet('privacy')} disabled={!setup}>
               {setup ? phoneBadge(!unsure, level, setup.lock, setup.airplane) : TREATED_AS_ON}
             </button>
+            <button type="button" className="m-pill" onClick={() => void verifyZeroRows()} disabled={auditBusy}>
+              Verify 0 saved rows
+            </button>
           </div>
+          {auditStatus && (
+            <p className={auditStatus.isError ? 'm-problem' : 'm-meta'} role={auditStatus.isError ? 'alert' : 'status'}>
+              {auditStatus.text}
+            </p>
+          )}
 
           {leaving && (
             <div role="alertdialog" aria-label="Leave the temporary chat?">
