@@ -676,6 +676,26 @@ export function buildHistoryDays(history: UsageHistoryResponse): HistoryDisplayI
 }
 
 /**
+ * The figures to show: the saved reply speed is left out while it is not that
+ * of the reply on screen, and `speedNote` then says why.
+ */
+export function withShownSpeed(
+  data: UsageMeterResponse | null,
+  reply: { sending: boolean; readSinceReply: boolean; selectedModel?: string; selectedProvider?: string },
+): { data: UsageMeterResponse | null; speedNote: string | null } {
+  if (!data) return { data, speedNote: null };
+  const speedNote = reply.sending
+    ? 'Reply still being written'
+    : !reply.readSinceReply
+      ? 'Not read yet'
+      : effectiveContext(data.context, reply.selectedModel, reply.selectedProvider).staleForSelectedModel
+        ? 'Last reply used another model'
+        : null;
+  if (speedNote === null) return { data, speedNote };
+  return { data: { ...data, speed: { last_reply: unknownValue('tokens_per_second') } }, speedNote };
+}
+
+/**
  * What the strip says in words when the context percentage is not known. Null
  * once it is known, and while this chat's figures have not been read.
  */
@@ -730,7 +750,7 @@ export function compactSummary(
             text: liveSpeedText,
             kind: 'estimated',
             srKind: KIND_LABEL.estimated,
-            title: `Live streaming speed: ${liveSpeedText}`,
+            title: `Live streaming speed: ${liveSpeedText}, counted by this page since the first words`,
           },
         ],
         hasAnyKnown: true,
@@ -760,7 +780,7 @@ export function compactSummary(
       text: liveSpeedText,
       kind: 'estimated',
       srKind: KIND_LABEL.estimated,
-      title: `Live streaming speed: ${liveSpeedText}`,
+      title: `Live streaming speed: ${liveSpeedText}, counted by this page since the first words`,
     });
   } else if (isKnown(data.speed.last_reply)) {
     const speedText = formatSpeed(data.speed.last_reply);

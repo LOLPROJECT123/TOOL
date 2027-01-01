@@ -102,7 +102,7 @@ test('compactSummary shows live speed only while sending with a valid liveTokPer
       text: '~42.3 tok/s (live est.)',
       kind: 'estimated',
       srKind: 'Estimated',
-      title: 'Live streaming speed: ~42.3 tok/s (live est.)',
+      title: 'Live streaming speed: ~42.3 tok/s (live est.), counted by this page since the first words',
     },
   );
 
@@ -125,7 +125,7 @@ test('compactSummary shows live speed only while sending with a valid liveTokPer
         text: '~25.0 tok/s (live est.)',
         kind: 'estimated',
         srKind: 'Estimated',
-        title: 'Live streaming speed: ~25.0 tok/s (live est.)',
+        title: 'Live streaming speed: ~25.0 tok/s (live est.), counted by this page since the first words',
       },
     ],
     hasAnyKnown: true,

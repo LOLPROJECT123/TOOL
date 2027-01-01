@@ -3,6 +3,7 @@ import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import { CopyButton } from '../../components/CopyButton';
 import { ContextTuckChip } from '../../components/ContextTuckChip';
 import { cacheLabel, firstTokenLabel, prefixLabel, speedLabel } from '../../components/cacheMetrics';
+import { formatLiveSpeed } from '../../components/usage-meter/liveSpeed.ts';
 import type { EventRecord } from '../../types';
 import type { Chat } from './useChat';
 import { replyMarks } from './normalize';
@@ -133,8 +134,8 @@ export function Messages({ chat, onQuote }: { chat: Chat; onQuote?: (text: strin
             {metrics && (
               <div className="m-meta">
                 <span>
-                  {metrics.tokPerSec !== null ? `${metrics.tokPerSec} tok/s (${metrics.tokSource})` : '— tok/s'}
-                  {' · '}
+                  {/* The meter's figure, only while it is written. */}
+                  {sending && formatLiveSpeed(metrics.tokPerSec) && `${formatLiveSpeed(metrics.tokPerSec)} · `}
                   {firstTokenLabel(metrics.ttftMs, metrics.ttftSource)}
                 </span>
               </div>
