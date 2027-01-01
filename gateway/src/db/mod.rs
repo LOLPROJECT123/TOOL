@@ -681,6 +681,8 @@ impl Database {
         crate::engine_host::settings::migrate(&conn)?;
         crate::engine_conformance::migrate(&conn)?;
         crate::engine_measure::migrate(&conn)?;
+        // Runs of outside agents: states and counts, never text (#31).
+        crate::agents::runs::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         // #117: the speed's source; NULL in old rows means it is not known.
@@ -2435,6 +2437,7 @@ mod tests {
         let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(one("SELECT model_id FROM utility_slots WHERE slot = 'draft'"), "m");
         assert!(one("SELECT sql FROM sqlite_master WHERE name = 'utility_slots'").contains("'decide'"));
+        assert_eq!(one("SELECT name FROM sqlite_master WHERE name = 'agent_runs'"), "agent_runs");
         assert_eq!(one("SELECT printf('%.2f', actual_usd) FROM spend_ledger WHERE id = 'carryover_openai'"), "1.50");
     }
 

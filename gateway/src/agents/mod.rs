@@ -2,6 +2,7 @@ pub mod channel;
 pub mod external;
 pub mod external_registry;
 pub mod file_claims;
+pub mod runs;
 pub mod sessions;
 
 #[cfg(test)]
