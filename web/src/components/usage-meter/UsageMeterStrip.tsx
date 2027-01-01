@@ -9,6 +9,7 @@ import {
   focusAfterDismiss,
   lowForNotice,
   UNAVAILABLE_MESSAGE,
+  withShownSpeed,
   type BalanceFailure,
 } from './format';
 import type { UsageMeterResponse } from './types';
@@ -86,6 +87,8 @@ interface MeterSnapshot {
   error: string | null;
   errorStatus: number | null;
   loaded: boolean;
+  /** How many replies had ended when these figures were asked for. */
+  replies: number;
 }
 
 export function UsageMeterStrip({
@@ -113,6 +116,15 @@ export function UsageMeterStrip({
   const dirtyWhileHiddenRef = useRef(false);
   const prevSendingRef = useRef(sending);
   const mountedRef = useRef(true);
+  // Counts the replies that ended: figures read before that are of an earlier one.
+  const [turn, setTurn] = useState({ sending, replies: 0 });
+  if (turn.sending !== sending) setTurn({ sending, replies: sending ? turn.replies : turn.replies + 1 });
+  const repliesRef = useRef(0);
+
+  // Before the effects that fetch.
+  useEffect(() => {
+    repliesRef.current = turn.replies;
+  }, [turn.replies]);
 
   useEffect(() => {
     activeChatRef.current = chatId;
@@ -139,10 +151,11 @@ export function UsageMeterStrip({
 
     inFlightRef.current = true;
     dirtyWhileHiddenRef.current = false;
+    const replies = repliesRef.current;
     fetchUsageMeter(sid)
       .then((res) => {
         if (!mountedRef.current || activeChatRef.current !== sid) return;
-        setSnapshot({ sid, data: res, error: null, errorStatus: null, loaded: true });
+        setSnapshot({ sid, data: res, error: null, errorStatus: null, loaded: true, replies });
       })
       .catch((err) => {
         if (!mountedRef.current) return;
@@ -163,6 +176,7 @@ export function UsageMeterStrip({
           error: message,
           errorStatus: status,
           loaded: true,
+          replies: prev && prev.sid === sid ? prev.replies : replies,
         }));
       })
       .finally(() => {
@@ -232,7 +246,13 @@ export function UsageMeterStrip({
   const errorStatus = sameSession ? snapshot.errorStatus : null;
   const loading = !sameSession || !snapshot.loaded;
 
-  const summary = compactSummary(data, { selectedModel, selectedProvider }, { sending, liveTokPerSec });
+  const shown = withShownSpeed(data, {
+    sending,
+    readSinceReply: sameSession && snapshot.replies === turn.replies,
+    selectedModel,
+    selectedProvider,
+  });
+  const summary = compactSummary(shown.data, { selectedModel, selectedProvider }, { sending, liveTokPerSec });
   const note = sayUnknownContext ? contextUnknownText(data, { selectedModel, selectedProvider }) : null;
   // One short word after a failed read: it must fit at 320px with large text.
   // Not "No usage", which would claim that nothing was used.
@@ -291,7 +311,8 @@ export function UsageMeterStrip({
       {open && (
         <UsageMeterDetails
           mode={mode}
-          data={data}
+          data={shown.data}
+          speedNote={shown.speedNote}
           loading={loading}
           error={error}
           errorStatus={errorStatus}

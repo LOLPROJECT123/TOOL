@@ -55,7 +55,21 @@ the context view records no more after that.
   true`). If you have just picked another model, its context is not known yet,
   and a screen should show it as unknown.
 - `speed.last_reply` is exact only when the reply's token counts were
-  reported. Speed while a reply is being written is not part of this.
+  reported. This route gives no speed for a reply while it is being written.
+
+### The speed on screen
+
+While a reply is written, desktop and phone show an estimate that the page
+counts itself: from the first words, not from the request, at about four bytes
+a token, marked "live est.". The line under the reply shows the same figure
+and, apart from it, how long the first words took. There is no live figure for
+a reply picked up again, for one that arrives in one piece, or before enough
+text has come.
+
+The meter leaves out the last reply's speed while a reply is being written,
+after it ends until the figures have been read again, and when another model is
+selected. The details say which of these it is, or "Not measured" when no speed
+was measured.
 
 ### The engine's own timings
 

@@ -55,6 +55,8 @@ export interface UsageMeterDetailsProps {
   errorStatus: number | null;
   selectedModel?: string;
   selectedProvider?: string;
+  /** Why no speed of a last reply is given, when it is not that it was not measured. */
+  speedNote?: string | null;
   triggerRef?: RefObject<HTMLButtonElement | null>;
   onRetry: () => void;
   /** A balance for this provider was saved or cleared. */
@@ -639,6 +641,7 @@ function MeterContent({
   errorStatus,
   selectedModel,
   selectedProvider,
+  speedNote,
   onRetry,
   onUpdated,
   writeFailure,
@@ -819,7 +822,7 @@ function MeterContent({
             <div className="um-row-card">
               <div className="um-row-top">
                 <span className="um-row-title">Last reply</span>
-                <span className="um-mono um-row-value">{formatSpeed(speed)}</span>
+                <span className="um-mono um-row-value">{speedNote ?? (isKnown(speed) ? formatSpeed(speed) : 'Not measured')}</span>
               </div>
               <MetaLine value={speed} />
             </div>

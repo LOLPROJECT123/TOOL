@@ -6,6 +6,7 @@ import { useChatQueue, type SendMode } from '../../components/ChatQueue';
 import { UNCONFIRMED_ADD } from '../../components/coreHelpers';
 import { addUnsaved, unsavedWhy, type UnsavedReply } from '../../components/unsavedReply';
 import { useSlashCommands, type BranchResult } from '../../components/CommandMenu';
+import { liveSpeedCounter } from '../../components/usage-meter/liveSpeed.ts';
 import { nextModel } from '../../components/autocompact/command.ts';
 import { PIN_FOUND, NOW_AUTOMATIC, NO_LONGER_AUTOMATIC, PIN_REMOVED, TIGHTENED, autoChats, pickAutomatic, until, type AutoChange } from '../../components/autoModel';
 import { levelName, refusalHint } from '../../components/privacyLevel';
@@ -71,8 +72,8 @@ interface Live {
 }
 
 export interface LiveMetrics {
+  /** Counted by this page since the first words (liveSpeed.ts). */
   tokPerSec: number | null;
-  tokSource: 'measured' | 'reported' | 'estimated';
   ttftMs: number | null;
   ttftSource?: string;
 }
@@ -674,7 +675,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
     const decoder = new TextDecoder();
     const live: Live = { chat: runSessionRef.current, text: '' };
     liveRef.current = live;
-    let chunks = 0;
+    const speed = liveSpeedCounter(reattached);
     let firstAt: number | null = null;
     let outcome: 'done' | 'cancelled' | 'error' | null = null;
     const onFrame = ({ event, data }: Frame) => {
@@ -689,17 +690,15 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
         const partial = payload.run && typeof payload.run === 'object' ? payload.run.partial_text : undefined;
         live.text = typeof partial === 'string' ? partial : '';
         setStreamingText(live.text);
+        speed.lose();
+        setMetrics((now) => now && { ...now, tokPerSec: null });
       } else if (event === 'delta') {
         const delta = typeof payload.delta === 'string' ? payload.delta : '';
         if (!delta) return;
         if (firstAt === null) firstAt = performance.now();
-        chunks += 1;
         live.text += delta;
         setStreamingText(live.text);
-        const elapsed = Math.max((performance.now() - started) / 1000, 0.05);
         const ttftSource = typeof payload.ttft_source === 'string' ? payload.ttft_source : undefined;
-        const tokSource =
-          payload.tok_per_sec_source === 'measured' ? 'measured' : payload.tok_per_sec_source === 'reported' ? 'reported' : 'estimated';
         const ttft =
           typeof payload.ttft_ms === 'number'
             ? Math.round(payload.ttft_ms)
@@ -707,9 +706,7 @@ export function useChat({ chatId, chatPrivacy, setChatId, reachable, onListChang
               ? Math.round(firstAt - started)
               : null;
         setMetrics({
-          // After re-attaching, missed text arrives in one burst: no honest tok/s.
-          tokPerSec: reattached ? null : Number((chunks / elapsed).toFixed(1)),
-          tokSource,
+          tokPerSec: speed.add(delta, ttftSource, performance.now()),
           ttftMs: ttft,
           ttftSource,
         });

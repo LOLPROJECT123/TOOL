@@ -175,6 +175,7 @@ export function Composer({ chat, chatId, onSettings, active, openVoice, above, b
         selectedModel={chat.autoOn ? chat.picked?.model_id : chat.selected.model_id}
         selectedProvider={chat.autoOn ? chat.picked?.provider : chat.selected.provider}
         sending={sending}
+        liveTokPerSec={chat.metrics?.tokPerSec}
         refreshKey={chat.events.length}
       />
       {above}

@@ -33,6 +33,7 @@ import {
 import { AIRPLANE_BADGE, AIRPLANE_WORDS, TREATED_AS_ON, airplaneOf, type AirplaneState } from './components/airplane';
 import { AirplaneSwitch } from './components/AirplaneSwitch';
 import { DesktopMeter } from './components/DesktopMeter';
+import { formatLiveSpeed, liveSpeedCounter } from './components/usage-meter/liveSpeed.ts';
 import { replyCost } from './components/meterText';
 import { shortenedMarks } from './components/shortened';
 import { EngineList, HardwareFacts } from './components/HardwareFacts';
@@ -293,8 +294,8 @@ export default function App() {
   const [unsaved, setUnsaved] = useState<UnsavedReply[]>([]);
   const unsavedCount = useRef(0);
   const [streamMetrics, setStreamMetrics] = useState<{
+    /** Counted by this page since the first words (liveSpeed.ts). */
     tokPerSec: number | null;
-    tokSource: 'measured' | 'reported' | 'estimated';
     ttftMs: number | null;
     ttftSource?: string;
   } | null>(null);
@@ -950,7 +951,7 @@ export default function App() {
     let buffer = '';
     let currentEvent = 'message';
     let accText = '';
-    let chunkCount = 0;
+    const speed = liveSpeedCounter(reattached);
     let firstTokenAt: number | null = null;
     let outcome: 'done' | 'cancelled' | 'error' | null = null;
 
@@ -988,6 +989,8 @@ export default function App() {
         // Missed frames are gone: show what the gateway has so far instead.
         accText = payload.run?.partial_text ?? '';
         setStreamingText(accText);
+        speed.lose();
+        setStreamMetrics((now) => now && { ...now, tokPerSec: null });
       } else if (currentEvent === 'snapshot') {
         runId = payload.run?.epoch;
       } else if (currentEvent === 'meta') {
@@ -997,17 +1000,9 @@ export default function App() {
         const delta: string = payload.delta ?? '';
         if (!delta) return;
         if (firstTokenAt === null) firstTokenAt = performance.now();
-        chunkCount += 1;
         accText += delta;
         setStreamingText(accText);
-        const elapsedSec = Math.max((performance.now() - reqStart) / 1000, 0.05);
         const ttftSource = typeof payload.ttft_source === 'string' ? payload.ttft_source : undefined;
-        const tokSource: 'measured' | 'reported' | 'estimated' =
-          payload.tok_per_sec_source === 'measured'
-            ? 'measured'
-            : payload.tok_per_sec_source === 'reported'
-              ? 'reported'
-              : 'estimated';
         const ttftVal =
           typeof payload.ttft_ms === 'number'
             ? Math.round(payload.ttft_ms)
@@ -1015,9 +1010,7 @@ export default function App() {
               ? Math.round(firstTokenAt - reqStart)
               : null;
         setStreamMetrics({
-          // After re-attaching, missed text arrives in one burst: no honest tok/s.
-          tokPerSec: reattached ? null : Number((chunkCount / elapsedSec).toFixed(1)),
-          tokSource,
+          tokPerSec: speed.add(delta, ttftSource, performance.now()),
           ttftMs: ttftVal,
           ttftSource,
         });
@@ -2007,10 +2000,8 @@ export default function App() {
                     {streamMetrics && (
                       <div className="msg-foot">
                         <span className="metrics-chip">
-                          {streamMetrics.tokPerSec !== null
-                            ? `${streamMetrics.tokPerSec} tok/s (${streamMetrics.tokSource})`
-                            : '— tok/s'}
-                          {' · '}
+                          {/* The meter's figure, only while it is written. */}
+                          {sending && formatLiveSpeed(streamMetrics.tokPerSec) && `${formatLiveSpeed(streamMetrics.tokPerSec)} · `}
                           {firstTokenLabel(streamMetrics.ttftMs, streamMetrics.ttftSource)}
                         </span>
                       </div>
@@ -2059,6 +2050,7 @@ export default function App() {
                 selectedModel={autoOn ? pickHere?.model_id : selectedModel.model_id}
                 selectedProvider={autoOn ? pickHere?.provider : selectedModel.provider}
                 sending={sending}
+                liveTokPerSec={streamMetrics?.tokPerSec}
                 refreshKey={events.length}
               />
               <div className="context-meter">
