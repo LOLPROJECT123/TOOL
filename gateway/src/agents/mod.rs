@@ -1,3 +1,4 @@
+pub mod channel;
 pub mod external;
 pub mod external_registry;
 pub mod file_claims;
