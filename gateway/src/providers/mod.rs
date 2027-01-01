@@ -1,4 +1,5 @@
 pub mod cache_usage;
+pub mod embeddings;
 pub mod engine_timings;
 pub mod keychain;
 pub mod model_origin;
