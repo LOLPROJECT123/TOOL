@@ -30,6 +30,7 @@ interface VoiceGateVerdict {
   allowed: boolean;
   license_status: LicenseStatus;
   blockers: string[];
+  flags_unchecked?: boolean;
 }
 
 interface VoiceGateReport {
@@ -70,6 +71,8 @@ function isVoiceGateReport(body: unknown): boolean {
     return (
       typeof v.id === 'string' &&
       (v.display_name === undefined || typeof v.display_name === 'string') &&
+      (v.license === undefined || typeof v.license === 'string') &&
+      (v.flags_unchecked === undefined || typeof v.flags_unchecked === 'boolean') &&
       isLicenseStatus(v.license_status) &&
       typeof v.allowed === 'boolean' &&
       Array.isArray(v.blockers) &&
@@ -235,8 +238,9 @@ export const VoiceSettingsPanel: React.FC = () => {
             const reasons = v.blockers.map(blockerLabel).join(', ');
             return (
               <li key={v.id} style={{ marginTop: 2 }}>
-                <strong>{name}</strong> — {v.allowed ? 'Allowed' : reasons || 'Blocked'} (License:{' '}
-                {v.license_status})
+                <strong>{name}</strong> — Licence as listed by TOOL, not checked: {v.license || 'unknown'}.
+                {reasons && ` ${reasons}.`}
+                {v.flags_unchecked && ' Command flags not checked against a real install.'}
               </li>
             );
           })}

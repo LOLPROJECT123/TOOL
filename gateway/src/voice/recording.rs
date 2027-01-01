@@ -356,6 +356,7 @@ pub(crate) fn evaluate_voice_gate_report(
                 "allowed": verdict.allowed,
                 "license_status": license_status_str(verdict.license_status),
                 "blockers": blockers,
+                "flags_unchecked": p.notes.ends_with(super::FLAGS_UNCHECKED),
             })
         })
         .collect();

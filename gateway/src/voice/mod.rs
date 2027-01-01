@@ -204,6 +204,10 @@ impl VoiceSttProvider for WhisperCppStt {
     }
 }
 
+/// Ends the notes of an engine that TOOL starts with flags nobody has tried.
+pub(crate) const FLAGS_UNCHECKED: &str =
+    "Command-line flags not yet checked against a real install.";
+
 pub struct PhononTts;
 impl VoiceTtsProvider for PhononTts {
     fn info(&self) -> VoiceProviderInfo {
@@ -215,7 +219,7 @@ impl VoiceTtsProvider for PhononTts {
             binary_name: "phonon".into(),
             offline_capable: true,
             installed: probe_bin("phonon"),
-            notes: "Local neural TTS. Command-line flags not yet checked against a real install.".into(),
+            notes: format!("Local neural TTS. {FLAGS_UNCHECKED}"),
         }
     }
 }
@@ -231,7 +235,7 @@ impl VoiceTtsProvider for SupertonicTts {
             binary_name: "supertonic".into(),
             offline_capable: true,
             installed: probe_bin("supertonic"),
-            notes: "CPU/ONNX offline TTS. Command-line flags not yet checked against a real install.".into(),
+            notes: format!("CPU/ONNX offline TTS. {FLAGS_UNCHECKED}"),
         }
     }
 }

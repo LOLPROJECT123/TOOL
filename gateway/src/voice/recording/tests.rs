@@ -643,6 +643,21 @@ fn voice_gate_serializes_all_license_statuses_and_blockers() {
     assert_eq!(ok_report["verdicts"][0]["blockers"], serde_json::json!([]));
 }
 
+#[test]
+fn voice_gate_says_which_engines_have_unchecked_flags() {
+    use super::super::{SupertonicTts, VoiceRole, VoiceTtsProvider};
+
+    // PhononTts and SupertonicTts probe a program, so only the notes are taken
+    // from one and the rest is a stand-in.
+    let mut unchecked = provider("supertonic_tts", VoiceRole::Tts, "MIT", true, true);
+    unchecked.notes = format!("CPU/ONNX offline TTS. {}", super::super::FLAGS_UNCHECKED);
+    let checked = provider("whisper_cpp", VoiceRole::Stt, "MIT", true, true);
+    let report =
+        evaluate_voice_gate_report(&[unchecked, checked], &VoiceSettings::default(), false);
+    assert_eq!(report["verdicts"][0]["flags_unchecked"], true);
+    assert_eq!(report["verdicts"][1]["flags_unchecked"], false);
+}
+
 #[tokio::test]
 async fn voice_gate_route_returns_schema_and_respects_owner_only() {
     use super::super::VoiceRole;

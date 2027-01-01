@@ -49,12 +49,15 @@ export function useDictation({ chat, active, openVoice, box, onAdded, mic: given
 
   const add = (text: string) => {
     const field = box.current;
-    caret.current = {
-      typing:
-        field && document.activeElement === field
-          ? [field.selectionStart, field.selectionEnd, field.value.length]
-          : null,
-    };
+    // Text that arrives after Home was left takes no focus.
+    caret.current = !active
+      ? null
+      : {
+          typing:
+            field && document.activeElement === field
+              ? [field.selectionStart, field.selectionEnd, field.value.length]
+              : null,
+        };
     chat.addToDraft(text);
     onAdded?.();
   };
@@ -74,10 +77,18 @@ export function useDictation({ chat, active, openVoice, box, onAdded, mic: given
   });
   const { phase, seconds, problem, models, model, setPicked, discard } = recorder;
 
+  // Read on leaving Home only: a write that fails later stays, to be tried again.
+  const phaseNow = useRef(phase);
+  useEffect(() => {
+    phaseNow.current = phase;
+  }, [phase]);
+
   useEffect(() => {
     if (active) return;
     void Promise.resolve().then(() => {
-      discard();
+      // A recording already sent to be written down goes on: its text belongs in
+      // the draft. The microphone and a recording not sent are let go.
+      if (phaseNow.current !== 'writing') discard();
       setNotice(null);
       setChoose(false);
     });
