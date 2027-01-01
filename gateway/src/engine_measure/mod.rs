@@ -16,6 +16,26 @@ mod run;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+
+    /// Figures are bound to the vision file too, and B is started with A's.
+    #[test]
+    fn the_vision_file_is_one_of_the_choices_figures_are_bound_to() {
+        let with = StartRequest { vision_sha256: Some("a".into()), ..Default::default() };
+        let other = StartRequest { vision_sha256: Some("b".into()), ..Default::default() };
+        let without = StartRequest::default();
+        // As a measurement from before vision files was stored.
+        let old: Saved = serde_json::from_str("{}").unwrap();
+        assert!(effective(&old) == effective(&choices(&without)));
+        assert!(effective(&old) != effective(&choices(&with)));
+        assert!(effective(&choices(&with)) != effective(&choices(&other)));
+        let mut b = StartRequest { parallel: Some(2), ..Default::default() };
+        choices(&with).apply_to(&mut b);
+        assert_eq!(b.vision_sha256.as_deref(), Some("a"));
+    }
+}
 
 pub(crate) use store::migrate;
 
@@ -118,6 +138,7 @@ fn choices(req: &StartRequest) -> Saved {
         top_p: req.top_p,
         min_p: req.min_p,
         repeat_penalty: req.repeat_penalty,
+        vision_sha256: req.vision_sha256.clone(),
     }
 }
 
@@ -150,6 +171,7 @@ fn setting_name(field: &str) -> &str {
         "top_p" => "Top-p",
         "min_p" => "Min-p",
         "repeat_penalty" => "Repeat penalty",
+        "vision_sha256" => "Vision file",
         other => other,
     }
 }

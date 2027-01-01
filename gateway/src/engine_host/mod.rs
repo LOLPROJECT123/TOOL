@@ -12,6 +12,7 @@
 //! * `server_log.rs`: the server's JSON log, the port it names, and the
 //!   layers it put on the graphics card.
 //! * `settings.rs`: load settings saved per model file.
+//! * `vision.rs`: the vision file beside a model file.
 //!
 //! A program that can log as JSON picks its own port. Nothing is sent to it
 //! before it has named the port.
@@ -23,6 +24,7 @@ mod process;
 mod program;
 mod server_log;
 pub(crate) mod settings;
+mod vision;
 #[cfg(test)]
 mod gone_tests;
 #[cfg(test)]
@@ -115,6 +117,10 @@ pub struct RunInfo {
     /// part of the status answer.
     #[serde(skip)]
     file_sha256: String,
+    /// The vision file it was given. Whether the server takes pictures is what
+    /// it reports, in `Metrics::vision`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<vision::VisionRun>,
 }
 
 struct Live {
@@ -173,6 +179,9 @@ struct Shared {
     /// How often the model file was hashed for a start.
     #[cfg(test)]
     hashed: std::sync::atomic::AtomicU32,
+    /// Run once the next vision file has been checked.
+    #[cfg(test)]
+    after_vision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 const STUCK: &str = "TOOL could not end the server process, so it will not start another. Press Stop to try again, or restart TOOL.";
@@ -262,6 +271,18 @@ fn clean_output(raw: &str, key: &str) -> String {
     text[at..].to_string()
 }
 
+/// Is the vision file this start names still beside its model file? Asked
+/// before a running server is stopped for it; the start itself checks it again.
+fn vision_still_there(db: &Database, req: &StartRequest) -> Result<(), Refusal> {
+    let Some(wanted) = &req.vision_sha256 else { return Ok(()) };
+    let records = db
+        .list_model_files()
+        .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the model file records."))?;
+    // A model file TOOL no longer knows is refused by the start itself.
+    let Some(model) = records.iter().find(|r| model_id_of(&r.path) == req.model_id) else { return Ok(()) };
+    vision::pick(&records, Path::new(&model.path), wanted).map(|_| ())
+}
+
 /// A model file TOOL has recorded, named by a hash of its path.
 pub fn model_id_of(path: &str) -> String {
     sha256_hex(path)
@@ -347,6 +368,8 @@ struct Attempt {
     /// The model file as it was when it was last hashed and found usable, and
     /// the hash it had then.
     checked: Option<(Stamp, String)>,
+    /// The same for the vision file.
+    checked_vision: Option<(Stamp, String)>,
 }
 
 /// Did the server say that it could not have its port?
@@ -414,6 +437,8 @@ pub struct Metrics {
     /// Layers on the graphics card and in the model, as the server's log said.
     pub layers_on_gpu: Option<u32>,
     pub layers_total: Option<u32>,
+    /// Whether the server says it takes pictures.
+    pub vision: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -449,6 +474,8 @@ pub struct ModelOption {
     pub usable: bool,
     /// Why it is not offered, beyond its status.
     pub note: Option<&'static str>,
+    /// The vision files recorded beside it.
+    pub vision_files: Vec<vision::VisionOption>,
 }
 
 #[derive(Debug, Serialize)]
@@ -468,8 +495,14 @@ fn refuse(code: StatusCode, why: impl Into<String>) -> Refusal {
     (code, why.into())
 }
 
+const MODEL_FILE: &str = "The model file";
+
 fn blocked(status: &str, detail: &str) -> Refusal {
-    refuse(StatusCode::CONFLICT, format!("The model file failed its integrity check ({status}). {detail}"))
+    blocked_file(MODEL_FILE, status, detail)
+}
+
+fn blocked_file(what: &str, status: &str, detail: &str) -> Refusal {
+    refuse(StatusCode::CONFLICT, format!("{what} failed its integrity check ({status}). {detail}"))
 }
 
 impl Host {
@@ -493,6 +526,8 @@ impl Host {
             spawned: Mutex::default(),
             #[cfg(test)]
             hashed: Default::default(),
+            #[cfg(test)]
+            after_vision: Mutex::default(),
         });
         let mut r = registry().lock().unwrap();
         r.retain(|w| w.strong_count() > 0);
@@ -546,9 +581,9 @@ impl Host {
                 option
             })
             .collect();
-        let models = db
-            .list_model_files()?
-            .into_iter()
+        let records = db.list_model_files()?;
+        let models = records
+            .iter()
             .map(|r| {
                 let split = program::split_name(&r.file_name)
                     || matches!(program::split_count(Path::new(&r.path)), Ok(Some(n)) if n > 1);
@@ -558,8 +593,9 @@ impl Host {
                     id: model_id_of(&r.path),
                     usable: !split && !gone && !model_integrity::is_blocking(&r.status),
                     note: split.then_some(SPLIT).or(gone.then_some(GONE)),
-                    name: r.file_name,
-                    status: r.status,
+                    name: r.file_name.clone(),
+                    status: r.status.clone(),
+                    vision_files: vision::options(&records, Path::new(&r.path)),
                 }
             })
             .collect();
@@ -574,10 +610,16 @@ impl Host {
         free_port()
     }
 
-    /// The integrity check of the model file. A repeat does not hash it again
-    /// while the system says it is the same file, untouched. Returns the hash
-    /// the check saw.
-    fn check_model(&self, db: &Database, path: &Path, checked: &mut Option<(Stamp, String)>) -> Result<String, Refusal> {
+    /// The integrity check of a file the server is given, called `what` in
+    /// messages. A repeat does not hash it again while the system says it is the
+    /// same file, untouched. Returns the hash the check saw.
+    fn check_file(
+        &self,
+        db: &Database,
+        path: &Path,
+        what: &str,
+        checked: &mut Option<(Stamp, String)>,
+    ) -> Result<String, Refusal> {
         for _ in 0..3 {
             // Taken before the hash, so a change during it shows.
             let now = stamp_of(path);
@@ -589,14 +631,14 @@ impl Host {
             #[cfg(test)]
             self.shared.hashed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let seen = model_integrity::observe(db, path)
-                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "The model file could not be read, so it was not checked."))?;
+                .map_err(|_| refuse(StatusCode::BAD_REQUEST, format!("{what} could not be read, so it was not checked.")))?;
             if model_integrity::is_blocking(&seen.status) {
-                return Err(blocked(&seen.status, &seen.detail));
+                return Err(blocked_file(what, &seen.status, &seen.detail));
             }
             let Some(now) = now else { return Ok(seen.sha256) };
             *checked = Some((now, seen.sha256));
         }
-        Err(refuse(StatusCode::CONFLICT, "The model file kept changing while it was checked, so it was not started."))
+        Err(refuse(StatusCode::CONFLICT, format!("{what} kept changing while it was checked, so it was not started.")))
     }
 
     /// Every check, then the spawn. Blocking; the integrity check hashes the
@@ -618,11 +660,11 @@ impl Host {
         if !self.found(data_dir).0.contains(&program) {
             return Err(refuse(bad, "That is not one of the llama-server programs found on this computer."));
         }
-        let record = db
-            .list_model_files()
-            .map_err(|_| refuse(failed, "Could not read the model file records."))?
-            .into_iter()
+        let records = db.list_model_files().map_err(|_| refuse(failed, "Could not read the model file records."))?;
+        let record = records
+            .iter()
             .find(|r| model_id_of(&r.path) == req.model_id)
+            .cloned()
             .ok_or_else(|| refuse(bad, "TOOL does not know that model file."))?;
         if model_integrity::is_blocking(&record.status) {
             return Err(blocked(&record.status, &record.detail));
@@ -660,7 +702,29 @@ impl Host {
 
         // Last, so as little time as possible passes before the start.
         let path = Path::new(&record.path);
-        let file_sha256 = self.check_model(db, path, &mut attempt.checked)?;
+        // The vision file first: the model's check is the longer one.
+        let vision = match &req.vision_sha256 {
+            Some(wanted) => {
+                let picked = vision::pick(&records, path, wanted)?;
+                let file = Path::new(&picked.path);
+                let before = stamp_of(file);
+                let seen = self.check_file(db, file, vision::WHAT, &mut attempt.checked_vision)?;
+                if seen != *wanted {
+                    return Err(refuse(StatusCode::CONFLICT, VISION_CHANGED));
+                }
+                let arguments = program::vision_arguments(&help, &picked.path).map_err(|e| refuse(bad, e))?;
+                let run = vision::VisionRun { file: picked.file_name.clone(), size: picked.size };
+                Some((file.to_path_buf(), before, arguments, run))
+            }
+            None => None,
+        };
+        #[cfg(test)]
+        if vision.is_some() {
+            if let Some(then) = self.shared.after_vision.lock().unwrap().take() {
+                then();
+            }
+        }
+        let file_sha256 = self.check_file(db, path, MODEL_FILE, &mut attempt.checked)?;
         if let Some(seen) = &req.sha256 {
             let now = db
                 .get_model_file(&record.path)
@@ -682,7 +746,19 @@ impl Host {
             .map(|now| (program.clone(), now));
         let own_port = picks_port.is_some();
         let port = if own_port { 0 } else { self.next_port().map_err(|_| refuse(failed, "No free local port."))? };
-        let arguments = program::arguments(&help, req, &record.path, &record.file_name, port).map_err(|e| refuse(bad, e))?;
+        let mut arguments =
+            program::arguments(&help, req, &record.path, &record.file_name, port).map_err(|e| refuse(bad, e))?;
+        let vision = match vision {
+            Some((file, before, added, run)) => {
+                // Still the file that was checked, also after the model's check.
+                if before.is_none() || stamp_of(&file) != before {
+                    return Err(refuse(StatusCode::CONFLICT, VISION_CHANGED));
+                }
+                arguments.args.extend(added);
+                Some(run)
+            }
+            None => None,
+        };
         let key = new_key();
         let mut env = program::host_environment(&config_home);
         env.push(("LLAMA_API_KEY".into(), key.clone()));
@@ -723,6 +799,7 @@ impl Host {
             settings: req.clone(),
             cache_ram_mib: arguments.cache_ram_mib,
             file_sha256,
+            vision,
         });
         Ok(())
     }
@@ -910,14 +987,14 @@ impl Host {
             .list_model_files()
             .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the model file records."))?;
         // A file TOOL no longer knows is refused by the start itself.
-        let Some(record) = records.into_iter().find(|r| model_id_of(&r.path) == last.model_id) else { return Ok(()) };
+        let Some(record) = records.iter().find(|r| model_id_of(&r.path) == last.model_id) else { return Ok(()) };
         if model_integrity::is_blocking(&record.status) {
             return Err(blocked(&record.status, &record.detail));
         }
         if [seen, last.sha256.as_deref()].into_iter().flatten().any(|hash| hash != record.sha256) {
             return Err(refuse(StatusCode::CONFLICT, CHANGED_SINCE_START));
         }
-        Ok(())
+        vision_still_there(db, &last)
     }
 
     /// Stop, then start again with the last choices. Every check runs again.
@@ -1063,6 +1140,10 @@ pub(crate) async fn swap(
         return Swapped::Refused(why);
     }
     let host = handle(host);
+    // A vision file that is not there is found out before anything is stopped.
+    if let Err((_, why)) = vision_still_there(&db, &req) {
+        return Swapped::Refused(why);
+    }
     let count = counter.load(Ordering::SeqCst);
     let Some((active, info, ended)) = host.halt_if(Some(count)).await else { return Swapped::Changed };
     counter.store(count + 1, Ordering::SeqCst);
@@ -1123,6 +1204,7 @@ async fn read_metrics(port: u16, has_metrics: bool) -> Metrics {
             if let Ok(v) = r.json::<serde_json::Value>().await {
                 m.context_per_slot = v["default_generation_settings"]["n_ctx"].as_u64().filter(|n| *n > 0);
                 m.slots = v["total_slots"].as_u64().filter(|n| *n > 0);
+                m.vision = v["modalities"]["vision"].as_bool();
             }
         }
     }
@@ -1299,6 +1381,12 @@ impl Host {
 
     #[allow(clippy::too_many_arguments)]
     fn report(&self, generation: u64, phase: Phase, why: String, down: Down, db: &Database, actor: &str, action: &str) {
+        let why = match down.info.as_ref().and_then(|i| i.vision.as_ref()) {
+            Some(v) if phase == Phase::Failed => {
+                format!("{why} It was started with the vision file {}. TOOL does not start it again without it.", v.file)
+            }
+            _ => why,
+        };
         {
             let mut inner = self.shared.inner.lock().unwrap();
             if current(&inner, generation) {
@@ -1334,6 +1422,7 @@ async fn options_handler(_: OwnerOnly, State(state): State<AppState>, Extension(
 }
 
 const UNREADABLE_START: &str = "TOOL could not read this start. Use only the listed fields and values.";
+const VISION_CHANGED: &str = "The vision file changed while it was checked, so the server was not started.";
 /// The page looks for "pick the file again" in it.
 const CHANGED_SINCE_START: &str =
     "The model file is not the one this server was started with. Stop the server, pick the file again and press Start.";

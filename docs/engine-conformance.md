@@ -46,8 +46,8 @@ For pictures, the two have different answers, so one word given to both does
 not pass. A server that refuses pictures, or does not answer with just the colour
 of the left half, shows "Does not work" with the reason; such an answer does not
 mean the server is broken. Where the server says it has no vision part (llama.cpp asks for
-"mmproj"), the result is "Not tested". TOOL does not load a vision part when
-it starts a server, so with such a server pictures show as not tested.
+"mmproj"), the result is "Not tested". A server TOOL starts has a vision part
+only if you picked a vision file for it (see engine-host.md).
 
 A check that fails is tried once more. If the two tries differ, the page says
 so, for example "Worked in 1 of 2 tries". A model can answer differently each

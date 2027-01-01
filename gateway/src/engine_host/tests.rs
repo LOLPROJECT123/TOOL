@@ -1834,6 +1834,9 @@ fn ending_after_the_watcher_was_waited_for_signals_nothing() {
     assert_eq!(process.signals, 0);
 }
 
+#[path = "vision_tests.rs"]
+mod vision_tests;
+
 // --- Stop and start for a comparison (#118) ---
 
 impl T {

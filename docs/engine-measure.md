@@ -63,14 +63,16 @@ In the result, a row whose ranges overlap says "No clear difference." Otherwise
 it says how much faster or slower, longer or shorter B was. Nothing is compared
 where a figure is unknown, the two used different long prompts, or something else
 used the model. **Use B** saves all of B's settings for this model file and replaces the saved
-ones, through the same route as the server panel. TOOL never presses it for
-you.
+ones, through the same route as the server panel. The saved vision file choice
+stays as it is. TOOL never presses it for you.
 
 ## Stored figures
 
 Each result is kept with the model file's SHA-256, the program and its version
-and the settings. When the running server differs in one of these, the figures
-say "Measured with another model file", "another program" or "other settings".
+and the settings, among them the vision file's SHA-256 if the server had one.
+When the running server differs in one of these, the figures say "Measured with
+another model file", "another program" or "other settings". A result from before
+vision files has none, so it does not count for a server that runs with one.
 Nothing is deleted by TOOL; **Remove** deletes one result. A measurement that was
 running when TOOL ended reads "Ended early" and has no figures.
 

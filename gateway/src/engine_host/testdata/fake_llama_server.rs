@@ -24,6 +24,7 @@ const HELP: &str = "
 --metrics
 --offline
 --api-key KEY (env: LLAMA_API_KEY)
+-mm, --mmproj FILE
 ";
 
 fn main() {
@@ -58,6 +59,9 @@ fn main() {
             }
             if mode == "nocacheram" {
                 help = help.replace("-cram, --cache-ram N", "");
+            }
+            if mode == "nommproj" {
+                help = help.replace("-mm, --mmproj FILE", "");
             }
             // As builds wrote it when it was only a switch.
             if mode == "oldflash" {
@@ -95,6 +99,11 @@ fn main() {
         println!("{}", entry("error", "error: out of memory\n"));
         eprintln!("a warning beside the log");
         std::process::exit(3);
+    }
+    let pictures = args.iter().any(|a| a == "--mmproj");
+    if mode == "mmprojfails" && pictures {
+        eprintln!("error: failed to load the vision model");
+        std::process::exit(5);
     }
     // As llama-server says it, with no other program on the port.
     if mode == "cantbind" {
@@ -134,7 +143,7 @@ fn main() {
             let _ = std::fs::write(dir.join("hit"), "");
         }
         let (dir, mode, key) = (dir.clone(), mode.clone(), key.clone());
-        std::thread::spawn(move || answer(conn, &dir, &mode, &key));
+        std::thread::spawn(move || answer(conn, &dir, &mode, &key, pictures));
     }
 }
 
@@ -226,7 +235,7 @@ fn publish(path: &Path, text: &str) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
-fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str) {
+fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str, pictures: bool) {
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
     let (head, length) = loop {
@@ -256,11 +265,15 @@ fn answer(mut conn: TcpStream, dir: &Path, mode: &str, key: &str) {
     let (status, extra, reply) = match path.as_str() {
         "/health" if mode == "hang" => ("503 Service Unavailable", String::new(), "{}".to_string()),
         "/health" => ("200 OK", String::new(), "{}".to_string()),
-        "/props" if mode == "openkey" || (keyed && mode != "wrongkey") => (
-            "200 OK",
-            String::new(),
-            r#"{"default_generation_settings":{"n_ctx":4096},"total_slots":2}"#.to_string(),
-        ),
+        "/props" if mode == "openkey" || (keyed && mode != "wrongkey") => {
+            // A build that says nothing about pictures, or that it takes none.
+            let modalities = match mode {
+                "silentvision" => String::new(),
+                _ => format!(r#","modalities":{{"vision":{}}}"#, pictures && mode != "novision"),
+            };
+            let text = format!(r#"{{"default_generation_settings":{{"n_ctx":4096}},"total_slots":2{modalities}}}"#);
+            ("200 OK", String::new(), text)
+        }
         "/metrics" if keyed => {
             let mut text = "llamacpp:predicted_tokens_seconds 12.5\n".to_string();
             if mode == "layers" {

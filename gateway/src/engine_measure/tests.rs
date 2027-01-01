@@ -179,7 +179,8 @@ impl T {
     }
 
     fn sha(&self) -> String {
-        self.state.db.list_model_files().unwrap()[0].sha256.clone()
+        let files = self.state.db.list_model_files().unwrap();
+        files.iter().find(|f| f.file_name == "tiny-q4.gguf").unwrap().sha256.clone()
     }
 
     async fn get(&self) -> Value {
@@ -818,6 +819,54 @@ async fn the_owners_stop_while_the_old_settings_come_back_stands() {
     assert!(result["note"].as_str().unwrap().contains("so TOOL left it as it is"), "{result}");
     assert_eq!(t.host.status().await.state, Phase::Stopped);
     assert_eq!(t.starts().len(), 3);
+}
+
+/// The setup, its server started again with a vision file, which is returned.
+async fn setup_with_vision() -> (T, PathBuf) {
+    let t = setup().await;
+    let vision = t.model.with_file_name("vision-mmproj.gguf");
+    std::fs::write(&vision, build_test_gguf(Some("{{ vision }}"), &[])).unwrap();
+    let sha = model_integrity::observe(&t.state.db, &vision).unwrap().sha256;
+    let mut req = t.request();
+    req.vision_sha256 = Some(sha);
+    t.restart_as(req).await;
+    (t, vision)
+}
+
+#[tokio::test]
+async fn a_vision_file_gone_before_the_change_leaves_the_server_and_says_so() {
+    let (t, vision) = setup_with_vision().await;
+    let count = crate::engine_host::start_count(Some(&t.host));
+    t.file("hold", "");
+    t.begin(Some(json!({ "parallel": 2 }))).await;
+    t.until_step("warm-up").await;
+    std::fs::remove_file(&vision).unwrap();
+    std::fs::remove_file(t.bin.join("hold")).unwrap();
+    let result = t.finished().await;
+    assert_eq!(result["state"], "failed", "{result}");
+    let note = result["note"].as_str().unwrap();
+    assert!(note.starts_with("The comparison was not made and nothing was stopped:"), "{note}");
+    assert!(!note.contains("could not go back"), "{note}");
+    assert_eq!(spread(&result, 0, "long_write").3, 3);
+    assert_eq!(crate::engine_host::start_count(Some(&t.host)), count, "the server was stopped or started");
+    assert_eq!(t.host.status().await.state, Phase::Ready);
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_vision_file_gone_while_b_is_measured_says_what_still_runs() {
+    let (t, vision) = setup_with_vision().await;
+    t.file("hold-b", "");
+    t.begin(Some(json!({ "parallel": 2 }))).await;
+    t.until_step("Measuring B").await;
+    std::fs::remove_file(&vision).unwrap();
+    std::fs::remove_file(t.bin.join("hold-b")).unwrap();
+    let result = t.finished().await;
+    assert_eq!(result["state"], "not_restored", "{result}");
+    let note = result["note"].as_str().unwrap();
+    assert!(note.ends_with("It still runs with the changed setting."), "{note}");
+    assert_eq!(t.host.status().await.state, Phase::Ready);
+    t.host.stop(&t.state.db, "owner").await;
 }
 
 #[tokio::test]

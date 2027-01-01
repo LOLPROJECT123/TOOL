@@ -5,7 +5,13 @@ import {
   changes,
   EMPTY_SETTINGS,
   errorText,
+  fileSize,
   isReady,
+  picturesText,
+  NO_PICTURES_IN_CHAT,
+  VISION_GONE,
+  visionChange,
+  visionName,
   layersText,
   focusIfUntouched,
   modelSettingsStore,
@@ -17,6 +23,7 @@ import {
   toSettings,
   valueLine,
   type SettingsForm,
+  type VisionFile,
 } from './engineSettings';
 import { statusLabel } from './modelIntegrity';
 
@@ -36,6 +43,7 @@ interface Status {
     model_name: string;
     cache_ram_mib: number | null;
     settings: { model_id: string };
+    vision?: { file: string; size: number } | null;
   } | null;
   metrics: {
     context_per_slot: number | null;
@@ -45,6 +53,7 @@ interface Status {
     prompt_tokens_per_second: number | null;
     layers_on_gpu: number | null;
     layers_total: number | null;
+    vision?: boolean | null;
   };
   can_stop: boolean;
   can_restart: boolean;
@@ -52,7 +61,14 @@ interface Status {
 
 interface Options {
   programs: { path: string; version: string | null; cache_ram: boolean | null; sampling?: string[] | null }[];
-  models: { id: string; name: string; status: string; usable: boolean; note: string | null }[];
+  models: {
+    id: string;
+    name: string;
+    status: string;
+    usable: boolean;
+    note: string | null;
+    vision_files?: VisionFile[];
+  }[];
   hidden_programs: number;
 }
 
@@ -192,7 +208,7 @@ export function EngineHostPanel() {
   const [stopping, setStopping] = useState(false);
   const [store] = useState(() => modelSettingsStore());
   const view = useSyncExternalStore(store.subscribe, store.get);
-  const { model, typed, stored, error } = view;
+  const { model, typed, vision, stored, error } = view;
   const valueList = useRef<HTMLUListElement>(null);
   const page = useRef(new AbortController());
   useEffect(() => {
@@ -232,7 +248,11 @@ export function EngineHostPanel() {
   const blocked = picked && !picked.usable ? (picked.note ?? statusLabel(picked.status)) : null;
   const saving = view.saving.includes(model);
   const start = () =>
-    void post('start', { program, model_id: model, ...toSettings(typed), sha256: stored?.sha256 ?? null }, model);
+    void post(
+      'start',
+      { program, model_id: model, ...toSettings(typed), sha256: stored?.sha256 ?? null, vision_sha256: vision || null },
+      model,
+    );
   const restart = () => {
     const running = status?.run?.settings.model_id ?? null;
     void post('restart', { sha256: stored && running === stored.model ? stored.sha256 : null }, running);
@@ -284,7 +304,10 @@ export function EngineHostPanel() {
   // What the picked program's help lists; null or missing: not known.
   const listed = options.programs.find((p) => p.path === program)?.sampling;
   const next = toSettings(typed);
+  const visionFiles = picked?.vision_files ?? [];
+  const visionLine = stored ? visionChange(stored.saved_vision ?? '', vision, visionFiles) : null;
   const changed = stored ? changes(stored.saved ?? toSettings(EMPTY_SETTINGS), next, defaults) : [];
+  if (visionLine) changed.push(visionLine);
   const metrics = status?.metrics;
   const spill = processorWarning(metrics?.layers_on_gpu, metrics?.layers_total);
   const total =
@@ -324,6 +347,13 @@ export function EngineHostPanel() {
           <div style={small}>
             {status.run.model_name} · {status.run.program} ·{' '}
             {status.run.version ? `says "${status.run.version}" (not verified)` : 'version not reported'}
+          </div>
+        )}
+        {status?.run?.vision && running && (
+          <div style={small}>
+            {unknown ? 'Pictures: not known' : picturesText(status.run.vision.file, status.metrics.vision)}
+            <br />
+            {NO_PICTURES_IN_CHAT}
           </div>
         )}
         {status?.reason && <div style={danger}>{status.reason}</div>}
@@ -397,6 +427,29 @@ export function EngineHostPanel() {
             ))}
           </select>
         </label>
+        {(visionFiles.length > 0 || vision !== '') && (
+          <label>
+            Vision file (lets the model take pictures)
+            <select style={select} disabled={!ready} value={vision} onChange={(e) => store.pickVision(e.target.value)}>
+              <option value="">Off</option>
+              {visionFiles.map((f) => (
+                <option key={f.sha256} value={f.sha256} disabled={!f.usable}>
+                  {f.name}, {fileSize(f.size)}
+                  {f.usable ? '' : ` (${statusLabel(f.status)})`}
+                </option>
+              ))}
+              {vision !== '' && !visionFiles.some((f) => f.sha256 === vision) && (
+                <option value={vision}>{VISION_GONE}</option>
+              )}
+            </select>
+          </label>
+        )}
+        {(visionFiles.length > 0 || vision !== '') && (
+          <div style={small}>
+            {NO_PICTURES_IN_CHAT} The model picker's memory estimate counts the largest vision file beside a model, whether
+            or not one is picked here.
+          </div>
+        )}
         {field('context', 'Context size in all, shared by the slots (empty: from the model)', 256, 1048576)}
         {field('parallel', 'Parallel slots (empty: 1)', 1, 16)}
         {field('gpu_layers', 'GPU layers (empty: automatic)', 0, 999)}
@@ -448,6 +501,9 @@ export function EngineHostPanel() {
           {settingTexts(next, defaults).map(([label, text]) => (
             <li key={label}>{valueLine(label, text, next, defaults)}</li>
           ))}
+          {(visionFiles.length > 0 || vision !== '') && (
+            <li>Vision file: {stored ? visionName(vision, visionFiles) : 'not known'}</li>
+          )}
         </ul>
         {view.readFailed && (
           <div role="alert" style={danger}>
