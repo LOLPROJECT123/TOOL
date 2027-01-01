@@ -267,6 +267,7 @@ pub fn routes() -> Router<crate::api::AppState> {
     Router::new()
         .route("/agents/external/adapters", get(adapters_handler))
         .route("/agents/external/adapters/probe", post(probe_handler))
+        .route("/agents/external/registry", get(registry_handler))
 }
 
 fn adapters_body(probe: Option<ProbeReport>) -> Response {
@@ -284,6 +285,23 @@ fn adapters_body(probe: Option<ProbeReport>) -> Response {
 /// Describe Pi. Never starts a process (query parameters are ignored).
 async fn adapters_handler(_owner: OwnerOnly) -> Response {
     adapters_body(None)
+}
+
+/// List all cataloged external coding-agent adapters with host availability.
+/// Availability-only: never starts a process.
+async fn registry_handler(_owner: OwnerOnly) -> Response {
+    let tier = active_sandbox_tier();
+    let adapters: Vec<_> = crate::agents::external_registry::list_adapters()
+        .into_iter()
+        .filter_map(|entry| crate::agents::external_registry::evaluate_adapter_availability(entry.id, &tier))
+        .collect();
+    Json(json!({
+        "adapters": adapters,
+        "sandbox_tier": tier,
+        "brokered_model_channel_built": false,
+        "note": "Availability catalog only: TOOL does not launch external coding agents.",
+    }))
+    .into_response()
 }
 
 /// Run the audited probe once. Owner-only POST: starting a process is not a read.

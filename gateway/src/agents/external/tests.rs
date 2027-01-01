@@ -13,6 +13,7 @@ use tower::ServiceExt;
 const ROOT: &str = "rootEXTERNALpiprobetoken0123456789abcdef";
 const ROUTE: &str = "/api/agents/external/adapters";
 const PROBE_ROUTE: &str = "/api/agents/external/adapters/probe";
+const REGISTRY_ROUTE: &str = "/api/agents/external/registry";
 
 /// Audit rows written by the probe, intent rows first (timestamps can tie,
 /// so order by kind; each test runs at most one probe per check).
@@ -428,4 +429,73 @@ async fn probe_is_refused_without_an_os_sandbox() {
     let rows = probe_rows_db(&db);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["outcome"], "not_started");
+}
+
+fn assert_registry_catalog(v: &Value) {
+    assert_eq!(v["brokered_model_channel_built"], Value::Bool(false), "{v}");
+    assert!(
+        v["note"].as_str().is_some_and(|n| n.contains("Availability catalog only")),
+        "{v}"
+    );
+    assert!(v["sandbox_tier"].is_object(), "{v}");
+    let adapters = v["adapters"].as_array().expect("adapters list");
+    let ids: Vec<&str> = adapters.iter().filter_map(|a| a["entry"]["id"].as_str()).collect();
+    assert!(ids.contains(&"pi"), "missing pi in registry: {v}");
+    assert!(ids.contains(&"zaly"), "missing zaly in registry: {v}");
+    for a in adapters {
+        assert_eq!(a["entry"]["runnable"], Value::Bool(false), "{a}");
+        assert_eq!(a["runnable"], Value::Bool(false), "{a}");
+        assert_eq!(a["entry"]["requires_brokered_model_channel"], Value::Bool(true), "{a}");
+        assert!(
+            a["reasons"].as_array().is_some_and(|r| !r.is_empty()),
+            "missing reasons: {a}"
+        );
+    }
+}
+
+/// Registry route is owner-only, lists both pi and zaly as non-runnable,
+/// spawns no probe, and leaves GET /agents/external/adapters unchanged.
+#[tokio::test]
+async fn registry_lists_pi_and_zaly_availability_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    let app = crate::api::build_router(st.clone());
+
+    let (code, v, body) = call(&app, "GET", REGISTRY_ROUTE, Some(ROOT), None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_registry_catalog(&v);
+    assert!(probe_rows(&st).is_empty(), "registry route must never run a probe");
+
+    let (code, legacy, body) = call(&app, "GET", ROUTE, Some(ROOT), None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_not_runnable(&legacy);
+    assert!(legacy["adapters"][0]["availability"]["probe"].is_null());
+}
+
+/// Registry route refuses unauthenticated callers and agent tokens both
+/// through the router and directly via OwnerOnly without middleware.
+#[tokio::test]
+async fn registry_refuses_non_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    let app = crate::api::build_router(st.clone());
+    let agent = agent_token(&app, &st).await;
+
+    let (code, _, _) = call(&app, "GET", REGISTRY_ROUTE, None, None).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    let (code, _, body) = call(&app, "GET", REGISTRY_ROUTE, Some(&agent), None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+
+    for p in [agent_principal(), helper_principal()] {
+        let as_agent = Router::new().nest("/api", routes().layer(axum::Extension(p)).with_state(st.clone()));
+        let (code, _, body) = call(&as_agent, "GET", REGISTRY_ROUTE, None, None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    let owner = Principal::Owner(OwnerPrincipal { session_id: None });
+    let as_owner = Router::new().nest("/api", routes().layer(axum::Extension(owner)).with_state(st.clone()));
+    let (code, v, body) = call(&as_owner, "GET", REGISTRY_ROUTE, None, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_registry_catalog(&v);
+    assert!(probe_rows(&st).is_empty());
 }

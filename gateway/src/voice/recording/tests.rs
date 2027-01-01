@@ -522,3 +522,198 @@ async fn only_the_owner() {
     assert!(speech.started.lock().unwrap().is_empty());
     assert_eq!(left(dir.path()), 0);
 }
+
+struct GateFake {
+    settings: VoiceSettings,
+    providers: Vec<super::super::VoiceProviderInfo>,
+}
+
+impl Speech for GateFake {
+    fn settings(&self) -> VoiceSettings {
+        self.settings.clone()
+    }
+    fn installed(&self) -> bool {
+        true
+    }
+    fn run(&self, _model: &Path, _wav: &Path) -> anyhow::Result<BoundedOutput> {
+        Ok(said(true, "unused"))
+    }
+    fn providers(&self) -> Vec<super::super::VoiceProviderInfo> {
+        self.providers.clone()
+    }
+}
+
+fn provider(
+    id: &str,
+    role: super::super::VoiceRole,
+    license: &str,
+    installed: bool,
+    offline_capable: bool,
+) -> super::super::VoiceProviderInfo {
+    super::super::VoiceProviderInfo {
+        id: id.into(),
+        display_name: id.into(),
+        role,
+        license: license.into(),
+        binary_name: id.into(),
+        offline_capable,
+        installed,
+        notes: String::new(),
+    }
+}
+
+#[test]
+fn voice_gate_serializes_all_license_statuses_and_blockers() {
+    use super::super::policy::{LicenseStatus, VoiceGateBlocker};
+    use super::super::VoiceRole;
+
+    assert_eq!(license_status_str(LicenseStatus::Allowed), "allowed");
+    assert_eq!(license_status_str(LicenseStatus::Restricted), "restricted");
+    assert_eq!(license_status_str(LicenseStatus::Unknown), "unknown");
+
+    assert_eq!(blocker_str(VoiceGateBlocker::VoiceDisabled), "voice_disabled");
+    assert_eq!(blocker_str(VoiceGateBlocker::NotInstalled), "not_installed");
+    assert_eq!(blocker_str(VoiceGateBlocker::WrongSelection), "wrong_selection");
+    assert_eq!(blocker_str(VoiceGateBlocker::OfflineRequired), "offline_required");
+    assert_eq!(blocker_str(VoiceGateBlocker::LicenseUnknown), "license_unknown");
+    assert_eq!(blocker_str(VoiceGateBlocker::LicenseRestricted), "license_restricted");
+    assert_eq!(blocker_str(VoiceGateBlocker::ProprietaryBlocked), "proprietary_blocked");
+
+    let settings = VoiceSettings {
+        enabled: false,
+        stt_provider_id: "whisper_cpp".into(),
+        tts_provider_id: "piper".into(),
+        offline_only: false,
+    };
+    let providers = vec![
+        provider("cloud_stt", VoiceRole::Stt, "Proprietary", false, false),
+        provider("nc_tts", VoiceRole::Tts, "CC-BY-NC-4.0", true, true),
+        provider("mystery_stt", VoiceRole::Stt, "Custom-Unlisted", true, true),
+        provider("whisper_cpp", VoiceRole::Stt, "MIT", true, true),
+    ];
+
+    let report = evaluate_voice_gate_report(&providers, &settings, true);
+    assert_eq!(report["enabled"], false);
+    assert_eq!(report["offline_only"], false);
+    assert_eq!(report["local_only_lock"], true);
+    let verdicts = report["verdicts"].as_array().unwrap();
+    assert_eq!(verdicts.len(), 4);
+
+    assert_eq!(verdicts[0]["id"], "cloud_stt");
+    assert_eq!(verdicts[0]["allowed"], false);
+    assert_eq!(verdicts[0]["license_status"], "restricted");
+    assert_eq!(
+        verdicts[0]["blockers"],
+        serde_json::json!([
+            "voice_disabled",
+            "not_installed",
+            "wrong_selection",
+            "offline_required",
+            "proprietary_blocked"
+        ])
+    );
+
+    assert_eq!(verdicts[1]["id"], "nc_tts");
+    assert_eq!(verdicts[1]["license_status"], "restricted");
+    assert_eq!(
+        verdicts[1]["blockers"],
+        serde_json::json!(["voice_disabled", "wrong_selection", "license_restricted"])
+    );
+
+    assert_eq!(verdicts[2]["id"], "mystery_stt");
+    assert_eq!(verdicts[2]["license_status"], "unknown");
+    assert_eq!(
+        verdicts[2]["blockers"],
+        serde_json::json!(["voice_disabled", "wrong_selection", "license_unknown"])
+    );
+
+    let enabled_settings = VoiceSettings {
+        enabled: true,
+        stt_provider_id: "whisper_cpp".into(),
+        tts_provider_id: "piper".into(),
+        offline_only: false,
+    };
+    let ok_report = evaluate_voice_gate_report(
+        &[provider("whisper_cpp", VoiceRole::Stt, "MIT", true, true)],
+        &enabled_settings,
+        false,
+    );
+    assert_eq!(ok_report["verdicts"][0]["allowed"], true);
+    assert_eq!(ok_report["verdicts"][0]["license_status"], "allowed");
+    assert_eq!(ok_report["verdicts"][0]["blockers"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn voice_gate_route_returns_schema_and_respects_owner_only() {
+    use super::super::VoiceRole;
+
+    let dir = data();
+    let gate_fake = Arc::new(GateFake {
+        settings: VoiceSettings {
+            enabled: true,
+            stt_provider_id: "whisper_cpp".into(),
+            tts_provider_id: "windows_sapi_offline".into(),
+            offline_only: true,
+        },
+        providers: vec![
+            provider("whisper_cpp", VoiceRole::Stt, "MIT", true, true),
+            provider("remote_stt", VoiceRole::Stt, "MIT", true, false),
+        ],
+    });
+    let app = routes_with(gate_fake)
+        .layer(Extension(Principal::Owner(OwnerPrincipal { session_id: None })))
+        .with_state(app_state(dir.path()));
+
+    let (status, body) = send(app, "GET", "/voice/gate", None, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["offline_only"], true);
+    assert!(body["local_only_lock"].is_boolean());
+    let verdicts = body["verdicts"].as_array().unwrap();
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts[0]["id"], "whisper_cpp");
+    assert_eq!(verdicts[0]["allowed"], true);
+    assert_eq!(verdicts[0]["license_status"], "allowed");
+    assert_eq!(verdicts[0]["blockers"], serde_json::json!([]));
+    assert_eq!(verdicts[1]["id"], "remote_stt");
+    assert_eq!(verdicts[1]["allowed"], false);
+    assert_eq!(
+        verdicts[1]["blockers"],
+        serde_json::json!(["wrong_selection", "offline_required"])
+    );
+
+    let state = app_state(dir.path());
+    let session = state.db.create_session("vg", "local_only", "qwen3", "ollama", "Auto", "Simple", "native").unwrap();
+    let (_, agent) = crate::principal::issue_agent(
+        &state.db,
+        &crate::principal::IssueAgent {
+            agent_id: "voice-gate-agent".into(),
+            session_id: session.id,
+            caps: vec![Cap::ToolsCall],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: None,
+        },
+    )
+    .unwrap();
+    let (_, phone) = crate::principal::issue_device(
+        &state.db,
+        &crate::principal::IssueDevice {
+            name: "PhoneGate".into(),
+            scopes: vec![DeviceScope::ReadApprovals],
+            ttl_days: None,
+        },
+    )
+    .unwrap();
+
+    let router = crate::api::build_router(state);
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(agent.as_str()), StatusCode::FORBIDDEN),
+        (Some(phone.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _) = send(router.clone(), "GET", "/api/voice/gate", token, Vec::new()).await;
+        assert_eq!(status, expected);
+    }
+}
