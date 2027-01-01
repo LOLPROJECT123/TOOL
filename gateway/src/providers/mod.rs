@@ -24,6 +24,8 @@ pub(crate) mod limits_tests;
 mod prefix_tests;
 #[cfg(test)]
 mod privacy_gate_tests;
+#[cfg(test)]
+mod send_gates_tests;
 
 use anyhow::{anyhow, Result};
 use keychain::{default_keychain_backend, KeychainBackend, SaveNotAnswered, KEYCHAIN_SERVICE_NAME};
@@ -1506,6 +1508,161 @@ async fn dispatch(
     sent
 }
 
+/// A kind of call's own part of `cleared_to_send`, run at fixed places between
+/// its gates. A step sees the request and can refuse it or add to what it
+/// counts; it cannot change the request or leave a gate out.
+///
+/// The gates clean and count `messages` only. What a caller sends beside them
+/// is covered only if its own `after_gate` cleans it and `added_tokens` counts
+/// it. Texts to embed go in `messages`.
+trait OwnSteps {
+    /// After the privacy level, before the egress gate: the request is not yet
+    /// redacted.
+    fn before_gate(&mut self, req: &GenerationRequest) -> Result<()>;
+    /// On the redacted request, before the address is looked up.
+    fn after_gate(&mut self, req: &GenerationRequest) -> Result<()>;
+    /// Input tokens sent beside the messages.
+    fn added_tokens(&self, req: &GenerationRequest) -> u64;
+}
+
+/// The steps of a model reply: its tools and the provider's key.
+struct ReplySteps<'a> {
+    vault: &'a SecretVault,
+    tools: Option<&'a tool_calls::ToolContext>,
+    key_missing: bool,
+    /// The redacted tools. `None`: nothing of tools is sent.
+    context: Option<tool_calls::ToolContext>,
+}
+
+impl OwnSteps for ReplySteps<'_> {
+    fn before_gate(&mut self, req: &GenerationRequest) -> Result<()> {
+        // A request with tools that does not fit together, or for a provider
+        // that takes none, ends here, before the key is read.
+        if let Some(tools) = self.tools {
+            tools.check(req).map_err(|why| anyhow!(why))?;
+        }
+        // The key is read before the gate, so that the gate knows it already in
+        // the first message after a start.
+        self.key_missing = is_third_party_api(&req.provider) && self.vault.get_key(&req.provider).is_none();
+        Ok(())
+    }
+
+    fn after_gate(&mut self, req: &GenerationRequest) -> Result<()> {
+        // The same gate over what is not message text. A context that holds
+        // nothing is left out, so that the call is an ordinary one.
+        self.context = match self.tools {
+            Some(tools) if !tools.is_empty() => Some(tools.redacted().map_err(|why| anyhow!(why))?),
+            _ => None,
+        };
+        // A paid provider without a key fails here, before the permit counts
+        // the call as sent (so its reservation is released, not kept).
+        if self.key_missing {
+            return Err(anyhow!(
+                "{} API key not configured. Add your BYOK key in Settings -> Providers.",
+                req.provider
+            ));
+        }
+        Ok(())
+    }
+
+    fn added_tokens(&self, req: &GenerationRequest) -> u64 {
+        // The figure the reservation added for the tools, on the same bound.
+        self.context.as_ref().map_or(0, |context| crate::spend::tool_token_bound(req, context).max(0) as u64)
+    }
+}
+
+mod cleared {
+    use super::*;
+
+    /// What `cleared_to_send` lets out. Only it makes one. Send at once: the
+    /// permit already counts the call as sent, and a switch turned on from now
+    /// is not seen.
+    pub(super) struct Cleared {
+        request: GenerationRequest,
+        route: Option<net::Route>,
+    }
+
+    impl Cleared {
+        /// The request as it may be sent: redacted, at the level now in force.
+        pub(super) fn request(&self) -> &GenerationRequest {
+            &self.request
+        }
+
+        /// Where it goes. `None`: the vendor's own address, or nowhere.
+        pub(super) fn route(&self) -> Option<&net::Route> {
+            self.route.as_ref()
+        }
+    }
+
+    /// Every check between a request and its sending, in order.
+    ///
+    /// The streamed local chat call (`start_local_stream_untraced`) runs these
+    /// checks in an order of its own: a new check goes there too.
+    pub(super) async fn cleared_to_send(
+        req: &GenerationRequest,
+        permit: &crate::spend::Permit,
+        history: &replay::ReplayHistory,
+        own: &mut impl OwnSteps,
+    ) -> Result<Cleared> {
+        // Spend gate (#71): claim the permit (one call per permit) and check it
+        // was reserved for exactly this provider, model, endpoint and output limit.
+        permit.claim(req)?;
+        // A level that refuses by itself says so, not Airplane Mode.
+        if crate::privacy::normalize(&req.privacy_class) != crate::privacy::LOCAL_ONLY {
+            if let Some(refusal) = privacy_refusal(req) {
+                return Err(refusal.into());
+            }
+        }
+        let held = held(req, permit);
+        let req = held.as_ref();
+
+        // In-process labels send nothing, whatever address they carry.
+        let sends = is_local_engine(&req.provider) || is_third_party_api(&req.provider);
+        // The address that will really be used. One that no level may send to is
+        // refused first, with a message about the address.
+        let address = user_base(req).filter(|_| sends);
+        if let Some(address) = &address {
+            validate_endpoint(&req.provider, address, false)?;
+        }
+        // The privacy level, before the key is read, a name looked up or the
+        // engine asked anything.
+        if let Some(refusal) = privacy_refusal(req) {
+            return Err(permit.named(refusal).into());
+        }
+        own.before_gate(req)?;
+        let redacted = egress_gate(req)?;
+        let req = &redacted;
+        own.after_gate(req)?;
+        // Where a request to an address the user or an engine gives will go: looked
+        // up once, so the checks below and the call use the same addresses.
+        let route = match &address {
+            Some(address) => Some(net::route(address).await?),
+            None => None,
+        };
+        // Asked again: the look-up takes time, and the engine is asked next.
+        let again = self::held(req, permit);
+        let req = again.as_ref();
+        if let (Some(route), Some(address)) = (&route, &address) {
+            if let Some(refusal) = route_refusal(req, route, address) {
+                return Err(permit.named(refusal).into());
+            }
+            // A model the engine would run on another computer is refused here.
+            model_check(req, permit, route, address).await?;
+        }
+        // The reservation must cover the body actually sent (#101 review).
+        permit.check_input_bound(body_token_bound(req, history).saturating_add_unsigned(own.added_tokens(req)))?;
+        // A refusal here leaves the permit unsent, so its reservation is released.
+        last_look(req, permit, route.as_ref().zip(address.as_deref())).await?;
+        permit.mark_sent();
+        let strict = match again {
+            Cow::Owned(strict) => Some(strict),
+            Cow::Borrowed(_) => None,
+        };
+        Ok(Cleared { request: strict.unwrap_or(redacted), route })
+    }
+}
+use cleared::cleared_to_send;
+
 async fn dispatch_untraced(
     req: &GenerationRequest,
     permit: &crate::spend::Permit,
@@ -1514,85 +1671,13 @@ async fn dispatch_untraced(
     vault: &SecretVault,
     warm_start: bool,
     cold_load_ms: f64,
-    mut tools: Option<&mut ToolSlot<'_>>,
+    tools: Option<&mut ToolSlot<'_>>,
 ) -> Result<Sent> {
-    // Spend gate (#71): claim the permit (one call per permit) and check it
-    // was reserved for exactly this provider, model, endpoint and output limit.
-    permit.claim(req)?;
-    // A level that refuses by itself says so, not Airplane Mode.
-    if crate::privacy::normalize(&req.privacy_class) != crate::privacy::LOCAL_ONLY {
-        if let Some(refusal) = privacy_refusal(req) {
-            return Err(refusal.into());
-        }
-    }
-    let held = held(req, permit);
-    let req = held.as_ref();
-
-    // In-process labels send nothing, whatever address they carry.
-    let sends = is_local_engine(&req.provider) || is_third_party_api(&req.provider);
-    // The address that will really be used. One that no level may send to is
-    // refused first, with a message about the address.
-    let address = user_base(req).filter(|_| sends);
-    if let Some(address) = &address {
-        validate_endpoint(&req.provider, address, false)?;
-    }
-    // The privacy level, before the key is read, a name looked up or the
-    // engine asked anything.
-    if let Some(refusal) = privacy_refusal(req) {
-        return Err(permit.named(refusal).into());
-    }
-    // A request with tools that does not fit together, or for a provider that
-    // takes none, ends here, before the key is read.
-    if let Some(slot) = &tools {
-        slot.context.check(req).map_err(|why| anyhow!(why))?;
-    }
-    // The key is read before the gate, so that the gate knows it already in the
-    // first message after a start.
-    let key_missing = is_third_party_api(&req.provider) && vault.get_key(&req.provider).is_none();
-    let redacted = egress_gate(req)?;
-    let req = &redacted;
-    // The same gate over what is not message text. A context that holds
-    // nothing is left out, so that the call is an ordinary one.
-    let context = match &tools {
-        Some(slot) if !slot.context.is_empty() => Some(slot.context.redacted().map_err(|why| anyhow!(why))?),
-        _ => None,
-    };
-    if context.is_none() {
-        tools = None;
-    }
-    let mut sending = context.as_ref().map(|context| ToolSlot { context, reply: None });
-
-    // A paid provider without a key fails here, before the permit counts
-    // the call as sent (so its reservation is released, not kept).
-    if key_missing {
-        return Err(anyhow!(
-            "{} API key not configured. Add your BYOK key in Settings -> Providers.",
-            req.provider
-        ));
-    }
-    // Where a request to an address the user or an engine gives will go: looked
-    // up once, so the checks below and the call use the same addresses.
-    let route = match &address {
-        Some(address) => Some(net::route(address).await?),
-        None => None,
-    };
-    // Asked again: the look-up takes time, and the engine is asked next.
-    let again = self::held(req, permit);
-    let req = again.as_ref();
-    if let (Some(route), Some(address)) = (&route, &address) {
-        if let Some(refusal) = route_refusal(req, route, address) {
-            return Err(permit.named(refusal).into());
-        }
-        // A model the engine would run on another computer is refused here.
-        model_check(req, permit, route, address).await?;
-    }
-    // The reservation must cover the body actually sent (#101 review).
-    // The figure the reservation added for the tools, on the same bound.
-    let tool_part = sending.as_ref().map_or(0, |slot| crate::spend::tool_token_bound(req, slot.context));
-    permit.check_input_bound(body_token_bound(req, history).saturating_add(tool_part))?;
-    // A refusal here leaves the permit unsent, so its reservation is released.
-    last_look(req, permit, route.as_ref().zip(address.as_deref())).await?;
-    permit.mark_sent();
+    let asked = tools.as_ref().map(|slot| slot.context);
+    let mut steps = ReplySteps { vault, tools: asked, key_missing: false, context: None };
+    let cleared = cleared_to_send(req, permit, history, &mut steps).await?;
+    let (req, route) = (cleared.request(), cleared.route().cloned());
+    let mut sending = steps.context.as_ref().map(|context| ToolSlot { context, reply: None });
 
     let mut sent = match req.provider.as_str() {
         "claude" => call_anthropic_claude(req, permit, history, session_cache, vault, warm_start, cold_load_ms).await,
