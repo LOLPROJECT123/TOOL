@@ -27,7 +27,6 @@ pub const MAX_BATCH_ITEMS: usize = 25;
 /// Maximum JSON request body size for `/api/decide/batch`.
 pub const MAX_BATCH_BODY_BYTES: usize = 512 * 1024;
 /// Minimum labelled samples required inside a single bin for Laplace smoothing.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const MIN_BIN_SAMPLES: usize = 5;
 
 /// Validate the batch request body before any model call is made.
@@ -75,7 +74,12 @@ pub struct BatchItemResult {
 pub struct BatchResponse {
     pub results: Vec<BatchItemResult>,
     pub total: usize,
+    /// Items that got a reply, an abstention among them.
     pub completed: usize,
+    /// Items sent to the model that got no usable reply.
+    pub failed: usize,
+    /// Items never asked, because the batch stopped early.
+    pub not_run: usize,
     pub stopped_early: bool,
     pub stop_status: Option<u16>,
     pub stop_reason: Option<String>,
@@ -124,7 +128,8 @@ pub(crate) async fn batch_handler(
             Err(LaneError::ModelFailed) => results.push(BatchItemResult {
                 index,
                 ok: false,
-                abstained: true,
+                // A failed call is not an abstention: there was no answer to hold back.
+                abstained: false,
                 decision: None,
                 error: Some(MODEL_FAILED_MSG.into()),
             }),
@@ -148,8 +153,11 @@ pub(crate) async fn batch_handler(
         }
     }
 
+    let completed = results.iter().filter(|r| r.ok).count();
     Json(BatchResponse {
-        completed: results.len(),
+        completed,
+        failed: results.len() - completed,
+        not_run: total - results.len(),
         results,
         total,
         stopped_early,
@@ -163,7 +171,6 @@ pub(crate) async fn batch_handler(
 // Honest empirical calibration lookup
 // ---------------------------------------------------------------------------
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct CalibratedEstimate {
     pub p_null_stated: Option<f64>,
@@ -175,8 +182,29 @@ pub struct CalibratedEstimate {
     pub note: Option<String>,
 }
 
+/// What the owner's marks say about answers as sure as this one.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Record {
+    /// Smoothed share marked right; `None` while there are too few marks.
+    pub p_right: Option<f64>,
+    /// The marks counted, and how many are needed.
+    pub n: usize,
+    pub need: usize,
+    /// Whether `n` counts only answers about this sure, or all of them.
+    pub this_sure: bool,
+}
+
+/// `points` are the marks of the model that answered, and no other.
+pub fn own_record(points: &[(f64, bool)], p_null: f64) -> Record {
+    let cal = super::calibrate(points);
+    let est = empirical_calibration(&cal, p_null);
+    match est.calibrated_p_right {
+        None if !cal.enough => Record { p_right: None, n: cal.n, need: cal.min_n, this_sure: false },
+        p_right => Record { p_right, n: est.bin_n, need: MIN_BIN_SAMPLES, this_sure: true },
+    }
+}
+
 /// Look up a Laplace-smoothed empirical probability for a model-stated `p_null`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn empirical_calibration(cal: &Calibration, p_null: f64) -> CalibratedEstimate {
     if !p_null.is_finite() || !(0.0..=1.0).contains(&p_null) {
         return CalibratedEstimate {

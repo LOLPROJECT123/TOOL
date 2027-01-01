@@ -292,6 +292,8 @@ async fn batch_stops_early_on_later_gate_refusal() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["total"], 3);
     assert_eq!(v["completed"], 1);
+    assert_eq!(v["failed"], 0);
+    assert_eq!(v["not_run"], 2);
     assert_eq!(v["stopped_early"], true);
     assert_eq!(v["stop_status"], 409);
     assert_eq!(
@@ -299,6 +301,26 @@ async fn batch_stops_early_on_later_gate_refusal() {
         "A safety check stopped the call before anything was sent."
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_item_and_an_early_stop_are_counted_apart() {
+    let e = env();
+    let reply = json!({ "choices": [ { "message": { "role": "assistant", "content": r#"{"value":"a","p_null":0.9}"# } } ] });
+    let (base, _hits) = mock_seq(vec![
+        ("200 OK", reply.to_string()),
+        ("500 Internal Server Error", "{}".to_string()),
+    ])
+    .await;
+    crate::spend::slots::set(&e.state.db, "decide", "ollama", "qwen3", Some(&base), "owner").unwrap();
+    let leak = format!("leak {}", crate::egress::WORKSPACE_CANARY_TOKEN);
+    let items: Vec<Value> = ["unsure one", "fails", &leak, "never reached"].iter().map(|t| choice(t, &["a", "b"])).collect();
+    let (st, v) = send_json(&e.app, "/api/decide/batch", json!({ "items": items })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // The abstention got a reply, so it counts as completed.
+    assert_eq!(v["results"][0]["abstained"], true);
+    let counts = ["completed", "failed", "not_run", "total"].map(|k| v[k].as_u64().unwrap());
+    assert_eq!(counts, [1, 1, 2, 4], "{v}");
 }
 
 #[tokio::test]
@@ -446,12 +468,14 @@ async fn batch_continues_after_model_failed_and_scrubs_error() {
     let (st, v) = send_json(&e.app, "/api/decide/batch", body).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["total"], 2);
-    assert_eq!(v["completed"], 2);
+    assert_eq!(v["completed"], 1);
+    assert_eq!(v["failed"], 1);
+    assert_eq!(v["not_run"], 0);
     assert_eq!(v["stopped_early"], false);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     assert_eq!(v["results"][0]["ok"], false);
-    assert_eq!(v["results"][0]["abstained"], true);
+    assert_eq!(v["results"][0]["abstained"], false);
     assert!(v["results"][0]["decision"].is_null());
     assert_eq!(v["results"][0]["error"], MODEL_FAILED_MSG);
     assert!(

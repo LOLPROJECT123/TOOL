@@ -477,7 +477,7 @@ async fn the_answer_changes_nothing_else() {
     let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     for k in &keys {
         assert!(
-            ["id", "value", "p_null", "abstained", "abstain_reason", "latency_ms", "provider", "model", "p_source"].contains(k),
+            ["id", "value", "p_null", "abstained", "abstain_reason", "latency_ms", "provider", "model", "p_source", "record"].contains(k),
             "unexpected key {k}"
         );
     }
@@ -670,6 +670,56 @@ async fn labels_feed_the_calibration_table() {
     assert_eq!(v["message"], "Not enough answers yet");
     assert_eq!(v["bins"][7]["n"], 3, "{v}");
     assert_eq!(v["bins"][2]["n"], 1, "{v}");
+}
+
+/// `right` of `n` marked answers at p_null 0.15, written as `run` stores them.
+fn marked(e: &Env, provider: &str, model: &str, n: usize, right: usize) {
+    e.state
+        .db
+        .with_conn(|c| {
+            for i in 0..n {
+                c.execute(
+                    "INSERT INTO decisions (id, created_at, input_sha256, kind, schema_json, candidate_json, p_null, abstained, latency_ms, provider, model, caller, source, owner_label)
+                     VALUES (?1, '', '', 'choice', '{}', '\"a\"', 0.15, 0, 1, ?2, ?3, 'owner', 'api', ?4)",
+                    rusqlite::params![format!("{provider}-{model}-{i}"), provider, model, if i < right { "right" } else { "wrong" }],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_record_beside_an_answer_is_of_the_same_model_only() {
+    let e = env();
+    set_decide(&e, r#"{"value":"a","p_null":0.15}"#).await;
+    let ask = || call(&e.app, "POST", "/api/decide", ROOT, Some(choice("x", &["a", "b"])));
+    // Plenty of marks, none of them this model's.
+    marked(&e, "ollama", "other", 40, 40);
+    marked(&e, "llamacpp", "qwen3", 40, 40);
+    let (st, v) = ask().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["record"], json!({ "p_right": null, "n": 0, "need": 30, "this_sure": false }), "{v}");
+
+    marked(&e, "ollama", "qwen3", 30, 21);
+    let (_, v) = ask().await;
+    assert_eq!((v["record"]["n"].as_u64(), v["record"]["this_sure"].as_bool()), (Some(30), Some(true)), "{v}");
+    assert!((v["record"]["p_right"].as_f64().unwrap() - 22.0 / 32.0).abs() < 1e-12, "{v}");
+
+    // No answer for the stated figure to be about.
+    set_decide(&e, r#"{"value":null,"p_null":0.9}"#).await;
+    assert!(ask().await.1["record"].is_null());
+}
+
+#[test]
+fn the_record_gives_no_figure_below_either_minimum() {
+    use super::batch::{own_record, Record, MIN_BIN_SAMPLES};
+    let points = vec![(0.15, true); super::MIN_CALIBRATION_N];
+    let few = own_record(&points[1..], 0.15);
+    assert_eq!(few, Record { p_right: None, n: 29, need: 30, this_sure: false });
+    // Enough marks in all, none about this sure.
+    let other_bin = own_record(&points, 0.45);
+    assert_eq!(other_bin, Record { p_right: None, n: 0, need: MIN_BIN_SAMPLES, this_sure: true });
 }
 
 // ---------------------------------------------------------------------------
