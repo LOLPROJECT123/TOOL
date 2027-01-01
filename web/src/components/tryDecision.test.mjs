@@ -158,6 +158,25 @@ describe('a try', () => {
     assert.match(card.text(), /gives no other reason/);
   });
 
+  it('says beside the model’s claim what the owner’s own marks say', async () => {
+    for (const [record, said] of [
+      [{ p_right: 0.6875, n: 12, need: 5, this_sure: true }, /In your marks, answers this sure from this model were right about 69% of the time \(from 12\)\./],
+      [{ p_right: null, n: 7, need: 30, this_sure: false }, /Not enough marked answers from this model yet to compare \(have 7, need 30\)\./],
+      [{ p_right: null, n: 2, need: 5, this_sure: true }, /Not enough marked answers this sure from this model yet to compare \(have 2, need 5\)\./],
+      [null, /What your own marks say about this could not be read\./],
+      [{ p_right: '0.9', n: 12, need: 5, this_sure: true }, /could not be read/],
+    ]) {
+      const card = await tried({ 'POST /api/decide': () => decided({ record }) });
+      assert.match(card.text(), said);
+      if (record?.p_right === null) assert.doesNotMatch(card.text(), /of the time/);
+    }
+  });
+
+  it('gives no record where there is no answer the figure is about', async () => {
+    const card = await tried({ 'POST /api/decide': () => decided({ value: null, abstain_reason: 'model_said_null', p_null: 0.9, record: null }) });
+    assert.doesNotMatch(card.text(), /your (own )?marks/i);
+  });
+
   it('is sent once for two presses', async () => {
     const card = open({ 'POST /api/decide': () => decided() });
     await card.type('sort this list');

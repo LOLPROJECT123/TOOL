@@ -3,7 +3,8 @@
 //! - `POST /api/decide` asks the `decide` utility model one question about
 //!   a text: pick one of the caller's labels (`choice`), or fill a few
 //!   typed fields (`extract`; string, number or bool). The reply is
-//!   `{id, value|null, p_null, abstained, latency_ms, model, p_source}`.
+//!   `{id, value|null, p_null, abstained, latency_ms, model, p_source, record}`,
+//!   where `record` is what the owner's marks of the same model say (or null).
 //! - `POST /api/decide/{id}/label`: the owner marks an answer right or wrong.
 //! - `GET /api/decide/calibration`: how well the model's stated
 //!   probabilities match the owner's labels (bins, Brier score, n).
@@ -626,14 +627,17 @@ pub fn calibrate(points: &[(f64, bool)]) -> Calibration {
     }
 }
 
-fn labelled_points(state: &AppState) -> anyhow::Result<Vec<(f64, bool)>> {
+/// The marked answers, of every model or of one `(provider, model)`.
+fn labelled_points(state: &AppState, only: Option<(&str, &str)>) -> anyhow::Result<Vec<(f64, bool)>> {
+    let (provider, model) = only.unzip();
     state.db.with_conn(|c| {
         let mut st = c.prepare(
             "SELECT p_null, owner_label FROM decisions
-             WHERE owner_label IS NOT NULL AND p_null IS NOT NULL AND candidate_json IS NOT NULL",
+             WHERE owner_label IS NOT NULL AND p_null IS NOT NULL AND candidate_json IS NOT NULL
+               AND (?1 IS NULL OR provider = ?1) AND (?2 IS NULL OR model = ?2)",
         )?;
         let rows = st
-            .query_map([], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)? == "right")))?
+            .query_map(params![provider, model], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)? == "right")))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
@@ -653,9 +657,31 @@ async fn decide_handler(OwnerOnly(owner): OwnerOnly, State(state): State<AppStat
         Err(e) => return bad(StatusCode::BAD_REQUEST, e),
     };
     match run(&state, &owner.label(), "api", &input, &schema).await {
-        Ok(d) => Json(d).into_response(),
+        Ok(d) => {
+            let record = record_for(&state, &d);
+            Json(Answer { decision: d, record }).into_response()
+        }
         Err(e) => e.into_response(),
     }
+}
+
+/// A decision, with the owner's own record beside the model's claim.
+#[derive(Serialize)]
+struct Answer {
+    #[serde(flatten)]
+    decision: Decision,
+    record: Option<batch::Record>,
+}
+
+/// Only where there is an answer the stated figure is about: one given, or one
+/// held back as unsure. `None` also when the marks cannot be read.
+fn record_for(state: &AppState, d: &Decision) -> Option<batch::Record> {
+    let about_an_answer = d.value.is_some() || d.abstain_reason.as_deref() == Some("unsure");
+    let p_null = d.p_null.filter(|_| about_an_answer)?;
+    let points = labelled_points(state, Some((&d.provider, &d.model)))
+        .inspect_err(|e| tracing::warn!(error = %e, "decision marks not read"))
+        .ok()?;
+    Some(batch::own_record(&points, p_null))
 }
 
 #[derive(Deserialize)]
@@ -698,7 +724,7 @@ async fn label_handler(
 }
 
 async fn calibration_handler(_o: OwnerOnly, State(state): State<AppState>) -> impl IntoResponse {
-    match labelled_points(&state) {
+    match labelled_points(&state, None) {
         Ok(points) => Json(calibrate(&points)).into_response(),
         Err(e) => bad(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }

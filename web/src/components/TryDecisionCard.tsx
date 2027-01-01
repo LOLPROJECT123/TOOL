@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { askDecision, choices, sendMark, sureness, whyNone, type Decided, type Marked } from './tryDecision';
+import { askDecision, choices, recordText, sendMark, sureness, whyNone, type Decided, type Marked } from './tryDecision';
 
 // "Try a decision" (#28): one question to the local decision helper, and the
 // owner's mark on its answer, which is what fills the calibration table.
@@ -115,6 +115,7 @@ export const TryDecisionCard: React.FC<Props> = ({ current, children }) => {
               {/* The figure is for "none, or wrong": without a choice in mind it says nothing about how sure the model is. */}
               {(d.value !== null || d.abstain_reason === 'unsure') && sureness(d.p_null)}
             </p>
+            {(d.value !== null || d.abstain_reason === 'unsure') && d.p_null !== null && <p>{recordText(d.record)}</p>}
             <p style={small}>
               {d.latency_ms === null ? `${d.provider} / ${d.model} answered. Time taken: not known.` : `${d.provider} / ${d.model} answered in ${d.latency_ms} ms.`}{' '}
               The model gives no other reason.

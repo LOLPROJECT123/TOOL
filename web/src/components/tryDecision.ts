@@ -9,6 +9,23 @@ export interface Decided {
   latency_ms: number | null;
   provider: string;
   model: string;
+  /** null: the gateway gave none that can be read. */
+  record: OwnRecord | null;
+}
+
+/** What the owner's marks of this model say about answers this sure. */
+export interface OwnRecord {
+  p_right: number | null;
+  n: number;
+  need: number;
+  this_sure: boolean;
+}
+
+function record(v: unknown): OwnRecord | null {
+  const r = v as Record<string, unknown> | null | undefined;
+  if (typeof r?.n !== 'number' || typeof r.need !== 'number' || typeof r.this_sure !== 'boolean') return null;
+  if (r.p_right !== null && typeof r.p_right !== 'number') return null;
+  return { p_right: r.p_right, n: r.n, need: r.need, this_sure: r.this_sure };
 }
 
 /** The choices as typed: split at commas and line breaks. */
@@ -32,6 +49,7 @@ function decided(body: unknown): Decided | null {
     latency_ms: num(b.latency_ms),
     provider: b.provider,
     model: b.model,
+    record: record(b.record),
   };
 }
 
@@ -78,6 +96,14 @@ export const whyNone = (reason: string | null) =>
     : reason === 'model_said_null'
       ? 'The model said that none of the choices fits, or that it cannot tell.'
       : 'The model’s reply could not be used.';
+
+/** The owner's own record, beside the model's claim. Never a measured certainty. */
+export const recordText = (r: OwnRecord | null) =>
+  r === null
+    ? 'What your own marks say about this could not be read.'
+    : r.p_right !== null
+      ? `In your marks, answers this sure from this model were right about ${Math.round(r.p_right * 100)}% of the time (from ${r.n}).`
+      : `Not enough marked answers${r.this_sure ? ' this sure' : ''} from this model yet to compare (have ${r.n}, need ${r.need}).`;
 
 /** How sure the model says it is that its choice is right. */
 export const sureness = (p_null: number | null) =>
