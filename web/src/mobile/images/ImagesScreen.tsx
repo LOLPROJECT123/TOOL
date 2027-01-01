@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Icon } from '../shell/icons';
 import { ICONS } from '../shell/iconPaths';
 import { Sheet } from '../shell/Sheet';
+import Sources from './Sources';
 import { changeBoard, failuresFor, followDraft, getJson, listCheck, messageOf, postJson, shortName, statusText, stillRunning, type ListCheck } from '../shell/reach';
 import {
   ASPECT_OPTIONS,
@@ -523,7 +524,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
       {tab === 'discover' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
           <div className="m-strip" style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
-            <span>Local starter patterns only. Offline-friendly — no hosted feed or external image URLs.</span>
+            <span>Starter patterns made for TOOL, and pictures from folders you add. No hosted feed or external image URLs.</span>
           </div>
           {templatesError && (
             <div className="m-strip" role="alert">
@@ -551,6 +552,7 @@ export default function ImagesScreen({ itemId }: ScreenProps) {
               </li>
             ))}
           </ul>
+          <Sources />
         </div>
       )}
 

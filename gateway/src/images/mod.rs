@@ -6,6 +6,9 @@
 //! - Never fakes remote generation for `fleet` or `byok`.
 //! - Redacts prompts via `sandbox::redact_persisted` + delimiter-aware token scrubbing.
 //! - Rejects invalid/traversal image IDs.
+//! - Owner-added picture folders for Discover are in `sources`.
+
+mod sources;
 
 use crate::api::AppState;
 use crate::db::Database;
@@ -32,6 +35,8 @@ pub fn routes() -> Router<AppState> {
         .route("/images/{id}/edit", post(edit_image_handler))
         .route("/images/{id}/variations", post(variations_handler))
         .route("/images/{id}", delete(delete_image_handler))
+        .route("/images/sources", get(sources::list).post(sources::add))
+        .route("/images/sources/{id}", delete(sources::remove))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -786,7 +791,7 @@ async fn delete_image_handler(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::api::{build_router, AppState};
     use crate::config::GatewayConfig;
@@ -795,9 +800,9 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use tower::ServiceExt;
 
-    const TEST_OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123";
+    pub(super) const TEST_OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123";
 
-    fn test_state(dir: &std::path::Path) -> AppState {
+    pub(super) fn test_state(dir: &std::path::Path) -> AppState {
         let mut cfg = GatewayConfig::default();
         cfg.data_dir = dir.to_path_buf();
         cfg.db_path = dir.join("test.db");
@@ -825,7 +830,7 @@ mod tests {
         }
     }
 
-    async fn call_json(
+    pub(super) async fn call_json(
         app: &Router,
         method: &str,
         uri: &str,
