@@ -17,6 +17,8 @@
  *   node harness-cli.mjs deny <code>
  *   node harness-cli.mjs delegate --caps <cap1,cap2> [--mode read_only|workspace_write|container] [--ttl <minutes>] [--max-calls <n>]
  *   node harness-cli.mjs airplane-test
+ *   node harness-cli.mjs models [--json]
+ *   node harness-cli.mjs models load|unload <id> [--provider <name>] [--hosted] [--json]
  */
 
 import dns from "node:dns";
@@ -352,6 +354,174 @@ export async function runDelegate(args, opts = {}) {
   });
 }
 
+const PICKER = "/api/model-picker";
+const POLL_MS = 1000;
+const MODELS_USAGE =
+  "Usage: harness-cli.mjs models [--json] | models load|unload <id> [--provider <name>] [--hosted] [--json]";
+// Control and invisible formatting characters, which could redraw a terminal line.
+const HIDDEN_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+// What the gateway may call our action on an engine, by the word typed.
+const ACTIONS = { load: ["load", "start"], unload: ["unload", "stop"] };
+
+const clean = (value) => String(value ?? "").replace(HIDDEN_RE, "");
+
+export function parseModelsArgs(args) {
+  const parsed = { action: "list", id: undefined, provider: undefined, hosted: false, json: false };
+  const words = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--json") parsed.json = true;
+    else if (arg === "--hosted") parsed.hosted = true;
+    else if (arg === "--provider") {
+      parsed.provider = args[++i];
+      if (!parsed.provider || parsed.provider.startsWith("-")) return { ok: false, error: "Missing value for --provider." };
+    } else if (arg.startsWith("--")) return { ok: false, error: MODELS_USAGE };
+    else words.push(arg);
+  }
+  if (words.length === 0) {
+    return parsed.provider || parsed.hosted ? { ok: false, error: MODELS_USAGE } : { ok: true, ...parsed };
+  }
+  const [action, id] = words;
+  if (words.length !== 2 || !Object.hasOwn(ACTIONS, action) || !id) return { ok: false, error: MODELS_USAGE };
+  return { ok: true, ...parsed, action, id };
+}
+
+/** A value with where it came from, or "unknown". */
+function told(field, show) {
+  if (field?.value === null || field?.value === undefined) return "unknown";
+  return `${show(field.value)} (${clean(field.source)})`;
+}
+
+function describeModel(e) {
+  const loaded = told(e.loaded, (v) => (v ? "loaded" : "not loaded"));
+  const context = [
+    e.declared_ctx?.value == null ? "" : `context ${told(e.declared_ctx, (v) => `${clean(v)} tokens`)}`,
+    e.loaded_ctx?.value == null ? "" : `loaded with ${told(e.loaded_ctx, (v) => `${clean(v)} tokens`)}`,
+  ].filter(Boolean);
+  return [
+    `${clean(e.model_id)}  [${clean(e.provider)}]${e.hosted ? "  (TOOL's llama.cpp server)" : ""}`,
+    `    name: ${clean(e.name)} | where: ${clean(e.device) || "unknown"} | ${loaded === "unknown" ? "loaded: unknown" : loaded}` +
+      ` | size: ${told(e.disk_gb, (v) => `${clean(v)} GB`)} | ${context.join(", ") || "context: unknown"}`,
+  ].join("\n");
+}
+
+/** Whether a request may have reached the gateway without a usable answer coming back. */
+function answerLost(result) {
+  if (result.ok) return false;
+  if (result.status >= 200 && result.status < 300) return true;
+  return result.status === 0 && String(result.data?.error).startsWith("No usable answer");
+}
+
+/** The entries an id names, under its own key or another key the entry has. */
+function entriesNamed(entries, { id, provider, hosted }) {
+  return entries.filter(
+    (e) =>
+      (!hosted || e.hosted === true) &&
+      [e, ...(Array.isArray(e.aka) ? e.aka : [])].some(
+        (k) => k.model_id === id && (!provider || k.provider === provider),
+      ),
+  );
+}
+
+function say(json, data, text) {
+  console.log(json ? JSON.stringify(data, null, 2) : text);
+}
+
+/** An error, and exit code 1. */
+function complain(json, data, text) {
+  console.error(json ? JSON.stringify(data, null, 2) : text);
+  return 1;
+}
+
+/** Waits until the gateway has finished the accepted action, and says how it ended. */
+async function followModel({ action, json }, { provider, model_id }) {
+  const unsure = (why, data) => complain(json, data ?? { error: why }, `Could not confirm how the ${action} ended: ${why}`);
+  for (;;) {
+    const seen = await call(`${PICKER}/loads`);
+    if (!seen.ok) return unsure(clean(seen.data?.error), seen.data);
+    const engine = seen.data?.[provider];
+    if (!engine) return unsure("the gateway did not report this engine.", seen.data);
+    const ours = (x) => x?.model === model_id && ACTIONS[action].includes(x.action);
+    if (engine.busy) {
+      if (!ours(engine.busy)) return unsure("the gateway now reports another action on this engine.", seen.data);
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      continue;
+    }
+    const last = engine.last;
+    if (ours(last)) {
+      const done = action === "load" ? ["loaded", "starting"] : ["not_loaded"];
+      const words = {
+        loaded: "Loaded",
+        starting: "Started",
+        not_loaded: action === "load" ? "Not loaded" : "Unloaded",
+        still_loaded: "Still loaded",
+        cancelled: "Cancelled",
+        timed_out: "Timed out",
+        unknown: "Could not confirm",
+      };
+      const text = `${words[last.result] ?? clean(last.result)}: ${clean(last.message)}`;
+      if (!done.includes(last.result)) return complain(json, seen.data, text);
+      say(json, seen.data, text);
+      return 0;
+    }
+    // The gateway drops "starting" once the server has finished starting, and
+    // then only the server's own state says how it went.
+    const server = engine.server;
+    if (action === "load" && !last && server) {
+      const name = server.model ? `, model ${clean(server.model)}` : "";
+      const why = server.reason ? `. ${clean(server.reason)}` : "";
+      const text = `llama.cpp server: ${clean(server.state)}${name}${why}`;
+      if (!["ready", "starting"].includes(server.state)) return complain(json, seen.data, text);
+      say(json, seen.data, text);
+      return 0;
+    }
+    return unsure("the gateway does not report a result for it.", seen.data);
+  }
+}
+
+/** `models`, `models load <id>` and `models unload <id>`. Returns the exit code. */
+async function runModels(args) {
+  const parsed = parseModelsArgs(args);
+  if (!parsed.ok) return complain(false, null, parsed.error);
+  const { action, id, json } = parsed;
+
+  const listed = await call(PICKER, "POST", {});
+  if (!listed.ok) return complain(true, listed.data);
+  const { entries, notes } = listed.data ?? {};
+  if (!Array.isArray(entries)) return complain(true, { error: "The answer could not be read." });
+
+  if (action === "list") {
+    const lines = entries.length > 0 ? entries.map(describeModel) : ["No models are listed."];
+    for (const note of Array.isArray(notes) ? notes : []) lines.push(`Note: ${clean(note)}`);
+    say(json, listed.data, lines.join("\n"));
+    return 0;
+  }
+
+  const found = entriesNamed(entries, parsed);
+  if (found.length === 0) {
+    const why = `No listed model has that id. Run 'models' to see the ids.`;
+    return complain(json, { error: why }, why);
+  }
+  if (found.length > 1) {
+    const why = "That id fits several models. Add --provider <name> or --hosted to say which.";
+    return complain(json, { error: why, matches: found }, [why, ...found.map(describeModel)].join("\n"));
+  }
+
+  const chosen = { provider: found[0].provider, model_id: found[0].model_id, hosted: found[0].hosted === true };
+  const asked = await call(`${PICKER}/${action}`, "POST", chosen);
+  if (answerLost(asked) || (asked.ok && asked.data?.accepted !== true)) {
+    const why = clean(asked.data?.error) || "the gateway did not say it accepted it.";
+    return complain(json, asked.data, `Could not confirm that the ${action} was started: ${why}`);
+  }
+  if (!asked.ok) {
+    const confirm = asked.data?.needs ? " To go ahead, use TOOL's model list, which can ask you to confirm." : "";
+    return complain(json, asked.data, `Refused: ${clean(asked.data?.error)}${confirm}`);
+  }
+  // On stderr, so that stdout holds only the answer.
+  if (!json) console.error("Accepted. Waiting for the result; stopping this command does not stop it.");
+  return followModel(parsed, chosen);
+}
+
 async function main() {
   const [, , cmd, ...args] = process.argv;
 
@@ -374,6 +544,12 @@ async function main() {
         "  delegate --caps <c1,c2> [--mode read_only|workspace_write|container] [--ttl <min>] [--max-calls <n>]",
         "                                    Issue a helper token using HARNESS_AGENT_TOKEN, with at most that agent's rights",
         "  airplane-test                     Run egress red-team + zero-outbound airplane test",
+        "  models [--json]                   List models: where each runs, loaded or not, size and context",
+        "  models load <id> [--provider <name>] [--hosted] [--json]",
+        "                                    Load that model, or start its llama.cpp server",
+        "  models unload <id> [--provider <name>] [--hosted] [--json]",
+        "                                    Unload that model, or stop TOOL's llama.cpp server",
+        "                                    --provider and --hosted say which one when an id fits several",
       ].join("\n")
     );
     return;
@@ -415,6 +591,9 @@ async function main() {
     result = await runDelegate(args);
   } else if (cmd === "airplane-test") {
     result = await call("/api/egress/red-team", "POST", { model_name: "qwen3-4b-local" });
+  } else if (cmd === "models") {
+    process.exitCode = await runModels(args);
+    return;
   } else {
     console.error("Unknown command. Run with 'help'.");
     process.exit(1);
