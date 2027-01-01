@@ -247,8 +247,10 @@ pub fn runs_using_skill(db: &Database, name: &str, version_id: &str, content_sha
     Ok(json!({ "runs": runs, "unreadable": unreadable, "more": more }))
 }
 
-const DEFAULT_CLAIMED_SAVINGS_PCT: f64 = 57.0;
 const DEFAULT_MAX_DROP_PP: f64 = 5.0;
+/// What a run's record calls the one setting an efficiency claim is about:
+/// TOOL's system prompt on or off. No run can switch it yet.
+const CLAIM_SETTING: &str = "tool_prompt";
 
 #[derive(Debug, Deserialize)]
 struct AbEfficiencyQuery {
@@ -257,7 +259,10 @@ struct AbEfficiencyQuery {
 }
 
 fn validate_claim_query(q: &AbEfficiencyQuery) -> Result<ClaimSpec, (StatusCode, String)> {
-    let claimed_savings_pct = q.claimed_savings_pct.unwrap_or(DEFAULT_CLAIMED_SAVINGS_PCT);
+    // Never assumed: the claim is the caller's to name.
+    let claimed_savings_pct = q
+        .claimed_savings_pct
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Give the claimed saving as claimed_savings_pct.".to_string()))?;
     if !claimed_savings_pct.is_finite() || !(claimed_savings_pct > 0.0 && claimed_savings_pct <= 100.0) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -311,11 +316,6 @@ fn extract_same_model_meta(provenance: &Value) -> Result<(ArmMeta, ArmMeta), (St
     };
     let model_a = arm_model("A")?;
     let model_b = arm_model("B")?;
-    if !model_a.eq_ignore_ascii_case(model_b) {
-        return Err(conflict(
-            "This run did not use the same model for arm A and arm B, so a same-model efficiency claim cannot be checked.",
-        ));
-    }
     let make = |model_id: &str| ArmMeta {
         suite_name: suite_name.to_string(),
         suite_version,
@@ -325,139 +325,98 @@ fn extract_same_model_meta(provenance: &Value) -> Result<(ArmMeta, ArmMeta), (St
     Ok((make(model_a), make(model_b)))
 }
 
-struct TaskAcc {
-    /// True only when every graded trial for this task in this arm passed.
-    passed: bool,
-    graded_trials: u64,
-    non_graded: u64,
-    total_tokens: u64,
-    cost_usd: f64,
+/// The tasks of a run that both arms can be compared on.
+#[derive(Default)]
+struct Matched {
+    a: Vec<TaskMeasurement>,
+    b: Vec<TaskMeasurement>,
+    /// Tasks left out of both arms: not every trial of them was graded.
+    left_out: usize,
+    /// A kept trial's token count is an upper bound, not a report.
+    upper_bound: bool,
 }
 
-fn aggregate_arm_trials(
-    trials: &[store::Trial],
-    expected_trials: Option<u64>,
-) -> Result<(Vec<TaskMeasurement>, Vec<TaskMeasurement>), (StatusCode, String)> {
-    let mut arm_a: BTreeMap<String, TaskAcc> = BTreeMap::new();
-    let mut arm_b: BTreeMap<String, TaskAcc> = BTreeMap::new();
-
+/// One task of one arm: solved only when every trial passed.
+fn measure(task_id: &str, trials: &[&store::Trial]) -> Result<TaskMeasurement, (StatusCode, String)> {
+    let bad = || (StatusCode::CONFLICT, format!("The stored figures of task {task_id} are not valid."));
+    let mut out = TaskMeasurement { task_id: task_id.to_string(), passed: true, total_tokens: 0, cost_usd: 0.0 };
     for t in trials {
-        let target = match t.arm.as_str() {
-            "A" => &mut arm_a,
-            "B" => &mut arm_b,
+        let input = u64::try_from(t.input_tokens).map_err(|_| bad())?;
+        let output = u64::try_from(t.output_tokens).map_err(|_| bad())?;
+        out.total_tokens =
+            input.checked_add(output).and_then(|n| out.total_tokens.checked_add(n)).ok_or_else(bad)?;
+        if !t.cost_usd.is_finite() || t.cost_usd < 0.0 {
+            return Err(bad());
+        }
+        out.cost_usd += t.cost_usd;
+        out.passed &= t.outcome == "passed";
+    }
+    Ok(out)
+}
+
+/// A task counts only when both arms hold every trial of it and all of them
+/// were graded; otherwise it is left out of both.
+fn matched_tasks(trials: &[store::Trial], expected_trials: Option<u64>) -> Result<Matched, (StatusCode, String)> {
+    let mut by_task: BTreeMap<&str, [Vec<&store::Trial>; 2]> = BTreeMap::new();
+    for t in trials {
+        let arm = match t.arm.as_str() {
+            "A" => 0,
+            "B" => 1,
             _ => continue,
         };
-        if t.outcome != "passed" && t.outcome != "failed" {
-            let acc = target.entry(t.task_id.clone()).or_insert(TaskAcc {
-                passed: true,
-                graded_trials: 0,
-                non_graded: 0,
-                total_tokens: 0,
-                cost_usd: 0.0,
+        by_task.entry(t.task_id.as_str()).or_default()[arm].push(t);
+    }
+    let mut out = Matched::default();
+    for (task_id, [a, b]) in by_task {
+        let each = expected_trials.unwrap_or(a.len() as u64);
+        let fair = each > 0
+            && [&a, &b].into_iter().all(|arm| {
+                arm.len() as u64 == each && arm.iter().all(|t| t.outcome == "passed" || t.outcome == "failed")
             });
-            acc.non_graded += 1;
+        if !fair {
+            out.left_out += 1;
             continue;
         }
-        let in_tok = u64::try_from(t.input_tokens).map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                format!("Trial {} for task {} has negative input_tokens.", t.trial, t.task_id),
-            )
-        })?;
-        let out_tok = u64::try_from(t.output_tokens).map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                format!("Trial {} for task {} has negative output_tokens.", t.trial, t.task_id),
-            )
-        })?;
-        let trial_tokens = in_tok.checked_add(out_tok).ok_or_else(|| {
-            (
-                StatusCode::CONFLICT,
-                format!("Trial {} for task {} overflowed total token count.", t.trial, t.task_id),
-            )
-        })?;
-        if !t.cost_usd.is_finite() || t.cost_usd < 0.0 {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("Trial {} for task {} has an invalid cost_usd.", t.trial, t.task_id),
-            ));
-        }
-        let passed = t.outcome == "passed";
-        match target.get_mut(&t.task_id) {
-            Some(acc) => {
-                acc.passed &= passed;
-                acc.graded_trials += 1;
-                acc.total_tokens = acc.total_tokens.checked_add(trial_tokens).ok_or_else(|| {
-                    (
-                        StatusCode::CONFLICT,
-                        format!("Task {} in arm {} overflowed total token count.", t.task_id, t.arm),
-                    )
-                })?;
-                acc.cost_usd += t.cost_usd;
-            }
-            None => {
-                target.insert(
-                    t.task_id.clone(),
-                    TaskAcc {
-                        passed,
-                        graded_trials: 1,
-                        non_graded: 0,
-                        total_tokens: trial_tokens,
-                        cost_usd: t.cost_usd,
-                    },
-                );
-            }
-        }
+        out.a.push(measure(task_id, &a)?);
+        out.b.push(measure(task_id, &b)?);
+        out.upper_bound |= a.iter().chain(&b).any(|t| !t.usage_reported);
     }
+    Ok(out)
+}
 
-    let task_ids: BTreeSet<&str> = arm_a.keys().chain(arm_b.keys()).map(String::as_str).collect();
-    for task_id in task_ids {
-        let a = arm_a.get(task_id);
-        let b = arm_b.get(task_id);
-        let non_graded_a = a.map_or(0, |x| x.non_graded);
-        let non_graded_b = b.map_or(0, |x| x.non_graded);
-        if non_graded_a > 0 || non_graded_b > 0 {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "Task {task_id} has non-graded trials (arm A: {non_graded_a}, arm B: {non_graded_b}), so token totals cannot be compared fairly."
-                ),
-            ));
-        }
-        let graded_a = a.map_or(0, |x| x.graded_trials);
-        let graded_b = b.map_or(0, |x| x.graded_trials);
-        if graded_a != graded_b {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "Task {task_id} has unequal graded trial counts (arm A: {graded_a}, arm B: {graded_b}), so token totals cannot be compared fairly."
-                ),
-            ));
-        }
-        if let Some(exp) = expected_trials {
-            if graded_a != exp {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "Task {task_id} has {graded_a} graded trial(s) per arm, expected {exp}; incomplete or unequal trials cannot be summed fairly."
-                    ),
-                ));
-            }
-        }
-    }
-
-    let finish = |map: BTreeMap<String, TaskAcc>| -> Vec<TaskMeasurement> {
-        map.into_iter()
-            .filter(|(_, acc)| acc.graded_trials > 0)
-            .map(|(task_id, acc)| TaskMeasurement {
-                task_id,
-                passed: acc.passed,
-                total_tokens: acc.total_tokens,
-                cost_usd: acc.cost_usd,
-            })
-            .collect()
+/// Every recorded setting in which arm B differs from arm A, the model
+/// included.
+fn arm_differences(provenance: &Value) -> Result<Vec<Value>, (StatusCode, String)> {
+    let arm = |label: &str| {
+        let arm = provenance["arms"].as_array()?.iter().find(|a| a["label"] == label)?;
+        Some((arm["settings"].as_object()?, &arm["model_id"]))
     };
-    Ok((finish(arm_a), finish(arm_b)))
+    let (Some((a, a_model)), Some((b, b_model))) = (arm("A"), arm("B")) else {
+        return Err((StatusCode::CONFLICT, "This run does not record the settings of both arms.".into()));
+    };
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    let mut out: Vec<Value> = keys
+        .into_iter()
+        .filter(|k| a.get(*k) != b.get(*k))
+        .map(|k| json!({ "setting": k, "a": a.get(k), "b": b.get(k) }))
+        .collect();
+    let lower = |m: &Value| m.as_str().map(str::to_lowercase);
+    if lower(a_model) != lower(b_model) {
+        out.push(json!({ "setting": "model", "a": a_model, "b": b_model }));
+    }
+    Ok(out)
+}
+
+/// Why the two arms are not a pair the claim can be checked on, or `None`.
+fn not_comparable(provenance: &Value, differs: &[Value]) -> Option<&'static str> {
+    if !(differs.len() == 1 && differs[0]["setting"] == CLAIM_SETTING) {
+        return Some(
+            "No comparable pair. This check needs two arms that differ only in TOOL's system prompt, and no setting for that exists yet.",
+        );
+    }
+    // More than one other name: the arms may not have been answered by one model.
+    (provenance["served_model_ids"].as_array().is_some_and(|ids| ids.len() > 1))
+        .then_some("The provider answered with more than one other model name, so the arms may not have used the same model.")
 }
 
 fn verdict_str(v: ClaimVerdict) -> &'static str {
@@ -494,8 +453,62 @@ fn report_json(report: &AbEfficiencyReport, claim: &ClaimSpec) -> Value {
             "max_drop_pp": claim.max_solve_rate_drop_pp,
         },
         "aggregation_rule": "all_graded_trials_passed",
-        "note": "A task counts as passed in an arm only when all graded trials for that task in that arm passed. Tasks with zero graded trials in an arm are skipped.",
+        "note": "A task counts as passed in an arm only when all trials of it in that arm passed. A task with a trial that was not graded or ended in an error is left out of both arms.",
     })
+}
+
+/// The answer for a finished run whose record and trials can be read.
+fn claim_check(
+    db: &Database,
+    row: &store::RunRow,
+    claim: &ClaimSpec,
+) -> Result<Value, (StatusCode, String)> {
+    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let differs = arm_differences(&row.provenance)?;
+    if let Some(reason) = not_comparable(&row.provenance, &differs) {
+        return Ok(json!({ "verdict": "cant_compare", "reason": reason, "differs": differs }));
+    }
+    let (meta_a, meta_b) = extract_same_model_meta(&row.provenance)?;
+    let expected_trials = row.provenance["trials"].as_u64().filter(|&v| v > 0);
+    let (trials, unreadable) = store::trials(db, &row.id).map_err(internal)?;
+    if unreadable > 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("{unreadable} trial record(s) could not be read, so the claim cannot be evaluated."),
+        ));
+    }
+    let matched = matched_tasks(&trials, expected_trials)?;
+    if matched.a.is_empty() {
+        return Ok(json!({
+            "verdict": "no_verdict",
+            "reason": "No task was graded in both arms on every trial.",
+            "differs": differs,
+            "left_out_tasks": matched.left_out,
+        }));
+    }
+    let report = ab_efficiency::evaluate_same_model_ab(&meta_a, &meta_b, &matched.a, &matched.b, claim)
+        .map_err(|e| match e {
+            AbError::InvalidInput(_) | AbError::TooManyTasks => (StatusCode::BAD_REQUEST, e.to_string()),
+            AbError::SuiteMismatch | AbError::ModelMismatch | AbError::DuplicateTaskId(_) => {
+                (StatusCode::CONFLICT, e.to_string())
+            }
+        })?;
+    // Null when the record does not say where the calls went.
+    let paid = row.provenance["endpoint_kind"].as_str().map(|k| k == "third_party");
+    let mut out = report_json(&report, claim);
+    out["differs"] = json!(differs);
+    out["left_out_tasks"] = json!(matched.left_out);
+    out["paid"] = json!(paid);
+    out["upper_bound"] = json!(matched.upper_bound);
+    if matched.upper_bound {
+        // A saving worked out from upper bounds is not a measured one.
+        out["verdict"] = json!("no_verdict");
+        out["reason"] =
+            json!("Some calls did not report their usage, so the token counts are upper bounds and give no verdict.");
+        out["overall_token_savings_pct"] = Value::Null;
+        out["token_savings_pct_ci_95"] = Value::Null;
+    }
+    Ok(out)
 }
 
 async fn ab_efficiency_handler(
@@ -528,28 +541,7 @@ async fn ab_efficiency_handler(
             ));
         }
 
-        let (meta_a, meta_b) = extract_same_model_meta(&row.provenance)?;
-        let expected_trials = row.provenance["trials"].as_u64().filter(|&v| v > 0);
-
-        let (trials, unreadable) = store::trials(&state.db, &id)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if unreadable > 0 {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("{unreadable} trial record(s) could not be read, so the claim cannot be evaluated."),
-            ));
-        }
-
-        let (arm_a_tasks, arm_b_tasks) = aggregate_arm_trials(&trials, expected_trials)?;
-        let report = ab_efficiency::evaluate_same_model_ab(&meta_a, &meta_b, &arm_a_tasks, &arm_b_tasks, &claim)
-            .map_err(|e| match e {
-                AbError::InvalidInput(_) | AbError::TooManyTasks => (StatusCode::BAD_REQUEST, e.to_string()),
-                AbError::SuiteMismatch | AbError::ModelMismatch | AbError::DuplicateTaskId(_) => {
-                    (StatusCode::CONFLICT, e.to_string())
-                }
-            })?;
-
-        Ok(report_json(&report, &claim))
+        claim_check(&state.db, &row, &claim)
     })
     .await;
 

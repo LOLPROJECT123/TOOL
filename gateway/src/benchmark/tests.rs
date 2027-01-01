@@ -1783,7 +1783,8 @@ async fn ab_efficiency_route_is_owner_only() {
 #[tokio::test]
 async fn ab_efficiency_route_returns_404_for_unknown_run() {
     let e = env();
-    let (st, v) = call(&e.app, "GET", "/api/benchmark/runs/does-not-exist/ab-efficiency", ROOT, None).await;
+    let uri = "/api/benchmark/runs/does-not-exist/ab-efficiency?claimed_savings_pct=50";
+    let (st, v) = call(&e.app, "GET", uri, ROOT, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
 }
 
@@ -1791,9 +1792,10 @@ async fn ab_efficiency_route_returns_404_for_unknown_run() {
 async fn ab_efficiency_route_rejects_invalid_query_params() {
     let e = env();
     for query in [
+        "",
         "claimed_savings_pct=0",
         "claimed_savings_pct=150",
-        "max_drop_pp=-1",
+        "claimed_savings_pct=50&max_drop_pp=-1",
         "claimed_savings_pct=NaN",
     ] {
         let uri = format!("/api/benchmark/runs/any-id/ab-efficiency?{query}");
@@ -1806,16 +1808,7 @@ async fn ab_efficiency_route_rejects_invalid_query_params() {
 async fn ab_efficiency_route_evaluates_stored_same_model_run() {
     let e = env();
     let run_id = "eval_ab_valid";
-    let provenance = json!({
-        "suite": tasks::SUITE_NAME,
-        "suite_version": tasks::SUITE_VERSION,
-        "provider": "llamacpp",
-        "model_id": "test-model",
-        "arms": [
-            { "label": "A", "model_id": "test-model" },
-            { "label": "B", "model_id": "test-model" }
-        ]
-    });
+    let provenance = claim_record(1);
     store::insert_run(&e.db, run_id, 10, &provenance).unwrap();
     store::finish_run(&e.db, run_id, "done", None, 1500, &[]).unwrap();
 
@@ -1830,6 +1823,7 @@ async fn ab_efficiency_route_evaluates_stored_same_model_run() {
             input_tokens: 150,
             output_tokens: 50,
             cost_usd: 0.02,
+            usage_reported: true,
             ..Default::default()
         };
         let tb = store::Trial {
@@ -1841,6 +1835,7 @@ async fn ab_efficiency_route_evaluates_stored_same_model_run() {
             input_tokens: 75,
             output_tokens: 25,
             cost_usd: 0.01,
+            usage_reported: true,
             ..Default::default()
         };
         store::insert_trial(&e.db, run_id, &ta, 1500).unwrap();
@@ -1887,7 +1882,7 @@ async fn ab_efficiency_route_rejects_incomplete_runs() {
         let (st, v) = call(
             &e.app,
             "GET",
-            &format!("/api/benchmark/runs/{run_id}/ab-efficiency"),
+            &format!("/api/benchmark/runs/{run_id}/ab-efficiency?claimed_savings_pct=50"),
             ROOT,
             None,
         )
@@ -1897,58 +1892,88 @@ async fn ab_efficiency_route_rejects_incomplete_runs() {
     }
 }
 
-#[tokio::test]
-async fn ab_efficiency_route_rejects_multi_trial_error_attrition() {
-    let e = env();
-    let run_id = "eval_ab_attrition";
-    let provenance = json!({
+/// A stored run whose arms differ only in the setting a claim is about.
+fn claim_record(trials: u32) -> Value {
+    json!({
         "suite": tasks::SUITE_NAME,
         "suite_version": tasks::SUITE_VERSION,
         "provider": "llamacpp",
         "model_id": "test-model",
-        "trials": 3,
+        "endpoint_kind": "local",
+        "trials": trials,
         "arms": [
-            { "label": "A", "model_id": "test-model" },
-            { "label": "B", "model_id": "test-model" }
+            { "label": "A", "model_id": "test-model", "settings": { "tool_prompt": true, "temperature": 0.2 } },
+            { "label": "B", "model_id": "test-model", "settings": { "tool_prompt": false, "temperature": 0.2 } }
         ]
-    });
-    store::insert_run(&e.db, run_id, 6, &provenance).unwrap();
-    store::finish_run(&e.db, run_id, "done", None, 400, &[]).unwrap();
+    })
+}
 
-    for trial in 1..=3 {
-        let ta = store::Trial {
-            format: store::TRIAL_FORMAT,
-            arm: "A".into(),
-            task_id: "t-01".into(),
-            trial,
-            outcome: "passed".into(),
-            input_tokens: 80,
-            output_tokens: 20,
-            cost_usd: 0.01,
-            ..Default::default()
-        };
-        let tb = store::Trial {
-            format: store::TRIAL_FORMAT,
-            arm: "B".into(),
-            task_id: "t-01".into(),
-            trial,
-            outcome: if trial == 1 { "passed" } else { "error" }.into(),
-            input_tokens: if trial == 1 { 80 } else { 0 },
-            output_tokens: if trial == 1 { 20 } else { 0 },
-            cost_usd: if trial == 1 { 0.01 } else { 0.0 },
-            ..Default::default()
-        };
-        store::insert_trial(&e.db, run_id, &ta, 400).unwrap();
-        store::insert_trial(&e.db, run_id, &tb, 400).unwrap();
+/// Stores a finished run with one trial per arm for each task, and checks the
+/// claim on it. `outcome` and `reported` are those of arm B's trial.
+async fn claim_on(record: &Value, b: &[(&str, bool)]) -> Value {
+    let e = env();
+    store::insert_run(&e.db, "eval_claim", 2, record).unwrap();
+    for (i, (outcome, reported)) in b.iter().enumerate() {
+        for (arm, outcome, reported, tokens) in [("A", "passed", true, 100), ("B", *outcome, *reported, 50)] {
+            let t = store::Trial {
+                format: store::TRIAL_FORMAT,
+                arm: arm.into(),
+                task_id: format!("t-{i}"),
+                trial: 1,
+                outcome: outcome.into(),
+                input_tokens: tokens,
+                usage_reported: reported,
+                ..Default::default()
+            };
+            store::insert_trial(&e.db, "eval_claim", &t, 0).unwrap();
+        }
     }
+    store::finish_run(&e.db, "eval_claim", "done", None, 0, &[]).unwrap();
+    let uri = "/api/benchmark/runs/eval_claim/ab-efficiency?claimed_savings_pct=50";
+    let (st, v) = call(&e.app, "GET", uri, ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
 
-    let (st, v) = call(
-        &e.app,
-        "GET",
-        "/api/benchmark/runs/eval_ab_attrition/ab-efficiency",
-        ROOT,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+#[tokio::test]
+async fn a_claim_gets_no_verdict_unless_only_the_claimed_setting_differs() {
+    let mut other = claim_record(1);
+    other["arms"][1]["settings"]["temperature"] = json!(0.8);
+    let v = claim_on(&other, &[("passed", true)]).await;
+    assert_eq!(v["verdict"], "cant_compare", "{v}");
+    assert_eq!(v["differs"][0]["setting"], "temperature");
+    assert_eq!(v["differs"][1]["setting"], "tool_prompt");
+    assert!(v.get("arm_a").is_none(), "{v}");
+
+    let mut same = claim_record(1);
+    same["arms"][1]["settings"]["tool_prompt"] = json!(true);
+    same["arms"][1]["model_id"] = json!("another-model");
+    let v = claim_on(&same, &[("passed", true)]).await;
+    assert_eq!(v["verdict"], "cant_compare", "{v}");
+    assert_eq!(v["differs"], json!([{ "setting": "model", "a": "test-model", "b": "another-model" }]));
+}
+
+#[tokio::test]
+async fn a_claim_check_leaves_an_ungraded_task_out_of_both_arms() {
+    let v = claim_on(&claim_record(1), &[("passed", true), ("error", true), ("not_graded", true)]).await;
+    assert_eq!((&v["matched_tasks"], &v["left_out_tasks"]), (&json!(1), &json!(2)), "{v}");
+    assert_eq!((&v["arm_a"]["total_tokens"], &v["arm_b"]["total_tokens"]), (&json!(100), &json!(50)));
+    assert_eq!(v["paid"], false);
+
+    let v = claim_on(&claim_record(1), &[("error", true)]).await;
+    assert_eq!((&v["verdict"], &v["left_out_tasks"]), (&json!("no_verdict"), &json!(1)), "{v}");
+    assert!(v.get("arm_a").is_none(), "{v}");
+
+    // Fewer trials stored than the run asked for.
+    let v = claim_on(&claim_record(3), &[("passed", true)]).await;
+    assert_eq!((&v["verdict"], &v["left_out_tasks"]), (&json!("no_verdict"), &json!(1)), "{v}");
+}
+
+#[tokio::test]
+async fn a_claim_gets_no_verdict_on_token_counts_that_are_upper_bounds() {
+    let v = claim_on(&claim_record(1), &[("passed", false)]).await;
+    assert_eq!((&v["verdict"], &v["upper_bound"]), (&json!("no_verdict"), &json!(true)), "{v}");
+    assert_eq!(v["overall_token_savings_pct"], Value::Null);
+    assert_eq!(v["token_savings_pct_ci_95"], Value::Null);
+    assert!(v["reason"].as_str().unwrap().contains("upper bounds"), "{v}");
 }
