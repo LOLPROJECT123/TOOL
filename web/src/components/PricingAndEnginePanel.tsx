@@ -3,7 +3,6 @@ import { lists, readNote, readOnce, useRead, type Problem } from './readOrSay';
 import { SpendSettingsPanel } from './SpendSettingsPanel';
 import { UsageReportCard } from './usage-report/UsageReportCard';
 import { PlanUsageCard } from './plan-usage/PlanUsageCard';
-import { DecidePanel } from './DecidePanel';
 
 interface PricingModel {
   model_id: string;
@@ -218,7 +217,6 @@ export const PricingAndEnginePanel: React.FC = () => {
         </div>
       </div>
       <SpendSettingsPanel />
-      <DecidePanel />
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">Models to download</h3>
