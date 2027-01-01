@@ -38,6 +38,7 @@ use axum::http::{header, HeaderValue, Method};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
+mod bot_handoff;
 mod cascade;
 pub(crate) mod code_verify;
 #[cfg(test)]
@@ -3926,7 +3927,10 @@ async fn list_bot_messages_handler(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.superbot.list_messages(&id) {
-        Ok(messages) => (StatusCode::OK, Json(serde_json::json!({ "messages": messages }))).into_response(),
+        Ok(messages) => {
+            let handoffs = bot_handoff::running_for(&state, &id);
+            (StatusCode::OK, Json(serde_json::json!({ "messages": messages, "handoffs": handoffs }))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -4152,7 +4156,7 @@ fn write_bot_state(
 }
 
 fn set_turn_mark(state: &AppState, id: &str, running: bool) {
-    let _ = state.db.set_setting(&turn_key(id), &serde_json::Value::Bool(running), false);
+    let _ = state.db.set_setting(&turn_key(id), &bot_handoff::mark(state, id, running), false);
 }
 
 /// The setting that says a bot paused for the owner and still waits: other
@@ -4173,8 +4177,13 @@ fn set_waiting(state: &AppState, id: &str, waiting: bool) {
 /// something outside set may still be true, and is left alone.
 pub(crate) fn settle_turns_cut_off_by_restart(state: &AppState) {
     for bot in state.superbot.list_bots().unwrap_or_default() {
-        if !matches!(state.db.get_setting(&turn_key(&bot.id)), Ok(Some((serde_json::Value::Bool(true), _)))) {
+        let Ok(Some((mark, _))) = state.db.get_setting(&turn_key(&bot.id)) else { continue };
+        let handed_by = mark.get("handoff_from").and_then(serde_json::Value::as_str);
+        if mark != true && handed_by.is_none() {
             continue;
+        }
+        if let Some(from) = handed_by {
+            bot_handoff::cut_off_by_restart(state, from, &bot);
         }
         if bot.status == "working" && waits_for_owner(state, &bot.id) {
             let blocked = crate::durable::AgentLifecycleState::Blocked;
@@ -4305,13 +4314,68 @@ struct DelegateBotReq {
     target_bot_id: String,
     task: String,
     simulate_only: Option<bool>,
+    /// Answer 202 at once and run the turn in a task of its own (#33).
+    background: Option<bool>,
+}
+
+/// The two lines that say what was handed over.
+fn write_handed_off(state: &AppState, from: &crate::superbot::BotProfile, to: &crate::superbot::BotProfile, task: &str) {
+    let _ = state.superbot.append_message(
+        &from.id,
+        "handoff",
+        &from.name,
+        &format!("Handed off to **{}**: {}", to.name, task),
+        Some(&to.id),
+        None,
+        None,
+    );
+    let _ = state.superbot.append_message(
+        &to.id,
+        "handoff",
+        &from.name,
+        &format!("Delegated from **{}**: {}", from.name, task),
+        None,
+        None,
+        None,
+    );
+}
+
+/// A handed-off task that got its reply: the reply in the other bot's chat, and
+/// what came back in the first one.
+fn report_hand_off(
+    state: &AppState,
+    from: &crate::superbot::BotProfile,
+    to: &crate::superbot::BotProfile,
+    reply_text: &str,
+    model_used: &str,
+    cost: f64,
+    note: &str,
+) -> (Option<crate::superbot::BotMessage>, Option<crate::superbot::BotMessage>) {
+    let target_msg = state
+        .superbot
+        .append_message(&to.id, "bot", &to.name, reply_text, None, Some(model_used), Some(cost))
+        .ok();
+    let summary_back = state
+        .superbot
+        .append_message(
+            &from.id,
+            "bot",
+            &to.name,
+            &format!("**{}** finished and reported back:\n\n{}{note}", to.name, reply_text),
+            Some(&to.id),
+            Some(model_used),
+            Some(cost),
+        )
+        .ok();
+    (target_msg, summary_back)
 }
 
 async fn delegate_bot_handler(
     State(state): State<AppState>,
     Path(from_id): Path<String>,
+    axum::Extension(who): axum::Extension<crate::principal::Principal>,
     Json(req): Json<DelegateBotReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let from_bot = match state.superbot.get_bot(&from_id) {
         Ok(Some(b)) => b,
         _ => {
@@ -4344,51 +4408,18 @@ async fn delegate_bot_handler(
         return (StatusCode::OK, Json(held)).into_response();
     }
 
-    let _ = state.superbot.append_message(
-        &from_id,
-        "handoff",
-        &from_bot.name,
-        &format!("Handed off to **{}**: {}", target_bot.name, req.task),
-        Some(&target_bot.id),
-        None,
-        None,
-    );
-    let _ = state.superbot.append_message(
-        &target_bot.id,
-        "handoff",
-        &from_bot.name,
-        &format!("Delegated from **{}**: {}", from_bot.name, req.task),
-        None,
-        None,
-        None,
-    );
+    let simulate_only = req.simulate_only.unwrap_or(false);
+    if req.background.unwrap_or(false) {
+        let (log, from, to, task) = (state.clone(), from_bot.clone(), target_bot.clone(), req.task.clone());
+        let handed_off = move || write_handed_off(&log, &from, &to, &task);
+        return bot_handoff::start(state, &who, from_bot, target_bot, req.task, simulate_only, handed_off);
+    }
+    write_handed_off(&state, &from_bot, &target_bot, &req.task);
 
-    match execute_bot_turn(&state, &target_bot, &req.task, req.simulate_only.unwrap_or(false)).await {
+    match execute_bot_turn(&state, &target_bot, &req.task, simulate_only).await {
         Ok((reply_text, model_used, cost, cut_off)) => {
-            let target_msg = state
-                .superbot
-                .append_message(
-                    &target_bot.id,
-                    "bot",
-                    &target_bot.name,
-                    &reply_text,
-                    None,
-                    Some(&model_used),
-                    Some(cost),
-                )
-                .ok();
-            let summary_back = state
-                .superbot
-                .append_message(
-                    &from_id,
-                    "bot",
-                    &target_bot.name,
-                    &format!("**{}** finished and reported back:\n\n{}", target_bot.name, reply_text),
-                    Some(&target_bot.id),
-                    Some(&model_used),
-                    Some(cost),
-                )
-                .ok();
+            let (target_msg, summary_back) =
+                report_hand_off(&state, &from_bot, &target_bot, &reply_text, &model_used, cost, "");
             (
                 StatusCode::OK,
                 Json(serde_json::json!({

@@ -205,6 +205,32 @@ pub async fn stoppable(req: Request, next: Next) -> Response {
     }
 }
 
+/// A run that goes on in a task of its own after its request was answered. It
+/// is known by the same key as a `stoppable` one, within the same bounds, and
+/// `POST /api/stops/{id}` says "stopped" only once this is dropped.
+pub(crate) struct Tracked(Running);
+
+/// `None` when a run with this id is or was going.
+pub(crate) fn track(owner: &Principal, id: &str) -> Option<Tracked> {
+    let key = (owner.binding_actor(), id.to_string());
+    let started = registry().start(&key, Instant::now());
+    let Start::Run(run) = started else { return None };
+    Some(Tracked(Running { key, run, how: Ended::Stopped }))
+}
+
+impl Tracked {
+    /// Returns when the owner asks to stop.
+    pub(crate) async fn stopped(&self) {
+        let mut stop = self.0.run.stop.subscribe();
+        let _ = stop.wait_for(|stop| *stop).await;
+    }
+
+    /// The work ended by itself.
+    pub(crate) fn finished(mut self) {
+        self.0.how = Ended::Finished;
+    }
+}
+
 async fn stop_run(key: Key, wait: Duration) -> &'static str {
     let asked = registry().ask(&key, Instant::now());
     let ended = match asked {

@@ -30,7 +30,6 @@ export const BOT_STOP_FAILED = `${STOP_FAILED} A paid model may still bill its c
 
 const COUNTED = 'What was already used stays counted.';
 export const BOT_STOPPED = `Stopped. Your message was sent; this bot did not reply. ${COUNTED}`;
-export const HANDOFF_STOPPED = `Stopped. The task was handed off; the bot did not reply. ${COUNTED}`;
 export const CHANNEL_STOPPED = `Stopped. Your message was posted. Replies already shown stay; no other bot will reply. ${COUNTED}`;
 
 export const TEAM_STOPPED = `Stopped. No result was kept. Calls already made stay counted.`;

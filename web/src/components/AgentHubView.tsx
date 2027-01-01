@@ -4,8 +4,9 @@ import { TeamWorkspacePanel } from './TeamWorkspacePanel';
 import { useFocusTrap } from '../i18n/a11y';
 import { lists, readNote, readOnce, type Problem } from './readOrSay';
 import { onShownAgain } from './shownAgain';
-import { BOT_STOP_FAILED, BOT_STOPPED, HANDOFF_STOPPED, isStoppedReply, MAY_STILL_RUN, Run, STILL_RUNNING } from '../stops';
+import { BOT_STOP_FAILED, BOT_STOPPED, isStoppedReply, MAY_STILL_RUN, Run, STILL_RUNNING } from '../stops';
 import { MAY_STILL_WORK, arrived, notTaken, postMessage, restoreWords, type SendResult } from './botSend';
+import { CLOSING_NOTE, STOP_ASKED, WATCH_LOST, handoffsIn, keepReading, stopHandoff, workingLine, type Handoff } from './botHandoff';
 import {
   BUILTIN, BUILTIN_HINT, LIST_REQUEST, LIST_UNREAD, STILL_LOOKING, choiceKey, chosen, editChoices, listLines, modelName, offered, readModelList, writtenBy,
   type ModelList,
@@ -157,7 +158,13 @@ export const AgentHubView: React.FC = () => {
   // The bot whose turn is running: Stop is shown in its chat only.
   const [workingBot, setWorkingBot] = useState('');
   // What a Stop did, or why it did not, for the bot it was said about.
-  const [stopNote, setStopNote] = useState<{ botId: string; text: string; failed?: boolean } | null>(null);
+  // `handoff`: the note is said only while that hand-off is still running.
+  const [stopNote, setStopNote] = useState<{ botId: string; text: string; failed?: boolean; handoff?: string } | null>(null);
+  // The hand-offs the gateway is running from or to the bot on screen.
+  const [handoffs, setHandoffs] = useState<Handoff[]>([]);
+  const [watchLost, setWatchLost] = useState(false);
+  const [stoppingHandoff, setStoppingHandoff] = useState('');
+  const sends = useRef(0);
   // The turn a Stop would end.
   const running = useRef<{ run: Run; botId: string; stopped: string } | null>(null);
   const composerRef = useRef<HTMLInputElement>(null);
@@ -253,8 +260,13 @@ export const AgentHubView: React.FC = () => {
     }));
     if (said.data) {
       setMessages(said.data.messages);
+      setHandoffs(handoffsIn(said.data));
+      setWatchLost(false);
       known.current = { botId, ids: new Set(said.data.messages.map((m) => m.id)) };
-    } else if (refused(said)) setMessages([]);
+    } else if (refused(said)) {
+      setMessages([]);
+      setHandoffs([]);
+    }
     if (kept.data) setMemories(kept.data.memories);
     else if (refused(kept)) setMemories([]);
     if (planned.data) setRoutines(planned.data.routines);
@@ -307,9 +319,52 @@ export const AgentHubView: React.FC = () => {
     setMessages([]);
     setMemories([]);
     setRoutines([]);
+    setHandoffs([]);
+    setWatchLost(false);
     setBotData(UNREAD_BOT);
     if (activeBotId) loadActiveBotData(activeBotId);
   }, [activeBotId]);
+
+  // While a hand-off runs, the chat is read again so that its end shows. A read
+  // that fails says so, and nothing is taken as ended.
+  const watching = viewMode === 'bots' && handoffs.length > 0;
+  // The newest `loadBots`, without starting the watch again at every render.
+  const readList = useRef(loadBots);
+  useEffect(() => {
+    readList.current = loadBots;
+  });
+  useEffect(() => {
+    if (!watching) return;
+    const botId = activeBotId;
+    let left = false;
+    const end = keepReading(async () => {
+      const mine = newestBotData.current;
+      const sent = sends.current;
+      let data: any = null;
+      try {
+        const res = await fetch(`/api/bots/${encodeURIComponent(botId)}/messages`, { signal: AbortSignal.timeout(15000) });
+        if (res.ok) data = await res.json();
+      } catch {
+        // Said below.
+      }
+      // Left, or a newer read was made meanwhile.
+      if (left || shownBot.current !== botId || mine !== newestBotData.current) return;
+      if (!Array.isArray(data?.messages)) {
+        setWatchLost(true);
+        return;
+      }
+      const now = handoffsIn(data);
+      setWatchLost(false);
+      setMessages(data.messages);
+      setHandoffs(now);
+      if (sent === sends.current) known.current = { botId, ids: new Set(data.messages.map((m: BotMessage) => m.id)) };
+      if (now.length === 0) void readList.current();
+    });
+    return () => {
+      left = true;
+      end();
+    };
+  }, [watching, activeBotId]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -329,6 +384,7 @@ export const AgentHubView: React.FC = () => {
   const takeKnown = (botId: string) => {
     const ids = known.current?.botId === botId ? known.current.ids : null;
     known.current = null;
+    sends.current += 1;
     return ids;
   };
   const messagesUrl = (botId: string) => `/api/bots/${encodeURIComponent(botId)}/messages`;
@@ -362,7 +418,8 @@ export const AgentHubView: React.FC = () => {
     if (!activeBot || sending) return;
     const botId = activeBot.id;
     const before = takeKnown(botId);
-    await runTurn(botId, 'delegate', { target_bot_id: targetBotId, task }, HANDOFF_STOPPED, async (result) => {
+    // Accepted at once: its Stop is on the running hand-off, not on this send.
+    await runTurn(botId, 'delegate', { target_bot_id: targetBotId, task, background: true }, null, async (result) => {
       const there =
         result.data?.held_back !== true &&
         (await arrived(
@@ -393,20 +450,22 @@ export const AgentHubView: React.FC = () => {
     botId: string,
     path: string,
     payload: object,
-    stopped: string,
+    // Null: this send has no Stop of its own.
+    stopped: string | null,
     failed: (result: SendResult) => Promise<{ notice: string; words?: string; unseen?: boolean }>,
   ) => {
     const run = new Run();
-    running.current = { run, botId, stopped };
-    setWorkingBot(botId);
+    running.current = stopped === null ? null : { run, botId, stopped };
+    setWorkingBot(stopped === null ? '' : botId);
     setNotice(botId, '');
     setSending(true);
     setStopNote(null);
     try {
-      const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/${path}`, payload, run.headers());
+      const headers: Record<string, string> = stopped === null ? {} : run.headers();
+      const result = await postMessage(`/api/bots/${encodeURIComponent(botId)}/${path}`, payload, headers);
       // Already stopped: nothing that comes now is shown.
       if (run.over) return;
-      if (isStoppedReply(result.status, result.data)) setStopNote({ botId, text: stopped });
+      if (stopped !== null && isStoppedReply(result.status, result.data)) setStopNote({ botId, text: stopped });
       else if (!result.sent) {
         const said = await failed(result);
         // A Stop during that read says what happened.
@@ -422,6 +481,7 @@ export const AgentHubView: React.FC = () => {
       await reread(botId);
     } finally {
       run.finish();
+      if (stopped === null) setSending(false);
       if (running.current?.run === run) {
         release();
         // The turn is over: "could not confirm the stop" is no longer the news.
@@ -446,6 +506,18 @@ export const AgentHubView: React.FC = () => {
     }
     setStopping(false);
     if (result === 'failed') setStopNote({ botId, text: BOT_STOP_FAILED, failed: true });
+  };
+
+  const stopRunningHandoff = async (id: string) => {
+    const botId = activeBotId;
+    setStopNote(null);
+    setStoppingHandoff(id);
+    const answer = await stopHandoff(id);
+    setStoppingHandoff('');
+    if (answer === 'failed') setStopNote({ botId, text: BOT_STOP_FAILED, failed: true });
+    else if (answer === 'stopping') setStopNote({ botId, text: STOP_ASKED, handoff: id });
+    // Stopped or finished: both chats say what came of it.
+    else await reread(botId);
   };
 
   const clearNewBot = () => {
@@ -864,6 +936,27 @@ export const AgentHubView: React.FC = () => {
                     ))}
                 </div>
 
+                {handoffs.map((h) => (
+                  <div key={h.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
+                    <span role="status">{`${workingLine(h)} ${CLOSING_NOTE}`}</span>
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-label={`Stop the hand-off to ${h.to_name}`}
+                      disabled={stoppingHandoff === h.id}
+                      onClick={() => void stopRunningHandoff(h.id)}
+                      style={{ borderRadius: 999, padding: '4px 12px', fontSize: 12, minHeight: 44, minWidth: 44 }}
+                    >
+                      {stoppingHandoff === h.id ? 'Stopping…' : 'Stop'}
+                    </button>
+                  </div>
+                ))}
+                {watchLost && (
+                  <div role="status" style={{ fontSize: 12.5, color: 'var(--danger-text)' }}>
+                    {WATCH_LOST}
+                  </div>
+                )}
+
                 {notices[activeBot.id] && (
                   <div
                     role="alert"
@@ -941,10 +1034,12 @@ export const AgentHubView: React.FC = () => {
 
                 <div role="status" aria-live="polite" style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
                   {sending &&
-                    (workingBot !== activeBot.id
+                    (workingBot === ''
+                      ? 'Handing off…'
+                      : workingBot !== activeBot.id
                       ? `${bots.find((b) => b.id === workingBot)?.name ?? 'Another bot'} is still working. You can stop it in its chat.`
                       : stopping ? 'Stopping…' : 'Working…')}
-                  {stopNote && stopNote.botId === activeBot.id && (
+                  {stopNote && stopNote.botId === activeBot.id && (!stopNote.handoff || handoffs.some((h) => h.id === stopNote.handoff)) && (
                     <span style={stopNote.failed ? { color: 'var(--danger-text)' } : undefined}> {stopNote.text}</span>
                   )}
                 </div>
