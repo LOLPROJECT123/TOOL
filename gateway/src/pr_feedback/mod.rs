@@ -11,10 +11,11 @@
 //!   repository inside the gateway workspace (hardened git: no hooks,
 //!   fsmonitor or filters; refused if the repository config defines a merge
 //!   driver).
-//! - `POST /api/pr-feedback/fetch`: reads the PR, its checks and comments
-//!   from GitHub only through the egress credential proxy (#37), with an
-//!   owner-approved manifest entry for `api.github.com` (or a loopback
-//!   mirror). Refused under Local Only before anything is sent.
+//! - `POST /api/pr-feedback/fetch`: reads the PR, its checks, comments and
+//!   review texts from GitHub only through the egress credential proxy (#37),
+//!   with an owner-approved manifest entry for `api.github.com` (or a loopback
+//!   mirror). Refused under Local Only before anything is sent. Lists are read
+//!   page by page; what was left out is said in the answer (`unread`).
 //!
 //! Comments are untrusted, whoever wrote them (an OWNER or MEMBER
 //! association is recorded and shown, never trusted). Their text never
@@ -68,6 +69,11 @@ pub const APPROVAL_TTL_MINUTES: i64 = 30;
 pub const APPROVAL_RISK: &str = "high";
 pub const MAX_COMMENTS: usize = 100;
 pub const MAX_CHECKS: usize = 200;
+/// Entries asked for in one page of a GitHub list.
+const PAGE_SIZE: usize = 100;
+/// Pages read of each comment and review list.
+const COMMENT_PAGES: usize = 5;
+const CHANGES_REQUESTED: &str = "GitHub reports this review as “changes requested”.";
 /// GitHub allows 65,536 characters; four bytes each at most.
 pub const MAX_RAW_BYTES: usize = 65_536 * 4;
 const LIST_LIMIT: i64 = 200;
@@ -110,6 +116,8 @@ pub enum CommentKind {
     Review,
     Issue,
     ReviewSummary,
+    /// A review's text, where GitHub reports the review as asking for changes.
+    ReviewChangesRequested,
 }
 
 impl CommentKind {
@@ -118,6 +126,7 @@ impl CommentKind {
             CommentKind::Review => "review_comment",
             CommentKind::Issue => "issue_comment",
             CommentKind::ReviewSummary => "review_summary",
+            CommentKind::ReviewChangesRequested => "review_changes_requested",
         }
     }
 }
@@ -295,6 +304,19 @@ pub struct IngestReport {
     pub bound_to: Option<String>,
     pub local_conflict: Option<bool>,
     pub item_ids: Vec<String>,
+    /// After a fetch: what GitHub has that was not added. Absent for a paste.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<Unread>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Unread {
+    /// Comments and review texts that were read and left out, the oldest ones.
+    pub comments_left_out: usize,
+    /// Check runs GitHub counts beyond those read.
+    pub checks_left_out: u64,
+    /// Lists that may go on past the last page read.
+    pub lists_cut_off: Vec<&'static str>,
 }
 
 struct Candidate {
@@ -420,13 +442,18 @@ pub async fn ingest(state: &AppState, snap: Snapshot, source: &str) -> Result<In
             continue;
         }
         let cleaned = classify::sanitize(&c.raw, classify::EXCERPT_CHARS);
-        let (class, by) = match c.fixed {
+        let (mut class, mut by) = match c.fixed {
             Some(k) => (k, "structured"),
             None => {
                 let (k, by, _) = classify::classify_comment(state, &c.raw, crate::decide::ROUTER_LANE_TIMEOUT).await;
                 (k, by)
             }
         };
+        // A review that asks for changes is not closed as thanks.
+        let asks_changes = c.source_kind == CommentKind::ReviewChangesRequested.as_str();
+        if asks_changes && class == Class::ReviewAck {
+            (class, by) = (Class::ReviewChangeRequest, "structured");
+        }
         let mut flags: Vec<String> = cleaned.flags.iter().map(|s| s.to_string()).collect();
         if c.fixed.is_none() {
             if let Some(why) = classify::suspicion(&c.raw, &cleaned) {
@@ -447,7 +474,7 @@ pub async fn ingest(state: &AppState, snap: Snapshot, source: &str) -> Result<In
             author_login: c.login,
             author_assoc: c.assoc.into(),
             body_hash,
-            body_redacted: cleaned.text,
+            body_redacted: if asks_changes { format!("{CHANGES_REQUESTED} {}", cleaned.text) } else { cleaned.text },
             flags,
             class: class.as_str().into(),
             classified_by: by.into(),
@@ -511,10 +538,38 @@ fn gh_get_json(v: &Value, ptr: &str) -> Option<String> {
     v.pointer(ptr).and_then(Value::as_str).map(String::from)
 }
 
+/// The entries of a GitHub list, page by page until a page is not full or
+/// `max_pages` were read. `key` names the list inside an answer that is an
+/// object. A page that fails or holds no list fails the whole read. Also says
+/// whether the last page allowed was full, and GitHub's own count if given.
+async fn pages<F, Fut>(get: &F, path: String, key: Option<&str>, max_pages: usize) -> Result<(Vec<Value>, bool, Option<u64>), E>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, E>>,
+{
+    let (mut all, mut total) = (Vec::new(), None);
+    for page in 1..=max_pages {
+        let answer = get(format!("{path}&page={page}")).await?;
+        let list = match key {
+            Some(k) => {
+                total = answer["total_count"].as_u64();
+                &answer[k]
+            }
+            None => &answer,
+        };
+        let list = list.as_array().ok_or_else(|| (StatusCode::BAD_GATEWAY, "GitHub's answer has no list where one was expected.".to_string()))?;
+        all.extend(list.iter().cloned());
+        if list.len() < PAGE_SIZE {
+            return Ok((all, false, total));
+        }
+    }
+    Ok((all, true, total))
+}
+
 /// Build a snapshot from GitHub through the egress proxy. A privacy level that
 /// does not allow the internet (the gateway lock or the chat's) refuses before
 /// any lookup or send, even for a loopback mirror.
-pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner: &Principal, req: &FetchReq) -> Result<Snapshot, E> {
+pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner: &Principal, req: &FetchReq) -> Result<(Snapshot, Unread), E> {
     if !valid_repo(&req.repo) || req.pr_number < 1 || req.pr_number > 1_000_000_000 {
         return Err(bad("repo must be owner/name and pr_number a PR number."));
     }
@@ -572,36 +627,54 @@ pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner
         (Some(true), _) => Some(Mergeable::Clean),
         _ => Some(Mergeable::Unknown),
     };
-    let checks = get(format!("/repos/{}/commits/{}/check-runs?per_page=100", req.repo, head_sha)).await?;
-    let check_runs = checks["check_runs"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .take(MAX_CHECKS)
-                .filter_map(|c| Some(CheckRun { name: gh_get_json(c, "/name")?, conclusion: gh_get_json(c, "/conclusion")? }))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut comments = Vec::new();
-    for (kind, path) in [
-        (CommentKind::Issue, format!("/repos/{}/issues/{}/comments?per_page=100", req.repo, req.pr_number)),
-        (CommentKind::Review, format!("/repos/{}/pulls/{}/comments?per_page=100", req.repo, req.pr_number)),
+    let mut unread = Unread::default();
+    let path = format!("/repos/{}/commits/{}/check-runs?per_page={PAGE_SIZE}", req.repo, head_sha);
+    let (runs, full, total) = pages(&get, path, Some("check_runs"), MAX_CHECKS / PAGE_SIZE).await?;
+    let read = runs.len().min(MAX_CHECKS);
+    match total {
+        Some(n) => unread.checks_left_out = n.saturating_sub(read as u64),
+        None if full => unread.lists_cut_off.push("checks"),
+        None => {}
+    }
+    let check_runs = runs
+        .iter()
+        .take(MAX_CHECKS)
+        .filter_map(|c| Some(CheckRun { name: gh_get_json(c, "/name")?, conclusion: gh_get_json(c, "/conclusion")? }))
+        .collect();
+    let (repo, pr_number) = (&req.repo, req.pr_number);
+    // (GitHub's time, comment). GitHub lists conversation comments and reviews
+    // oldest first; line comments are asked for newest first.
+    let mut found: Vec<(String, Comment)> = Vec::new();
+    for (kind, list, path, time) in [
+        (CommentKind::Issue, "conversation_comments", format!("/repos/{repo}/issues/{pr_number}/comments?per_page={PAGE_SIZE}"), "/created_at"),
+        (CommentKind::Review, "line_comments", format!("/repos/{repo}/pulls/{pr_number}/comments?per_page={PAGE_SIZE}&sort=created&direction=desc"), "/created_at"),
+        (CommentKind::ReviewSummary, "reviews", format!("/repos/{repo}/pulls/{pr_number}/reviews?per_page={PAGE_SIZE}"), "/submitted_at"),
     ] {
-        let list = get(path).await?;
-        for c in list.as_array().into_iter().flatten() {
-            if comments.len() >= MAX_COMMENTS {
-                break;
-            }
-            let Some(body) = gh_get_json(c, "/body") else { continue };
-            comments.push(Comment {
+        let (entries, full, _) = pages(&get, path, None, COMMENT_PAGES).await?;
+        if full {
+            unread.lists_cut_off.push(list);
+        }
+        for c in &entries {
+            let kind = match (kind, gh_get_json(c, "/state").as_deref()) {
+                (CommentKind::ReviewSummary, Some("PENDING" | "DISMISSED")) => continue,
+                (CommentKind::ReviewSummary, Some("CHANGES_REQUESTED")) => CommentKind::ReviewChangesRequested,
+                _ => kind,
+            };
+            let Some(body) = gh_get_json(c, "/body").filter(|b| !b.trim().is_empty()) else { continue };
+            let comment = Comment {
                 kind,
                 author_login: gh_get_json(c, "/user/login").unwrap_or_default(),
                 author_association: gh_get_json(c, "/author_association").unwrap_or_default(),
                 body,
-            });
+            };
+            // Without a time an entry counts as the oldest.
+            found.push((gh_get_json(c, time).unwrap_or_default(), comment));
         }
     }
-    Ok(Snapshot { repo: req.repo.clone(), pr_number: req.pr_number, head_sha, branch, mergeable, check_runs, comments, local_git: None })
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    unread.comments_left_out = found.len().saturating_sub(MAX_COMMENTS);
+    let comments = found.into_iter().skip(unread.comments_left_out).map(|(_, c)| c).collect();
+    Ok((Snapshot { repo: req.repo.clone(), pr_number: req.pr_number, head_sha, branch, mergeable, check_runs, comments, local_git: None }, unread))
 }
 
 // ---------------------------------------------------------------------------
@@ -862,12 +935,15 @@ async fn fetch_handler(OwnerOnly(owner): OwnerOnly, State(state): State<AppState
     let prefix = crate::egress::cred_proxy::SECRET_PREFIX;
     let secret = move |name: &str| if name.starts_with(prefix) { vault.get_key(name) } else { None };
     let env = crate::egress::cred_proxy::ProxyEnv { db: &state.db, gateway_port: state.config.port, resolver: resolver.as_ref(), secret: &secret };
-    let snap = match fetch_snapshot(&env, &owner, &req).await {
+    let (snap, unread) = match fetch_snapshot(&env, &owner, &req).await {
         Ok(s) => s,
         Err(e) => return err(e),
     };
     match ingest(&state, snap, "fetch").await {
-        Ok(r) => Json(r).into_response(),
+        Ok(mut r) => {
+            r.unread = Some(unread);
+            Json(r).into_response()
+        }
         Err(e) => err(e),
     }
 }

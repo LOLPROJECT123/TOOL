@@ -323,17 +323,37 @@ describe('the PR feedback forms', () => {
   });
 
   it('say after a fetch what is not read', async () => {
-    const p = await panel(() => ({ created: 2, duplicates: 0 }));
+    const p = await panel(() => ({ created: 2, duplicates: 0, unread: { comments_left_out: 0, checks_left_out: 0, lists_cut_off: [] } }));
     await p.press('Fetch from GitHub');
-    const summary = 'The summary a reviewer sends with a review (for example with “Request changes”) is not fetched.';
+    const summary = 'A review without text is not added.';
     assert.ok(words(p.view.tree).includes(summary), 'before the fetch');
     await p.type(REPO, 'acme/tool');
     await p.type(NUMBER, '1');
     await p.type('Approved network entry for api.github.com (its ID)', 'entry-1');
     await p.submit();
-    assert.match(p.role('status'), /Fetched from GitHub: 2 new, 0 duplicates\. Only finished checks are read, and at most the first 100 checks and 100 comments\./);
+    assert.match(p.role('status'), /Fetched from GitHub: 2 new, 0 duplicates\. Only finished checks are read, at most 200 of them\./);
     assert.ok(p.role('status').includes(summary), 'after the fetch');
     p.view.unmount();
+  });
+
+  it('say after a fetch what was left out, and when the answer does not tell', async () => {
+    const cases = [
+      [
+        { comments_left_out: 12, checks_left_out: 3, lists_cut_off: ['reviews'] },
+        /At least 12 older comments or reviews were left out\. Check runs not read: 3\. Only the first 500 reviews were read; newer ones may be missing\./,
+      ],
+      [undefined, /The gateway did not say whether anything was left out\./],
+    ];
+    for (const [unread, said] of cases) {
+      const p = await panel(() => ({ created: 1, duplicates: 0, unread }));
+      await p.press('Fetch from GitHub');
+      await p.type(REPO, 'acme/tool');
+      await p.type(NUMBER, '1');
+      await p.type('Approved network entry for api.github.com (its ID)', 'entry-1');
+      await p.submit();
+      assert.match(p.role('status'), said);
+      p.view.unmount();
+    }
   });
 
   it('announce a success, and name every field', async () => {

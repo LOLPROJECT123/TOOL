@@ -72,7 +72,29 @@ const notConfirmed =
   'Could not confirm that it was added: it may have been. The answer was lost or did not say what was added. Check the list before you send it again.';
 // What the gateway's fetch leaves out.
 const NOT_READ =
-  'Only finished checks are read, and at most the first 100 checks and 100 comments. The summary a reviewer sends with a review (for example with “Request changes”) is not fetched.';
+  'Only finished checks are read, at most 200 of them. Of the comments and review texts, at most the newest 100 are added. A review without text is not added.';
+
+const CUT_OFF: Record<string, string> = {
+  conversation_comments: 'Only the first 500 conversation comments were read; newer ones may be missing.',
+  line_comments: 'Only the newest 500 comments on lines were read; older ones may be missing.',
+  reviews: 'Only the first 500 reviews were read; newer ones may be missing.',
+  checks: 'Only the first 200 check runs were read; others may be missing.',
+};
+
+/** What the gateway says one fetch did not add. */
+function unreadText(unread: unknown): string {
+  if (typeof unread !== 'object' || unread === null) return 'The gateway did not say whether anything was left out.';
+  const u = unread as Record<string, unknown>;
+  const said: string[] = [];
+  const comments = typeof u.comments_left_out === 'number' ? u.comments_left_out : 0;
+  const checks = typeof u.checks_left_out === 'number' ? u.checks_left_out : 0;
+  if (comments > 0) said.push(`At least ${comments} older comments or reviews were left out.`);
+  if (checks > 0) said.push(`Check runs not read: ${checks}.`);
+  if (Array.isArray(u.lists_cut_off)) {
+    for (const list of u.lists_cut_off) said.push(CUT_OFF[String(list)] ?? 'A list on GitHub was not read to its end.');
+  }
+  return said.join(' ');
+}
 
 interface GateBlocker {
   code: string;
@@ -275,7 +297,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
       built.payload,
       (d) => {
         const summary = ingestSummary(d, 'Fetched from GitHub');
-        return summary && `${summary} ${NOT_READ}`;
+        return summary && [summary, unreadText(d.unread), NOT_READ].filter(Boolean).join(' ');
       },
       undefined,
       notConfirmed,
@@ -557,7 +579,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
           {formMode === 'fetch' && (
             <form onSubmit={(e) => void submitFetch(e)} style={{ display: 'grid', gap: 8 }}>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Reads the PR, checks, and comments from GitHub through your approved network entry for{' '}
+                Reads the PR, checks, comments, and review texts from GitHub through your approved network entry for{' '}
                 <code>api.github.com</code>. Refused while Local Only or Airplane Mode is active. {NOT_READ}
               </div>
               <div className="control-group" style={{ flexWrap: 'wrap' }}>
