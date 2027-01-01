@@ -21,7 +21,10 @@
 //!
 //! There is no background "dreamer": notes come only from explicit
 //! proposals by the owner or an agent token with `memory.propose`, or from
-//! the suggestions the owner asked a local model for (`suggest.rs`).
+//! the suggestions the owner asked a local model for (`suggest.rs`). Such a
+//! suggestion can also be to remove an approved note (`action = 'remove'`).
+//! A row of that kind is never `approved` and its text is never used; approval
+//! puts it and the note it names in `superseded`.
 
 use super::{insert_item, validate_scope_id, MemoryScope, MemoryStore, NewMemory};
 use crate::sandbox::redact_persisted;
@@ -33,7 +36,13 @@ use uuid::Uuid;
 
 /// Appended to every store read. Takes one parameter: now (unix seconds).
 pub(super) const VISIBLE_SQL: &str = "NOT EXISTS (SELECT 1 FROM memory_curation c WHERE c.item_id = m.id \
-     AND (c.state <> 'approved' OR (c.expires_at IS NOT NULL AND c.expires_at <= ?)))";
+     AND (c.state <> 'approved' OR c.action <> 'note' OR (c.expires_at IS NOT NULL AND c.expires_at <= ?)))";
+
+/// What approving a row does: `note` uses its text (in place of the note it
+/// `supersedes`, if any); `remove` takes that note out of use, and the row's
+/// own text, a copy of it, is never used. Any other value is never approved.
+const NOTE: &str = "note";
+const REMOVE: &str = "remove";
 
 pub const MAX_NOTE_BYTES: usize = 2000;
 pub const MAX_TITLE_BYTES: usize = 120;
@@ -71,7 +80,8 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             block_reason TEXT,
             -- 1 when the note came from a Local Only chat: it never leaves
             -- that chat and is never sent unless the request is Local Only.
-            origin_privacy TEXT NOT NULL DEFAULT 'local_only'
+            origin_privacy TEXT NOT NULL DEFAULT 'local_only',
+            action TEXT NOT NULL DEFAULT 'note'
         );
         CREATE INDEX IF NOT EXISTS idx_curation_owner ON memory_curation(owner_id, state);
         CREATE INDEX IF NOT EXISTS idx_curation_session ON memory_curation(source_session_id, state);
@@ -83,7 +93,17 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             class TEXT NOT NULL,
             updated_at INTEGER NOT NULL
         );",
-    )
+    )?;
+    // A table made before changes could be suggested: its rows are all notes.
+    let has_action: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('memory_curation') WHERE name = 'action'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_action {
+        conn.execute_batch("ALTER TABLE memory_curation ADD COLUMN action TEXT NOT NULL DEFAULT 'note';")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +219,21 @@ pub struct CuratedNote {
     /// contradict (not the note it replaces: that is `supersedes`). Filled
     /// by `list_curated`.
     pub conflicts_with: Vec<String>,
+    /// True when approving removes the note `supersedes` names.
+    pub removes: bool,
+    /// The note `supersedes` names, for a waiting note. Filled by
+    /// `list_curated`; `None` when that note is gone.
+    pub target: Option<ChangeTarget>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeTarget {
+    pub title: String,
+    pub content: String,
+    pub tier: CurationTier,
+    /// Still approved with the text it was approved with. Only then can the
+    /// change be approved.
+    pub unchanged: bool,
 }
 
 #[derive(Debug)]
@@ -302,18 +337,24 @@ fn sha256_hex(s: &str) -> String {
 
 const NOTE_COLS: &str = "c.item_id, m.title, m.content, c.tier, c.state, c.owner_id, c.proposed_by, \
      c.source_session_id, c.rationale, c.digest, c.supersedes, c.created_at, c.verified_at, \
-     c.expires_at, c.decided_by, c.ttl_secs, c.block_reason, c.origin_privacy";
+     c.expires_at, c.decided_by, c.ttl_secs, c.block_reason, c.origin_privacy, c.action";
 
 fn read_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<CuratedNote> {
     let tier: String = r.get(3)?;
     let state: String = r.get(4)?;
+    let action: String = r.get(18)?;
+    // Unknown state or action in storage: treat as blocked (never shown to a
+    // model).
+    let state = match action.as_str() {
+        NOTE | REMOVE => CurationState::parse(&state).unwrap_or(CurationState::Blocked),
+        _ => CurationState::Blocked,
+    };
     Ok(CuratedNote {
         id: r.get(0)?,
         title: r.get(1)?,
         content: r.get(2)?,
         tier: CurationTier::parse(&tier),
-        // Unknown state in storage: treat as blocked (never shown to a model).
-        state: CurationState::parse(&state).unwrap_or(CurationState::Blocked),
+        state,
         owner_id: r.get(5)?,
         proposed_by: r.get(6)?,
         source_session_id: r.get(7)?,
@@ -329,7 +370,34 @@ fn read_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<CuratedNote> {
         origin_privacy: r.get(17)?,
         origin_local_only: r.get::<_, String>(17)? != crate::privacy::API_OK,
         conflicts_with: Vec::new(),
+        removes: action == REMOVE,
+        target: None,
     })
+}
+
+/// The note `id` of `owner_id` as a change to it sees it. The stored digest is
+/// that of the text when it was proposed; no path of TOOL edits that text, so
+/// a difference means it is not the note the change was made for.
+fn change_target(conn: &Connection, id: &str, owner_id: &str, now: i64) -> rusqlite::Result<Option<ChangeTarget>> {
+    conn.query_row(
+        "SELECT m.title, m.content, c.tier, c.state, c.digest, c.action, c.expires_at FROM memory_curation c \
+         JOIN memory_items m ON m.id = c.item_id WHERE c.item_id = ?1 AND c.owner_id = ?2",
+        params![id, owner_id],
+        |r| {
+            let content: String = r.get(1)?;
+            let unchanged = r.get::<_, String>(3)? == "approved"
+                && r.get::<_, String>(5)? == NOTE
+                && !r.get::<_, Option<i64>>(6)?.is_some_and(|at| at <= now)
+                && sha256_hex(&content) == r.get::<_, String>(4)?;
+            Ok(ChangeTarget {
+                title: r.get(0)?,
+                content,
+                tier: CurationTier::parse(&r.get::<_, String>(2)?),
+                unchanged,
+            })
+        },
+    )
+    .optional()
 }
 
 fn get_note(conn: &Connection, id: &str) -> rusqlite::Result<Option<CuratedNote>> {
@@ -390,9 +458,34 @@ impl MemoryStore {
         Ok(full_reason(&self.conn.lock().unwrap())?)
     }
 
+    /// Notes of `owner_id` that a suggestion should leave alone, each with
+    /// whether a change of it is waiting. `false`: its removal was rejected.
+    pub fn change_targets(&self, owner_id: &str) -> Result<Vec<(String, bool)>, CurationError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT supersedes, state <> 'rejected' FROM memory_curation WHERE owner_id = ?1 AND supersedes IS NOT NULL \
+             AND (state IN {PENDING_SQL} OR (state = 'rejected' AND action = '{REMOVE}'))"
+        ))?;
+        let rows = stmt.query_map(params![owner_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Store a proposal and its curation row in one transaction. Returns the
     /// note id and its initial state.
     pub fn propose(&self, p: Proposal, now: i64) -> Result<(String, CurationState), CurationError> {
+        self.store_proposal(p, NOTE, now)
+    }
+
+    /// Store a suggestion to remove the approved note `p.supersedes` names.
+    /// `p.title` and `p.content` are a copy of that note, for the owner to see.
+    pub fn propose_removal(&self, p: Proposal, now: i64) -> Result<(String, CurationState), CurationError> {
+        if p.supersedes.is_none() {
+            return Err(CurationError::Invalid("A removal must name a note.".into()));
+        }
+        self.store_proposal(p, REMOVE, now)
+    }
+
+    fn store_proposal(&self, p: Proposal, action: &str, now: i64) -> Result<(String, CurationState), CurationError> {
         let title = p.title.replace("\r\n", "\n").trim().to_string();
         let content = p.content.replace("\r\n", "\n").trim().to_string();
         let rationale = p.rationale.replace("\r\n", "\n").trim().to_string();
@@ -526,8 +619,8 @@ impl MemoryStore {
 
         tx.execute(
             "INSERT INTO memory_curation (item_id, state, tier, owner_id, proposed_by, source_session_id, \
-             rationale, digest, supersedes, created_at, ttl_secs, block_reason, origin_privacy) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             rationale, digest, supersedes, created_at, ttl_secs, block_reason, origin_privacy, action) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
                 state.as_str(),
@@ -541,7 +634,8 @@ impl MemoryStore {
                 now,
                 ttl_secs,
                 reason,
-                crate::privacy::normalize(&p.origin_privacy)
+                crate::privacy::normalize(&p.origin_privacy),
+                action
             ],
         )?;
         tx.commit()?;
@@ -566,18 +660,23 @@ impl MemoryStore {
     ) -> Result<CurationState, CurationError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, String, String)> = tx
+        let row: Option<(String, String, String, String, String)> = tx
             .query_row(
-                "SELECT tier, origin_privacy, source_session_id, owner_id FROM memory_curation WHERE item_id = ?1",
+                "SELECT tier, origin_privacy, source_session_id, owner_id, action FROM memory_curation WHERE item_id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((tier, origin_privacy, source_session_id, owner_id)) = row else {
+        let Some((tier, origin_privacy, source_session_id, owner_id, action)) = row else {
             return Err(CurationError::NotFound);
         };
+        if approve && action != NOTE && action != REMOVE {
+            return Err(CurationError::Conflict("This suggestion is of a kind that is not known here. It can only be rejected.".into()));
+        }
+        // A removal has no reach of its own to choose.
+        let removes = action == REMOVE;
         let new_tier = match (approve, scope) {
-            (true, Some(t)) => Some(t),
+            (true, Some(t)) if !removes => Some(t),
             _ => None,
         };
         if new_tier == Some(CurationTier::Accepted) && origin_privacy != crate::privacy::API_OK {
@@ -632,7 +731,25 @@ impl MemoryStore {
                 params![id],
                 |r| r.get(0),
             )?;
+            if removes && supersedes.is_none() {
+                return Err(CurationError::Conflict("This removal names no note. Reject it.".into()));
+            }
             if let Some(old) = supersedes {
+                if !change_target(&tx, &old, &owner_id, now)?.is_some_and(|t| t.unchanged) {
+                    return Err(CurationError::Conflict(
+                        "The note this would change has changed or is no longer in use, so nothing was changed. Reject this suggestion."
+                            .into(),
+                    ));
+                }
+                if removes {
+                    // Both are kept, out of use, until the owner deletes them.
+                    tx.execute(
+                        "UPDATE memory_curation SET state = 'superseded' WHERE item_id IN (?1, ?2)",
+                        params![old, id],
+                    )?;
+                    tx.commit()?;
+                    return Ok(CurationState::Approved);
+                }
                 // A replacement must reach at least everywhere the old note
                 // did: a chat-only (or stricter-privacy) note cannot retire a
                 // note that other chats or wider requests still rely on.
@@ -787,20 +904,10 @@ impl MemoryStore {
             }
             if let Some(s) = &n.supersedes {
                 n.conflicts_with.retain(|c| c != s);
+                n.target = change_target(&conn, s, owner_id, Utc::now().timestamp())?;
             }
         }
         Ok(notes)
-    }
-
-    /// Content of every currently approved note for `owner_id`.
-    pub fn approved_contents(&self, owner_id: &str) -> Result<Vec<String>, CurationError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT m.content FROM memory_curation c JOIN memory_items m ON m.id = c.item_id \
-             WHERE c.owner_id = ?1 AND c.state = 'approved'",
-        )?;
-        let rows = stmt.query_map(params![owner_id], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Notes that may go into a prompt for `owner_id` in chat `session_id`:
@@ -820,7 +927,7 @@ impl MemoryStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT {NOTE_COLS} FROM memory_curation c JOIN memory_items m ON m.id = c.item_id \
-             WHERE c.state = 'approved' AND (c.expires_at IS NULL OR c.expires_at > ?1) \
+             WHERE c.state = 'approved' AND c.action = 'note' AND (c.expires_at IS NULL OR c.expires_at > ?1) \
              AND c.owner_id = ?2 AND (c.tier = 'accepted' OR c.source_session_id = ?3) \
              ORDER BY c.verified_at DESC, m.rid DESC LIMIT 500"
         ))?;

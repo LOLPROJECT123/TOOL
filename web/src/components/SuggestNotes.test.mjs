@@ -72,6 +72,60 @@ describe('suggesting notes from a chat', () => {
     assert.equal(s.seen.rereads, 1);
   });
 
+  it('says how many suggestions would change or remove a note', async () => {
+    const s = await screen({ [POST]: () => ({ ...done, changes: 2 }) });
+    assert.match(await s.press('Suggest notes'), /3 notes proposed\..*2 of these would change or remove a note in use\./);
+  });
+
+  it('shows a waiting removal beside the note, and offers none once the note changed', async () => {
+    forgetSuggestion();
+    const note = (id, unchanged) => ({
+      id, title: '', content: 'Lives in Oslo.', tier: 'personal', state: 'review', proposed_by: 'suggested:owner',
+      source_session_id: 'abcdef1234567890', rationale: '', created_at: 1, expires_at: null, decided_by: null,
+      block_reason: null, supersedes: 'old', origin_local_only: false, origin_privacy: 'api_ok', conflicts_with: [],
+      removes: true, target: { title: '', content: 'Lives in Oslo.', tier: 'personal', unchanged },
+    });
+    const notes = { notes: [note('fits', true), note('stale', false)], now: 100 };
+    gateway({ 'GET /api/sessions': () => CHATS, 'GET /api/memory/curated': () => notes });
+    const view = mount(CuratedMemoryPanel, { activeSessionId: null });
+    const tree = await view.settle();
+    assert.match(words(tree), /removes an approved note.*Now.*Lives in Oslo\..*If approved.*Removed/);
+    assert.match(words(tree), /has changed or is no longer in use/);
+    const approvals = elements(tree).filter((e) => e.type === 'button' && words(e) === 'Approve removal');
+    assert.equal(approvals.length, 1);
+    // The note's own reach, not the row's.
+    assert.match(words(tree), /removes it from that chat/);
+    assert.doesNotMatch(words(tree), /used in that chat only/);
+    view.unmount();
+  });
+
+  it('says a rejected removal keeps the note, and a lost answer could not be confirmed', async () => {
+    forgetSuggestion();
+    const removal = {
+      id: 'r', title: '', content: 'Lives in Oslo.', tier: 'personal', state: 'review', proposed_by: 'suggested:owner',
+      source_session_id: 'abcdef1234567890', rationale: '', created_at: 1, expires_at: null, decided_by: null,
+      block_reason: null, supersedes: 'old', origin_local_only: true, origin_privacy: 'local_only', conflicts_with: [],
+      removes: true, target: { title: '', content: 'Lives in Oslo.', tier: 'accepted', unchanged: true },
+    };
+    let lost = false;
+    gateway({
+      'GET /api/sessions': () => CHATS,
+      'GET /api/memory/curated': () => ({ notes: [removal], now: 100 }),
+      'POST /api/memory/curated/r/decide': () => (lost ? Promise.reject(new TypeError('gone')) : { id: 'r', state: 'rejected' }),
+    });
+    const view = mount(CuratedMemoryPanel, { activeSessionId: null });
+    const press = async () => {
+      button(await view.settle(), 'Reject').props.onClick();
+      return words(await view.settle());
+    };
+    assert.match(words(await view.settle()), /removes it from all chats/);
+    assert.doesNotMatch(words(await view.settle()), /stays in that chat/);
+    assert.match(await press(), /Rejected\. The note stays in use\./);
+    lost = true;
+    assert.match(await press(), /Could not confirm that this was done\./);
+    view.unmount();
+  });
+
   it('says plainly that nothing was proposed', async () => {
     const s = await screen({ [POST]: () => ({ ...done, proposed: 0, left_out: 0, messages_read: 1 }) });
     assert.match(await s.press('Suggest notes'), /No new notes were proposed\. 0 left out\. 1 message read/);
@@ -181,7 +235,7 @@ describe('suggesting notes from a chat', () => {
     const s = await screen();
     const text = await s.press('Suggest notes');
     assert.match(text, /“Open one”: 3 notes proposed\./);
-    assert.match(text, /1 left out \(repeats, too long, more than five, something like a secret, or unreadable characters\)\./);
+    assert.match(text, /1 left out \(repeats, too long, more than five, something like a secret, unreadable characters, a change that could not be matched to one note or was turned down before, or new text from a chat with a stricter privacy setting than the note\)\./);
     select(await s.tree()).props.onChange({ target: { value: 'aaaaaaaa1' } });
     assert.doesNotMatch(await s.text(), /proposed\./);
   });

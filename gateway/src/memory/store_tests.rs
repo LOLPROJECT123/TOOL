@@ -548,7 +548,7 @@ fn a_permanent_note_is_still_found_after_a_refused_replacement_expires() {
 }
 
 #[test]
-fn only_an_old_note_that_is_still_approved_is_compared() {
+fn a_replacement_of_a_note_already_replaced_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::open(&dir.path().join("m.db")).unwrap();
     let now = Utc::now().timestamp();
@@ -574,8 +574,10 @@ fn only_an_old_note_that_is_still_approved_is_compared() {
         .unwrap();
     store.decide(&longer, true, None, "owner", now).unwrap();
     assert_eq!(state_of(&store, &old), CurationState::Superseded);
-    // Nothing is left to replace, so the shorter one can be approved.
-    store.decide(&shorter, true, None, "owner", now).unwrap();
+    // The note the other one would replace is no longer in use.
+    assert!(matches!(store.decide(&shorter, true, None, "owner", now), Err(CurationError::Conflict(_))));
+    assert_eq!(state_of(&store, &shorter), CurationState::Review);
+    store.decide(&shorter, false, None, "owner", now).unwrap();
 }
 
 #[test]

@@ -1,56 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 import { SuggestNotes } from './SuggestNotes';
 import { MemoryLedgerSection } from './MemoryLedgerSection';
-
-interface DreamProposalItem {
-  id: string;
-  state: string;
-  title: string;
-  content: string;
-  privacy_class: string;
-}
-
-interface DreamRunReport {
-  proposals: DreamProposalItem[];
-  skipped_temporary: number;
-  skipped_secret: number;
-  skipped_duplicate: number;
-  skipped_empty: number;
-  skipped_over_limit: number;
-}
-
-function isDreamProposalItem(v: unknown): v is DreamProposalItem {
-  if (!v || typeof v !== 'object') return false;
-  const p = v as Record<string, unknown>;
-  return (
-    typeof p.id === 'string' &&
-    p.state === 'Proposed' &&
-    typeof p.title === 'string' &&
-    typeof p.content === 'string' &&
-    typeof p.privacy_class === 'string'
-  );
-}
-
-function isDreamRunReport(v: unknown): v is DreamRunReport {
-  if (!v || typeof v !== 'object') return false;
-  const r = v as Record<string, unknown>;
-  return (
-    Array.isArray(r.proposals) &&
-    r.proposals.every(isDreamProposalItem) &&
-    typeof r.skipped_temporary === 'number' &&
-    typeof r.skipped_secret === 'number' &&
-    typeof r.skipped_duplicate === 'number' &&
-    typeof r.skipped_empty === 'number' &&
-    typeof r.skipped_over_limit === 'number'
-  );
-}
-
-function dreamPrivacyLabel(raw: string): string {
-  if (raw === 'api_ok') return 'API allowed';
-  if (raw === 'local_only') return 'Local Only';
-  return 'Privacy unknown';
-}
+import { noteChange } from './NoteChange';
+import { answerLost } from '../mobile/shell/reach';
+import { CHANGED_SINCE, type ChangeTarget } from './noteDiff';
 
 // Curated memory (#35). Owner-only screen.
 // Notes reach the AI only after you approve them here. Nothing is written
@@ -77,6 +31,8 @@ interface Note {
   origin_local_only: boolean;
   origin_privacy: string;
   conflicts_with: string[];
+  removes?: boolean;
+  target?: ChangeTarget | null;
 }
 
 const STATE_LABEL: Record<NoteState, string> = {
@@ -86,7 +42,12 @@ const STATE_LABEL: Record<NoteState, string> = {
   approved: 'Approved — used in chats',
   rejected: 'Rejected',
   quarantined: 'Expired — no longer used',
-  superseded: 'Replaced by a newer note',
+  superseded: 'Replaced or removed — no longer used',
+};
+
+const REMOVAL_LABEL: Partial<Record<NoteState, string>> = {
+  review: 'Waiting for you (removes an approved note)',
+  superseded: 'Removal you approved',
 };
 
 async function errorText(res: Response): Promise<string> {
@@ -96,8 +57,11 @@ async function errorText(res: Response): Promise<string> {
   } catch {
     /* not JSON */
   }
-  return `Request failed (HTTP ${res.status}).`;
+  // No words from the gateway: something on the way may have lost its answer.
+  return answerLost(res.status) ? UNCONFIRMED : `Request failed (HTTP ${res.status}).`;
 }
+
+const UNCONFIRMED = 'Could not confirm that this was done. Check the list before you try again.';
 
 const PRIVACY_NOTE: Record<string, string> = {
   local_only:
@@ -131,8 +95,11 @@ function source(n: Note): string {
         ? 'a local model you asked'
         : n.proposed_by;
   const chat = fromChat(n) ? `chat ${n.source_session_id.slice(0, 8)}` : 'no chat';
-  const where = n.tier === 'personal' ? 'that chat only' : 'all chats';
-  return `From ${who} in ${chat} · used in ${where}`;
+  const from = `From ${who} in ${chat}`;
+  // A removal is used nowhere: it says what it takes the note out of, while
+  // that note is known.
+  if (n.removes) return n.target ? `${from} · removes it from ${n.target.tier === 'personal' ? 'that chat' : 'all chats'}` : from;
+  return `${from} · used in ${n.tier === 'personal' ? 'that chat only' : 'all chats'}`;
 }
 
 export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: string | null }) {
@@ -148,95 +115,6 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
   const [busy, setBusy] = useState(false);
   const [showDone, setShowDone] = useState(false);
   const [form, setForm] = useState({ title: '', content: '', thisChatOnly: true });
-  const [dreamPreview, setDreamPreview] = useState<DreamRunReport | null>(null);
-  const [dreamBusy, setDreamBusy] = useState(false);
-  const [dreamError, setDreamError] = useState('');
-  const [dreamSentIds, setDreamSentIds] = useState<string[]>([]);
-  const dreamReqSeq = useRef(0);
-  const dreamAbort = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    dreamReqSeq.current += 1;
-    dreamAbort.current?.abort();
-    dreamAbort.current = null;
-    setDreamPreview(null);
-    setDreamBusy(false);
-    setDreamError('');
-    setDreamSentIds([]);
-    return () => {
-      dreamAbort.current?.abort();
-    };
-  }, [activeSessionId]);
-
-  const previewDream = async () => {
-    if (!activeSessionId) return;
-    dreamAbort.current?.abort();
-    const controller = new AbortController();
-    dreamAbort.current = controller;
-    const seq = ++dreamReqSeq.current;
-    setDreamBusy(true);
-    setDreamError('');
-    setDreamPreview(null);
-    setDreamSentIds([]);
-    try {
-      const res = await fetch('/api/memory/curated/dream-preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: activeSessionId }),
-        signal: controller.signal,
-      });
-      if (seq !== dreamReqSeq.current) return;
-      if (!res.ok) {
-        setDreamError(await errorText(res));
-        return;
-      }
-      const d = await res.json().catch(() => null);
-      if (seq !== dreamReqSeq.current) return;
-      if (!d || d.propose_only !== true || d.stored !== false || !isDreamRunReport(d.report)) {
-        setDreamError('Unexpected response from dream preview.');
-        return;
-      }
-      setDreamPreview(d.report);
-    } catch (e) {
-      if (controller.signal.aborted || seq !== dreamReqSeq.current) return;
-      setDreamError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === dreamReqSeq.current) {
-        setDreamBusy(false);
-      }
-    }
-  };
-
-  const sendDreamToReview = async (candidate: DreamProposalItem) => {
-    const seq = dreamReqSeq.current;
-    const sid = activeSessionId;
-    if (!sid) return;
-    setBusy(true);
-    setError('');
-    setNotice('');
-    try {
-      const res = await fetch('/api/memory/curated/propose', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: candidate.title,
-          content: candidate.content,
-          session_id: sid,
-        }),
-      });
-      if (!res.ok) {
-        if (seq === dreamReqSeq.current) setError(await errorText(res));
-      } else if (seq === dreamReqSeq.current) {
-        setDreamSentIds((prev) => (prev.includes(candidate.id) ? prev : [...prev, candidate.id]));
-        setNotice('Saved for review. Approve it below to start using it.');
-      }
-    } catch (e) {
-      if (seq === dreamReqSeq.current) setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-      await load();
-    }
-  };
 
   const run = async (what: () => Promise<Response>, done: string) => {
     setBusy(true);
@@ -244,17 +122,17 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
     setNotice('');
     try {
       const res = await what();
-      if (!res.ok) setError(await errorText(res));
-      else setNotice(done);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (res.ok) setNotice(done);
+      else setError(await errorText(res));
+    } catch {
+      setError(UNCONFIRMED);
     } finally {
       setBusy(false);
       await load();
     }
   };
 
-  const decide = (id: string, approve: boolean, scope?: 'this_chat' | 'all_chats') =>
+  const decide = (id: string, approve: boolean, scope?: 'this_chat' | 'all_chats', removes = false) =>
     run(
       () =>
         fetch(`/api/memory/curated/${encodeURIComponent(id)}/decide`, {
@@ -262,7 +140,13 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(scope ? { approve, scope } : { approve }),
         }),
-      approve ? 'Approved. It will be used from the next message.' : 'Rejected. It will not be used.',
+      !approve
+        ? removes
+          ? 'Rejected. The note stays in use.'
+          : 'Rejected. It will not be used.'
+        : removes
+          ? 'Approved. The note is no longer used.'
+          : 'Approved. It will be used from the next message.',
     );
 
   const propose = () => {
@@ -289,30 +173,37 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
   const done = (notes ?? []).filter((n) => !isWaiting(n));
   const byId = new Map((notes ?? []).map((n) => [n.id, n]));
 
-  const row = (n: Note) => (
+  const row = (n: Note) => {
+    // A waiting change to a note in use, and whether it can still be approved.
+    const change = isWaiting(n) && n.supersedes ? (n.target ?? null) : undefined;
+    const stale = change !== undefined && !change?.unchanged;
+    const approvable = n.state !== 'blocked' && !stale;
+    // A new text for an all-chats note is used in all chats or not at all.
+    const onlyAll = change?.tier === 'accepted' && !n.origin_local_only;
+    return (
     <div key={n.id} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
         <strong>{n.title || 'Note'}</strong>
-        <span>{STATE_LABEL[n.state]}</span>
+        <span>{n.removes ? REMOVAL_LABEL[n.state] ?? STATE_LABEL[n.state] : STATE_LABEL[n.state]}</span>
       </div>
-      <div style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{n.content}</div>
+      {change ? (
+        noteChange(change, n.removes ? null : n)
+      ) : (
+        <div style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{n.content}</div>
+      )}
+      {stale && <div style={{ color: 'var(--danger, #b42318)', marginTop: 4 }}>{CHANGED_SINCE}</div>}
       <div style={{ fontSize: 12, opacity: 0.8 }}>
         {source(n)} · {age(n.created_at, now)}
         {n.expires_at ? ` · ${expiry(n.expires_at, now)}` : ''}
         {n.rationale ? ` · Why: ${n.rationale}` : ''}
       </div>
-      {n.origin_local_only && (
+      {n.origin_local_only && !n.removes && (
         <div style={{ marginTop: 4 }}>
           {PRIVACY_NOTE[n.origin_privacy] ??
             'Written under a stricter privacy setting: it stays in that chat and is only used when that setting (or a stricter one) applies.'}
         </div>
       )}
       {n.block_reason && <div style={{ color: 'var(--danger, #b42318)', marginTop: 4 }}>{n.block_reason}</div>}
-      {n.supersedes && (
-        <div style={{ marginTop: 4 }}>
-          Approving replaces: "{byId.get(n.supersedes)?.content ?? n.supersedes}"
-        </div>
-      )}
       {n.conflicts_with.length > 0 && (
         <div style={{ color: 'var(--warning, #b54708)', marginTop: 4 }}>
           This may contradict an approved note:{' '}
@@ -321,28 +212,34 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
       )}
       {isWaiting(n) && (
         <div className="control-group" style={{ marginTop: 6 }}>
-          {n.state !== 'blocked' && !fromChat(n) && (
+          {approvable && n.removes && (
+            <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, true, undefined, true)}>
+              Approve removal
+            </button>
+          )}
+          {approvable && !n.removes && !fromChat(n) && (
             <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, true)}>
               Approve
             </button>
           )}
-          {n.state !== 'blocked' && fromChat(n) && (
+          {approvable && !n.removes && fromChat(n) && !onlyAll && (
             <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, true, 'this_chat')}>
               Approve for that chat
             </button>
           )}
-          {n.state !== 'blocked' && fromChat(n) && !n.origin_local_only && (
+          {approvable && !n.removes && fromChat(n) && !n.origin_local_only && (
             <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, true, 'all_chats')}>
               Approve for all chats
             </button>
           )}
-          <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, false)}>
+          <button className="btn sm" disabled={busy} onClick={() => void decide(n.id, false, undefined, n.removes)}>
             Reject
           </button>
         </div>
       )}
     </div>
-  );
+    );
+  };
 
   return (
     <div className="card">
@@ -364,56 +261,6 @@ export function CuratedMemoryPanel({ activeSessionId }: { activeSessionId: strin
       {readNote([['the notes', saved]])}
 
       <SuggestNotes activeSessionId={activeSessionId} onDone={() => void load()} />
-
-      {activeSessionId && (
-        <div style={{ borderTop: '1px solid var(--border)', padding: '10px 0', display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <strong>Preview dream diffs (propose-only)</strong>
-          <span style={{ fontSize: 12, opacity: 0.85 }}>
-            Scans this chat locally with no model call and writes nothing until you send a candidate to review.
-          </span>
-          <div className="control-group">
-            <button type="button" className="btn sm" disabled={dreamBusy || busy} onClick={() => void previewDream()}>
-              {dreamBusy ? 'Previewing…' : 'Preview dream diffs'}
-            </button>
-          </div>
-          {dreamError && <div style={{ color: 'var(--danger, #b42318)' }}>{dreamError}</div>}
-          {dreamPreview && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ fontSize: 12, opacity: 0.8 }}>
-                Skipped — temporary: {dreamPreview.skipped_temporary}, secret: {dreamPreview.skipped_secret}, duplicate:{' '}
-                {dreamPreview.skipped_duplicate}, empty: {dreamPreview.skipped_empty}, over limit:{' '}
-                {dreamPreview.skipped_over_limit}
-              </div>
-              {dreamPreview.proposals.length === 0 ? (
-                <div style={{ fontSize: 12 }}>No new candidate notes found.</div>
-              ) : (
-                dreamPreview.proposals.map((p) => {
-                  const sent = dreamSentIds.includes(p.id);
-                  return (
-                    <div key={p.id} style={{ borderTop: '1px solid var(--border)', padding: '8px 0' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <strong>{p.title || 'Candidate note'}</strong>
-                        <span style={{ fontSize: 12, opacity: 0.8 }}>{dreamPrivacyLabel(p.privacy_class)}</span>
-                      </div>
-                      <div style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{p.content}</div>
-                      <div className="control-group">
-                        <button
-                          type="button"
-                          className="btn sm"
-                          disabled={busy || sent}
-                          onClick={() => void sendDreamToReview(p)}
-                        >
-                          {sent ? 'Sent to review' : 'Send to review'}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </div>
-      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, margin: '8px 0' }}>
         <input

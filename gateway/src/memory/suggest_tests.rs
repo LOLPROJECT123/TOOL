@@ -556,7 +556,248 @@ async fn an_answer_in_another_form_adds_and_changes_nothing() {
         assert_eq!(notes.len(), 1, "{reply}");
         assert_eq!(notes[0].state, crate::memory::CurationState::Candidate, "{reply}");
     }
-    assert_eq!(parse_reply("```json\n{\"notes\":[]}\n```"), Some(Vec::new()));
+    assert_eq!(parse_reply("```json\n{\"notes\":[]}\n```").map(|r| r.0), Some(Vec::new()));
+}
+
+/// An approved note of the chat, approved `ago` seconds ago.
+fn approved(e: &Env, sid: &str, text: &str, ago: i64) -> String {
+    let store = e.state.durable.memory_store();
+    let now = Utc::now().timestamp();
+    let proposal = change_of(sid, None, text);
+    let (id, _) = store.propose(proposal, now).unwrap();
+    store.decide(&id, true, None, "owner", now - ago).unwrap();
+    id
+}
+
+fn change_of(sid: &str, target: Option<&str>, text: &str) -> Proposal {
+    Proposal {
+        owner_id: OWNER_ID.into(),
+        proposed_by: "owner".into(),
+        source_session_id: sid.into(),
+        tier: CurationTier::Personal,
+        title: String::new(),
+        content: text.into(),
+        rationale: String::new(),
+        supersedes: target.map(str::to_string),
+        ttl_secs: None,
+        max_pending_for_session: None,
+        origin_privacy: "api_ok".into(),
+        supersede_own_chat_only: false,
+    }
+}
+
+/// The text of every note a Local Only prompt of the chat would get.
+fn in_prompt(e: &Env, sid: &str) -> Vec<String> {
+    let store = e.state.durable.memory_store();
+    let notes = store.approved_for_prompt(OWNER_ID, sid, crate::privacy::LOCAL_ONLY, Utc::now().timestamp(), 20).unwrap();
+    notes.into_iter().map(|n| n.content).collect()
+}
+
+fn state_of(e: &Env, id: &str) -> crate::memory::CurationState {
+    e.state.durable.memory_store().get_curated(id).unwrap().unwrap().state
+}
+
+async fn decided(e: &Env, id: &str, approve: bool) -> (StatusCode, Value) {
+    call(&e.app, "POST", &format!("/api/memory/curated/{id}/decide"), ROOT, Some(json!({ "approve": approve }))).await
+}
+
+#[tokio::test]
+async fn a_suggested_change_waits_and_the_notes_stay_as_they_were() {
+    use crate::memory::CurationState;
+    let e = env();
+    let sid = chat(&e, "api_ok", &["I moved to spaces and left Oslo.", "Noted."]);
+    let tabs = approved(&e, &sid, "Uses tabs.", 10);
+    let oslo = approved(&e, &sid, "Lives in Oslo.", 20);
+    let reply = json!({ "notes": [], "changes": [
+        { "note": 1, "text": "Uses spaces.", "why": "The user said so." },
+        { "note": 2, "remove": true },
+    ] })
+    .to_string();
+    let sent = model(&e, &reply).await;
+
+    let (status, out) = suggest(&e, &sid).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!((out["proposed"].as_u64(), out["changes"].as_u64(), out["left_out"].as_u64()), (Some(2), Some(2), Some(0)), "{out}");
+    let request = sent.lock().unwrap()[0].clone();
+    assert!(request.contains("[1] Uses tabs.") && request.contains("[2] Lives in Oslo."), "{request}");
+    assert!(!request.contains(&tabs) && !request.contains(&oslo), "a note's id was sent");
+
+    let mut before = in_prompt(&e, &sid);
+    before.sort();
+    assert_eq!(before, ["Lives in Oslo.", "Uses tabs."], "an unapproved change reached a prompt");
+
+    let notes = stored(&e);
+    let find = |removes: bool| notes.iter().find(|n| n.supersedes.is_some() && n.removes == removes).unwrap();
+    let (new, removal) = (find(false), find(true));
+    assert_eq!(new.supersedes.as_deref(), Some(tabs.as_str()));
+    assert!(new.rationale.ends_with("It said: The user said so."), "{}", new.rationale);
+    assert_eq!(removal.supersedes.as_deref(), Some(oslo.as_str()));
+    let target = removal.target.as_ref().unwrap();
+    assert_eq!((target.content.as_str(), target.unchanged), ("Lives in Oslo.", true));
+
+    for id in [&new.id, &removal.id] {
+        let (status, out) = decided(&e, id, true).await;
+        assert_eq!((status, out["state"].as_str()), (StatusCode::OK, Some("approved")), "{out}");
+    }
+    assert_eq!(in_prompt(&e, &sid), ["Uses spaces."]);
+    // Both old notes, and the removal, are kept out of use.
+    for id in [&tabs, &oslo, &removal.id] {
+        assert_eq!(state_of(&e, id), CurationState::Superseded, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_names_no_single_note_is_dropped_and_counted() {
+    let e = env();
+    let sid = chat(&e, "api_ok", &["a"]);
+    approved(&e, &sid, "Uses tabs.", 10);
+    approved(&e, &sid, "Lives in Oslo.", 20);
+    let bad = json!([
+        { "note": 3, "remove": true },
+        { "note": 0, "remove": true },
+        { "note": [1, 2], "remove": true },
+        { "note": "1", "remove": true },
+        { "note": 1 },
+        { "note": 1, "remove": true, "text": "Both." },
+        { "note": 2, "text": "One." },
+        { "note": 2, "remove": true },
+        "remove note 1",
+    ]);
+    model(&e, &json!({ "notes": ["Likes tea."], "changes": bad }).to_string()).await;
+
+    let (status, out) = suggest(&e, &sid).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!((out["proposed"].as_u64(), out["changes"].as_u64(), out["left_out"].as_u64()), (Some(1), Some(0), Some(9)), "{out}");
+    assert!(stored(&e).iter().all(|n| n.supersedes.is_none()));
+}
+
+#[tokio::test]
+async fn a_new_text_from_a_stricter_chat_is_left_out_and_a_removal_is_not() {
+    let e = env();
+    let sid = chat(&e, "local_only", &["a"]);
+    // Noted before the chat was Local Only.
+    approved(&e, &sid, "Uses tabs.", 10);
+    approved(&e, &sid, "Lives in Oslo.", 20);
+    let reply = json!({ "notes": [], "changes": [
+        { "note": 1, "text": "Uses spaces." },
+        // Too long in bytes: only the model's words are left off.
+        { "note": 2, "remove": true, "why": "\u{1F600}".repeat(150) },
+    ] });
+    model(&e, &reply.to_string()).await;
+
+    let (status, out) = suggest(&e, &sid).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!((out["proposed"].as_u64(), out["left_out"].as_u64()), (Some(1), Some(1)), "{out}");
+    let removal = stored(&e).into_iter().find(|n| n.removes).unwrap();
+    assert_eq!(removal.rationale, "A local model suggested removing this note, from this chat.");
+}
+
+#[tokio::test]
+async fn a_note_has_one_change_waiting_and_a_rejected_removal_is_not_repeated() {
+    let e = env();
+    let sid = chat(&e, "api_ok", &["a"]);
+    approved(&e, &sid, "Uses tabs.", 10);
+    model(&e, &json!({ "notes": [], "changes": [{ "note": 1, "remove": true }] }).to_string()).await;
+    let (_, out) = suggest(&e, &sid).await;
+    assert_eq!(out["proposed"].as_u64(), Some(1), "{out}");
+    let id = out["notes"][0]["id"].as_str().unwrap().to_string();
+
+    let replace = json!({ "notes": [], "changes": [{ "note": 1, "text": "Uses spaces." }] }).to_string();
+    model(&e, &replace).await;
+    let (_, out) = suggest(&e, &sid).await;
+    assert_eq!((out["proposed"].as_u64(), out["left_out"].as_u64()), (Some(0), Some(1)), "{out}");
+
+    assert_eq!(decided(&e, &id, false).await.0, StatusCode::OK);
+    model(&e, &json!({ "notes": [], "changes": [{ "note": 1, "remove": true }] }).to_string()).await;
+    let (_, out) = suggest(&e, &sid).await;
+    assert_eq!((out["proposed"].as_u64(), out["left_out"].as_u64()), (Some(0), Some(1)), "{out}");
+    // A new text for it may still be suggested.
+    model(&e, &replace).await;
+    let (_, out) = suggest(&e, &sid).await;
+    assert_eq!(out["proposed"].as_u64(), Some(1), "{out}");
+}
+
+#[tokio::test]
+async fn a_scope_sent_with_a_removal_changes_nothing() {
+    use crate::memory::CurationState;
+    let e = env();
+    // A stricter chat's row could not be widened if the scope were read.
+    let sid = chat(&e, "local_only", &["a"]);
+    let old = approved(&e, &sid, "Uses tabs.", 0);
+    let mut proposal = change_of(&sid, Some(&old), "Uses tabs.");
+    proposal.origin_privacy = "local_only".into();
+    let store = e.state.durable.memory_store();
+    let (id, _) = store.propose_removal(proposal, Utc::now().timestamp()).unwrap();
+    let body = json!({ "approve": true, "scope": "all_chats" });
+    let (status, out) = call(&e.app, "POST", &format!("/api/memory/curated/{id}/decide"), ROOT, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(store.get_curated(&id).unwrap().unwrap().tier, CurationTier::Personal);
+    assert_eq!(state_of(&e, &old), CurationState::Superseded);
+}
+
+#[tokio::test]
+async fn a_change_is_refused_once_its_note_is_not_as_it_was() {
+    use crate::memory::CurationState;
+    let e = env();
+    let sid = chat(&e, "api_ok", &["a"]);
+    let past = Utc::now().timestamp() - 1;
+    // The text differs, the note was taken out of use, or its time ran out.
+    for change in [
+        "UPDATE memory_items SET content = 'Edited.' WHERE id = 'ID'".to_string(),
+        "UPDATE memory_curation SET state = 'superseded' WHERE item_id = 'ID'".to_string(),
+        format!("UPDATE memory_curation SET expires_at = {past} WHERE item_id = 'ID'"),
+    ] {
+        for removes in [false, true] {
+            let old = approved(&e, &sid, "Uses tabs.", 0);
+            let store = e.state.durable.memory_store();
+            let proposal = change_of(&sid, Some(&old), if removes { "Uses tabs." } else { "Uses spaces." });
+            let now = Utc::now().timestamp();
+            let (id, state) = if removes { store.propose_removal(proposal, now) } else { store.propose(proposal, now) }.unwrap();
+            sql(&e, &change.replace("ID", &old));
+            let target = stored(&e).into_iter().find(|n| n.id == id).unwrap().target.unwrap();
+            assert!(!target.unchanged, "{change}");
+            let (status, out) = decided(&e, &id, true).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{change} {removes}: {out}");
+            assert_eq!(state_of(&e, &id), state, "a refused approval changed the suggestion");
+            assert_eq!(decided(&e, &id, false).await.0, StatusCode::OK);
+            assert_eq!(state_of(&e, &id), CurationState::Rejected);
+        }
+    }
+}
+
+#[test]
+fn a_removals_text_reaches_no_prompt_in_any_state() {
+    let e = env();
+    let sid = chat(&e, "api_ok", &["a"]);
+    let old = approved(&e, &sid, "zebra Lives in Oslo.", 0);
+    let store = e.state.durable.memory_store();
+    let (id, _) = store.propose_removal(change_of(&sid, Some(&old), "zebra Lives in Oslo."), Utc::now().timestamp()).unwrap();
+    sql(&e, &format!("UPDATE memory_curation SET state = 'rejected' WHERE item_id = '{old}'"));
+    let allow = crate::memory::ReadAllowList::new(vec![crate::memory::MemoryScope::Session(sid.clone())]).unwrap();
+    for state in ["candidate", "review", "blocked", "approved", "rejected", "quarantined", "superseded"] {
+        sql(&e, &format!("UPDATE memory_curation SET state = '{state}' WHERE item_id = '{id}'"));
+        assert!(in_prompt(&e, &sid).is_empty(), "{state}");
+        assert!(store.list(&allow, 100).unwrap().is_empty(), "{state}");
+        assert!(store.recall(&allow, "zebra", 10, true).unwrap().is_empty(), "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_table_without_the_kind_column_gains_it_and_unknown_kinds_are_never_approved() {
+    use crate::memory::CurationState;
+    let e = env();
+    let sid = chat(&e, "api_ok", &["a"]);
+    let old = approved(&e, &sid, "Uses tabs.", 0);
+    sql(&e, "ALTER TABLE memory_curation DROP COLUMN action");
+    let reopened = crate::durable::DurableStore::open(&e.state.config.db_path).unwrap();
+    assert!(!reopened.memory_store().get_curated(&old).unwrap().unwrap().removes);
+    assert_eq!(in_prompt(&e, &sid), ["Uses tabs."]);
+
+    let (id, _) = reopened.memory_store().propose(change_of(&sid, None, "Likes tea."), Utc::now().timestamp()).unwrap();
+    sql(&e, &format!("UPDATE memory_curation SET action = 'merge' WHERE item_id = '{id}'"));
+    assert_eq!(state_of(&e, &id), CurationState::Blocked);
+    assert_eq!(decided(&e, &id, true).await.0, StatusCode::CONFLICT);
+    assert_eq!(decided(&e, &id, false).await.0, StatusCode::OK);
 }
 
 #[tokio::test]

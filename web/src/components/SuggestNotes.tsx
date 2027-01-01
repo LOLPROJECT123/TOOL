@@ -43,7 +43,8 @@ export function SuggestNotes({ activeSessionId, onDone }: { activeSessionId: str
     <div style={{ borderTop: '1px solid var(--border)', padding: '10px 0', display: 'flex', flexDirection: 'column', gap: 6 }}>
       <strong>Suggest notes from a chat</strong>
       <span>
-        A model on this computer reads the newest part of the chosen chat and suggests up to five notes. Nothing is used until
+        A model on this computer reads the newest part of the chosen chat and suggests up to five notes, or changes to notes
+        in use: new text for one, or its removal. Nothing is used until
         you approve it. Opening another page of TOOL does not stop it; closing or reloading this window does.
         New notes appear in the waiting list.
       </span>
