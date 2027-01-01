@@ -66,6 +66,22 @@ In the second row the bot is left idle, "the last reply did not finish", and
 the call stays `unconfirmed` if it was sent; stopped before that, it is $0, "not sent". A channel's later bots do not start. A stopped
 call is not added to a member's spend in the channel; it is in the spend ledger.
 
+## Hand-offs that go on by themselves
+
+The bots page hands a task over with `"background": true`. The gateway answers
+`202` with an `id` at once and runs the turn by itself, so closing the page does
+not stop it. `POST /api/stops/{id}`, with the same answers, stops it, and both
+bots' chats say what came of it: finished, did not finish and why, or stopped.
+A stopped one may already have been sent, and what was used stays counted. One
+that was running when TOOL was restarted is shown as not finished at the next
+start. Without `background`, the request waits for the reply as before and takes
+`x-run-id`.
+
+A bot takes one hand-off at a time, and a bot that is busy with another turn is
+refused one by name. At most 4 run at once. A message to the bot, or a mention
+in a channel, can still start a turn beside a hand-off. The chat's read
+(`GET /api/bots/{id}/messages`) lists the running ones under `handoffs`.
+
 ## Team runs
 
 A team run waits for the request body and then for one model after another. Its
