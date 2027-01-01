@@ -3,7 +3,7 @@
 // offered here, so nothing goes to the web.
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { buildCitedSearchPayload, noMatches, parseSearchResponse, type CitedSearchResponse } from '../../components/citedSearch';
+import { buildCitedSearchPayload, coverage, noMatches, parseSearchResponse, type CitedSearchResponse } from '../../components/citedSearch';
 import { onPaired, onSignOut, problemText, SIGNED_OUT, UNREACHABLE } from '../shell/reach';
 import './search.css';
 
@@ -92,6 +92,7 @@ export default function SearchScreen() {
   };
 
   const hits = result?.hits ?? [];
+  const { counts, partial } = result ? coverage(result) : { counts: '', partial: [] };
 
   return (
     <div className="cs-root">
@@ -113,6 +114,15 @@ export default function SearchScreen() {
       <div role="status">
         {searching && <p>Searching…</p>}
         {problem && <p className="m-problem">{problem}</p>}
+        {/* Before the matches, or "no matches": how far the search got. */}
+        {partial.map((why) => (
+          <p key={why}>
+            <span className="badge warn" style={{ whiteSpace: 'normal' }}>
+              {why}
+            </span>
+          </p>
+        ))}
+        {counts && <p className="cs-quiet">{counts}</p>}
         {result && (
           <p>
             {hits.length === 0

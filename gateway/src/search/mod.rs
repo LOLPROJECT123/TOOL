@@ -93,6 +93,10 @@ pub struct CitedSearchResponse {
     /// True when the LocalWorkspace walk encountered another eligible file after reaching `MAX_CITED_FILES`.
     #[serde(default)]
     pub file_cap_reached: bool,
+    /// Folders inside the searched scope that could not be opened or listed to
+    /// their end; what is in them is in neither count above (LocalWorkspace only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlisted_folders: Option<usize>,
 }
 
 /// Server-side meta-search endpoints (from gateway environment at call time, never the request).
@@ -336,6 +340,7 @@ struct WorkspaceSearchOutput {
     files_searched: usize,
     skipped_files: usize,
     file_cap_reached: bool,
+    unlisted_folders: usize,
 }
 
 /// What one cited search has read so far.
@@ -345,6 +350,7 @@ struct Cited {
     files: usize,
     skipped_files: usize,
     file_cap_reached: bool,
+    unlisted_folders: usize,
     /// Score, source, line number and snippet.
     scored: Vec<(usize, String, usize, String)>,
 }
@@ -415,6 +421,12 @@ impl project_files::Search for Cited {
         ControlFlow::Continue(())
     }
 
+    fn unlisted(&mut self, rel: &Path) {
+        if self.folder(rel) {
+            self.unlisted_folders += 1;
+        }
+    }
+
     fn file(&mut self, rel: &Path, file: std::fs::File) -> ControlFlow<()> {
         let norm = rel.to_string_lossy().replace('\\', "/");
         if !self.matches_prefix(rel) {
@@ -467,6 +479,7 @@ fn search_workspace_blocking(
             files_searched: 0,
             skipped_files: 0,
             file_cap_reached: false,
+            unlisted_folders: 0,
         });
     }
     let top = match project_files::open_folder(workspace, ".") {
@@ -478,6 +491,7 @@ fn search_workspace_blocking(
                 files_searched: 0,
                 skipped_files: 0,
                 file_cap_reached: false,
+                unlisted_folders: 1,
             });
         }
     };
@@ -487,10 +501,13 @@ fn search_workspace_blocking(
         files: 0,
         skipped_files: 0,
         file_cap_reached: false,
+        unlisted_folders: 0,
         scored: Vec::new(),
     };
-    // A folder that cannot be listed has no hits.
-    let _ = project_files::walk_folder(top, project_files::Order::WhereListed, &mut cited);
+    // A folder that cannot be listed has no hits, and is counted.
+    if project_files::walk_folder(top, project_files::Order::WhereListed, &mut cited).is_err() {
+        cited.unlisted_folders += 1;
+    }
 
     let mut scored = cited.scored;
     scored.sort_by(|a, b| {
@@ -511,6 +528,7 @@ fn search_workspace_blocking(
         files_searched: cited.files,
         skipped_files: cited.skipped_files,
         file_cap_reached: cited.file_cap_reached,
+        unlisted_folders: cited.unlisted_folders,
     })
 }
 
@@ -559,6 +577,7 @@ pub async fn run_cited_search(
                 files_searched: Some(out.files_searched),
                 skipped_files: Some(out.skipped_files),
                 file_cap_reached: out.file_cap_reached,
+                unlisted_folders: Some(out.unlisted_folders),
             })
         }
         SearchChannel::LocalSearxngLoopback | SearchChannel::RustXngSidecar => {
@@ -616,6 +635,7 @@ pub async fn run_cited_search(
                 files_searched: None,
                 skipped_files: None,
                 file_cap_reached: false,
+                unlisted_folders: None,
             })
         }
         SearchChannel::WebResearchMcp => Err(anyhow!(
@@ -1154,6 +1174,7 @@ mod tests {
         assert_eq!(exact.files_searched, Some(500));
         assert_eq!(exact.skipped_files, Some(1));
         assert!(!exact.file_cap_reached);
+        assert_eq!(exact.unlisted_folders, Some(0));
 
         // Adding a 501st eligible file triggers file_cap_reached = true.
         std::fs::write(ws.path().join("f500.txt"), "needle\n").unwrap();
@@ -1197,11 +1218,19 @@ mod tests {
             files: 0,
             skipped_files: 0,
             file_cap_reached: false,
+            unlisted_folders: 0,
             scored: Vec::new(),
         };
         let _ = cited.unopened(Path::new("other/locked.rs"), 10);
         assert_eq!(cited.skipped_files, 0);
         let _ = cited.unopened(Path::new("src/locked.rs"), 10);
         assert_eq!(cited.skipped_files, 1);
+
+        // A folder that could not be listed counts where it is inside the scope.
+        cited.unlisted(Path::new("other"));
+        assert_eq!(cited.unlisted_folders, 0);
+        cited.unlisted(Path::new("src/closed"));
+        cited.unlisted(Path::new(""));
+        assert_eq!(cited.unlisted_folders, 2);
     }
 }
