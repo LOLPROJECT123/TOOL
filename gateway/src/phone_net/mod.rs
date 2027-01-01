@@ -31,7 +31,6 @@ use axum::{routing::get, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-const DEFAULT_BATTERY_PERCENT: u8 = 100;
 const DEFAULT_WINDOW_TOKENS: usize = 8192;
 const MAX_WINDOW_TOKENS: usize = 10_000_000;
 const MAX_PROVIDER_LEN: usize = 64;
@@ -103,8 +102,8 @@ struct NpuBudgetQuery {
     provider: Option<String>,
 }
 
-fn parse_thermal_state(raw: Option<&str>) -> Result<ThermalState, String> {
-    let value = raw.unwrap_or("nominal").trim().to_ascii_lowercase();
+fn parse_thermal_state(raw: &str) -> Result<ThermalState, String> {
+    let value = raw.trim().to_ascii_lowercase();
     match value.as_str() {
         "nominal" => Ok(ThermalState::Nominal),
         "fair" => Ok(ThermalState::Fair),
@@ -137,15 +136,21 @@ async fn npu_budget(
         Ok(q) => q,
         Err(_) => return bad_request("Invalid NPU budget query parameters."),
     };
-    let thermal = match parse_thermal_state(q.thermal.as_deref()) {
+    // TOOL reads no phone's battery or temperature, so none is assumed.
+    let (Some(thermal), Some(percent), Some(charging)) =
+        (q.thermal.as_deref(), q.battery_percent, q.charging)
+    else {
+        return bad_request(
+            "thermal, battery_percent and charging are needed: TOOL doesn't read them from a phone.",
+        );
+    };
+    let thermal = match parse_thermal_state(thermal) {
         Ok(t) => t,
         Err(err) => return bad_request(err),
     };
-    let percent = q.battery_percent.unwrap_or(DEFAULT_BATTERY_PERCENT);
     if percent > 100 {
         return bad_request("battery_percent must be between 0 and 100.");
     }
-    let charging = q.charging.unwrap_or(false);
     let requested_window_tokens = q.requested_window_tokens.unwrap_or(DEFAULT_WINDOW_TOKENS);
     if requested_window_tokens == 0 || requested_window_tokens > MAX_WINDOW_TOKENS {
         return bad_request("requested_window_tokens must be between 1 and 10000000.");
@@ -195,6 +200,14 @@ async fn npu_budget(
     Json(json!({
         "read_only": true,
         "gateway_local_only": gateway_local_only,
+        "inputs": {
+            "source": "request",
+            "measured": false,
+            "thermal": thermal,
+            "battery_percent": percent,
+            "charging": charging,
+            "requested_window_tokens": requested_window_tokens,
+        },
         "decision": decision,
         "provider_check": provider_check,
     }))

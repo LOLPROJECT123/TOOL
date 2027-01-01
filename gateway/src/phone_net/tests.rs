@@ -249,12 +249,43 @@ async fn get_npu_budget(
     (status, body)
 }
 
+/// What a phone would have to report; `more` follows it.
+fn phone(more: &str) -> String {
+    format!("thermal=nominal&battery_percent=100&charging=false&{more}")
+}
+
 #[tokio::test]
-async fn npu_budget_loopback_defaults_and_read_only() {
+async fn npu_budget_assumes_no_battery_or_temperature() {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::api::build_router(app_state(dir.path()));
-    let (status, body) = get_npu_budget(&app, "", Some(OWNER), Some([127, 0, 0, 1])).await;
+    for query in [
+        "",
+        "battery_percent=100&charging=false",
+        "thermal=nominal&charging=false",
+        "thermal=nominal&battery_percent=100",
+    ] {
+        let (status, body) =
+            get_npu_budget(&app, query, Some(OWNER), Some([127, 0, 0, 1])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(body["decision"].is_null(), "{query}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("are needed"), "{query}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn npu_budget_says_its_inputs_came_from_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::api::build_router(app_state(dir.path()));
+    let (status, body) =
+        get_npu_budget(&app, &phone(""), Some(OWNER), Some([127, 0, 0, 1])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["inputs"]["source"], "request");
+    assert_eq!(body["inputs"]["measured"], false);
+    assert_eq!(body["inputs"]["thermal"], "Nominal");
+    assert_eq!(body["inputs"]["battery_percent"], 100);
+    assert_eq!(body["inputs"]["charging"], false);
+    assert_eq!(body["inputs"]["requested_window_tokens"], 8192);
     assert_eq!(body["read_only"], true);
     assert_eq!(body["gateway_local_only"], false);
     assert_eq!(body["decision"]["admitted"], true);
@@ -285,23 +316,22 @@ async fn npu_budget_rejects_invalid_query_params() {
     let app = crate::api::build_router(app_state(dir.path()));
     let here = Some([127, 0, 0, 1]);
     for query in [
-        "thermal=melting",
-        "battery_percent=101",
-        "requested_window_tokens=0",
-        "requested_window_tokens=10000001",
-        "unknown_param=1",
-        "provider=",
-        "provider=%00ollama",
-        "provider=%E2%80%8Bollama",
+        "thermal=melting&battery_percent=100&charging=false".to_string(),
+        "thermal=nominal&battery_percent=101&charging=false".to_string(),
+        phone("requested_window_tokens=0"),
+        phone("requested_window_tokens=10000001"),
+        phone("unknown_param=1"),
+        phone("provider="),
+        phone("provider=%00ollama"),
+        phone("provider=%E2%80%8Bollama"),
+        phone(&format!("provider={}", "a".repeat(65))),
     ] {
-        let (status, body) = get_npu_budget(&app, query, Some(OWNER), here).await;
+        let (status, body) = get_npu_budget(&app, &query, Some(OWNER), here).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
-        assert!(body["error"].is_string(), "{query}: {body}");
+        let error = body["error"].as_str().unwrap();
+        // Refused for the value itself, not for something left out.
+        assert!(!error.contains("are needed"), "{query}: {error}");
     }
-    let long_provider = format!("provider={}", "a".repeat(65));
-    let (status, body) = get_npu_budget(&app, &long_provider, Some(OWNER), here).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body["error"].is_string(), "{body}");
 }
 
 #[tokio::test]
@@ -319,7 +349,7 @@ async fn npu_budget_persisted_airplane_mode_overrides_query_params() {
     let app = crate::api::build_router(state);
     let (status, body) = get_npu_budget(
         &app,
-        "airplane_mode=false&allow_cloud_fallback=true",
+        &phone("airplane_mode=false&allow_cloud_fallback=true"),
         Some(OWNER),
         Some([127, 0, 0, 1]),
     )
@@ -374,7 +404,7 @@ async fn npu_budget_airplane_mode_checks_provider() {
     let here = Some([127, 0, 0, 1]);
 
     let (status, body) =
-        get_npu_budget(&app, "airplane_mode=true&provider=openai", Some(OWNER), here).await;
+        get_npu_budget(&app, &phone("airplane_mode=true&provider=openai"), Some(OWNER), here).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["decision"]["airplane_mode"], true);
     assert_eq!(body["decision"]["cloud_fallback_allowed"], false);
@@ -383,7 +413,7 @@ async fn npu_budget_airplane_mode_checks_provider() {
     assert!(body["provider_check"]["reason"].is_string());
 
     let (status, body) =
-        get_npu_budget(&app, "airplane_mode=true&provider=ollama", Some(OWNER), here).await;
+        get_npu_budget(&app, &phone("airplane_mode=true&provider=ollama"), Some(OWNER), here).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["provider_check"]["provider"], "ollama");
     assert_eq!(body["provider_check"]["accepted"], true);
@@ -394,8 +424,8 @@ async fn npu_budget_airplane_mode_checks_provider() {
 async fn npu_budget_critical_thermal_rejects_admission() {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::api::build_router(app_state(dir.path()));
-    let (status, body) =
-        get_npu_budget(&app, "thermal=Critical", Some(OWNER), Some([127, 0, 0, 1])).await;
+    let hot = "thermal=Critical&battery_percent=100&charging=true";
+    let (status, body) = get_npu_budget(&app, hot, Some(OWNER), Some([127, 0, 0, 1])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["decision"]["admitted"], false);
     assert_eq!(body["decision"]["throttle_reason"], "ThermalCritical");
@@ -416,7 +446,7 @@ async fn npu_budget_gateway_local_only_lock_disables_cloud_fallback() {
     let app = crate::api::build_router(state);
     let (status, body) = get_npu_budget(
         &app,
-        "allow_cloud_fallback=true",
+        &phone("allow_cloud_fallback=true"),
         Some(OWNER),
         Some([127, 0, 0, 1]),
     )
