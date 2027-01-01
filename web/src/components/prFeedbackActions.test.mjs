@@ -373,6 +373,37 @@ describe('the PR feedback forms', () => {
   });
 });
 
+describe('merge readiness', () => {
+  it('is read from the gateway when opened, says what is not known and asks for nothing typed', async () => {
+    const asked = [];
+    const pr = (fetched_at) => ({ repo: 'acme/tool', pr_number: 3, head_sha: VALID_SHA_40, fetched_at, ready: false, reasons: ['Your approval in TOOL: not known.'] });
+    gateway({
+      'GET /api/pr-feedback/items': () => ({ items: [] }),
+      'GET /api/pr-feedback/readiness': () => ({
+        prs: [pr(null), { ...pr('2026-12-01T10:00:00Z'), pr_number: 4, as_of: ['Check runs read: 2.'] }],
+      }),
+    });
+    const inner = globalThis.fetch;
+    globalThis.fetch = (url, init) => {
+      asked.push(`${init?.method ?? 'GET'} ${url}`);
+      return inner(url, init);
+    };
+    const view = mount(PrFeedbackPanel);
+    await view.settle();
+    assert.deepEqual(asked, ['GET /api/pr-feedback/items']);
+    button(view.tree, 'Merge readiness check (advisory)').props.onClick();
+    await view.settle();
+    assert.deepEqual(asked, ['GET /api/pr-feedback/items', 'GET /api/pr-feedback/readiness']);
+    const text = words(view.tree);
+    assert.match(text, /acme\/tool #3 · Not ready \(advisory only\)/);
+    assert.match(text, /Last fetch from GitHub: not known/);
+    assert.match(text, /As of the last fetch, .*Check runs read: 2\./);
+    assert.match(text, /Your approval in TOOL: not known\./);
+    assert.equal(elements(view.tree).filter((e) => ['textarea', 'form'].includes(e.type)).length, 0);
+    view.unmount();
+  });
+});
+
 describe('parseSnapshotJson', () => {
   it('parses a full valid snapshot JSON with local_git and zero unknown keys', () => {
     const res = parseSnapshotJson(

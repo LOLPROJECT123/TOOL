@@ -96,49 +96,14 @@ function unreadText(unread: unknown): string {
   return said.join(' ');
 }
 
-interface GateBlocker {
-  code: string;
-  [key: string]: unknown;
-}
-
-interface MergeGateVerdict {
-  ready: boolean;
+interface Readiness {
+  repo: string;
+  pr_number: number;
   head_sha: string;
-  blockers: GateBlocker[];
-  passed_required_checks: number;
-  total_required_checks: number;
-  evidence_digest: string;
-}
-
-interface MergeGateResponse {
-  advisory_only: boolean;
-  executed: boolean;
-  verdict: MergeGateVerdict;
-}
-
-function formatBlockerDetail(blocker: GateBlocker): string {
-  const parts: string[] = [];
-  for (const [key, value] of Object.entries(blocker)) {
-    if (key === 'code') continue;
-    const text = value === null || value === undefined ? 'none' : typeof value === 'string' ? value : String(value);
-    parts.push(`${key}: ${text}`);
-  }
-  return parts.join(', ');
-}
-
-function isMergeGateResponse(v: unknown): v is MergeGateResponse {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
-  const o = v as Record<string, unknown>;
-  if (o.advisory_only !== true || o.executed !== false) return false;
-  const verdict = o.verdict;
-  if (typeof verdict !== 'object' || verdict === null || Array.isArray(verdict)) return false;
-  const vd = verdict as Record<string, unknown>;
-  return (
-    typeof vd.ready === 'boolean' &&
-    typeof vd.evidence_digest === 'string' &&
-    Array.isArray(vd.blockers) &&
-    vd.blockers.every((b) => typeof b === 'object' && b !== null && !Array.isArray(b))
-  );
+  fetched_at: string | null;
+  as_of?: string[];
+  ready: boolean;
+  reasons: string[];
 }
 
 async function errorText(res: Response): Promise<string> {
@@ -175,12 +140,8 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
   const [manifestId, setManifestId] = useState('');
 
   const [gateOpen, setGateOpen] = useState(false);
-  const [gateJson, setGateJson] = useState('');
-  const [gateBusy, setGateBusy] = useState(false);
-  const [gateError, setGateError] = useState('');
-  const [gateResult, setGateResult] = useState<MergeGateResponse | null>(null);
-  const gateBusyRef = useRef(false);
-  const gateSeqRef = useRef(0);
+  // Read only while the part is open, from what the gateway has stored.
+  const readiness = useRead<{ prs: Readiness[]; more?: boolean }>(gateOpen ? '/api/pr-feedback/readiness' : null, (body) => lists(body, 'prs'));
 
   const read = useRead<{ items: Item[]; counts?: Counts | null }>('/api/pr-feedback/items', (body) => lists(body, 'items'));
   const items = read.data?.items ?? [];
@@ -220,7 +181,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
     } finally {
       busyRef.current = false;
       setBusy(false);
-      await load();
+      await Promise.all([load(), readiness.again()]);
     }
   };
 
@@ -318,56 +279,6 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
   const dismiss = (it: Item) => decide(it, { decision: 'dismiss' }, () => 'Dismissed.');
   const toOwner = (it: Item) =>
     post(`/api/pr-feedback/items/${encodeURIComponent(it.id)}/route`, { to: 'owner' }, () => 'Sent to your inbox.');
-
-  const submitMergeGate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (gateBusyRef.current) return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(gateJson);
-    } catch {
-      setGateError('Merge evidence must be valid JSON.');
-      setGateResult(null);
-      return;
-    }
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      setGateError('Merge evidence must be a JSON object.');
-      setGateResult(null);
-      return;
-    }
-    const seq = ++gateSeqRef.current;
-    gateBusyRef.current = true;
-    setGateBusy(true);
-    setGateError('');
-    setGateResult(null);
-    try {
-      const res = await fetch('/api/pr-feedback/merge-gate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(parsed),
-      });
-      if (seq !== gateSeqRef.current) return;
-      if (!res.ok) {
-        setGateError(await errorText(res));
-        return;
-      }
-      const data: unknown = await res.json().catch(() => null);
-      if (seq !== gateSeqRef.current) return;
-      if (!isMergeGateResponse(data)) {
-        setGateError('The gateway returned an unexpected merge readiness response.');
-        return;
-      }
-      setGateResult(data);
-    } catch {
-      if (seq !== gateSeqRef.current) return;
-      setGateError('Could not reach the gateway to check merge readiness.');
-    } finally {
-      if (seq === gateSeqRef.current) {
-        gateBusyRef.current = false;
-        setGateBusy(false);
-      }
-    }
-  };
 
   const total = items.length;
   const closed = (it: Item) => it.status === 'dismissed' || it.status === 'approved';
@@ -655,60 +566,42 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
           </span>
         </div>
         {gateOpen && (
-          <form onSubmit={(e) => void submitMergeGate(e)} style={{ display: 'grid', gap: 8, marginTop: 10 }}>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Advisory check only — nothing is merged or pushed. Paste a <code>MergeEvidence</code> JSON object to
-              evaluate readiness against the gateway&rsquo;s merge gate.
+          <div style={{ display: 'grid', gap: 8, marginTop: 10, fontSize: 12 }}>
+            <div style={{ color: 'var(--text-secondary)' }}>
+              From the items and the last fetch TOOL has stored. Nothing is asked of GitHub here.
             </div>
-            <textarea
-              className="text-input mono"
-              rows={6}
-              value={gateJson}
-              onChange={(e) => setGateJson(e.target.value)}
-              aria-label="Merge evidence JSON"
-              placeholder='{"repo":"owner/name","pr_number":1,"head_sha":"...","expected_head_sha":"...","required_checks":["ci"],"observed_checks":[{"name":"ci","conclusion":"success"}],"mergeable":"clean","unresolved_change_requests":0,"unresolved_suspicious_count":0,"owner_approval_head_sha":"...","local_git_clean":true}'
-              disabled={gateBusy}
-            />
-            <div>
-              <button className="btn sm primary" type="submit" disabled={gateBusy}>
-                {gateBusy ? 'Checking…' : 'Check merge readiness'}
-              </button>
-            </div>
-            <div role="alert">{gateError && <div style={{ color: 'var(--danger, #b42318)', fontSize: 12 }}>{gateError}</div>}</div>
-            {gateResult && (
-              <div
-                role="status"
-                style={{
-                  border: '1px solid var(--border)',
-                  borderRadius: 6,
-                  padding: 10,
-                  fontSize: 12,
-                  background: 'var(--bg-surface)',
-                  display: 'grid',
-                  gap: 6,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <strong>{gateResult.verdict.ready ? 'Ready (advisory only)' : 'Blocked (advisory only)'}</strong>
-                  <span className="mono">digest {gateResult.verdict.evidence_digest.slice(0, 16)}</span>
-                </div>
-                {gateResult.verdict.blockers.length > 0 && (
+            {readNote([['merge readiness', readiness]], Boolean(readiness.data))}
+            {!readiness.data && !readiness.problem && <div>Reading merge readiness…</div>}
+            {readiness.data?.prs.length === 0 && <div>No pull request is stored yet.</div>}
+            {!readiness.problem &&
+              readiness.data?.prs.map((pr) => (
+                <div key={`${pr.repo}#${pr.pr_number}`}>
+                  <strong>
+                    {pr.repo} #{pr.pr_number} · {pr.ready ? 'Ready (advisory only)' : 'Not ready (advisory only)'}
+                  </strong>
+                  <div>Latest commit TOOL knows: {pr.head_sha.slice(0, 12)}</div>
+                  {pr.fetched_at ? (
+                    <>
+                      <div>As of the last fetch, {new Date(pr.fetched_at).toLocaleString()}:</div>
+                      <ul style={{ margin: 0, paddingLeft: 18 }}>
+                        {(pr.as_of ?? []).map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : (
+                    <div>Last fetch from GitHub: not known</div>
+                  )}
+                  <div>Why it is not ready:</div>
                   <ul style={{ margin: 0, paddingLeft: 18 }}>
-                    {gateResult.verdict.blockers.map((blocker, idx) => {
-                      const code = typeof blocker.code === 'string' ? blocker.code : 'unknown_blocker';
-                      const detail = formatBlockerDetail(blocker);
-                      return (
-                        <li key={`${code}-${idx}`}>
-                          <span className="mono">{code}</span>
-                          {detail ? `: ${detail}` : ''}
-                        </li>
-                      );
-                    })}
+                    {pr.reasons.map((reason) => (
+                      <li key={reason}>{reason}</li>
+                    ))}
                   </ul>
-                )}
-              </div>
-            )}
-          </form>
+                </div>
+              ))}
+            {readiness.data?.more && <div>Only the 50 most recently updated pull requests are shown.</div>}
+          </div>
         )}
       </div>
       {counts && (

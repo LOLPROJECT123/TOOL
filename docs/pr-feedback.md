@@ -30,6 +30,28 @@ followed as instructions.
 - If any page fails, or is larger than 1 MiB, the whole fetch fails and nothing
   is added.
 
+## Merge readiness (advisory)
+
+For each stored pull request (the 50 most recently updated), the panel lists why
+it is not ready, from what TOOL has: items not dismissed and not handled
+automatically, the time of the last fetch and what that fetch left out. Opening
+it asks nothing of GitHub, and nothing is merged.
+
+"As of the last fetch" it shows what that fetch counted: the commit, GitHub's
+merge state, check runs (read, ended well, failed, still running, left out), and
+reviews: how many reviewers approve that commit and how many ask for changes, by
+each reviewer's latest review, with or without text. Review counts are "not
+known" when not every review was read, or a review does not say its commit. A
+running or left-out check, and a list not read to its end, block. A paste records
+none of this.
+
+Your approval in TOOL and whether a local copy merges cleanly are not read, so
+they are "not known" and no pull request is shown as ready today.
+
+`POST /api/pr-feedback/merge-gate` still judges evidence sent with the request.
+TOOL does not check that evidence, and the answer says so. A missing signal,
+including `local_git_clean`, blocks.
+
 ## Decisions
 
 You can dismiss an item, send it to your inbox, or ask for approval of one

@@ -277,6 +277,7 @@ async fn every_route_is_owner_only_through_the_middleware() {
         ("POST", "/api/pr-feedback/ingest".into(), Some(snap(2, SHA_A, json!([comment("please fix", "NONE")])))),
         ("POST", "/api/pr-feedback/fetch".into(), Some(json!({ "repo": "octo/demo", "pr_number": 2, "session_id": sid, "manifest_id": "gh" }))),
         ("GET", "/api/pr-feedback/items".into(), None),
+        ("GET", "/api/pr-feedback/readiness".into(), None),
         ("POST", format!("/api/pr-feedback/items/{}/route", id), Some(json!({ "to": "owner" }))),
         ("POST", format!("/api/pr-feedback/items/{}/decide", id), Some(json!({ "decision": "dismiss" }))),
         ("POST", "/api/pr-feedback/merge-gate".into(), Some(ready_merge_evidence())),
@@ -316,6 +317,7 @@ async fn handlers_refuse_non_owners_without_the_middleware() {
             ("POST", "/api/pr-feedback/ingest", snap(1, SHA_A, json!([])).to_string()),
             ("POST", "/api/pr-feedback/fetch", json!({ "repo": "octo/demo", "pr_number": 1, "session_id": "s", "manifest_id": "gh" }).to_string()),
             ("GET", "/api/pr-feedback/items", String::new()),
+            ("GET", "/api/pr-feedback/readiness", String::new()),
             ("POST", "/api/pr-feedback/items/x/route", json!({ "to": "owner" }).to_string()),
             ("POST", "/api/pr-feedback/items/x/decide", json!({ "decision": "dismiss" }).to_string()),
             ("POST", "/api/pr-feedback/merge-gate", ready_merge_evidence().to_string()),
@@ -737,6 +739,85 @@ async fn a_review_asking_for_changes_is_never_closed_as_thanks() {
     let list = items(&e).await;
     let asks = item_by(&list, |i| i["source_kind"] == "review_changes_requested");
     assert_eq!((asks["class"].as_str(), asks["status"].as_str()), (Some("review_change_request"), Some("open")), "{asks}");
+}
+
+async fn readiness(e: &Env) -> Value {
+    let (st, v) = call(&e.app, "GET", "/api/pr-feedback/readiness", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+/// Readiness comes from the stored items and the last fetch, and reading it
+/// sends nothing.
+#[tokio::test]
+async fn readiness_rests_on_stored_items_and_the_last_fetch() {
+    let e = env();
+    assert_eq!(readiness(&e).await["prs"], json!([]));
+    let (st, v, seen) = fetch_from(&e, |name, _| {
+        let body = match name {
+            "reviews" => json!([gh_review("CHANGES_REQUESTED", "please change this")]),
+            "checks" => json!({ "total_count": 1, "check_runs": [{ "name": "ci", "conclusion": "failure" }] }),
+            other => empty_lists(other),
+        };
+        (200, body)
+    })
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let sent = seen.lock().unwrap().len();
+    let pr = readiness(&e).await["prs"][0].clone();
+    assert_eq!(seen.lock().unwrap().len(), sent, "reading readiness sent something");
+    assert_eq!(pr["ready"], false);
+    assert!(pr["fetched_at"].is_string(), "{pr}");
+    let why = pr["reasons"].to_string();
+    assert!(why.contains("Failed checks not handled: 1.") && why.contains("asking for changes, not handled: 1."), "{why}");
+
+    // Dismissed items no longer count; what is not known still does.
+    for it in items(&e).await["items"].as_array().unwrap() {
+        let path = format!("/api/pr-feedback/items/{}/decide", it["id"].as_str().unwrap());
+        let (st, v) = call(&e.app, "POST", &path, ROOT, Some(json!({ "decision": "dismiss" }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let pr = readiness(&e).await["prs"][0].clone();
+    let why = pr["reasons"].to_string();
+    assert!(!why.contains("not handled") && why.contains("Your approval in TOOL: not known."), "{why}");
+    // What the fetch counted stays after the items are dismissed.
+    assert!(why.contains("had failed at the last fetch: 1"), "{why}");
+    assert_eq!(pr["ready"], false);
+
+    // A paste with another commit, and a pull request that was only pasted.
+    ingest_ok(&e, snap(30, SHA_B, json!([]))).await;
+    ingest_ok(&e, snap(31, SHA_A, json!([]))).await;
+    let all = readiness(&e).await;
+    let of = |n: i64| all["prs"].as_array().unwrap().iter().find(|p| p["pr_number"] == n).unwrap().clone();
+    assert!(of(30)["reasons"].to_string().contains("after the last fetch"), "{all}");
+    assert!(of(31)["fetched_at"].is_null() && of(31)["reasons"].to_string().contains("no fetch"), "{all}");
+}
+
+/// A fetch records what it counted; a paste records none of it.
+#[tokio::test]
+async fn readiness_shows_what_the_last_fetch_counted() {
+    let e = env();
+    ingest_ok(&e, snap(31, SHA_A, json!([]))).await;
+    let pr = readiness(&e).await["prs"][0].clone();
+    assert!(pr["fetched_at"].is_null() && pr["as_of"] == json!([]), "{pr}");
+
+    let (st, v, _) = fetch_from(&e, |name, _| {
+        let body = match name {
+            "reviews" => json!([{ "user": { "login": "rev" }, "state": "APPROVED", "commit_id": SHA_B, "submitted_at": "2026-02-01T00:00:00Z" }]),
+            "checks" => json!({ "total_count": 3, "check_runs": [{ "name": "a", "conclusion": "success" }, { "name": "b", "conclusion": null }] }),
+            other => empty_lists(other),
+        };
+        (200, body)
+    })
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let all = readiness(&e).await;
+    let pr = all["prs"].as_array().unwrap().iter().find(|p| p["pr_number"] == 30).unwrap();
+    let found = pr["as_of"].to_string();
+    assert!(found.contains("Check runs read: 2. Ended well: 1. Failed: 0. Still running: 1. Left out: 1."), "{found}");
+    assert!(found.contains("Approving reviews of that commit: 0."), "{found}");
+    assert!(found.contains("merge state: clean"), "{found}");
+    assert_eq!(pr["ready"], false);
 }
 
 /// Guard: Local Only refuses the GitHub fetch before anything is sent,
