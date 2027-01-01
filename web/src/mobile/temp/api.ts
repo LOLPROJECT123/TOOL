@@ -133,58 +133,79 @@ export async function askLeaves(provider: string, endpoint?: string): Promise<bo
   }
 }
 
-export interface ZeroRowsLeak {
-  table: string;
-  count: number;
-}
-
-export interface ZeroRowsAudit {
-  zero_rows_ok: boolean;
+/** What the gateway's look for this chat's words in its database found. */
+export interface SavedTextReport {
   checked_tables: string[];
-  leaks: ZeroRowsLeak[];
+  unread_tables: string[];
+  found: { table: string; rows: number }[];
+  searched: number;
+  not_searched: number;
 }
 
-export type ZeroRowsResult = { audit: ZeroRowsAudit } | { problem: string };
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+const isNames = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((name) => typeof name === 'string' && name.trim() !== '');
 
-/** Strictly validates the gateway's zero-rows audit payload. */
-export function parseZeroRowsAudit(raw: unknown): ZeroRowsAudit | null {
+export function parseSavedTextReport(raw: unknown): SavedTextReport | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.zero_rows_ok !== 'boolean') return null;
-  if (!Array.isArray(obj.checked_tables) || !obj.checked_tables.every((t) => typeof t === 'string' && t.trim() !== '')) {
-    return null;
-  }
-  if (!Array.isArray(obj.leaks)) return null;
-  const leaks: ZeroRowsLeak[] = [];
-  for (const entry of obj.leaks) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-    const rec = entry as Record<string, unknown>;
-    if (typeof rec.table !== 'string' || rec.table.trim() === '') return null;
-    if (typeof rec.count !== 'number' || !Number.isInteger(rec.count) || rec.count < 1) return null;
-    leaks.push({ table: rec.table, count: rec.count });
-  }
-  return {
-    zero_rows_ok: obj.zero_rows_ok,
-    checked_tables: [...obj.checked_tables],
-    leaks,
+  const { checked_tables, unread_tables, found, searched, not_searched } = raw as Record<string, unknown>;
+  if (!isNames(checked_tables) || !isNames(unread_tables) || !isCount(searched) || !isCount(not_searched)) return null;
+  const hit = (entry: unknown) => {
+    const { table, rows } = (entry ?? {}) as Record<string, unknown>;
+    return typeof table === 'string' && table.trim() !== '' && isCount(rows) && rows > 0;
   };
+  if (!Array.isArray(found) || !found.every(hit)) return null;
+  return { checked_tables, unread_tables, found: found as SavedTextReport['found'], searched, not_searched };
 }
 
-/** Asks the gateway to verify zero temporary-chat rows exist across allowlisted tables. */
-export async function checkTempChatZeroRows(signal?: AbortSignal): Promise<ZeroRowsResult> {
+const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** The result in words. Nothing is said to be absent where nothing was looked at. */
+export function savedTextLine(report: SavedTextReport): { text: string; isError: boolean } {
+  const { checked_tables: checked, unread_tables: unread, found, searched, not_searched: leftOut } = report;
+  if (searched === 0) {
+    return { text: "Can't tell: this chat has no message of 16 characters or more to look for.", isError: false };
+  }
+  const limits = [
+    leftOut > 0 ? `${counted(leftOut, 'message was', 'messages were')} not looked for (too short, or older than the newest ones).` : '',
+    'Files and log lines were not looked at.',
+  ];
+  const line = (isError: boolean, ...said: string[]) => ({ text: [...said, ...limits].filter(Boolean).join(' '), isError });
+  const unreadLine = unread.length ? `Can't tell about these tables, which could not be read: ${unread.join(', ')}.` : '';
+  if (found.length) {
+    const where = found.map((f) => `${f.table} (${counted(f.rows, 'row', 'rows')})`).join(', ');
+    return line(true, `Words of this chat are in: ${where}. A saved chat with the same words shows here too.`, unreadLine);
+  }
+  if (!checked.length) return line(true, "Can't tell: no table of TOOL's database could be looked at.", unreadLine);
+  return line(
+    unread.length > 0,
+    `The start of ${counted(searched, 'message', 'messages')} of this chat was not found in ${counted(checked.length, 'table', 'tables')} of TOOL's database.`,
+    unreadLine,
+    'The cost and an audit line of each reply are kept, without the text.',
+  );
+}
+
+/** Asks the gateway to look for the start of each message in its database. It keeps nothing of the request. */
+export async function checkSavedText(
+  messages: string[],
+  signal?: AbortSignal,
+): Promise<{ report: SavedTextReport } | { problem: string }> {
+  // Whole characters only: half of one cannot be read by the gateway.
+  const starts = messages.map((m) => Array.from(m.trim()).slice(0, 64).join('')).filter(Boolean);
   let res: Response;
   try {
-    res = await fetch('/api/temp-chat/zero-rows', { cache: 'no-store', signal });
+    res = await fetch('/api/temp-chat/saved-text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ messages: starts }),
+      signal,
+    });
   } catch {
     return { problem: UNREACHABLE };
   }
   const data = await res.json().catch(() => null);
-  if (!res.ok) {
-    return { problem: problemText(res.status, data, 'Could not verify saved rows.') };
-  }
-  const audit = parseZeroRowsAudit(data);
-  if (!audit) {
-    return { problem: 'Could not read the zero-rows check result.' };
-  }
-  return { audit };
+  if (!res.ok) return { problem: problemText(res.status, data, 'Could not look for saved text.') };
+  const report = parseSavedTextReport(data);
+  return report ? { report } : { problem: 'Could not read the result of the check.' };
 }

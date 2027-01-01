@@ -27,7 +27,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
@@ -37,7 +37,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/temp-chat/reply", post(reply_handler))
         .route("/temp-chat/destination", post(destination_handler))
-        .route("/temp-chat/zero-rows", get(zero_rows_handler))
+        .route("/temp-chat/saved-text", post(saved_text_handler))
 }
 
 /// Stands where a chat id would, in the ledgers and the audit log.
@@ -211,31 +211,26 @@ async fn destination_handler(_: OwnerOnly, body: Result<Json<WhereReq>, JsonReje
     Json(json!({ "leaves": leaves }))
 }
 
-/// Owner-only live audit verifying zero temporary-chat rows exist across the
-/// allowlisted persistence tables. Returns table names and counts only.
-async fn zero_rows_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedTextReq {
+    messages: Vec<String>,
+}
+
+/// Looks for the words of the open chat in the database, when the owner asks.
+/// Returns table names and counts only.
+async fn saved_text_handler(_: OwnerOnly, State(state): State<AppState>, body: Result<Json<SavedTextReq>, JsonRejection>) -> Response {
+    // The extractor's own words can quote the body, so they are not passed on.
+    let Ok(Json(req)) = body else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "The request could not be read. Nothing was looked for." }))).into_response();
+    };
     let db = state.db.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        db.with_conn(|conn| guard::verify_temp_chat_zero_rows(conn).map_err(|e| anyhow::anyhow!(e)))
-    })
-    .await;
+    let result = tokio::task::spawn_blocking(move || db.with_conn(|conn| Ok(guard::look_for_saved_text(conn, &req.messages)?))).await;
     match result {
-        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "temporary chat: zero-rows check failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Could not check temporary-chat storage." })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "temporary chat: zero-rows check task failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Could not check temporary-chat storage." })),
-            )
-                .into_response()
+        Ok(Ok(report)) => Json(report).into_response(),
+        _ => {
+            tracing::warn!("temporary chat: the saved-text check failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Could not look for saved text." }))).into_response()
         }
     }
 }

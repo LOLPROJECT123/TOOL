@@ -48,6 +48,54 @@ describe('a temporary chat refused before it was sent', () => {
   });
 });
 
+describe('looking for saved text in a temporary chat', () => {
+  it('sends the words on the screen, says what was looked at, and drops the result on the next send', async () => {
+    let asked;
+    gateway({
+      'GET /api/settings/local-only': () => ({ enabled: false, airplane: false, source: null }),
+      'GET /api/discovery': () => ({ runtimes: [], local_models: [], api_providers: [] }),
+      'GET /api/model-picker/starting-model': () => ({ model: null, local_models: false, changed_only: false }),
+      'GET /api/engine-host': () => answer(404, {}),
+      'POST /api/temp-chat/destination': () => ({ leaves: false }),
+      'POST /api/temp-chat/reply': () => ({ text: 'the reply of the model' }),
+      'POST /api/temp-chat/saved-text': () => ({
+        checked_tables: ['events', 'sessions'],
+        unread_tables: [],
+        found: [],
+        searched: 2,
+        not_searched: 0,
+      }),
+    });
+    const stand = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      if (input === '/api/temp-chat/saved-text') asked = JSON.parse(init.body).messages;
+      return stand(input, init);
+    };
+    const chat = mount(TempChatScreen).tree;
+    const view = mount(chat.type, chat.props);
+    const on = (matches) => elements(view.tree).find(matches);
+    const send = async (text) => {
+      on((e) => e.type === 'textarea').props.onChange({ target: { value: text } });
+      await view.settle();
+      on((e) => e.props['aria-label'] === 'Send').props.onClick();
+      await view.settle();
+    };
+    try {
+      await view.settle();
+      await send('my first question');
+      on((e) => e.type === 'button' && words(e) === 'Look for saved text').props.onClick();
+      await view.settle();
+      assert.deepEqual(asked, ['my first question', 'the reply of the model']);
+      assert.match(words(view.tree), /The start of 2 messages of this chat was not found in 2 tables/);
+      assert.match(words(view.tree), /events, sessions/);
+      await send('another question');
+      assert.doesNotMatch(words(view.tree), /was not found in/);
+    } finally {
+      view.unmount();
+    }
+  });
+});
+
 describe('a temporary chat shown again', () => {
   for (const [was, before, now] of [['Off', false, true], ['On', true, false]]) {
     it(`an older "${was}" for Airplane Mode is not left standing, and a send in between stays here`, async () => {

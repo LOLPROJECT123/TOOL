@@ -842,50 +842,46 @@ async fn the_destination_answer_agrees_with_what_a_reply_does() {
     }
 }
 
-#[tokio::test]
-async fn zero_rows_audit_reports_clean_db_for_owner() {
-    let e = env();
-    let (status, out) = call(&e.app, "GET", "/api/temp-chat/zero-rows", ROOT, None).await;
-    assert_eq!(status, StatusCode::OK, "{out}");
-    assert_eq!(out["zero_rows_ok"], true, "{out}");
-    let checked = out["checked_tables"].as_array().unwrap();
-    assert!(!checked.is_empty(), "{out}");
-    assert!(checked.iter().any(|v| v == "sessions"), "{out}");
-    assert!(checked.iter().any(|v| v == "events"), "{out}");
-    assert_eq!(out["leaks"], json!([]), "{out}");
+const CHECK: &str = "/api/temp-chat/saved-text";
+
+fn looked_for() -> Value {
+    json!({ "messages": [format!("the first words {MARKER}"), format!("the reply to them {MARKER}")] })
 }
 
 #[tokio::test]
-async fn zero_rows_audit_detects_stray_temporary_rows_without_leaking_content() {
+async fn the_saved_text_check_looks_in_the_ledgers_and_finds_a_saved_copy() {
     let e = env();
-    let now = Utc::now().to_rfc3339();
-    e.db.with_conn(|c| {
-        c.execute(
-            "INSERT INTO sessions (id, title, workspace_id, privacy_class, model_id, provider, efficiency_mode, explanation_level, runtime_adapter, status, created_at, updated_at)
-             VALUES (?1, ?2, 'default', 'local_only', 'qwen3', 'ollama', 'Auto', 'Standard', 'native', 'active', ?3, ?3)",
-            rusqlite::params![LABEL, format!("secret {MARKER}"), now],
-        )?;
-        c.execute(
-            "INSERT INTO events (id, session_id, seq, ts, actor_kind, actor_id, event_type, payload_json, pinned, compacted, hash, prev_hash)
-             VALUES (?1, ?2, 1, ?3, 'user', 'owner', 'message', ?4, 0, 0, 'h1', '')",
-            rusqlite::params![uuid::Uuid::new_v4().to_string(), LABEL, now, format!("{{\"text\":\"{MARKER}\"}}")],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-
-    let (status, out) = call(&e.app, "GET", "/api/temp-chat/zero-rows", ROOT, None).await;
+    let m = model().await;
+    let body = with(local(&m), "messages", json!([{ "role": "user", "content": format!("the first words {MARKER}") }]));
+    let (status, out) = send(&e, body).await;
     assert_eq!(status, StatusCode::OK, "{out}");
-    assert_eq!(out["zero_rows_ok"], false, "{out}");
-    let leaks = out["leaks"].as_array().unwrap();
-    assert_eq!(leaks.len(), 2, "{out}");
-    assert!(leaks.contains(&json!({ "table": "sessions", "count": 1 })), "{out}");
-    assert!(leaks.contains(&json!({ "table": "events", "count": 1 })), "{out}");
+
+    let (status, out) = call(&e.app, "POST", CHECK, ROOT, Some(looked_for())).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["found"], json!([]), "{out}");
+    assert_eq!(out["unread_tables"], json!([]), "{out}");
+    assert_eq!(out["searched"], 2, "{out}");
+    let checked = out["checked_tables"].as_array().unwrap();
+    for table in ["sessions", "events", "spend_ledger", "usage_ledger", "audit_log"] {
+        assert!(checked.iter().any(|v| v == table), "{table}: {out}");
+    }
+
+    // A copy under any id is found, not only under the temporary label.
+    let session = e.db.create_session("c", "local_only", "qwen3", "ollama", "Auto", "Standard", "native").unwrap().id;
+    let copy = json!({ "text": format!("the first words {MARKER}") });
+    e.db.append_event(&session, "user", "owner", "message", copy, false).unwrap();
+    let (status, out) = call(&e.app, "POST", CHECK, ROOT, Some(looked_for())).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["found"], json!([{ "table": "events", "rows": 1 }]), "{out}");
+    assert!(!out.to_string().contains(MARKER), "{out}");
+
+    let (status, out) = call(&e.app, "POST", CHECK, ROOT, Some(json!({ "messages": MARKER }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
     assert!(!out.to_string().contains(MARKER), "{out}");
 }
 
 #[tokio::test]
-async fn zero_rows_audit_requires_owner() {
+async fn the_saved_text_check_is_for_the_owner_only() {
     let e = env();
     let session = e.db.create_session("c", "local_only", "qwen3", "ollama", "Auto", "Standard", "native").unwrap().id;
     let issue = IssueAgent {
@@ -906,11 +902,11 @@ async fn zero_rows_audit_requires_owner() {
     let (_, phone) = crate::principal::issue_device(&e.db, &device).unwrap();
 
     for token in [&agent, &phone] {
-        let (status, out) = call(&e.app, "GET", "/api/temp-chat/zero-rows", token, None).await;
+        let (status, out) = call(&e.app, "POST", CHECK, token, Some(looked_for())).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
         let principal: Principal = crate::principal::resolve(&e.db, ROOT, token).unwrap();
         let bare = routes().layer(axum::Extension(principal)).with_state(e.state.clone());
-        let (status, out) = call(&bare, "GET", "/temp-chat/zero-rows", token, None).await;
+        let (status, out) = call(&bare, "POST", "/temp-chat/saved-text", token, Some(looked_for())).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     }
 }
