@@ -156,9 +156,31 @@ describe('the cited search panel', () => {
       }),
     });
     await p.search();
-    assert.match(p.text(), /500 files searched · 3 skipped/);
+    // The walk stopped at the cap, so not every skipped file was counted.
+    assert.match(p.text(), /500 files searched · at least 3 skipped/);
     assert.match(p.text(), /File cap reached \(500 files max\)/);
     p.view.unmount();
+  });
+
+  it('says at least, and why, when a folder could not be listed', async () => {
+    const answers = [
+      [{ files_searched: 4, skipped_files: 3, file_cap_reached: false, unlisted_folders: 0 }, /4 files searched · 3 skipped/, null],
+      [
+        { files_searched: 4, skipped_files: 3, file_cap_reached: false, unlisted_folders: 2 },
+        /4 files searched · at least 3 skipped/,
+        /2 folders could not be listed in full, so some files may not have been searched/,
+      ],
+      [{ files_searched: 0, skipped_files: 0, file_cap_reached: false, unlisted_folders: 1 }, /0 files searched/, /1 folder could not/],
+    ];
+    for (const [more, counts, why] of answers) {
+      const p = await panel({ [SEARCH]: () => ({ ...found([]), ...more }) });
+      await p.search();
+      assert.match(p.text(), counts);
+      if (why) assert.match(p.text(), why);
+      else assert.doesNotMatch(p.text(), /could not be listed|at least/);
+      if (more.skipped_files === 0) assert.doesNotMatch(p.text(), /skipped ·|\d skipped/);
+      p.view.unmount();
+    }
   });
 
   it('copies a formatted citation and handles unavailable clipboard', async () => {

@@ -3,6 +3,7 @@ import {
   MAX_MAX_RESULTS,
   MIN_MAX_RESULTS,
   buildCitedSearchPayload,
+  coverage,
   formatCitation,
   noMatches,
   parseSearchChannelsEnvelope,
@@ -219,13 +220,8 @@ export function CitedSearchPanel() {
     }
   };
 
-  const coverageParts: string[] = [];
-  if (result?.files_searched !== undefined) {
-    coverageParts.push(`${result.files_searched} file${result.files_searched === 1 ? '' : 's'} searched`);
-  }
-  if (result?.skipped_files !== undefined) {
-    coverageParts.push(`${result.skipped_files} skipped`);
-  }
+  const { counts, partial } = result ? coverage(result) : { counts: '', partial: [] };
+  const covered = !!counts || partial.length > 0;
 
   return (
     <div className="card" style={{ marginBottom: 20 }}>
@@ -397,7 +393,7 @@ export function CitedSearchPanel() {
         <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
           <div
             className="control-group"
-            style={{ marginBottom: coverageParts.length > 0 || result.file_cap_reached ? 6 : 10, justifyContent: 'space-between', flexWrap: 'wrap' }}
+            style={{ marginBottom: covered ? 6 : 10, justifyContent: 'space-between', flexWrap: 'wrap' }}
           >
             <span className="mono" style={{ fontSize: 12.5 }}>
               {`${result.hits.length} match${result.hits.length === 1 ? '' : 'es'} in ${CHANNEL_LABELS[result.channel_used]}`}
@@ -407,21 +403,21 @@ export function CitedSearchPanel() {
             </span>
           </div>
 
-          {(coverageParts.length > 0 || result.file_cap_reached) && (
+          {covered && (
             <div
               className="control-group"
               style={{ marginBottom: 10, gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
             >
-              {coverageParts.length > 0 && (
+              {counts && (
                 <span className="muted-sm" role="status">
-                  {coverageParts.join(' · ')}
+                  {counts}
                 </span>
               )}
-              {result.file_cap_reached && (
-                <span className="badge warn" role="status">
-                  File cap reached (500 files max)
+              {partial.map((why) => (
+                <span key={why} className="badge warn" role="status" style={{ whiteSpace: 'normal' }}>
+                  {why}
                 </span>
-              )}
+              ))}
             </div>
           )}
 

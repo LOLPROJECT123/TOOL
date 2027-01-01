@@ -109,6 +109,31 @@ test('no matches is said with what is not searched', async () => {
   assert.ok(page.text().includes(`No matches for “zebra” in the files searched. ${NOT_SEARCHED}`));
 });
 
+test('a search that did not cover everything says so, and why, before "no matches"', async () => {
+  const page = open(() =>
+    found('zebra', [], { files_searched: 500, skipped_files: 2, file_cap_reached: true, unlisted_folders: 1 }),
+  );
+  await page.search('zebra');
+  const text = page.text();
+  const said = text.indexOf('No matches');
+  for (const first of [
+    'File cap reached (500 files max)',
+    '1 folder could not be listed in full, so some files may not have been searched',
+    '500 files searched · at least 2 skipped',
+  ]) {
+    assert.ok(text.includes(first) && text.indexOf(first) < said, `${first} comes first in: ${text}`);
+  }
+  page.view.unmount();
+});
+
+test('a search that covered everything only gives the counts', async () => {
+  const page = open(() => found('friday', [hit()], { files_searched: 1, skipped_files: 0, file_cap_reached: false, unlisted_folders: 0 }));
+  await page.search('friday');
+  assert.match(page.text(), /1 file searched · 0 skipped/);
+  assert.doesNotMatch(page.text(), /File cap|could not be listed|at least/);
+  page.view.unmount();
+});
+
 test('a failed read is never "no matches", and the words stay', async () => {
   for (const [reply, said] of [
     [lost, /Can't reach Harness/],

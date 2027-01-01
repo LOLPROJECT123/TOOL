@@ -65,6 +65,26 @@ export interface CitedSearchResponse {
   files_searched?: number;
   skipped_files?: number;
   file_cap_reached?: boolean;
+  unlisted_folders?: number;
+}
+
+/**
+ * How much of the workspace a search covered: the counts, and why it stopped
+ * short of all of it. Used by the desktop and the phone.
+ */
+export function coverage(found: CitedSearchResponse): { counts: string; partial: string[] } {
+  const { files_searched: searched, skipped_files: skipped, unlisted_folders: unlisted, file_cap_reached: capped } = found;
+  // The skipped count is the whole of them only if every folder was listed to its end.
+  const complete = !capped && unlisted === 0;
+  const counts: string[] = [];
+  if (searched !== undefined) counts.push(`${searched} file${searched === 1 ? '' : 's'} searched`);
+  if (skipped !== undefined && (complete || skipped > 0)) counts.push(`${complete ? '' : 'at least '}${skipped} skipped`);
+  const partial: string[] = [];
+  if (capped) partial.push('File cap reached (500 files max)');
+  if (unlisted) {
+    partial.push(`${unlisted} folder${unlisted === 1 ? '' : 's'} could not be listed in full, so some files may not have been searched`);
+  }
+  return { counts: counts.join(' · '), partial };
 }
 
 export function formatCitation(hit: CitedSearchHit): string {
@@ -167,6 +187,7 @@ export function parseSearchResponse(raw: unknown): CitedSearchResponse | null {
   if (raw.files_searched !== undefined && !isNonNegativeInt(raw.files_searched)) return null;
   if (raw.skipped_files !== undefined && !isNonNegativeInt(raw.skipped_files)) return null;
   if (raw.file_cap_reached !== undefined && typeof raw.file_cap_reached !== 'boolean') return null;
+  if (raw.unlisted_folders !== undefined && !isNonNegativeInt(raw.unlisted_folders)) return null;
 
   const parsed: CitedSearchResponse = {
     query: raw.query,
@@ -184,6 +205,7 @@ export function parseSearchResponse(raw: unknown): CitedSearchResponse | null {
   if (raw.files_searched !== undefined) parsed.files_searched = raw.files_searched;
   if (raw.skipped_files !== undefined) parsed.skipped_files = raw.skipped_files;
   if (raw.file_cap_reached !== undefined) parsed.file_cap_reached = raw.file_cap_reached;
+  if (raw.unlisted_folders !== undefined) parsed.unlisted_folders = raw.unlisted_folders;
   return parsed;
 }
 
