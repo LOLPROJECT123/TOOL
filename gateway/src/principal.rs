@@ -996,6 +996,13 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "GET", path: "/api/agents/team", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
     AgentRoute { method: "POST", path: "/api/agents/team/messages", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
     AgentRoute { method: "GET", path: "/api/agents/team/messages", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
+    // #33: MCP. No permission here, each tool checks its own. A tool that runs
+    // a program or sends anything out may never be added behind this route.
+    // GET and DELETE only answer 405 (there is no stream and no session): the
+    // handler reads nothing and does nothing.
+    AgentRoute { method: "POST", path: "/api/agents/mcp", cap: None, body: BodyRule::None, metered: false },
+    AgentRoute { method: "GET", path: "/api/agents/mcp", cap: None, body: BodyRule::None, metered: false },
+    AgentRoute { method: "DELETE", path: "/api/agents/mcp", cap: None, body: BodyRule::None, metered: false },
 ];
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {

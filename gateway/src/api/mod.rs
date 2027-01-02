@@ -126,6 +126,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::pr_feedback::routes())
         // Messages between the agents of one chat (#33).
         .merge(crate::agents::team::routes())
+        // The same functions as MCP tools (#33).
+        .merge(crate::agents::mcp::routes())
         // Phone approvals and inbox lanes (#45, #54).
         .merge(phone::routes())
         // Spend caps, price rows, utility slots, Pareto suggestion (#71).
@@ -2699,13 +2701,45 @@ async fn stream_inbox_counts(State(state): State<AppState>) -> impl IntoResponse
 }
 
 #[derive(Debug, Deserialize)]
-struct CreateInboxCardReq {
-    session_id: String,
-    kind: crate::inbox::InboxCardKind,
-    title: String,
-    summary: String,
-    provider: Option<String>,
-    ttl_minutes: Option<i64>,
+pub(crate) struct CreateInboxCardReq {
+    pub(crate) session_id: String,
+    pub(crate) kind: crate::inbox::InboxCardKind,
+    pub(crate) title: String,
+    pub(crate) summary: String,
+    pub(crate) provider: Option<String>,
+    pub(crate) ttl_minutes: Option<i64>,
+}
+
+/// What `POST /api/inbox/cards` checks, and the storing. The MCP `ask_user`
+/// tool goes through it too.
+pub(crate) fn create_card_checked(
+    state: &AppState,
+    principal: &crate::principal::Principal,
+    req: CreateInboxCardReq,
+) -> Result<crate::inbox::InboxCard, (StatusCode, String)> {
+    // One agent cannot flood the owner's inbox and bury other cards.
+    if !principal.is_owner()
+        && state.inbox.count_open_cards(&req.session_id).unwrap_or(usize::MAX) >= crate::principal::MAX_OPEN_AGENT_CARDS
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("{} cards from this chat are already waiting for the owner. Wait for answers first.", crate::principal::MAX_OPEN_AGENT_CARDS),
+        ));
+    }
+    // Who asked comes from the sign-in; the body has no field for it.
+    state
+        .inbox
+        .create_card_for(
+            principal.as_agent(),
+            &req.session_id,
+            req.kind,
+            &req.title,
+            &req.summary,
+            req.provider,
+            req.ttl_minutes.unwrap_or(15),
+            &state.vault,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 async fn create_inbox_card(
@@ -2713,34 +2747,27 @@ async fn create_inbox_card(
     State(state): State<AppState>,
     Json(req): Json<CreateInboxCardReq>,
 ) -> impl IntoResponse {
-    // One agent cannot flood the owner's inbox and bury other cards.
-    if !principal.is_owner()
-        && state.inbox.count_open_cards(&req.session_id).unwrap_or(usize::MAX) >= crate::principal::MAX_OPEN_AGENT_CARDS
-    {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": format!("{} cards from this chat are already waiting for the owner. Wait for answers first.", crate::principal::MAX_OPEN_AGENT_CARDS) })),
-        )
-            .into_response();
-    }
-    // Who asked comes from the sign-in; the body has no field for it.
-    match state.inbox.create_card_for(
-        principal.as_agent(),
-        &req.session_id,
-        req.kind,
-        &req.title,
-        &req.summary,
-        req.provider,
-        req.ttl_minutes.unwrap_or(15),
-        &state.vault,
-    ) {
+    match create_card_checked(&state, &principal, req) {
         Ok(card) => (StatusCode::CREATED, Json(card)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err((status, said)) => (status, Json(serde_json::json!({ "error": said }))).into_response(),
     }
+}
+
+pub(crate) const NOT_PERMITTED_QUESTIONS: &str = "Only an agent token with the inbox.cards permission can use this.";
+
+/// The signed-in agent's own questions, if its token has `inbox.cards`.
+pub(crate) fn questions_for(
+    state: &AppState,
+    principal: &crate::principal::Principal,
+) -> Result<crate::inbox::MyQuestions, (StatusCode, String)> {
+    let agent = principal
+        .as_agent()
+        .filter(|a| a.caps.contains(&crate::principal::Cap::InboxCards))
+        .ok_or_else(|| (StatusCode::FORBIDDEN, NOT_PERMITTED_QUESTIONS.to_string()))?;
+    state.inbox.questions_of(&agent.id).map_err(|e| {
+        tracing::warn!(cause = %format!("{e:#}"), "Could not read an agent's questions.");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Could not read your questions.".to_string())
+    })
 }
 
 /// The asking agent's own questions and the owner's answers (#33). The
@@ -2749,15 +2776,9 @@ pub(crate) async fn my_inbox_questions(
     principal: crate::principal::Principal,
     State(state): State<AppState>,
 ) -> axum::response::Response {
-    let Some(agent) = principal.as_agent().filter(|a| a.caps.contains(&crate::principal::Cap::InboxCards)) else {
-        return crate::principal::json_error(StatusCode::FORBIDDEN, "Only an agent token with the inbox.cards permission can use this.");
-    };
-    match state.inbox.questions_of(&agent.id) {
+    match questions_for(&state, &principal) {
         Ok(questions) => Json(questions).into_response(),
-        Err(e) => {
-            tracing::warn!(cause = %format!("{e:#}"), "Could not read an agent's questions.");
-            crate::principal::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read your questions.")
-        }
+        Err((status, said)) => crate::principal::json_error(status, &said),
     }
 }
 
