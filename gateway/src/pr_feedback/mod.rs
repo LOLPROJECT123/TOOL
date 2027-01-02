@@ -569,7 +569,11 @@ where
 /// Build a snapshot from GitHub through the egress proxy. A privacy level that
 /// does not allow the internet (the gateway lock or the chat's) refuses before
 /// any lookup or send, even for a loopback mirror.
-pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner: &Principal, req: &FetchReq) -> Result<(Snapshot, Unread), E> {
+pub async fn fetch_snapshot(
+    env: &crate::egress::cred_proxy::ProxyEnv<'_>,
+    owner: &Principal,
+    req: &FetchReq,
+) -> Result<(Snapshot, Unread, merge_gate::FetchFacts), E> {
     if !valid_repo(&req.repo) || req.pr_number < 1 || req.pr_number > 1_000_000_000 {
         return Err(bad("repo must be owner/name and pr_number a PR number."));
     }
@@ -636,6 +640,8 @@ pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner
         None if full => unread.lists_cut_off.push("checks"),
         None => {}
     }
+    let checks = merge_gate::count_checks(&runs, total, full);
+    let mut reviews = None;
     let check_runs = runs
         .iter()
         .take(MAX_CHECKS)
@@ -653,6 +659,9 @@ pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner
         let (entries, full, _) = pages(&get, path, None, COMMENT_PAGES).await?;
         if full {
             unread.lists_cut_off.push(list);
+        }
+        if kind == CommentKind::ReviewSummary && !full {
+            reviews = merge_gate::count_reviews(&entries, &head_sha);
         }
         for c in &entries {
             let kind = match (kind, gh_get_json(c, "/state").as_deref()) {
@@ -674,7 +683,76 @@ pub async fn fetch_snapshot(env: &crate::egress::cred_proxy::ProxyEnv<'_>, owner
     found.sort_by(|a, b| a.0.cmp(&b.0));
     unread.comments_left_out = found.len().saturating_sub(MAX_COMMENTS);
     let comments = found.into_iter().skip(unread.comments_left_out).map(|(_, c)| c).collect();
-    Ok((Snapshot { repo: req.repo.clone(), pr_number: req.pr_number, head_sha, branch, mergeable, check_runs, comments, local_git: None }, unread))
+    let facts = merge_gate::FetchFacts { mergeable: mergeable.unwrap_or(Mergeable::Unknown), checks, reviews };
+    let snap = Snapshot { repo: req.repo.clone(), pr_number: req.pr_number, head_sha, branch, mergeable, check_runs, comments, local_git: None };
+    Ok((snap, unread, facts))
+}
+
+// ---------------------------------------------------------------------------
+// Merge readiness from what is stored
+// ---------------------------------------------------------------------------
+
+/// Pull requests shown in the readiness list.
+const READINESS_LIMIT: usize = 50;
+
+/// The last fetch of each pull request. Created on first use.
+fn fetch_table(c: &rusqlite::Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_fetch (repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL,
+         fetched_at TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (repo, pr_number))",
+    )
+}
+
+fn record_fetch(db: &crate::db::Database, repo: &str, pr: i64, head: &str, unread: &Unread, facts: &merge_gate::FetchFacts) -> anyhow::Result<()> {
+    let record = json!({ "unread": unread, "facts": facts }).to_string();
+    db.with_conn(|c| {
+        fetch_table(c)?;
+        c.execute(
+            "INSERT OR REPLACE INTO pr_fetch (repo, pr_number, head_sha, fetched_at, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![repo, pr, head, chrono::Utc::now().to_rfc3339(), record],
+        )?;
+        Ok(())
+    })
+}
+
+/// Each pull request TOOL knows, newest first, and why it is not ready. Reads
+/// the database only.
+pub fn readiness_view(db: &crate::db::Database) -> anyhow::Result<Value> {
+    db.with_conn(|c| {
+        fetch_table(c)?;
+        let mut heads = c.prepare("SELECT repo, pr_number, head_sha FROM pr_head ORDER BY updated_at DESC LIMIT ?1")?;
+        let mut heads = heads
+            .query_map([READINESS_LIMIT as i64 + 1], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = heads.len() > READINESS_LIMIT;
+        heads.truncate(READINESS_LIMIT);
+        let mut fetch = c.prepare("SELECT head_sha, fetched_at, record FROM pr_fetch WHERE repo = ?1 AND pr_number = ?2")?;
+        let mut items = c.prepare(
+            "SELECT source_kind, head_sha FROM pr_feedback_item WHERE repo = ?1 AND pr_number = ?2 AND status NOT IN ('dismissed', 'auto_closed')",
+        )?;
+        let mut prs = Vec::new();
+        for (repo, pr, head) in heads {
+            let last = fetch
+                .query_map(rusqlite::params![repo, pr], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                .next()
+                .transpose()?;
+            let fetched_at = last.as_ref().map(|l| l.1.clone());
+            // A part the record does not have is not known.
+            let last = last.map(|(head_sha, _, record)| {
+                let record: Value = serde_json::from_str(&record).unwrap_or_default();
+                let unread = serde_json::from_value(record["unread"].clone()).ok();
+                let facts = serde_json::from_value(record["facts"].clone()).ok();
+                merge_gate::LastFetch { head_sha, unread, facts }
+            });
+            let as_of = last.as_ref().map(merge_gate::found_at_last_fetch).unwrap_or_default();
+            let open = items
+                .query_map(rusqlite::params![repo, pr], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let reasons = merge_gate::reasons_not_ready(&head, last.as_ref(), &open);
+            prs.push(json!({ "repo": repo, "pr_number": pr, "head_sha": head, "fetched_at": fetched_at, "as_of": as_of, "ready": reasons.is_empty(), "reasons": reasons }));
+        }
+        Ok(json!({ "advisory_only": true, "prs": prs, "more": more }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -882,6 +960,7 @@ pub fn routes() -> Router<AppState> {
         .route("/pr-feedback/ingest", post(ingest_handler))
         .route("/pr-feedback/fetch", post(fetch_handler))
         .route("/pr-feedback/items", get(list_handler))
+        .route("/pr-feedback/readiness", get(readiness_handler))
         .route("/pr-feedback/items/{id}/route", post(route_handler))
         .route("/pr-feedback/items/{id}/decide", post(decide_handler))
         .route(
@@ -916,6 +995,7 @@ async fn merge_gate_handler(
         Json(json!({
             "advisory_only": true,
             "executed": false,
+            "evidence_source": "sent with this request, not checked",
             "verdict": verdict,
         })),
     )
@@ -935,12 +1015,16 @@ async fn fetch_handler(OwnerOnly(owner): OwnerOnly, State(state): State<AppState
     let prefix = crate::egress::cred_proxy::SECRET_PREFIX;
     let secret = move |name: &str| if name.starts_with(prefix) { vault.get_key(name) } else { None };
     let env = crate::egress::cred_proxy::ProxyEnv { db: &state.db, gateway_port: state.config.port, resolver: resolver.as_ref(), secret: &secret };
-    let (snap, unread) = match fetch_snapshot(&env, &owner, &req).await {
+    let (snap, unread, facts) = match fetch_snapshot(&env, &owner, &req).await {
         Ok(s) => s,
         Err(e) => return err(e),
     };
+    let (repo, pr, head) = (snap.repo.clone(), snap.pr_number, snap.head_sha.clone());
     match ingest(&state, snap, "fetch").await {
         Ok(mut r) => {
+            if let Err(e) = record_fetch(&state.db, &repo, pr, &head, &unread, &facts) {
+                return err(internal(format!("The items were added, but this fetch could not be recorded: {e}")));
+            }
             r.unread = Some(unread);
             Json(r).into_response()
         }
@@ -950,6 +1034,13 @@ async fn fetch_handler(OwnerOnly(owner): OwnerOnly, State(state): State<AppState
 
 async fn list_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
     match list_view(&state.db) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(internal(e)),
+    }
+}
+
+async fn readiness_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
+    match readiness_view(&state.db) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err(internal(e)),
     }

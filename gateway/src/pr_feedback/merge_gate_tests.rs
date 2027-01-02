@@ -227,7 +227,7 @@ fn unresolved_feedback_blocks() {
 }
 
 #[test]
-fn local_git_clean_false_blocks_and_none_is_allowed() {
+fn local_git_clean_false_or_unknown_blocks() {
     let mut ev = green_evidence();
     ev.local_git_clean = Some(false);
     let v = evaluate_merge_gate(&ev);
@@ -237,8 +237,103 @@ fn local_git_clean_false_blocks_and_none_is_allowed() {
     let mut ev = green_evidence();
     ev.local_git_clean = None;
     let v = evaluate_merge_gate(&ev);
-    assert!(v.ready);
-    assert!(v.blockers.is_empty());
+    assert!(!v.ready);
+    assert_eq!(v.blockers, [GateBlocker::LocalGitNotKnown]);
+}
+
+/// A fetch where everything read is well.
+fn fetched(head: &str, comments_left_out: u64, checks_left_out: u64, cut: &[&str]) -> LastFetch {
+    let lists_cut_off = cut.iter().map(|s| s.to_string()).collect();
+    let facts = FetchFacts {
+        mergeable: Mergeable::Clean,
+        checks: CheckCounts { read: 2, passed: 2, failed: 0, running: 0, left_out: Some(0) },
+        reviews: Some(ReviewCounts { approving: 1, asking_changes: 0, asking_changes_earlier: 0 }),
+    };
+    let unread = StoredUnread { comments_left_out, checks_left_out, lists_cut_off };
+    LastFetch { head_sha: head.to_string(), unread: Some(unread), facts: Some(facts) }
+}
+
+/// What always stays, as nothing reads it.
+const NEVER_READ: [&str; 2] = ["Your approval in TOOL: not known.", "Whether a local copy merges cleanly: not known."];
+
+#[test]
+fn stored_readiness_never_passes_on_what_is_not_known() {
+    assert_eq!(reasons_not_ready(SHA_A, Some(&fetched(SHA_A, 0, 0, &[])), &[]), NEVER_READ);
+
+    let why = reasons_not_ready(SHA_A, None, &[]);
+    assert!(why[0].contains("no fetch"), "{why:?}");
+    assert!(why.contains(&"Checks, reviews and merge state: not known.".to_string()), "{why:?}");
+
+    let old = LastFetch { head_sha: SHA_A.to_string(), unread: None, facts: None };
+    let why = reasons_not_ready(SHA_A, Some(&old), &[]);
+    assert!(why.contains(&"What the last fetch left out: not known.".to_string()), "{why:?}");
+    assert!(why.contains(&"Checks, reviews and merge state: not known.".to_string()), "{why:?}");
+}
+
+#[test]
+fn a_running_or_left_out_check_blocks() {
+    let run = |conclusion: serde_json::Value| serde_json::json!({ "conclusion": conclusion });
+    let runs = [run("success".into()), run("failure".into()), run(serde_json::Value::Null)];
+    let counts = count_checks(&runs, Some(4), false);
+    assert_eq!(counts, CheckCounts { read: 3, passed: 1, failed: 1, running: 1, left_out: Some(1) });
+    assert_eq!(count_checks(&runs, None, true).left_out, None);
+
+    let with = |running: u64, left_out: Option<u64>| {
+        let mut f = fetched(SHA_A, 0, 0, &[]);
+        let checks = &mut f.facts.as_mut().unwrap().checks;
+        (checks.running, checks.left_out) = (running, left_out);
+        reasons_not_ready(SHA_A, Some(&f), &[]).join("\n")
+    };
+    assert!(with(1, Some(0)).contains("still running at the last fetch: 1"));
+    for left_out in [Some(1), None] {
+        assert!(with(0, left_out).contains("Not every check run was read"), "{left_out:?}");
+    }
+}
+
+#[test]
+fn an_approval_of_an_older_commit_is_not_counted() {
+    let review = |who: &str, state: &str, commit: &str, at: &str| {
+        serde_json::json!({ "user": { "login": who }, "state": state, "commit_id": commit, "submitted_at": at })
+    };
+    let reviews = [
+        review("old", "APPROVED", SHA_B, "2026-01-01T00:00:00Z"),
+        review("new", "APPROVED", SHA_A, "2026-01-02T00:00:00Z"),
+        review("asks", "CHANGES_REQUESTED", SHA_B, "2026-01-01T00:00:00Z"),
+        review("asks", "COMMENTED", SHA_A, "2026-01-03T00:00:00Z"),
+        review("turned", "APPROVED", SHA_A, "2026-01-01T00:00:00Z"),
+        review("turned", "CHANGES_REQUESTED", SHA_A, "2026-01-02T00:00:00Z"),
+    ];
+    let counts = count_reviews(&reviews, SHA_A).unwrap();
+    assert_eq!(counts, ReviewCounts { approving: 1, asking_changes: 1, asking_changes_earlier: 1 });
+
+    // A review that does not say which commit it is for.
+    let unsaid = serde_json::json!({ "user": { "login": "x" }, "state": "APPROVED", "submitted_at": "2026-01-01T00:00:00Z" });
+    assert_eq!(count_reviews(&[unsaid], SHA_A), None);
+}
+
+#[test]
+fn stored_readiness_names_open_items_and_what_was_left_out() {
+    let item = |kind: &str, head: &str| (kind.to_string(), head.to_string());
+    let open = [
+        item("check_run", SHA_A),
+        item("check_run", SHA_B),
+        item("merge_state", SHA_B),
+        item("review_changes_requested", SHA_B),
+        item("issue_comment", SHA_A),
+    ];
+    let why = reasons_not_ready(SHA_A, Some(&fetched(SHA_B, 12, 3, &["reviews"])), &open).join("\n");
+    for said in [
+        "A different latest commit was added after the last fetch.",
+        "left out 12 older comments or reviews",
+        "did not read 3 check runs",
+        "did not read every list",
+        "Failed checks not handled: 1.",
+        "Reviews asking for changes, not handled: 1.",
+        "Other comments and reviews not handled: 1.",
+    ] {
+        assert!(why.contains(said), "{said}: {why}");
+    }
+    assert!(!why.contains("Merge conflicts not handled"), "{why}");
 }
 
 #[test]

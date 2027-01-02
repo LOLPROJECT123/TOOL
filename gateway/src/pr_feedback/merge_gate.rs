@@ -7,7 +7,7 @@
 use super::classify::is_hidden;
 use super::{sha256_hex, CheckRun, Mergeable, MAX_CHECKS};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// Observed check conclusions treated as pending / not yet finished.
@@ -56,6 +56,7 @@ pub enum GateBlocker {
     UnresolvedFeedback { change_requests: usize, suspicious: usize },
     MissingOwnerApprovalForHead { head_sha: String, approved_sha: Option<String> },
     LocalGitConflict,
+    LocalGitNotKnown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,8 +327,10 @@ pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
         });
     }
 
-    if evidence.local_git_clean == Some(false) {
-        blockers.push(GateBlocker::LocalGitConflict);
+    match evidence.local_git_clean {
+        Some(true) => {}
+        Some(false) => blockers.push(GateBlocker::LocalGitConflict),
+        None => blockers.push(GateBlocker::LocalGitNotKnown),
     }
 
     let digest = evidence_digest(
@@ -347,6 +350,225 @@ pub fn evaluate_merge_gate(evidence: &MergeEvidence) -> MergeGateVerdict {
         total_required_checks,
         evidence_digest: digest,
     }
+}
+
+/// What the last fetch of a pull request did not add, as stored.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StoredUnread {
+    pub comments_left_out: u64,
+    pub checks_left_out: u64,
+    pub lists_cut_off: Vec<String>,
+}
+
+/// The check runs of one fetch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckCounts {
+    pub read: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub running: u64,
+    /// `None` when GitHub did not say how many there are.
+    pub left_out: Option<u64>,
+}
+
+/// Where each reviewer stood at one fetch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewCounts {
+    pub approving: u64,
+    pub asking_changes: u64,
+    /// Asked for changes on an earlier commit and has not approved since.
+    pub asking_changes_earlier: u64,
+}
+
+/// What one fetch found. A paste records none of this.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchFacts {
+    pub mergeable: Mergeable,
+    pub checks: CheckCounts,
+    /// `None` when not every review was read, or one does not say who wrote it
+    /// or for which commit.
+    pub reviews: Option<ReviewCounts>,
+}
+
+/// Counts GitHub's check runs; `total` is GitHub's own count, `cut` says the
+/// list may go on.
+pub fn count_checks(runs: &[Value], total: Option<u64>, cut: bool) -> CheckCounts {
+    let read = runs.len().min(MAX_CHECKS);
+    let mut c = CheckCounts { read: read as u64, passed: 0, failed: 0, running: 0, left_out: None };
+    for run in &runs[..read] {
+        match run["conclusion"].as_str() {
+            Some("success" | "skipped" | "neutral") => c.passed += 1,
+            Some(end) if !PENDING.contains(&end) => c.failed += 1,
+            _ => c.running += 1,
+        }
+    }
+    c.left_out = match total {
+        Some(n) => Some(n.saturating_sub(c.read)),
+        None => (!cut).then_some(0),
+    };
+    c
+}
+
+/// Each reviewer's latest review that approves, asks for changes or was
+/// dismissed, counted for the commit `head`. `None`: not known.
+pub fn count_reviews(reviews: &[Value], head: &str) -> Option<ReviewCounts> {
+    let mut latest: BTreeMap<&str, (&str, &Value)> = BTreeMap::new();
+    for review in reviews {
+        match review["state"].as_str()? {
+            "COMMENTED" | "PENDING" => {}
+            "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED" => {
+                let who = review["user"]["login"].as_str()?;
+                let at = review["submitted_at"].as_str()?;
+                if latest.get(who).is_none_or(|(before, _)| *before <= at) {
+                    latest.insert(who, (at, review));
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut c = ReviewCounts { approving: 0, asking_changes: 0, asking_changes_earlier: 0 };
+    for (_, review) in latest.values() {
+        if review["state"] == "DISMISSED" {
+            continue;
+        }
+        let here = review["commit_id"].as_str()? == head;
+        match (review["state"] == "APPROVED", here) {
+            (true, true) => c.approving += 1,
+            (true, false) => {}
+            (false, true) => c.asking_changes += 1,
+            (false, false) => c.asking_changes_earlier += 1,
+        }
+    }
+    Some(c)
+}
+
+/// The last fetch of a pull request from GitHub.
+#[derive(Debug, Clone)]
+pub struct LastFetch {
+    pub head_sha: String,
+    /// `None` when the stored record does not have it.
+    pub unread: Option<StoredUnread>,
+    pub facts: Option<FetchFacts>,
+}
+
+/// What the last fetch found, in words.
+pub fn found_at_last_fetch(last: &LastFetch) -> Vec<String> {
+    let mut said = vec![format!("Commit read: {}.", last.head_sha.chars().take(12).collect::<String>())];
+    let Some(f) = &last.facts else {
+        said.push("Checks, reviews and merge state: not known.".to_string());
+        return said;
+    };
+    let merge = match f.mergeable {
+        Mergeable::Clean => "clean",
+        Mergeable::Conflicting => "conflicts",
+        Mergeable::Unknown => "not known",
+    };
+    said.push(format!("GitHub's merge state: {merge}."));
+    let c = &f.checks;
+    let left_out = c.left_out.map_or("not known".to_string(), |n| n.to_string());
+    said.push(format!(
+        "Check runs read: {}. Ended well: {}. Failed: {}. Still running: {}. Left out: {left_out}.",
+        c.read, c.passed, c.failed, c.running
+    ));
+    said.push(match &f.reviews {
+        None => "Reviews: not known.".to_string(),
+        Some(r) => format!(
+            "Approving reviews of that commit: {}. Reviewers asking for changes on it: {}, on an earlier commit: {}.",
+            r.approving, r.asking_changes, r.asking_changes_earlier
+        ),
+    });
+    said
+}
+
+/// Why the figures of the last fetch do not allow "ready".
+fn facts_reasons(facts: Option<&FetchFacts>, why: &mut Vec<String>) {
+    let Some(f) = facts else {
+        why.push("Checks, reviews and merge state: not known.".to_string());
+        return;
+    };
+    match f.mergeable {
+        Mergeable::Clean => {}
+        Mergeable::Conflicting => why.push("GitHub reported a merge conflict at the last fetch.".to_string()),
+        Mergeable::Unknown => why.push("Whether GitHub can merge it: not known.".to_string()),
+    }
+    let c = &f.checks;
+    if c.failed > 0 {
+        why.push(format!("Check runs that had failed at the last fetch: {}.", c.failed));
+    }
+    if c.running > 0 {
+        why.push(format!("Check runs still running at the last fetch: {}, so whether all pass: not known.", c.running));
+    }
+    if c.left_out != Some(0) {
+        why.push("Not every check run was read, so whether all pass: not known.".to_string());
+    }
+    if c.read == 0 {
+        why.push("No check run was read, so whether checks pass: not known.".to_string());
+    }
+    match &f.reviews {
+        None => why.push("Whether a reviewer asks for changes: not known.".to_string()),
+        Some(r) => {
+            let n = r.asking_changes + r.asking_changes_earlier;
+            if n > 0 {
+                why.push(format!("Reviewers asking for changes at the last fetch: {n}."));
+            }
+        }
+    }
+}
+
+/// Why a pull request is not ready, judged from what TOOL itself holds.
+/// `open` is (source kind, head commit) of each item not dismissed and not
+/// handled automatically. What TOOL does not hold is a reason too.
+pub fn reasons_not_ready(head_sha: &str, last: Option<&LastFetch>, open: &[(String, String)]) -> Vec<String> {
+    let mut why = Vec::new();
+    match last {
+        None => {
+            why.push("TOOL has no fetch of this pull request from GitHub.".to_string());
+            facts_reasons(None, &mut why);
+        }
+        Some(f) => {
+            if f.head_sha != head_sha {
+                why.push("A different latest commit was added after the last fetch.".to_string());
+            }
+            match &f.unread {
+                None => why.push("What the last fetch left out: not known.".to_string()),
+                Some(u) => {
+                    if u.comments_left_out > 0 {
+                        why.push(format!("The last fetch left out {} older comments or reviews.", u.comments_left_out));
+                    }
+                    if u.checks_left_out > 0 {
+                        why.push(format!("The last fetch did not read {} check runs.", u.checks_left_out));
+                    }
+                    if !u.lists_cut_off.is_empty() {
+                        why.push("The last fetch did not read every list on GitHub to its end.".to_string());
+                    }
+                }
+            }
+            facts_reasons(f.facts.as_ref(), &mut why);
+        }
+    }
+    // A check or conflict of an earlier commit says nothing about this one.
+    let (mut checks, mut conflicts, mut changes, mut other) = (0, 0, 0, 0);
+    for (kind, at) in open {
+        match kind.as_str() {
+            "check_run" if at == head_sha => checks += 1,
+            "merge_state" if at == head_sha => conflicts += 1,
+            "check_run" | "merge_state" => {}
+            "review_changes_requested" => changes += 1,
+            _ => other += 1,
+        }
+    }
+    for (n, what) in [
+        (checks, "Failed checks not handled"),
+        (conflicts, "Merge conflicts not handled"),
+        (changes, "Reviews asking for changes, not handled"),
+        (other, "Other comments and reviews not handled"),
+    ] {
+        if n > 0 {
+            why.push(format!("{what}: {n}."));
+        }
+    }
+    why.extend(["Your approval in TOOL: not known.", "Whether a local copy merges cleanly: not known."].map(String::from));
+    why
 }
 
 #[cfg(test)]
