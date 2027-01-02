@@ -29,10 +29,10 @@ registerHooks({
 });
 
 const { createCard, OWNER_ONLY, UNCONFIRMED, NOT_UNDERSTOOD } = await import('./card.ts');
-const { PlanUsageView, OFF_WORDS, REMOVE_WORDS, CANNOT_WORDS, COPY_FAILED, MERGE_WORDS, NO_LINE_WORDS } = await import(
+const { PlanUsageView, OFF_WORDS, REMOVE_WORDS, CANNOT_WORDS, COPY_FAILED, MERGE_WORDS, NO_LINE_WORDS, COMPLIMENTARY_NOTE } = await import(
   './PlanUsageView.tsx'
 );
-const { ageWords, httpsLink } = await import('./logic.ts');
+const { ageWords, complimentaryExpiryWords, httpsLink, parseComplimentary } = await import('./logic.ts');
 const { signedOut } = await import('../../mobile/shell/reach.ts');
 
 const ROUTE = '/api/plan-usage';
@@ -616,4 +616,118 @@ test('nothing reads on a timer or on focus, and the card opens once', () => {
   const host = readFileSync(new URL('PlanUsageCard.tsx', folder), 'utf8');
   assert.equal(host.match(/useEffect\(/g).length, 1);
   assert.match(host, /void card\.open\(\);\s+return card\.close;\s+\}, \[\]\);/);
+});
+
+test('complimentary tier: absent omits disclosure block', async () => {
+  server = fresh();
+  const card = await opened();
+  assert.equal(card.get().data.complimentary, null);
+  assert.ok(!draw(card).includes('pu-complimentary'));
+  assert.ok(!words(card).includes(COMPLIMENTARY_NOTE));
+});
+
+test('complimentary tier: present and future renders honest disclosure', async () => {
+  const nowMs = Date.parse('2026-12-24T13:00:00Z');
+  const expiresAt = Math.floor(Date.parse('2026-12-29T13:00:00Z') / 1000);
+  server = {
+    ...fresh(),
+    complimentary: {
+      program_label: 'Partner Preview',
+      personal_non_transferable: true,
+      expires_at: expiresAt,
+      expires_at_iso: '2026-12-29T13:00:00Z',
+      expired: false,
+    },
+  };
+  const card = createCard(undefined, () => nowMs);
+  await card.open();
+  const text = words(card);
+  assert.ok(draw(card).includes('pu-complimentary'));
+  assert.ok(text.includes('Partner Preview'));
+  assert.ok(text.includes('Personal, non-transferable'));
+  assert.ok(text.includes('Expires 2026-12-29 (5 days left)'));
+  assert.ok(text.includes(COMPLIMENTARY_NOTE));
+  assert.equal(complimentaryExpiryWords(card.get().data.complimentary, nowMs), 'Expires 2026-12-29 (5 days left)');
+});
+
+test('complimentary tier: expired renders expired date without non-transferable when false', async () => {
+  const nowMs = Date.parse('2026-12-24T13:00:00Z');
+  const expiresAt = Math.floor(Date.parse('2026-12-20T00:00:00Z') / 1000);
+  server = {
+    ...fresh(),
+    complimentary: {
+      program_label: 'Winter Credit',
+      personal_non_transferable: false,
+      expires_at: expiresAt,
+      expires_at_iso: '2026-12-20T00:00:00Z',
+      expired: true,
+    },
+  };
+  const card = createCard(undefined, () => nowMs);
+  await card.open();
+  const text = words(card);
+  assert.ok(text.includes('Winter Credit'));
+  assert.ok(!text.includes('Personal, non-transferable'));
+  assert.ok(text.includes('Expired 2026-12-20'));
+  assert.ok(text.includes(COMPLIMENTARY_NOTE));
+});
+
+test('complimentary tier: malformed objects are ignored without breaking the card', async () => {
+  const base = {
+    program_label: 'Valid',
+    personal_non_transferable: true,
+    expires_at: Math.floor(Date.parse('2026-12-29T13:00:00Z') / 1000),
+    expires_at_iso: '2026-12-29T13:00:00Z',
+    expired: false,
+  };
+  const badCases = [
+    null,
+    [],
+    'promo',
+    { ...base, program_label: '' },
+    { ...base, program_label: '   ' },
+    { ...base, program_label: 'a'.repeat(81) },
+    { ...base, program_label: 'bad\u200blabel' },
+    { ...base, program_label: 'bad\tlabel' },
+    { ...base, program_label: 'bad\nlabel' },
+    { ...base, personal_non_transferable: 'yes' },
+    { ...base, expires_at: 0 },
+    { ...base, expires_at: -10 },
+    { ...base, expires_at: 123.5 },
+    { ...base, expires_at: 1e15 },
+    { ...base, expires_at: 253_402_300_800 },
+    { ...base, expires_at_iso: 'not-a-date' },
+    { ...base, expired: 'no' },
+  ];
+  for (const bad of badCases) {
+    assert.equal(parseComplimentary(bad), null, JSON.stringify(bad));
+    server = { ...fresh(), complimentary: bad };
+    const card = await opened();
+    assert.equal(card.get().data.complimentary, null);
+    assert.ok(words(card).includes('42% used'));
+    assert.ok(!draw(card).includes('pu-complimentary'));
+  }
+  assert.equal(
+    complimentaryExpiryWords({ programLabel: 'Bad', personalNonTransferable: false, expiresAt: 1e15, expiresAtIso: null, expired: false }),
+    'Expiry date unknown'
+  );
+  assert.equal(
+    complimentaryExpiryWords({ programLabel: 'Bad', personalNonTransferable: false, expiresAt: 253_402_300_800, expiresAtIso: null, expired: true }),
+    'Expired (unknown date)'
+  );
+});
+
+test('complimentary tier: disabled card hides complimentary block even if present', async () => {
+  server = answerFor(false, {
+    complimentary: {
+      program_label: 'Partner Preview',
+      personal_non_transferable: true,
+      expires_at: Math.floor(Date.parse('2026-12-29T13:00:00Z') / 1000),
+      expires_at_iso: '2026-12-29T13:00:00Z',
+      expired: false,
+    },
+  });
+  const card = await opened();
+  assert.ok(!draw(card).includes('pu-complimentary'));
+  assert.ok(!words(card).includes(COMPLIMENTARY_NOTE));
 });

@@ -32,6 +32,14 @@ export interface Setup {
   terms: Term[];
 }
 
+export interface ComplimentaryTier {
+  programLabel: string;
+  personalNonTransferable: boolean;
+  expiresAt: number;
+  expiresAtIso: string | null;
+  expired: boolean;
+}
+
 export interface Status {
   enabled: boolean;
   available: boolean;
@@ -41,15 +49,21 @@ export interface Status {
   windows: PlanWindow[];
   /** `null`: the gateway gave none. */
   setup: Setup | typeof UNREADABLE | null;
+  complimentary: ComplimentaryTier | null;
 }
 
 const LONGEST = 400;
+const LONGEST_PROGRAM_LABEL = 80;
+const MAX_EXPIRES_AT = 253_402_300_799; // 9999-12-31T23:59:59Z
 const LONGEST_COPIED = 4000;
 const MOST = 10;
 
 /** Control characters and marks that reorder or hide text. */
 // oxlint-disable-next-line no-control-regex
 const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+/** Full control-char range (including \t and \n) plus hidden/reordering marks. */
+// oxlint-disable-next-line no-control-regex
+const LABEL_DISALLOWED = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
 
 const bounded = (text: string): string => {
   const plain = text.replace(HIDDEN, '');
@@ -117,6 +131,39 @@ function parseWindow(all: unknown[], span: (typeof SPANS)[number], now: number |
   return { key: span.key, text: bounded(w.text), stale: w.stale, age };
 }
 
+/** Strict parser: any malformed complimentary object is ignored as `null`. */
+export function parseComplimentary(v: unknown): ComplimentaryTier | null {
+  const c = record(v);
+  if (!c) return null;
+  if (typeof c.program_label !== 'string') return null;
+  if (LABEL_DISALLOWED.test(c.program_label)) return null;
+  const programLabel = c.program_label.trim();
+  if (programLabel === '' || [...programLabel].length > LONGEST_PROGRAM_LABEL) return null;
+  if (typeof c.personal_non_transferable !== 'boolean') return null;
+  if (
+    typeof c.expires_at !== 'number' ||
+    !Number.isInteger(c.expires_at) ||
+    c.expires_at <= 0 ||
+    c.expires_at > MAX_EXPIRES_AT ||
+    !Number.isFinite(new Date(c.expires_at * 1000).getTime())
+  ) {
+    return null;
+  }
+  if (typeof c.expired !== 'boolean') return null;
+  let expiresAtIso: string | null = null;
+  if (c.expires_at_iso !== undefined && c.expires_at_iso !== null) {
+    if (typeof c.expires_at_iso !== 'string' || moment(c.expires_at_iso) === null) return null;
+    expiresAtIso = c.expires_at_iso;
+  }
+  return {
+    programLabel,
+    personalNonTransferable: c.personal_non_transferable,
+    expiresAt: c.expires_at,
+    expiresAtIso,
+    expired: c.expired,
+  };
+}
+
 /** `null` when the answer cannot be understood at all. */
 export function parseStatus(v: unknown): Status | null {
   const s = record(v);
@@ -133,7 +180,19 @@ export function parseStatus(v: unknown): Status | null {
     reported: typeof s.reported_at === 'string',
     windows: SPANS.map((span) => parseWindow(windows, span, now)),
     setup: parseSetup(s.setup),
+    complimentary: parseComplimentary(s.complimentary),
   };
+}
+
+export function complimentaryExpiryWords(tier: ComplimentaryTier, nowMs: number = Date.now()): string {
+  const d = new Date(tier.expiresAt * 1000);
+  if (!Number.isFinite(d.getTime()) || tier.expiresAt <= 0 || tier.expiresAt > MAX_EXPIRES_AT) {
+    return tier.expired ? 'Expired (unknown date)' : 'Expiry date unknown';
+  }
+  const date = d.toISOString().slice(0, 10);
+  if (tier.expired) return `Expired ${date}`;
+  const daysLeft = Math.max(0, Math.ceil((tier.expiresAt * 1000 - nowMs) / 86_400_000));
+  return `Expires ${date} (${daysLeft} day${daysLeft === 1 ? '' : 's'} left)`;
 }
 
 export function ageWords(seconds: number): string {
