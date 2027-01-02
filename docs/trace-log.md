@@ -19,7 +19,7 @@ these kinds, kept as a fixed word (`origin`):
 | `decision` | a question to the decision helper |
 | `team` | a team run; each time a member is asked is one model call in it |
 | `cascade` | a cascade run: the draft and any escalation |
-| `v1` | a request to `/v1/chat/completions` |
+| `v1` | a request to `/v1/chat/completions` or `/v1/messages` |
 | `compaction` | your own "Compact now"; it asks no model |
 
 Rows from before the word was kept have none, and are chat replies.

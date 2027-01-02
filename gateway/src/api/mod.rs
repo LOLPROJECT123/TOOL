@@ -61,6 +61,7 @@ mod airplane_tests;
 mod spend_tests;
 #[cfg(test)]
 mod turn_status_tests;
+mod anthropic_v1;
 mod openai_v1;
 mod v1_provider;
 use openai_v1::{openai_v1_chat_completions, openai_v1_models};
@@ -327,6 +328,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models", get(openai_v1_models))
         .route("/v1/chat/completions", post(openai_v1_chat_completions))
         .route("/v1/embeddings", post(openai_v1::embeddings::openai_v1_embeddings))
+        .route("/v1/messages", post(anthropic_v1::anthropic_v1_messages))
         // Auth + CSRF defense on every /api and /v1 route (bootstrap exempted
         // inside the middleware, guarded by loopback + custom header).
         .layer(axum::middleware::from_fn_with_state(

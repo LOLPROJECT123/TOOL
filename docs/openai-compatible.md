@@ -30,7 +30,10 @@ your messages.
 
 The reply is a `chat.completion` object with `usage`, and a `harness_telemetry`
 object with `provider_used`, `resolved_model`, `tok_per_sec`, `ttft_ms` and
-`ignored_fields`. With `"provider": "local_builtin"` no model runs: the built-in
+`ignored_fields`, and `tokens_estimated: true` when the provider did not give
+both token counts and `usage` holds TOOL's own estimate. For Anthropic's shape
+see [`/v1/messages`](anthropic-compatible.md).
+With `"provider": "local_builtin"` no model runs: the built-in
 diagnostic answers with a fixed text that quotes the first 160 characters of the
 last user message, and `harness_telemetry.diagnostic` is `true`.
 
