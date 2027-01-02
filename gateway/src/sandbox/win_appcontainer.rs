@@ -1151,7 +1151,8 @@ impl AppContainer {
         // sandboxed command outlives this call, and no permission of the run
         // is removed while one does.
         let not_ended = !running.end();
-        if let Some(carried) = carried {
+        if let Some(mut carried) = carried {
+            carried.ended(!not_ended);
             carried.finish(timed_out || cancelled);
         }
         if not_ended {
