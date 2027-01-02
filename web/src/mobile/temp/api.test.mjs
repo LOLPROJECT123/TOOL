@@ -22,7 +22,7 @@ registerHooks({
   },
 });
 
-const { askLeaves, askTemporary, buildAsk, checkTempChatZeroRows, localOnlyLock, parseZeroRowsAudit, problemAfterSending } = await import('./api.ts');
+const { askLeaves, askTemporary, buildAsk, checkSavedText, localOnlyLock, parseSavedTextReport, problemAfterSending, savedTextLine } = await import('./api.ts');
 
 const originalFetch = globalThis.fetch;
 
@@ -289,77 +289,86 @@ describe('a privacy refusal', () => {
   });
 });
 
-describe('parseZeroRowsAudit', () => {
-  it('accepts a valid clean audit report', () => {
-    const raw = { zero_rows_ok: true, checked_tables: ['sessions', 'events'], leaks: [] };
-    assert.deepEqual(parseZeroRowsAudit(raw), raw);
+const report = (more = {}) => ({
+  checked_tables: ['events', 'sessions'],
+  unread_tables: [],
+  found: [],
+  searched: 2,
+  not_searched: 0,
+  ...more,
+});
+
+describe('the words of the check for saved text', () => {
+  it('names how far it looked and what is kept', () => {
+    const { text, isError } = savedTextLine(report());
+    assert.equal(isError, false);
+    assert.equal(
+      text,
+      "The start of 2 messages of this chat was not found in 2 tables of TOOL's database. " +
+        'The cost and an audit line of each reply are kept, without the text. Files and log lines were not looked at.',
+    );
   });
 
-  it('accepts a valid report with leaks', () => {
-    const raw = {
-      zero_rows_ok: false,
-      checked_tables: ['sessions', 'events'],
-      leaks: [{ table: 'sessions', count: 1 }],
-    };
-    assert.deepEqual(parseZeroRowsAudit(raw), raw);
+  it("says it can't tell where nothing was looked for or looked at, and never 0", () => {
+    for (const more of [{ searched: 0, checked_tables: [] }, { checked_tables: [] }, { unread_tables: ['ghost'] }]) {
+      const { text } = savedTextLine(report(more));
+      assert.match(text, /Can't tell/, JSON.stringify(more));
+      assert.doesNotMatch(text, /\b0\b/, text);
+    }
   });
 
-  it('returns null for malformed, missing, or negative-count payloads', () => {
+  it('says why nothing was looked for when no message is long enough', () => {
+    const { text } = savedTextLine(report({ searched: 0, checked_tables: [] }));
+    assert.match(text, /no message of 16 characters or more/);
+  });
+
+  it('names where words were found, and counts what was left out', () => {
+    const { text, isError } = savedTextLine(report({ found: [{ table: 'events', rows: 1 }], not_searched: 3 }));
+    assert.equal(isError, true);
+    assert.match(text, /Words of this chat are in: events \(1 row\)\./);
+    assert.match(text, /3 messages were not looked for/);
+    assert.doesNotMatch(text, /not found/);
+  });
+
+  it('reads no report that is not whole', () => {
+    assert.deepEqual(parseSavedTextReport(report()), report());
     const bad = [
       null,
-      undefined,
       [],
-      'ok',
       {},
-      { zero_rows_ok: 'true', checked_tables: [], leaks: [] },
-      { zero_rows_ok: true, checked_tables: 'sessions', leaks: [] },
-      { zero_rows_ok: true, checked_tables: [123], leaks: [] },
-      { zero_rows_ok: true, checked_tables: [''], leaks: [] },
-      { zero_rows_ok: true, checked_tables: ['   '], leaks: [] },
-      { zero_rows_ok: true, checked_tables: [], leaks: 'none' },
-      { zero_rows_ok: false, checked_tables: [], leaks: [null] },
-      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: '', count: 1 }] },
-      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions' }] },
-      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions', count: 0 }] },
-      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions', count: -1 }] },
-      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions', count: 1.5 }] },
-      { zero_rows_ok: false, checked_tables: [], leaks: [{ table: 'sessions', count: '1' }] },
+      report({ checked_tables: 'events' }),
+      report({ unread_tables: [1] }),
+      report({ searched: -1 }),
+      report({ not_searched: '0' }),
+      report({ found: [{ table: 'events', rows: 0 }] }),
+      report({ found: [null] }),
     ];
-    for (const sample of bad) {
-      assert.equal(parseZeroRowsAudit(sample), null, `expected null for ${JSON.stringify(sample)}`);
-    }
+    for (const sample of bad) assert.equal(parseSavedTextReport(sample), null, JSON.stringify(sample));
   });
 });
 
-describe('checkTempChatZeroRows', () => {
-  it('requests /api/temp-chat/zero-rows with no-store and returns parsed audit', async () => {
-    const controller = new AbortController();
-    let seenUrl;
-    let seenInit;
-    const payload = { zero_rows_ok: true, checked_tables: ['sessions'], leaks: [] };
+describe('checkSavedText', () => {
+  it('sends only the start of each message, in whole characters, and stores nothing on the way', async () => {
+    let seen;
     globalThis.fetch = async (url, init) => {
-      seenUrl = url;
-      seenInit = init;
-      return new Response(JSON.stringify(payload), { status: 200 });
+      seen = { url, init };
+      return new Response(JSON.stringify(report()), { status: 200 });
     };
-    const result = await checkTempChatZeroRows(controller.signal);
-    assert.equal(seenUrl, '/api/temp-chat/zero-rows');
-    assert.equal(seenInit.cache, 'no-store');
-    assert.equal(seenInit.signal, controller.signal);
-    assert.deepEqual(result, { audit: payload });
+    const long = `${'a'.repeat(63)}😀 and more`;
+    assert.deepEqual(await checkSavedText([long, '  ', 'short']), { report: report() });
+    assert.equal(seen.url, '/api/temp-chat/saved-text');
+    assert.equal(seen.init.cache, 'no-store');
+    assert.deepEqual(JSON.parse(seen.init.body).messages, [`${'a'.repeat(63)}😀`, 'short']);
   });
 
-  it('returns honest problem on network error, non-ok status, or malformed payload', async () => {
+  it('says what went wrong instead of a result', async () => {
     globalThis.fetch = async () => {
       throw new TypeError('offline');
     };
-    assert.deepEqual(await checkTempChatZeroRows(), { problem: "Can't reach Harness." });
-
-    globalThis.fetch = async () =>
-      new Response(JSON.stringify({ error: 'Could not check temporary-chat storage.' }), { status: 500 });
-    assert.deepEqual(await checkTempChatZeroRows(), { problem: 'Could not check temporary-chat storage.' });
-
-    globalThis.fetch = async () => new Response(JSON.stringify({ zero_rows_ok: 'yes' }), { status: 200 });
-    assert.deepEqual(await checkTempChatZeroRows(), { problem: 'Could not read the zero-rows check result.' });
+    assert.deepEqual(await checkSavedText([]), { problem: "Can't reach Harness." });
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'Could not look for saved text.' }), { status: 500 });
+    assert.deepEqual(await checkSavedText([]), { problem: 'Could not look for saved text.' });
+    globalThis.fetch = async () => new Response(JSON.stringify({ found: [] }), { status: 200 });
+    assert.deepEqual(await checkSavedText([]), { problem: 'Could not read the result of the check.' });
   });
 });
