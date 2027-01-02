@@ -64,3 +64,26 @@ does not show them yet.
 Messages stay on this computer and are deleted with their chat. The audit log
 records who wrote to whom and how long the text was, never the text. TOOL wakes
 no agent, starts nothing and gives no message to a model by itself.
+
+## Connecting an MCP program
+
+The same things are offered as MCP tools, over Streamable HTTP. A program that
+speaks MCP needs:
+
+- the address `http://127.0.0.1:7700/api/agents/mcp` (your gateway's port),
+- the header `Authorization: Bearer <agent token>`.
+
+You enter both in that program yourself; TOOL changes no other program's
+settings. The token's permissions decide which tools it gets:
+
+| Permission | Tools |
+| --- | --- |
+| `agents.team` | `list_team`, `send_message`, `read_messages` |
+| `inbox.cards` | `ask_user`, `read_answers` |
+
+The tools have the same limits as the addresses above and add no permission.
+`ask_user` only puts a question in your inbox and returns at once; the agent
+reads your answer later with `read_answers`.
+
+TOOL speaks MCP versions 2026-07-28, 2025-11-25 and 2025-06-18. It answers with
+plain JSON: no stream and no session. A request body is at most 64 KiB.
