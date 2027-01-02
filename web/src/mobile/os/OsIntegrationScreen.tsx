@@ -10,6 +10,7 @@ import {
   MAX_SHARE_TITLE_INPUT_LENGTH,
   MAX_SHARE_URL_LENGTH,
   NOTIFICATION_ACTION_CONTRACTS,
+  PLATFORM_WIRING_STATUS,
   addWatchLaterItem,
   clearWatchLater,
   formatUntrustedShareForComposer,
@@ -414,7 +415,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
   return (
     <div style={{ paddingBottom: '1.5rem' }}>
       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-        Android static shortcuts, Quick Settings tile, and plain-text share target are wired in the Android shell. Widgets, iOS targets, and push notifications are not wired yet. Watch Later works on this phone only.
+        Android static shortcuts, Quick Settings tile, plain-text share target, home widget provider, and explicit immutable notification contract are wired in the Android shell (pending Android SDK build and device verification). iOS WidgetKit, App Intents, Share Extension, and UNNotification targets remain pending macOS/Xcode. Watch Later works on this phone only.
       </p>
 
       {osIntentNotice && (
@@ -446,7 +447,13 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
             <Icon path={ICON_PATHS.shield} size={18} />
             Widget Preview
           </span>
-          <span style={badgeStyle}>{nativeShell ? 'App shell (not wired yet)' : 'Mobile web (not available yet)'}</span>
+          <span style={badgeStyle}>
+            {nativeShell
+              ? PLATFORM_WIRING_STATUS.widget.androidWired && !PLATFORM_WIRING_STATUS.widget.iosWired
+                ? 'Android wired in source · iOS pending'
+                : 'App shell (not wired yet)'
+              : 'Mobile web (Android wired in source)'}
+          </span>
         </div>
 
         <div
@@ -506,7 +513,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         </div>
 
         <p style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginTop: '0.625rem', marginBottom: 0 }}>
-          Not available yet. Home-screen widgets are not wired up on Android or iOS.
+          Android home widget provider is wired in source with a neutral status label and explicit immutable intents (not compiled or device-verified yet; requires Android SDK). iOS WidgetKit remains pending macOS/Xcode.
         </p>
       </section>
 
@@ -657,7 +664,7 @@ export default function OsIntegrationScreen({ itemId: _itemId }: ScreenProps) {
         )}
 
         <p style={{ marginTop: 0, fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-          Notifications are off by default and not built yet. Phone pairing only covers health checks and approvals. Everything else needs a new narrow scope, and your computer sign-in is never stored on a phone.
+          Notifications are off by default with no push or hosted service required. Android&apos;s explicit immutable notification action contract is wired in source (not compiled or device-verified yet; requires Android SDK). iOS UNNotification remains pending macOS/Xcode. Phone pairing only covers health checks and approvals; everything else needs a new narrow scope, and your computer sign-in is never stored on a phone.
         </p>
 
         <ul className="m-rows">
