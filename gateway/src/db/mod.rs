@@ -683,6 +683,8 @@ impl Database {
         crate::engine_measure::migrate(&conn)?;
         // Runs of outside agents: states and counts, never text (#31).
         crate::agents::runs::migrate(&conn)?;
+        // Messages between the agents of a chat (#33).
+        crate::agents::team::migrate(&conn)?;
         // #68: cache writes, "reported" flag and prefix stability. Old rows
         // read as not reported (the old built-in echo engine invented hits).
         // #117: the speed's source; NULL in old rows means it is not known.

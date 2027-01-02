@@ -92,6 +92,10 @@ pub enum Cap {
     /// report back (#38).
     #[serde(rename = "pr.requests")]
     PrRequests,
+    /// See the other agents of this chat that have this permission, and
+    /// exchange short messages with them (#33).
+    #[serde(rename = "agents.team")]
+    Team,
 }
 
 pub mod delegation;
@@ -989,6 +993,9 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     // only read and write TOOL's own records, so neither is metered.
     AgentRoute { method: "GET", path: "/api/pr-feedback/my-requests", cap: Some(Cap::PrRequests), body: BodyRule::None, metered: false },
     AgentRoute { method: "POST", path: "/api/pr-feedback/my-requests/report", cap: Some(Cap::PrRequests), body: BodyRule::None, metered: false },
+    AgentRoute { method: "GET", path: "/api/agents/team", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
+    AgentRoute { method: "POST", path: "/api/agents/team/messages", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
+    AgentRoute { method: "GET", path: "/api/agents/team/messages", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
 ];
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {

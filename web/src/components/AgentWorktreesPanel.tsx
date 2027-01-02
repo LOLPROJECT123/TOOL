@@ -10,6 +10,7 @@ import {
   needsDelegateDepthNote,
 } from './agentTokenForm';
 import { AgentApply } from './AgentApply';
+import { AgentTeamMessages } from './AgentTeamMessages';
 
 // Agent worktrees (#32). Owner-only screen.
 // Issue agent tokens (#104) and give an agent its own copy of the workspace
@@ -779,6 +780,8 @@ export function AgentWorktreesPanel() {
           {c.device_id} — {name(c.principal_id)} · until {new Date(c.expires_at * 1000).toLocaleTimeString()}
         </div>
       ))}
+
+      <AgentTeamMessages sessions={sessions} chats={chatsState} />
     </div>
   );
 }
