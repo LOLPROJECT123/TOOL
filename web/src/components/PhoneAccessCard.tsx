@@ -43,7 +43,7 @@ export function PhoneAccessCard() {
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
-  const [tokenByChangeId, setTokenByChangeId] = useState<Record<string, string>>({});
+  const [activeToken, setActiveToken] = useState<{ changeId: string; token: string } | null>(null);
   const [manualToken, setManualToken] = useState('');
   const [nowUnix, setNowUnix] = useState(() => Math.floor(Date.now() / 1000));
 
@@ -51,6 +51,7 @@ export function PhoneAccessCard() {
   const settingsSeqRef = useRef(0);
   const actionSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const prevPendingIdRef = useRef<string | null>(null);
   const networksAbortRef = useRef<AbortController | null>(null);
   const settingsAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
@@ -113,6 +114,12 @@ export function PhoneAccessCard() {
         setSettingsError('Phone access settings returned an unexpected response.');
         return;
       }
+      const nextPendingId = parsed.pending?.change_id ?? null;
+      if (prevPendingIdRef.current !== nextPendingId) {
+        setManualToken('');
+      }
+      prevPendingIdRef.current = nextPendingId;
+      setActiveToken((prev) => (prev && prev.changeId === nextPendingId ? prev : null));
       setSettings(parsed);
       setNowUnix(Math.floor(Date.now() / 1000));
     } catch (err) {
@@ -143,12 +150,16 @@ export function PhoneAccessCard() {
   }, []);
 
   useEffect(() => {
-    if (!settings?.pending) return;
+    const deadline = settings?.pending?.deadline_unix;
+    if (deadline === undefined) return;
+    if (Math.floor(Date.now() / 1000) >= deadline) return;
     const id = setInterval(() => {
-      setNowUnix(Math.floor(Date.now() / 1000));
+      const current = Math.floor(Date.now() / 1000);
+      setNowUnix(current);
+      if (current >= deadline) clearInterval(id);
     }, 1000);
     return () => clearInterval(id);
-  }, [settings?.pending?.change_id]);
+  }, [settings?.pending?.change_id, settings?.pending?.deadline_unix]);
 
   const applyInterfaceChoice = (iface: NetworkInterfaceInfo) => {
     const firstAddr = iface.accepted_addresses[0] ?? iface.addresses[0] ?? '';
@@ -195,7 +206,7 @@ export function PhoneAccessCard() {
         await loadSettings();
         return;
       }
-      setTokenByChangeId({ [parsed.change_id]: parsed.confirm_token });
+      setActiveToken({ changeId: parsed.change_id, token: parsed.confirm_token });
       setManualToken('');
       setActionStatus(
         `Proposed change ${parsed.change_id}. Confirm before it reverts automatically.`,
@@ -215,7 +226,7 @@ export function PhoneAccessCard() {
     setActionError(null);
     setActionStatus(null);
 
-    const confirmToken = tokenByChangeId[pending.change_id] ?? manualToken;
+    const confirmToken = activeToken?.changeId === pending.change_id ? activeToken.token : manualToken;
     const built = buildConfirmPayload({
       change_id: pending.change_id,
       confirm_token: confirmToken,
@@ -251,9 +262,15 @@ export function PhoneAccessCard() {
         await loadSettings();
         return;
       }
-      setTokenByChangeId({});
+      setActiveToken(null);
       setManualToken('');
-      setActionStatus('Phone access settings confirmed and saved. No listener socket is active yet.');
+      if (!parsed.confirmed) {
+        setActionStatus('Phone access settings change was not confirmed.');
+      } else if (parsed.listener_active && parsed.phone_access !== 'not_built') {
+        setActionStatus('Phone access settings confirmed and saved. Listener reports active.');
+      } else {
+        setActionStatus('Phone access settings confirmed and saved. No listener socket is active.');
+      }
       await loadSettings();
     } catch (err) {
       if (controller.signal.aborted || seq !== actionSeqRef.current || !mountedRef.current) return;
@@ -290,7 +307,7 @@ export function PhoneAccessCard() {
         await loadSettings();
         return;
       }
-      setTokenByChangeId({});
+      setActiveToken(null);
       setManualToken('');
       setActionStatus(
         parsed.rolled_back
@@ -314,7 +331,7 @@ export function PhoneAccessCard() {
   const diffs = settings ? diffSettings(settings.committed, settings.effective) : [];
   const remaining = pending ? formatRemainingWindow(pending.deadline_unix, nowUnix) : null;
   const acceptedInterfaces = (networks?.interfaces ?? []).filter((iface) => iface.accepted);
-  const hasStoredToken = pending ? Boolean(tokenByChangeId[pending.change_id]) : false;
+  const hasStoredToken = pending ? activeToken?.changeId === pending.change_id : false;
 
   return (
     <div className="card" style={{ marginBottom: 20 }}>
@@ -582,7 +599,7 @@ export function PhoneAccessCard() {
                       {iface.name}
                     </span>{' '}
                     <span style={{ color: 'var(--text-secondary)' }}>
-                      ({INTERFACE_KIND_LABEL[iface.kind] ?? iface.kind})
+                      ({Object.hasOwn(INTERFACE_KIND_LABEL, iface.kind) ? INTERFACE_KIND_LABEL[iface.kind] : iface.kind})
                     </span>
                   </div>
                   {iface.addresses.length > 0 && (

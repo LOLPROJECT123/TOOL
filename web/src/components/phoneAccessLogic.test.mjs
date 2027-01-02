@@ -395,6 +395,17 @@ describe('honest disclosures and formatting helpers', () => {
     // Even if listener_active were unexpectedly true while phone_access === 'not_built', stay honest.
     const conflicting = getPhoneAccessDisclosure('not_built', true);
     assert.equal(conflicting.badgeTone, 'warn');
+
+    // Missing phoneAccess with listener_active true must NOT claim Listener active.
+    const missingAccess = getPhoneAccessDisclosure(null, true);
+    assert.equal(missingAccess.badgeTone, 'warn');
+    assert.equal(missingAccess.badgeText, 'Status unknown — treating as inactive');
+
+    // Ready phoneAccess with listener_active false reports inactive distinctly from not_built.
+    const readyInactive = getPhoneAccessDisclosure('ready', false);
+    assert.equal(readyInactive.badgeTone, 'warn');
+    assert.equal(readyInactive.badgeText, 'Listener inactive');
+    assert.equal(readyInactive.encryptionLine, TRANSPORT_ENCRYPTION_NOTE);
   });
 
   it('formats remaining confirmation window cleanly', () => {

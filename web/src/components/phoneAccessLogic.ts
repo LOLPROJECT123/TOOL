@@ -452,7 +452,7 @@ export function getPhoneAccessDisclosure(
   phoneAccess: string | null,
   listenerActive: boolean | null,
 ): StatusDisclosure {
-  if (listenerActive === true && phoneAccess !== 'not_built') {
+  if (listenerActive === true && phoneAccess !== null && phoneAccess !== 'not_built') {
     return {
       badgeText: 'Listener active',
       badgeTone: 'local',
@@ -461,13 +461,22 @@ export function getPhoneAccessDisclosure(
       encryptionLine: TRANSPORT_ENCRYPTION_NOTE,
     };
   }
-  if (phoneAccess === 'not_built' || listenerActive === false) {
+  if (phoneAccess === 'not_built') {
     return {
       badgeText: 'Not built — no listener active',
       badgeTone: 'warn',
       headline: 'Phone access is not built yet. No phone listener socket is open.',
       listenerLine:
         'Changes confirmed here are stored safely with confirm-or-auto-rollback, but nothing listens on the network yet.',
+      encryptionLine: TRANSPORT_ENCRYPTION_NOTE,
+    };
+  }
+  if (listenerActive === false) {
+    return {
+      badgeText: 'Listener inactive',
+      badgeTone: 'warn',
+      headline: 'Phone access listener is currently inactive.',
+      listenerLine: 'No phone listener socket is open right now.',
       encryptionLine: TRANSPORT_ENCRYPTION_NOTE,
     };
   }
