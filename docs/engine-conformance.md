@@ -17,14 +17,14 @@ file.
 | Stops at the limit | the reply ends because of the limit, at exactly 8 tokens by the engine's count |
 | Embeddings | a list of numbers comes back |
 | Pictures | for both of two small pictures, the answer names the colour of the left half |
-| 64k context floor (`context_floor_64k`) | the server reports a loaded context per slot of at least 65,536 tokens (`n_ctx` from `/props`; a server reporting `n_ctx: 0` is treated as unreported and shown as **Not tested**) |
+| Context (`context_floor_64k`) | not a pass or fail: shows the loaded context per slot the server reports (`n_ctx` from `/props`) as **Reported by the server**, and says when it is less than the 64,000 tokens coding agents usually want; nothing reported (or `n_ctx: 0`): **Not tested** |
 
 The request for JSON names the asked fields in its words as well as in the
 form, so a reply that fits does not show that the engine enforces the form.
 When the parts of a streamed reply arrive is not timed, and parts that hold
 only the model's thinking do not count as reply.
 
-## The four results
+## The results
 
 * **Works:** the answer passed the check above. TOOL checks the answer itself.
 * **Does not work:** an answer came and did not pass.
@@ -33,6 +33,8 @@ only the model's thinking do not count as reply.
   need, on by default;
   its `--embeddings` is off by default and limits a server to embeddings only,
   so a server started for chat refuses the embeddings check.
+* **Reported by the server:** a figure the server states, neither passed nor
+  failed. Only the context row uses it.
 * **Not tested:** there was nothing to judge: the time limit (3 minutes a
   request) passed, the answer was over TOOL's size limit (1 MiB), the
   connection was lost, the server stopped or was replaced, it was busy, the

@@ -117,6 +117,27 @@ describe('engine check page', () => {
     assert.deepEqual(said('does_not_work', 2, true), ['Does not work', 'The two tries ended differently']);
   });
 
+  it('reads a stored context result as a figure, not as a fault', async () => {
+    const stored = (outcome, note) => ({ check: 'context_floor_64k', outcome, note, tries: 1, differed: false });
+    const results = [
+      stored('does_not_work', 'Loaded context per slot is 8192 tokens (below the 65536-token 64k floor).'),
+      stored('works', 'Loaded context per slot is 131072 tokens (meets the 65536-token 64k floor).'),
+      stored('not_tested', 'The server did not report a loaded context size per slot.'),
+      { ...stored('does_not_work', 'The reply was empty.'), check: 'plain' },
+    ];
+    const { store } = gateway(() => json({ ...view(), runs: [{ id: 'r', results }] }));
+    await store.refresh();
+    assert.deepEqual(
+      store.get().data.runs[0].results.map((r) => [outcomeText(r), r.note]),
+      [
+        ['Reported by the server', 'Context: 8,192 tokens, less than the 64,000 that coding agents usually want.'],
+        ['Reported by the server', 'Context: 131,072 tokens.'],
+        ['Not tested', 'The server did not report a loaded context size per slot.'],
+        ['Does not work', 'The reply was empty.'],
+      ],
+    );
+  });
+
   it('names every check the gateway makes', () => {
     const source = readFileSync(new URL('../../../gateway/src/engine_conformance/checks.rs', import.meta.url), 'utf8');
     const ids = [...source.matchAll(/Check::\w+ => "(\w+)",/g)].map((m) => m[1]);
