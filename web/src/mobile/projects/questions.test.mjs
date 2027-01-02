@@ -246,6 +246,22 @@ test('each question gets its own controls, in the chat and among other requests'
   view.unmount();
 });
 
+test('a question names the agent that asked, and says nothing when none is known', async () => {
+  // One in the listed chat, one among the other requests.
+  const named = [question('a', { asked_by_name: 'coder' }), question('o', { session_id: 'gone', asked_by_name: 'lead' })];
+  const { view } = await openChats(named);
+  assert.match(words(view.tree), /Asked by agent coder/);
+  assert.match(words(view.tree), /Asked by agent lead/);
+  view.unmount();
+
+  signedOut();
+  const { view: unknown } = await openChats([question('a', { asked_by_name: null }), question('o', { session_id: 'gone' })]);
+  assert.match(words(unknown.tree), /Question a/);
+  assert.match(words(unknown.tree), /Question o/);
+  assert.doesNotMatch(words(unknown.tree), /Asked by/);
+  unknown.unmount();
+});
+
 test('closing with words not sent asks first, and closing never sends', async () => {
   const { view, sent } = await openChats([question('a')]);
   typeAnswer('a', 'Half');

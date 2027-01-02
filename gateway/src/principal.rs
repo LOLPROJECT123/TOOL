@@ -965,6 +965,7 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "POST", path: "/api/tools/call", cap: Some(Cap::ToolsCall), body: BodyRule::ToolCall, metered: true },
     AgentRoute { method: "POST", path: "/api/sandbox/exec", cap: Some(Cap::SandboxExec), body: BodyRule::Exec, metered: true },
     AgentRoute { method: "POST", path: "/api/inbox/cards", cap: Some(Cap::InboxCards), body: BodyRule::SessionOnly, metered: false },
+    AgentRoute { method: "GET", path: "/api/inbox/my-questions", cap: Some(Cap::InboxCards), body: BodyRule::None, metered: false },
     // Background commands (`sandbox::lifecycle`). The handlers also scope
     // listing and stopping to the commands the agent itself or its helpers
     // started (never another agent's or the owner's, even in the same chat).

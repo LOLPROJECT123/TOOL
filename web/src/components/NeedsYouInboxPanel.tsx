@@ -16,6 +16,8 @@ interface InboxCard {
   status: string;
   created_at: string;
   binding_note?: string;
+  /** Agent whose token created the card; absent when not known. */
+  asked_by_name?: string | null;
 }
 
 interface InboxCounts {
@@ -446,6 +448,9 @@ export const NeedsYouInboxPanel: React.FC = () => {
                 <strong>{card.title}</strong>
                 <span className="badge">{card.kind}</span>
               </div>
+              {card.asked_by_name && (
+                <div className="muted" style={{ fontSize: 12 }}>{`Asked by agent ${card.asked_by_name}`}</div>
+              )}
               <div style={{ fontSize: 13 }}>{card.summary}</div>
               <div className="mono muted" style={{ fontSize: 11, wordBreak: 'break-all' }}>
                 hash: {card.payload_hash.slice(0, 12)}…

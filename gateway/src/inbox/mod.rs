@@ -5,6 +5,7 @@
 //! (never written to SQLite cards, audit logs, or session transcripts).
 
 use crate::db::Database;
+use crate::principal::AgentPrincipal;
 use crate::providers::SecretVault;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -90,6 +91,37 @@ pub struct InboxCard {
     /// Approval cards only: see `crate::sandbox::binding_note`. Not stored.
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub binding_note: Option<&'static str>,
+    /// Name of the agent whose token created the card. Absent for the owner's
+    /// and TOOL's own cards, and for cards made before this was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by_name: Option<String>,
+}
+
+/// Most questions in one answer to the agent that asked them.
+const MY_QUESTIONS_LIMIT: usize = 20;
+
+/// One of an agent's own questions, as that agent reads it. No keyed hash and
+/// no chat id.
+#[derive(Debug, Serialize)]
+pub struct MyQuestion {
+    pub id: String,
+    pub title: String,
+    /// waiting | answered | expired
+    pub state: &'static str,
+    /// The owner's own words. Only when answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Absent where no time was stored with the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MyQuestions {
+    pub questions: Vec<MyQuestion>,
+    /// There are older ones that are not listed.
+    pub more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +141,8 @@ pub struct InboxSnapshot {
 
 /// Keyed SHA-256 binding `(server_key, card_id, session_id, kind, title, summary, expires_at)`
 /// so cards cannot be forged or silently modified in storage (tamper-evident + TOCTOU bound).
+/// Who asked (`asked_by`) is not part of it: cards stored before that column
+/// keep the hash they have.
 pub fn compute_keyed_card_hash(
     server_key: &str,
     card_id: &str,
@@ -173,6 +207,14 @@ impl InboxState {
                 created_at TEXT NOT NULL
             );",
         )?;
+        // Who asked (principal id and agent name) and when the owner answered.
+        // NULL on cards stored before these columns.
+        for column in ["asked_by", "asked_by_name", "answered_at"] {
+            let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('inbox_cards') WHERE name = ?1")?.exists([column])?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE inbox_cards ADD COLUMN {column} TEXT;"))?;
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             binding_key: Arc::new(binding_key.to_string()),
@@ -205,6 +247,22 @@ impl InboxState {
     /// phishing / clobbering existing BYOK keys).
     pub fn create_card(
         &self,
+        session_id: &str,
+        kind: InboxCardKind,
+        title: &str,
+        summary: &str,
+        provider: Option<String>,
+        ttl_minutes: i64,
+        vault: &SecretVault,
+    ) -> Result<InboxCard> {
+        self.create_card_for(None, session_id, kind, title, summary, provider, ttl_minutes, vault)
+    }
+
+    /// `create_card`, remembering the agent that asked. `asker` is the signed-in
+    /// principal, never anything from a request body.
+    pub fn create_card_for(
+        &self,
+        asker: Option<&AgentPrincipal>,
         session_id: &str,
         kind: InboxCardKind,
         title: &str,
@@ -258,8 +316,8 @@ impl InboxState {
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO inbox_cards (id, session_id, kind, title, summary, provider, payload_hash, expires_at, status, answer, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', NULL, ?9)",
+            "INSERT INTO inbox_cards (id, session_id, kind, title, summary, provider, payload_hash, expires_at, status, answer, created_at, asked_by, asked_by_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', NULL, ?9, ?10, ?11)",
             params![
                 id,
                 session_id,
@@ -269,7 +327,9 @@ impl InboxState {
                 normalized_provider,
                 payload_hash,
                 expires_at,
-                created_at
+                created_at,
+                asker.map(|a| a.id.as_str()),
+                asker.map(|a| a.agent_id.as_str())
             ],
         )?;
 
@@ -287,13 +347,52 @@ impl InboxState {
             answer: None,
             created_at,
             binding_note: None,
+            asked_by_name: asker.map(|a| a.agent_id.clone()),
         })
+    }
+
+    /// The questions asked under this principal id, newest first. Key requests
+    /// are not listed. Reads only: no card is changed, an expired one included.
+    pub fn questions_of(&self, principal_id: &str) -> Result<MyQuestions> {
+        let now = Utc::now();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, status, answer, answered_at, expires_at FROM inbox_cards
+             WHERE asked_by = ?1 AND kind = 'question' ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![principal_id, MY_QUESTIONS_LIMIT as i64 + 1], |r| {
+            let status: String = r.get(2)?;
+            let expires_at: String = r.get(5)?;
+            let answered = status == "resolved";
+            let in_time = DateTime::parse_from_rfc3339(&expires_at).is_ok_and(|e| now <= e.with_timezone(&Utc));
+            let state = if answered {
+                "answered"
+            } else if status == "open" && in_time {
+                "waiting"
+            } else {
+                "expired"
+            };
+            let answer: Option<String> = r.get(3)?;
+            let answered_at: Option<String> = r.get(4)?;
+            Ok(MyQuestion {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                state,
+                answer: answer.filter(|_| answered),
+                answered_at: answered_at.filter(|_| answered),
+                expires_at,
+            })
+        })?;
+        let mut questions = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = questions.len() > MY_QUESTIONS_LIMIT;
+        questions.truncate(MY_QUESTIONS_LIMIT);
+        Ok(MyQuestions { questions, more })
     }
 
     fn load_card(&self, card_id: &str) -> Result<Option<InboxCard>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, kind, title, summary, provider, payload_hash, expires_at, status, answer, created_at
+            "SELECT id, session_id, kind, title, summary, provider, payload_hash, expires_at, status, answer, created_at, asked_by_name
              FROM inbox_cards WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![card_id], |r| {
@@ -318,6 +417,7 @@ impl InboxState {
                 answer: r.get(9)?,
                 created_at: r.get(10)?,
                 binding_note: None,
+                asked_by_name: r.get(11)?,
             })
         })?;
         match rows.next() {
@@ -480,8 +580,8 @@ impl InboxState {
             .with_conn(|conn| {
                 let step = crate::db::begin_step(conn)?;
                 let taken = step.execute(
-                    "UPDATE inbox_cards SET status = 'resolved', answer = ?1 WHERE id = ?2 AND status = 'open'",
-                    params![answer, card.id],
+                    "UPDATE inbox_cards SET status = 'resolved', answer = ?1, answered_at = ?3 WHERE id = ?2 AND status = 'open'",
+                    params![answer, card.id, Utc::now().to_rfc3339()],
                 )?;
                 if taken != 1 {
                     return Ok(false);
@@ -586,6 +686,8 @@ impl InboxState {
             answer: None,
             created_at: a.created_at.clone(),
             binding_note: crate::sandbox::binding_note(a.workspace_head.as_deref()),
+            // An approval's title already says who asked.
+            asked_by_name: None,
         }
     }
 
@@ -606,7 +708,7 @@ impl InboxState {
         let persisted_cards: Vec<InboxCard> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, kind, title, summary, provider, payload_hash, expires_at, status, answer, created_at
+                "SELECT id, session_id, kind, title, summary, provider, payload_hash, expires_at, status, answer, created_at, asked_by_name
                  FROM inbox_cards ORDER BY created_at DESC LIMIT 200",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -626,6 +728,7 @@ impl InboxState {
                     answer: r.get(9)?,
                     created_at: r.get(10)?,
                     binding_note: None,
+                    asked_by_name: r.get(11)?,
                 })
             })?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -670,6 +773,7 @@ impl InboxState {
                         answer: None,
                         created_at: s.updated_at.clone(),
                         binding_note: None,
+                        asked_by_name: None,
                     });
                 } else if s.status == "idle" {
                     let id = format!("sess-unread-{}", s.id);
@@ -696,6 +800,7 @@ impl InboxState {
                         answer: None,
                         created_at: s.updated_at.clone(),
                         binding_note: None,
+                        asked_by_name: None,
                     });
                 }
             }
@@ -717,6 +822,8 @@ impl InboxState {
 
 pub mod offline_queue;
 
+#[cfg(test)]
+mod my_questions_tests;
 #[cfg(test)]
 mod secret_tests;
 

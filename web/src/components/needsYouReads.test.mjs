@@ -135,6 +135,18 @@ describe('the inbox', () => {
     screen.unmount();
   });
 
+  it('names the agent that asked, and says nothing about one it was not told of', async () => {
+    for (const [name, shown] of [['coder', true], [null, false], [undefined, false]]) {
+      const question = { ...card, kind: 'question', asked_by_name: name };
+      const screen = await open(NeedsYouInboxPanel, { 'GET /api/inbox': () => inbox([question]) });
+      const text = words(await screen.settle());
+      assert.match(text, /A made-up card/);
+      assert.equal(/Asked by agent coder/.test(text), shown, String(name));
+      assert.equal(/Asked by/.test(text), shown, String(name));
+      screen.unmount();
+    }
+  });
+
   it('says when the overview of chats cannot be read, and takes the old one off', async () => {
     for (const [i, reply] of bad.entries()) {
       const screen = await open(NeedsYouInboxPanel, { 'GET /api/inbox/lanes': (n) => (n === 0 ? lanes : reply()) });
