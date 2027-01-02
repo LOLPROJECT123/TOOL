@@ -39,6 +39,8 @@
       "uri_template": "harness://intent/approve_pending",
       "auto_execute": false,
       "native_required": true,
+      "android_wired": true,
+      "ios_wired": false,
       "wired": false
     },
     {
@@ -98,6 +100,8 @@
       "requires_unlocked_foreground": true,
       "requires_user_confirmation": true,
       "native_required": true,
+      "android_wired": true,
+      "ios_wired": false,
       "wired": false
     },
     {

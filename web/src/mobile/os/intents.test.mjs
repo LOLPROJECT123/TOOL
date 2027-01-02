@@ -4,6 +4,7 @@ import {
   INTENT_DEFINITIONS,
   MAX_SHARE_URL_LENGTH,
   NOTIFICATION_ACTION_CONTRACTS,
+  PLATFORM_WIRING_STATUS,
   addWatchLaterItem,
   buildIntentUri,
   clearWatchLater,
@@ -344,4 +345,18 @@ test('parseOsIntentEnvelope re-validates intent_uri and share envelopes fail-clo
   assert.equal(parseOsIntentEnvelope({ envelope_type: 'other' }).ok, false);
   assert.equal(parseOsIntentEnvelope('not json').ok, false);
   assert.equal(parseOsIntentEnvelope('x'.repeat(5000)).ok, false);
+});
+
+test('PLATFORM_WIRING_STATUS reports honest partial Android wiring', () => {
+  assert.equal(PLATFORM_WIRING_STATUS.widget.androidWired, true);
+  assert.equal(PLATFORM_WIRING_STATUS.widget.iosWired, false);
+  assert.equal(PLATFORM_WIRING_STATUS.widget.wired, false);
+  assert.equal(PLATFORM_WIRING_STATUS.notificationAction.androidWired, true);
+  assert.equal(PLATFORM_WIRING_STATUS.notificationAction.iosWired, false);
+  assert.equal(PLATFORM_WIRING_STATUS.notificationAction.wired, false);
+  assert.equal(PLATFORM_WIRING_STATUS.androidShortcut.wired, true);
+  assert.equal(PLATFORM_WIRING_STATUS.androidTile.wired, true);
+  assert.equal(PLATFORM_WIRING_STATUS.shareSheet.androidWired, true);
+  assert.equal(PLATFORM_WIRING_STATUS.shareSheet.iosWired, false);
+  assert.equal(PLATFORM_WIRING_STATUS.shareSheet.wired, false);
 });

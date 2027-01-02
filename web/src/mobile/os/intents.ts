@@ -21,6 +21,27 @@ export type NotificationActionId = 'approve_exact_hash' | 'deny' | 'quick_reply'
 
 export type ShareSourceKind = 'text' | 'url' | 'file_ref';
 
+export interface PlatformWiringEntry {
+  androidWired: boolean;
+  iosWired: boolean;
+  wired: boolean;
+}
+
+/** Honest wiring status synced with `mobile-shell/manifest.json`. */
+export const PLATFORM_WIRING_STATUS: Readonly<{
+  widget: PlatformWiringEntry;
+  notificationAction: PlatformWiringEntry;
+  androidShortcut: PlatformWiringEntry;
+  androidTile: PlatformWiringEntry;
+  shareSheet: PlatformWiringEntry;
+}> = {
+  widget: { androidWired: true, iosWired: false, wired: false },
+  notificationAction: { androidWired: true, iosWired: false, wired: false },
+  androidShortcut: { androidWired: true, iosWired: false, wired: true },
+  androidTile: { androidWired: true, iosWired: false, wired: true },
+  shareSheet: { androidWired: true, iosWired: false, wired: false },
+};
+
 export interface IntentDefinition {
   action: IntentAction;
   title: string;
