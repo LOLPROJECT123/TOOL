@@ -861,6 +861,7 @@ pub(crate) async fn spawn(
         max_output: MAX_BG_OUTPUT_BYTES,
         tail: Some(tail),
         exact_args: true,
+        pipes: None,
     };
     let mgr2 = mgr.clone();
     let db2 = db.clone();
