@@ -1,14 +1,29 @@
 //! Agent Passport attenuation, cascade revocation, replay rejection, and
 //! hierarchical token/dollar budget accounting (#27).
 //!
-//! This module is the standalone registry and validator for delegated agent
-//! passports. Live wiring into tool/agent dispatch is separate future work.
+//! Provides both the core [`PassportRegistry`] and the owner-only live HTTP
+//! routes mounted via [`routes`].
+//!
+//! Note on persistence: the registry is currently held **in memory per gateway
+//! instance**. Restarting the gateway clears issued passports (fail closed —
+//! never silently widening trust). Persistent storage and live wiring into
+//! tool/agent dispatch are separate follow-up work.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::api::AppState;
+use crate::principal::{json_error, OwnerOnly};
 
 /// Maximum delegation depth allowed for a root passport.
 pub const MAX_DEPTH: u8 = 4;
@@ -282,6 +297,11 @@ impl PassportRegistry {
     /// Returns a reference to the passport with `passport_id`, if present.
     pub fn get(&self, passport_id: &str) -> Option<&Passport> {
         self.passports.get(passport_id)
+    }
+
+    /// Returns all passports currently in the registry in deterministic ID order.
+    pub fn list(&self) -> Vec<Passport> {
+        self.passports.values().cloned().collect()
     }
 
     /// Verifies that `passport_id` and its entire ancestor chain are active at `now`
@@ -621,5 +641,460 @@ impl PassportRegistry {
         }
 
         Ok(chain)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Owner-only live HTTP routes (#27)
+// ---------------------------------------------------------------------------
+
+/// Shared in-memory passport registry attached to the router via `Extension`.
+pub type SharedPassportRegistry = Arc<Mutex<PassportRegistry>>;
+
+const MAX_BODY_BYTES: usize = 16 * 1024;
+const AUDIT_SESSION: &str = "system";
+const AUDIT_TOOL: &str = "agent_passport";
+
+/// Builds the owner-only passport router backed by a fresh in-memory registry
+/// scoped to this gateway instance.
+///
+/// Restarting clears all issued passports (fail closed).
+pub fn routes() -> Router<AppState> {
+    routes_with(Arc::new(Mutex::new(PassportRegistry::new())))
+}
+
+/// Builds the owner-only passport router using the provided shared registry.
+pub(crate) fn routes_with(registry: SharedPassportRegistry) -> Router<AppState> {
+    Router::new()
+        .route("/passports", get(list_passports_handler))
+        .route(
+            "/passports/issue",
+            post(issue_passport_handler).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            "/passports/{id}/attenuate",
+            post(attenuate_passport_handler).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route("/passports/{id}/revoke", post(revoke_passport_handler))
+        .route(
+            "/passports/{id}/redeem",
+            post(redeem_passport_handler).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .layer(Extension(registry))
+}
+
+#[derive(Debug, Serialize)]
+struct PassportDto {
+    id: String,
+    parent_id: Option<String>,
+    issuer_id: String,
+    subject_id: String,
+    scopes: Vec<String>,
+    max_tokens: u64,
+    spent_tokens: u64,
+    max_budget_nano_usd: String,
+    spent_nano_usd: String,
+    issued_at: i64,
+    expires_at: i64,
+    remaining_depth: u8,
+    revoked: bool,
+    digest: String,
+}
+
+impl From<Passport> for PassportDto {
+    fn from(p: Passport) -> Self {
+        Self {
+            id: p.id,
+            parent_id: p.parent_id,
+            issuer_id: p.issuer_id,
+            subject_id: p.subject_id,
+            scopes: p.scopes.into_iter().collect(),
+            max_tokens: p.max_tokens,
+            spent_tokens: p.spent_tokens,
+            max_budget_nano_usd: p.max_budget_nano_usd.to_string(),
+            spent_nano_usd: p.spent_nano_usd.to_string(),
+            issued_at: p.issued_at,
+            expires_at: p.expires_at,
+            remaining_depth: p.remaining_depth,
+            revoked: p.revoked,
+            digest: p.digest,
+        }
+    }
+}
+
+/// Request body for `POST /passports/issue`.
+///
+/// `issuer_id` is intentionally omitted — it is derived server-side from the
+/// authenticated owner principal. `max_budget_nano_usd` is a strict decimal
+/// integer string so full `u128` precision survives JSON serialization.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssuePassportReq {
+    id: String,
+    subject_id: String,
+    scopes: Vec<String>,
+    max_tokens: u64,
+    max_budget_nano_usd: String,
+    expires_at: i64,
+    remaining_depth: u8,
+}
+
+/// Request body for `POST /passports/{id}/attenuate`.
+///
+/// `max_budget_nano_usd` is a strict decimal integer string for lossless `u128`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttenuatePassportReq {
+    child_id: String,
+    issuer_id: String,
+    subject_id: String,
+    scopes: Vec<String>,
+    max_tokens: u64,
+    max_budget_nano_usd: String,
+    expires_at: i64,
+    remaining_depth: u8,
+}
+
+/// Request body for `POST /passports/{id}/redeem`.
+///
+/// `budget_nano_usd` is a strict decimal integer string for lossless `u128`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemPassportReq {
+    redemption_id: String,
+    scope: String,
+    tokens: u64,
+    budget_nano_usd: String,
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_nano_usd(raw: &str, field: &'static str) -> Result<u128, Response> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            match field {
+                "budget_nano_usd" => "Invalid budget_nano_usd value.",
+                _ => "Invalid max_budget_nano_usd value.",
+            },
+        ));
+    }
+    raw.parse::<u128>().map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            match field {
+                "budget_nano_usd" => "Invalid budget_nano_usd value.",
+                _ => "Invalid max_budget_nano_usd value.",
+            },
+        )
+    })
+}
+
+fn map_passport_error(err: &PassportError) -> (StatusCode, &'static str) {
+    match err {
+        PassportError::InvalidField(_) => (StatusCode::BAD_REQUEST, "Invalid passport field."),
+        PassportError::SelfApprovalRejected => {
+            (StatusCode::FORBIDDEN, "Self-approval is rejected.")
+        }
+        PassportError::UnauthorizedIssuer => (
+            StatusCode::FORBIDDEN,
+            "Issuer is not authorized to attenuate this passport.",
+        ),
+        PassportError::ParentNotFound(_) => (StatusCode::NOT_FOUND, "Parent passport not found."),
+        PassportError::PassportNotFound(_) => (StatusCode::NOT_FOUND, "Passport not found."),
+        PassportError::Expired(_) => (StatusCode::FORBIDDEN, "Passport has expired."),
+        PassportError::Revoked(_) => (StatusCode::FORBIDDEN, "Passport has been revoked."),
+        PassportError::DepthExhausted => (
+            StatusCode::BAD_REQUEST,
+            "Delegation depth exhausted or exceeds maximum.",
+        ),
+        PassportError::ScopeWidening(_) => (
+            StatusCode::FORBIDDEN,
+            "Requested scope is not granted by this passport.",
+        ),
+        PassportError::BudgetWidening(_) => (
+            StatusCode::BAD_REQUEST,
+            "Requested budget exceeds parent remaining budget.",
+        ),
+        PassportError::ExpiryWidening => (
+            StatusCode::BAD_REQUEST,
+            "Requested expiry exceeds parent expiry or is in the past.",
+        ),
+        PassportError::DuplicatePassport(_) => {
+            (StatusCode::CONFLICT, "Passport id already exists.")
+        }
+        PassportError::ReplayRejected(_) => {
+            (StatusCode::CONFLICT, "Redemption id has already been used.")
+        }
+        PassportError::BudgetExceeded(_) => {
+            (StatusCode::TOO_MANY_REQUESTS, "Passport budget exceeded.")
+        }
+        PassportError::CapacityExceeded(_) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Passport registry capacity exceeded.",
+        ),
+        PassportError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Passport operation failed.",
+        ),
+    }
+}
+
+fn audit_passport(state: &AppState, actor: &str, target: &str, outcome: &str, reason: &str) {
+    let _ = state.db.record_audit(
+        AUDIT_SESSION,
+        actor,
+        AUDIT_TOOL,
+        target,
+        "none",
+        None,
+        None,
+        outcome,
+        reason,
+    );
+}
+
+async fn list_passports_handler(
+    OwnerOnly(_owner): OwnerOnly,
+    Extension(registry): Extension<SharedPassportRegistry>,
+) -> Response {
+    let Ok(guard) = registry.lock() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Passport registry unavailable.",
+        );
+    };
+    let mut passports: Vec<PassportDto> = Vec::new();
+    for p in guard.list() {
+        passports.push(PassportDto::from(p));
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "passports": passports,
+            "persistence": "in_memory",
+            "note": "Issued passports are held in memory for this gateway instance. Restarting clears them (fail closed).",
+        })),
+    )
+        .into_response()
+}
+
+async fn issue_passport_handler(
+    OwnerOnly(owner): OwnerOnly,
+    State(state): State<AppState>,
+    Extension(registry): Extension<SharedPassportRegistry>,
+    payload: Result<Json<IssuePassportReq>, JsonRejection>,
+) -> Response {
+    let actor = owner.label();
+    let Json(req) = match payload {
+        Ok(body) => body,
+        Err(rejection) => {
+            audit_passport(&state, &actor, "issue", "denied", "invalid_json");
+            return json_error(rejection.status(), "Invalid passport request.");
+        }
+    };
+    let max_budget_nano_usd = match parse_nano_usd(&req.max_budget_nano_usd, "max_budget_nano_usd") {
+        Ok(v) => v,
+        Err(resp) => {
+            audit_passport(&state, &actor, "issue", "denied", "invalid_budget");
+            return resp;
+        }
+    };
+
+    let p_req = PassportRequest {
+        id: req.id.clone(),
+        issuer_id: actor.clone(),
+        subject_id: req.subject_id,
+        scopes: req.scopes,
+        max_tokens: req.max_tokens,
+        max_budget_nano_usd,
+        expires_at: req.expires_at,
+        remaining_depth: req.remaining_depth,
+    };
+
+    let result = {
+        let Ok(mut guard) = registry.lock() else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Passport registry unavailable.",
+            );
+        };
+        guard.issue_root(p_req, now_unix_secs())
+    };
+
+    match result {
+        Ok(passport) => {
+            audit_passport(&state, &actor, &passport.id, "allowed", "issued");
+            (StatusCode::CREATED, Json(PassportDto::from(passport))).into_response()
+        }
+        Err(err) => {
+            let (status, msg) = map_passport_error(&err);
+            audit_passport(&state, &actor, "issue", "denied", msg);
+            json_error(status, msg)
+        }
+    }
+}
+
+async fn attenuate_passport_handler(
+    OwnerOnly(owner): OwnerOnly,
+    State(state): State<AppState>,
+    Extension(registry): Extension<SharedPassportRegistry>,
+    Path(parent_id): Path<String>,
+    payload: Result<Json<AttenuatePassportReq>, JsonRejection>,
+) -> Response {
+    let actor = owner.label();
+    let Json(req) = match payload {
+        Ok(body) => body,
+        Err(rejection) => {
+            audit_passport(&state, &actor, "attenuate", "denied", "invalid_json");
+            return json_error(rejection.status(), "Invalid passport request.");
+        }
+    };
+    let max_budget_nano_usd = match parse_nano_usd(&req.max_budget_nano_usd, "max_budget_nano_usd") {
+        Ok(v) => v,
+        Err(resp) => {
+            audit_passport(&state, &actor, "attenuate", "denied", "invalid_budget");
+            return resp;
+        }
+    };
+
+    let p_req = PassportRequest {
+        id: req.child_id,
+        issuer_id: req.issuer_id,
+        subject_id: req.subject_id,
+        scopes: req.scopes,
+        max_tokens: req.max_tokens,
+        max_budget_nano_usd,
+        expires_at: req.expires_at,
+        remaining_depth: req.remaining_depth,
+    };
+
+    let result = {
+        let Ok(mut guard) = registry.lock() else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Passport registry unavailable.",
+            );
+        };
+        guard.attenuate(&parent_id, p_req, now_unix_secs())
+    };
+
+    match result {
+        Ok(child) => {
+            audit_passport(&state, &actor, &child.id, "allowed", "attenuated");
+            (StatusCode::CREATED, Json(PassportDto::from(child))).into_response()
+        }
+        Err(err) => {
+            let (status, msg) = map_passport_error(&err);
+            audit_passport(&state, &actor, "attenuate", "denied", msg);
+            json_error(status, msg)
+        }
+    }
+}
+
+async fn revoke_passport_handler(
+    OwnerOnly(owner): OwnerOnly,
+    State(state): State<AppState>,
+    Extension(registry): Extension<SharedPassportRegistry>,
+    Path(passport_id): Path<String>,
+) -> Response {
+    let actor = owner.label();
+    let result = {
+        let Ok(mut guard) = registry.lock() else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Passport registry unavailable.",
+            );
+        };
+        guard.revoke_cascade(&passport_id)
+    };
+
+    match result {
+        Ok(revoked_ids) => {
+            let revoked_count = revoked_ids.len();
+            audit_passport(&state, &actor, &passport_id, "allowed", "revoked_cascade");
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "revoked_id": passport_id,
+                    "revoked_count": revoked_count,
+                    "revoked_ids": revoked_ids,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let (status, msg) = map_passport_error(&err);
+            audit_passport(&state, &actor, "revoke", "denied", msg);
+            json_error(status, msg)
+        }
+    }
+}
+
+async fn redeem_passport_handler(
+    OwnerOnly(owner): OwnerOnly,
+    State(state): State<AppState>,
+    Extension(registry): Extension<SharedPassportRegistry>,
+    Path(passport_id): Path<String>,
+    payload: Result<Json<RedeemPassportReq>, JsonRejection>,
+) -> Response {
+    let actor = owner.label();
+    let Json(req) = match payload {
+        Ok(body) => body,
+        Err(rejection) => {
+            audit_passport(&state, &actor, "redeem", "denied", "invalid_json");
+            return json_error(rejection.status(), "Invalid passport request.");
+        }
+    };
+    let cost_nano_usd = match parse_nano_usd(&req.budget_nano_usd, "budget_nano_usd") {
+        Ok(v) => v,
+        Err(resp) => {
+            audit_passport(&state, &actor, "redeem", "denied", "invalid_budget");
+            return resp;
+        }
+    };
+
+    let now = now_unix_secs();
+    let result = {
+        let Ok(mut guard) = registry.lock() else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Passport registry unavailable.",
+            );
+        };
+        guard
+            .verify_scope(&passport_id, &req.scope, now)
+            .and_then(|()| {
+                guard.redeem_once(&passport_id, &req.redemption_id, req.tokens, cost_nano_usd, now)
+            })
+    };
+
+    match result {
+        Ok(()) => {
+            audit_passport(&state, &actor, &passport_id, "allowed", "redeemed");
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "redeemed": true,
+                    "passport_id": passport_id,
+                    "redemption_id": req.redemption_id,
+                    "scope": req.scope,
+                    "tokens": req.tokens,
+                    "budget_nano_usd": req.budget_nano_usd,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let (status, msg) = map_passport_error(&err);
+            audit_passport(&state, &actor, "redeem", "denied", msg);
+            json_error(status, msg)
+        }
     }
 }

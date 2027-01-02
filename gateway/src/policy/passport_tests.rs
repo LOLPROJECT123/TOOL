@@ -632,3 +632,359 @@ fn redeem_overflow_clock_rollback_and_verify_scope() {
         Err(PassportError::ScopeWidening("admin".to_string()))
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// Live HTTP route tests (#27)
+// ---------------------------------------------------------------------------
+
+mod http_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, RwLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower::ServiceExt;
+
+    const OWNER_TOKEN: &str = "owner-test-token-0123456789abcdef0123456789";
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    fn test_app(dir: &std::path::Path) -> (axum::Router, crate::db::Database) {
+        let mut cfg = crate::config::GatewayConfig::default();
+        cfg.data_dir = dir.to_path_buf();
+        cfg.db_path = dir.join("test.db");
+        cfg.auth_token = OWNER_TOKEN.into();
+        let db = crate::db::Database::open(&cfg.db_path).unwrap();
+        let state = crate::api::AppState {
+            db: db.clone(),
+            durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+            superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+            collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+            config: cfg,
+            vault: crate::SecretVault::default(),
+            warm_pool: crate::WarmPool::new(1),
+            discovery: Arc::new(RwLock::new(None)),
+            pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+            fleet: crate::fleet::FleetState::default(),
+            agents: crate::agents::AgentState::default(),
+            messaging: crate::messaging::MessagingState::default(),
+            blackboard: crate::blackboard::BlackboardState::default(),
+            offline: crate::offline::OfflineState::default(),
+            engine: crate::harness_engine::EngineRuntimeState::default(),
+            ecosystem: crate::local_engines::EcosystemState::default(),
+            inbox: crate::inbox::InboxState::open(&dir.join("test.db"), OWNER_TOKEN).unwrap(),
+            bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+        };
+        (crate::api::build_router(state), db)
+    }
+
+    async fn send_req(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn passport_routes_full_lifecycle_and_security_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, db) = test_app(dir.path());
+        let future = now_secs() + 3600;
+
+        // 1. Unauthenticated request -> 401
+        let (st, _) = send_req(&app, "GET", "/api/passports", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 2. Non-owner agent token -> 403
+        let (_agent, agent_tok) = crate::principal::issue_agent(
+            &db,
+            &crate::principal::IssueAgent {
+                agent_id: "worker-1".into(),
+                session_id: "sess-1".into(),
+                caps: vec![crate::principal::Cap::ToolsCall],
+                max_sandbox_mode: None,
+                ttl_minutes: Some(60),
+                max_calls: None,
+                max_depth: None,
+            },
+        )
+        .unwrap();
+        let (st, _) = send_req(&app, "GET", "/api/passports", Some(&agent_tok), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = send_req(
+            &app,
+            "POST",
+            "/api/passports/issue",
+            Some(&agent_tok),
+            Some(json!({
+                "id": "ag-root",
+                "subject_id": "agent-x",
+                "scopes": ["read"],
+                "max_tokens": 100,
+                "max_budget_nano_usd": "1000",
+                "expires_at": future,
+                "remaining_depth": 2
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 3. Unknown JSON field rejected -> 422 (includes attempted caller issuer_id!)
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/issue",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "id": "root-unknown",
+                "issuer_id": "spoofed-issuer",
+                "subject_id": "agent-a",
+                "scopes": ["read"],
+                "max_tokens": 100,
+                "max_budget_nano_usd": "1000",
+                "expires_at": future,
+                "remaining_depth": 2
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+        // 4. Malformed nano-USD decimal string -> 400
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/issue",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "id": "root-bad-budget",
+                "subject_id": "agent-a",
+                "scopes": ["read"],
+                "max_tokens": 100,
+                "max_budget_nano_usd": "12.5",
+                "expires_at": future,
+                "remaining_depth": 2
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+
+        // 5. Issue root passport (issuer_id derived server-side as "owner")
+        let (st, root) = send_req(
+            &app,
+            "POST",
+            "/api/passports/issue",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "id": "root-http",
+                "subject_id": "agent-a",
+                "scopes": ["read", "write"],
+                "max_tokens": 1000,
+                "max_budget_nano_usd": "50000",
+                "expires_at": future,
+                "remaining_depth": 2
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{root}");
+        assert_eq!(root["issuer_id"], "owner");
+        assert_eq!(root["max_budget_nano_usd"], "50000");
+
+        // 6. Self-approval rejected on issue (owner issuing to owner)
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/issue",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "id": "self-root",
+                "subject_id": "owner",
+                "scopes": ["read"],
+                "max_tokens": 100,
+                "max_budget_nano_usd": "1000",
+                "expires_at": future,
+                "remaining_depth": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+        // 7. Attenuate rejects scope widening (403) and budget widening (400)
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/root-http/attenuate",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "child_id": "child-wide-scope",
+                "issuer_id": "agent-a",
+                "subject_id": "agent-b",
+                "scopes": ["read", "admin"],
+                "max_tokens": 200,
+                "max_budget_nano_usd": "10000",
+                "expires_at": future - 100,
+                "remaining_depth": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/root-http/attenuate",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "child_id": "child-wide-budget",
+                "issuer_id": "agent-a",
+                "subject_id": "agent-b",
+                "scopes": ["read"],
+                "max_tokens": 1001,
+                "max_budget_nano_usd": "10000",
+                "expires_at": future - 100,
+                "remaining_depth": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+
+        // 8. Valid attenuation
+        let (st, child) = send_req(
+            &app,
+            "POST",
+            "/api/passports/root-http/attenuate",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "child_id": "child-http",
+                "issuer_id": "agent-a",
+                "subject_id": "agent-b",
+                "scopes": ["read"],
+                "max_tokens": 300,
+                "max_budget_nano_usd": "20000",
+                "expires_at": future - 100,
+                "remaining_depth": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{child}");
+        assert_eq!(child["parent_id"], "root-http");
+
+        // 9. GET /passports lists in deterministic order and states persistence mode
+        let (st, list) = send_req(&app, "GET", "/api/passports", Some(OWNER_TOKEN), None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list["persistence"], "in_memory");
+        let ids: Vec<&str> = list["passports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["child-http", "root-http"]);
+
+        // 10. Redeem with wrong scope -> 403 (does not burn redemption_id)
+        let r_once = rid("http-redeem", 1);
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/child-http/redeem",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "redemption_id": r_once,
+                "scope": "write",
+                "tokens": 50,
+                "budget_nano_usd": "500"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+        // 11. Valid redeem -> 200
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/child-http/redeem",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "redemption_id": r_once,
+                "scope": "read",
+                "tokens": 50,
+                "budget_nano_usd": "500"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["redeemed"], true);
+
+        // 12. Replay same redemption_id -> 409 Conflict
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/child-http/redeem",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "redemption_id": r_once,
+                "scope": "read",
+                "tokens": 10,
+                "budget_nano_usd": "100"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+
+        // 13. Cascade revoke root -> invalidates root and child
+        let (st, rev) = send_req(
+            &app,
+            "POST",
+            "/api/passports/root-http/revoke",
+            Some(OWNER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rev}");
+        assert_eq!(rev["revoked_id"], "root-http");
+        assert_eq!(rev["revoked_count"], 2);
+
+        // 14. Redeem after revoke -> 403
+        let r_after = rid("http-after-revoke", 2);
+        let (st, v) = send_req(
+            &app,
+            "POST",
+            "/api/passports/child-http/redeem",
+            Some(OWNER_TOKEN),
+            Some(json!({
+                "redemption_id": r_after,
+                "scope": "read",
+                "tokens": 1,
+                "budget_nano_usd": "1"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    }
+}
