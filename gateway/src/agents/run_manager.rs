@@ -24,6 +24,9 @@ use tokio::time::timeout;
 /// How long the answer to "end the program" is waited for before the end is
 /// recorded as not confirmed.
 const END_WAIT: Duration = Duration::from_secs(10);
+/// How long the [`AtEnd`] of a run is waited for before its row is written.
+const HOOK_WAIT: Duration = Duration::from_secs(60);
+const NO_LOOKUP: &str = "TOOL could not read the record of earlier runs, so nothing was run.";
 const MOST_LINES: usize = 100;
 const MOST_LINE_CHARS: usize = 500;
 /// The most runs in one list.
@@ -57,6 +60,45 @@ pub enum Ending {
     /// `None`: it gave no exit code.
     Exited(Option<i32>),
     Unconfirmed,
+}
+
+/// Called once a run's program is confirmed to have ended, or to have never
+/// started, and before the end is written. It is given how the run ended and
+/// answers how many files changed; `None`: not known.
+///
+/// It is never called while the program may still run. If the end is confirmed
+/// only after the row said it was not, it is called then: the recorded end
+/// stays, and a count it answers is added to the row.
+pub type AtEnd = Box<dyn FnOnce(Ended) -> Pin<Box<dyn Future<Output = Option<u32>> + Send>> + Send>;
+
+/// What a start may carry beside the run itself.
+#[derive(Default)]
+pub struct With<'a> {
+    /// The request's key. A key that already has a run starts nothing.
+    pub key: Option<&'a str>,
+    pub at_end: Option<AtEnd>,
+}
+
+/// The run a start answers with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Begun {
+    pub id: String,
+    /// The key had this run already: nothing was started for this call.
+    pub already: bool,
+}
+
+/// A task of its own, so that a panic stays in it, and one that is late goes on
+/// by itself while the run's end is written without its count.
+async fn call_at_end(at_end: Option<AtEnd>, ended: Ended) -> Option<u32> {
+    let at_end = at_end?;
+    let task = tokio::spawn(async move { at_end(ended).await });
+    match timeout(HOOK_WAIT, task).await {
+        Ok(Ok(changed)) => changed,
+        Ok(Err(_)) | Err(_) => {
+            tracing::warn!("What follows an outside agent's run did not finish.");
+            None
+        }
+    }
 }
 
 /// A gate that also knows what its run has cost.
@@ -144,12 +186,56 @@ impl RunManager {
         launcher: L,
         gate: Arc<G>,
     ) -> Result<String, String> {
+        self.start_with(With::default(), actor, new, task, launcher, gate).map(|begun| begun.id)
+    }
+
+    /// The run already recorded for this request key. Ask before preparing
+    /// anything for a run.
+    pub fn of_key(&self, key: &str) -> Result<Option<String>, String> {
+        runs::by_key(&self.db, key).map_err(|e| {
+            tracing::warn!(cause = %e, "The record of outside agents' runs could not be read.");
+            NO_LOOKUP.to_string()
+        })
+    }
+
+    /// Why no run can start now, if none can.
+    pub fn busy(&self) -> Option<&'static str> {
+        refusal(&lock(&self.slot))
+    }
+
+    /// [`RunManager::start`] with a request key and an [`AtEnd`]. When the key
+    /// already has a run, what was handed over here is dropped unused.
+    pub fn start_with<L: Launcher, G: RunGate>(
+        &self,
+        with: With<'_>,
+        actor: &str,
+        new: &NewRun<'_>,
+        task: String,
+        launcher: L,
+        gate: Arc<G>,
+    ) -> Result<Begun, String> {
+        let With { key, mut at_end } = with;
+        // Held from the look-up to the row, so one key gets one run.
         let mut slot = lock(&self.slot);
-        if let Some(live) = slot.as_ref().filter(|live| live.busy) {
-            return Err(if live.recorded { NOT_OVER } else { BUSY }.into());
+        // Before "busy": a repeat during its own run is answered with that run.
+        if let Some(id) = key.map(|key| self.of_key(key)).transpose()?.flatten() {
+            return Ok(Begun { id, already: true });
         }
-        let started = runs::start(&self.db, actor, new)?;
+        if let Some(why) = refusal(&slot) {
+            return Err(why.into());
+        }
+        let started = match runs::start_keyed(&self.db, actor, new, key) {
+            Ok(started) => started,
+            // Another gateway on the same data may have recorded the key since.
+            Err(why) => {
+                return match key.and_then(|key| self.of_key(key).ok().flatten()) {
+                    Some(id) => Ok(Begun { id, already: true }),
+                    None => Err(why),
+                }
+            }
+        };
         let id = started.id().to_string();
+        let (db, run_id) = (self.db.clone(), id.clone());
         let (stop, stopped) = watch::channel(false);
         *slot = Some(Live {
             id: id.clone(),
@@ -170,7 +256,10 @@ impl RunManager {
                 Ok(program) => program,
                 Err(why) => {
                     tracing::warn!(cause = %why, "An outside agent program was not started.");
-                    let outcome = outcome(Ended::NeverStarted, Tally::default(), &*gate, None);
+                    let ended = Ended::NeverStarted;
+                    let changed = call_at_end(at_end.take(), ended).await;
+                    let mut outcome = outcome(ended, Tally::default(), &*gate, None);
+                    outcome.changed_files = changed;
                     finish(started, &outcome);
                     place.held = false;
                     return;
@@ -192,26 +281,44 @@ impl RunManager {
                     (Ended::Failed, tally.unwrap_or_default())
                 }
             };
-            let (ended, exit_code) = match ending {
-                Ok(Ending::Exited(code)) => (ended, code),
+            // How the run itself ended, whatever becomes of the confirmation.
+            let cause = ended;
+            let (ended, exit_code, changed) = match ending {
+                Ok(Ending::Exited(code)) => {
+                    let changed = call_at_end(at_end.take(), ended).await;
+                    (ended, code, changed)
+                }
                 Ok(Ending::Unconfirmed) | Err(_) => {
                     tracing::warn!(
                         cause = ended.as_str(),
                         "An outside agent's program could not be confirmed as ended."
                     );
-                    (Ended::Unconfirmed, None)
+                    (Ended::Unconfirmed, None, None)
                 }
             };
-            finish(started, &outcome(ended, tally, &*gate, exit_code));
+            let mut outcome = outcome(ended, tally, &*gate, exit_code);
+            outcome.changed_files = changed;
+            finish(started, &outcome);
             place.change(|live| live.recorded = true);
             // An answer that is only late still gives the place back.
             let last = match ending {
                 Ok(answer) => answer,
-                Err(_) => program.ended.await,
+                Err(_) => {
+                    let answer = program.ended.await;
+                    if matches!(answer, Ending::Exited(_)) {
+                        // The row keeps its end; only the count is added.
+                        if let Some(changed) = call_at_end(at_end.take(), cause).await {
+                            if let Err(e) = runs::count_changed_late(&db, &run_id, changed) {
+                                tracing::warn!(cause = %e, "A count of changed files was not recorded.");
+                            }
+                        }
+                    }
+                    answer
+                }
             };
             place.held = last == Ending::Unconfirmed;
         });
-        Ok(id)
+        Ok(Begun { id, already: false })
     }
 
     /// Ask the run to stop. `false`: it is not a run going here.
@@ -247,6 +354,11 @@ impl RunManager {
         let ended = run.ended_at.is_some();
         View { id, run, ended, progress }
     }
+}
+
+fn refusal(slot: &Option<Live>) -> Option<&'static str> {
+    let live = slot.as_ref().filter(|live| live.busy)?;
+    Some(if live.recorded { NOT_OVER } else { BUSY })
 }
 
 fn keep(place: &Place, started: &Started, seen: Seen<'_>) {

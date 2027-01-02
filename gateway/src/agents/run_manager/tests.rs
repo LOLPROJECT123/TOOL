@@ -101,13 +101,8 @@ fn manager(dir: &Path) -> RunManager {
     RunManager::new(Database::open(&dir.join("harness.db")).unwrap())
 }
 
-fn go(
-    manager: &RunManager,
-    how: Starts,
-    answers: Answers,
-) -> (Result<String, String>, oneshot::Receiver<Program>) {
-    let (program, started) = oneshot::channel();
-    let new = NewRun {
+fn new_run() -> NewRun<'static> {
+    NewRun {
         adapter: "pi",
         adapter_version: None,
         session_id: "s1",
@@ -118,11 +113,51 @@ fn go(
         sandbox_mode: "ReadOnly",
         limits: Limits::chosen(Some(1), None, None, None),
         max_usd: 0.0,
-    };
+    }
+}
+
+fn go(
+    manager: &RunManager,
+    how: Starts,
+    answers: Answers,
+) -> (Result<String, String>, oneshot::Receiver<Program>) {
+    let (program, started) = oneshot::channel();
     let launcher = Fake { how, program };
     let gate = Arc::new(FakeGate(answers));
-    let id = manager.start("owner", &new, "task-marker-5823".into(), launcher, gate);
+    let id = manager.start("owner", &new_run(), "task-marker-5823".into(), launcher, gate);
     (id, started)
+}
+
+fn go_with(
+    manager: &RunManager,
+    how: Starts,
+    with: With<'_>,
+) -> (Result<Begun, String>, oneshot::Receiver<Program>) {
+    let (program, started) = oneshot::channel();
+    let launcher = Fake { how, program };
+    let gate = Arc::new(FakeGate(Answers::Replies));
+    let task = "task-marker-5823".into();
+    let begun = manager.start_with(with, "owner", &new_run(), task, launcher, gate);
+    (begun, started)
+}
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+fn keyed() -> With<'static> {
+    With { key: Some(KEY), at_end: None }
+}
+
+/// An end hook that answers `answer`, and what it was told.
+fn noting(answer: Option<u32>) -> (With<'static>, Arc<Mutex<Vec<Ended>>>) {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let notes = told.clone();
+    let at_end: AtEnd = Box::new(move |ended| {
+        Box::pin(async move {
+            notes.lock().unwrap().push(ended);
+            answer
+        })
+    });
+    (With { key: None, at_end: Some(at_end) }, told)
 }
 
 /// A run whose program has been told its task.
@@ -370,6 +405,158 @@ async fn when_nobody_knows_whether_a_program_runs_no_other_is_started() {
         assert_eq!(next, Err(NOT_OVER.to_string()));
         assert!(launched.await.is_err());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_key_is_answered_with_the_first_run_during_it_and_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path());
+    let (first, started) = go_with(&manager, Starts::Well, keyed());
+    let first = first.unwrap();
+    assert!(!first.already);
+    let program = started.await.unwrap();
+
+    let again = || {
+        let (begun, launched) = go_with(&manager, Starts::Well, keyed());
+        assert_eq!(begun, Ok(Begun { id: first.id.clone(), already: true }));
+        launched
+    };
+    assert!(again().await.is_err(), "nothing is launched for a repeat");
+    assert_eq!(manager.busy(), Some(BUSY));
+    finish_well(&manager, program).await;
+    assert!(again().await.is_err());
+    assert_eq!(manager.busy(), None);
+    assert_eq!(manager.of_key(KEY), Ok(Some(first.id.clone())));
+    assert_eq!(manager.list().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_starts_at_once_with_one_key_make_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path());
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let both: Vec<_> = (0..2)
+        .map(|_| {
+            let (manager, gate) = (manager.clone(), gate.clone());
+            tokio::spawn(async move {
+                gate.wait();
+                let (begun, _) = go_with(&manager, Starts::Fails, keyed());
+                begun.unwrap()
+            })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for one in both {
+        answers.push(one.await.unwrap());
+    }
+    assert_eq!(answers[0].id, answers[1].id);
+    assert_ne!(answers[0].already, answers[1].already);
+    assert_eq!(manager.list().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_hook_is_told_how_the_run_ended_before_the_row_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path());
+    let (told, heard) = oneshot::channel();
+    let (answer, answered) = oneshot::channel::<u32>();
+    let at_end: AtEnd = Box::new(move |ended| {
+        Box::pin(async move {
+            told.send(ended).unwrap();
+            answered.await.ok()
+        })
+    });
+    let with = With { key: None, at_end: Some(at_end) };
+    let (begun, started) = go_with(&manager, Starts::Well, with);
+    let id = begun.unwrap().id;
+    let mut program = started.await.unwrap();
+    assert!(manager.stop(&id));
+    (&mut program.asked).await.unwrap();
+    program.done.send(Ending::Exited(Some(0))).unwrap();
+
+    assert_eq!(heard.await.unwrap(), Ended::Stopped);
+    assert_eq!(runs::get(&manager.db, &id).unwrap().unwrap().state, "running");
+    assert_eq!(manager.busy(), Some(BUSY));
+    answer.send(3).unwrap();
+    let view = recorded(&manager, &id).await;
+    assert_eq!((view.run.state.as_str(), view.run.changed_files), ("stopped", Some(3)));
+    until(|| free(&manager)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_program_that_never_started_still_reaches_the_end_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path());
+    let (with, told) = noting(Some(0));
+    let (begun, _) = go_with(&manager, Starts::Fails, with);
+    let view = recorded(&manager, &begun.unwrap().id).await;
+    assert_eq!((view.run.state.as_str(), view.run.changed_files), ("never_started", Some(0)));
+    assert_eq!(*told.lock().unwrap(), [Ended::NeverStarted]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_hook_that_panics_or_never_answers_still_leaves_a_record() {
+    fn fails() -> Option<u32> {
+        panic!("a hook that panics")
+    }
+    let panics: AtEnd = Box::new(|_| Box::pin(async { fails() }));
+    let panics_at_once: AtEnd = Box::new(|_| panic!("a hook that panics"));
+    let hangs: AtEnd = Box::new(|_| Box::pin(std::future::pending::<Option<u32>>()));
+    for at_end in [panics, panics_at_once, hangs] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let with = With { key: None, at_end: Some(at_end) };
+        let (begun, started) = go_with(&manager, Starts::Well, with);
+        let id = begun.unwrap().id;
+        let mut program = started.await.unwrap();
+        program.say(DONE).await;
+        (&mut program.asked).await.unwrap();
+        program.done.send(Ending::Exited(Some(0))).unwrap();
+        // The paused clock goes on to the hook's limit when nothing else can.
+        tokio::time::sleep(HOOK_WAIT + Duration::from_secs(1)).await;
+        let view = recorded(&manager, &id).await;
+        assert_eq!((view.run.state.as_str(), view.run.changed_files), ("finished", None));
+        until(|| free(&manager)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_hook_is_not_called_while_the_program_may_still_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path());
+    let (with, told) = noting(Some(2));
+    let (begun, started) = go_with(&manager, Starts::Well, with);
+    let id = begun.unwrap().id;
+    let mut program = started.await.unwrap();
+    program.say(DONE).await;
+    (&mut program.asked).await.unwrap();
+    program.done.send(Ending::Unconfirmed).unwrap();
+    let view = recorded(&manager, &id).await;
+    assert_eq!((view.run.state.as_str(), view.run.changed_files), ("end_unconfirmed", None));
+    assert!(told.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_confirmation_calls_the_end_hook_and_keeps_the_recorded_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path());
+    let (with, told) = noting(Some(2));
+    let (begun, started) = go_with(&manager, Starts::Well, with);
+    let id = begun.unwrap().id;
+    let mut program = started.await.unwrap();
+    program.say(DONE).await;
+    (&mut program.asked).await.unwrap();
+    advance(END_WAIT + Duration::from_secs(1)).await;
+    let view = recorded(&manager, &id).await;
+    assert_eq!((view.run.state.as_str(), view.run.changed_files), ("end_unconfirmed", None));
+    assert!(told.lock().unwrap().is_empty());
+
+    program.done.send(Ending::Exited(Some(0))).unwrap();
+    until(|| free(&manager)).await;
+    assert_eq!(*told.lock().unwrap(), [Ended::Finished]);
+    let view = one(&manager, &id);
+    assert_eq!((view.run.state.as_str(), view.ended), ("end_unconfirmed", false));
+    assert_eq!((view.run.changed_files, view.run.exit_code), (Some(2), None));
 }
 
 #[tokio::test]

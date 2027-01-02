@@ -72,8 +72,77 @@ fn the_table_has_these_columns_and_no_other() {
             "max_tokens", "max_reply_tokens", "max_usd", "state", "refused_for", "created_at",
             "ended_at", "model_calls", "calls_without_answer", "input_tokens", "output_tokens",
             "tokens_estimated", "bytes_in", "bytes_out", "cost_usd", "exit_code", "changed_files",
+            "request_key",
         ]
     );
+}
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_table_from_before_the_request_key_opens_and_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = open(dir.path());
+    sql(
+        &old,
+        "DROP TABLE agent_runs;
+         CREATE TABLE agent_runs (
+            id TEXT PRIMARY KEY, started_by TEXT NOT NULL, adapter TEXT NOT NULL,
+            adapter_version TEXT, session_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+            worktree_id TEXT, provider TEXT NOT NULL, model_id TEXT NOT NULL,
+            sandbox_mode TEXT NOT NULL, max_seconds INTEGER NOT NULL, max_calls INTEGER NOT NULL,
+            max_tokens INTEGER NOT NULL, max_reply_tokens INTEGER NOT NULL, max_usd REAL NOT NULL,
+            state TEXT NOT NULL, refused_for TEXT, created_at TEXT NOT NULL, ended_at TEXT,
+            model_calls INTEGER NOT NULL DEFAULT 0, calls_without_answer INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            tokens_estimated INTEGER NOT NULL DEFAULT 0, bytes_in INTEGER NOT NULL DEFAULT 0,
+            bytes_out INTEGER NOT NULL DEFAULT 0, cost_usd REAL, exit_code INTEGER,
+            changed_files INTEGER
+         );
+         INSERT INTO agent_runs (id, started_by, adapter, session_id, principal_id, provider,
+             model_id, sandbox_mode, max_seconds, max_calls, max_tokens, max_reply_tokens,
+             max_usd, state, created_at)
+         VALUES ('old', 'before', 'pi', 's', 'p', 'ollama', '', 'ReadOnly', 1, 1, 1, 1, 0,
+             'finished', '2027-01-01T00:00:00+00:00');",
+    );
+    drop(old);
+
+    let db = open(dir.path());
+    let row = get(&db, "old").unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.provider.as_deref()), ("finished", Some("ollama")));
+    // What the row does not say is not known, not an empty text.
+    assert_eq!((row.model_id, row.worktree_id), (None, None));
+    assert!(row.created_at.is_some());
+    let run = start_keyed(&db, "owner", &new_run(), Some(KEY)).unwrap();
+    assert_eq!(by_key(&db, KEY).unwrap().as_deref(), Some(run.id()));
+    drop(run);
+    // Opening again changes nothing.
+    drop(db);
+    assert_eq!(list(&open(dir.path()), 10).unwrap().len(), 2);
+}
+
+#[test]
+fn one_request_key_is_in_one_row_and_holds_no_other_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut new = new_run();
+    new.worktree_id = Some("copy-1");
+    let first = start_keyed(&db, "owner", &new, Some(KEY)).unwrap();
+    let row = get(&db, first.id()).unwrap().unwrap();
+    assert_eq!(
+        (row.provider.as_deref(), row.model_id.as_deref(), row.worktree_id.as_deref()),
+        (Some("ollama"), Some("m"), Some("copy-1"))
+    );
+    assert_eq!(start_keyed(&db, "owner", &new, Some(KEY)).err(), Some(NO_ROW.to_string()));
+    for bad in ["", "fix the bug", "0123456789ABCDEF0123456789ABCDEF"] {
+        assert_eq!(start_keyed(&db, "owner", &new, Some(bad)).err(), Some(BAD_KEY.to_string()));
+    }
+    // Rows without a key do not stand in each other's way.
+    let second = start(&db, "owner", &new).unwrap();
+    let third = start(&db, "owner", &new).unwrap();
+    assert_eq!(list(&db, 10).unwrap().len(), 3);
+    assert_eq!(by_key(&db, "ffffffffffffffffffffffffffffffff").unwrap(), None);
+    drop((first, second, third));
 }
 
 #[test]
