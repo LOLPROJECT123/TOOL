@@ -96,6 +96,12 @@ fn arm_summary(arm: &str, trials: &[&Trial], paid: bool) -> Value {
     })
 }
 
+/// The figures of each arm alone, as in the results of one run, without the
+/// comparison and the per-task detail.
+pub fn arm_summaries(trials: &[Trial], paid: bool) -> [Value; 2] {
+    ARMS.map(|arm| arm_summary(arm, &trials.iter().filter(|t| t.arm == arm).collect::<Vec<_>>(), paid))
+}
+
 /// Difference in reported prompt tokens of the first call between the two
 /// arms, over the (task, trial) pairs where both were reported. Only the
 /// skill text differs between those two prompts.

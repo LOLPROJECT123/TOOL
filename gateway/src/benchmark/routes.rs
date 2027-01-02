@@ -29,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/benchmark/runs/{id}/ab-efficiency", get(ab_efficiency_handler))
         .route("/benchmark/runs/{id}/status", get(status_handler))
         .route("/benchmark/runs/{id}/cancel", post(cancel_handler))
+        .route("/benchmark/table", get(table_handler))
 }
 
 fn refuse(r: Refused) -> Response {
@@ -155,6 +156,66 @@ fn results_of(db: &Database, row: &store::RunRow, complete: bool) -> anyhow::Res
     let paid = row.provenance["endpoint_kind"] == "third_party";
     let info = stats::RunInfo { changed, trials_per_arm: per_arm, complete, paid, unreadable };
     Ok(stats::results(&tasks::tasks(), &trials, &info))
+}
+
+/// The most runs in the table over stored runs.
+pub const TABLE_RUNS_MAX: usize = 50;
+
+/// One row per arm of the newest runs that are no longer going, from their
+/// stored records and trials. Reads the database, nothing else. No run is
+/// compared with another: the task set and grader version are returned so
+/// that a reader can tell which runs can be.
+fn table_of(db: &Database) -> anyhow::Result<Value> {
+    let mut rows = runner::with_active(db, |active| {
+        store::runs_other_than(db, active.unwrap_or(""), TABLE_RUNS_MAX + 1)
+    })?;
+    let more = rows.len() > TABLE_RUNS_MAX;
+    rows.truncate(TABLE_RUNS_MAX);
+    let mut runs = Vec::new();
+    for row in rows {
+        let p = &row.provenance;
+        // Null when the record does not say where the calls went.
+        let paid = p["endpoint_kind"].as_str().map(|k| k == "third_party");
+        let (trials, unreadable) = store::trials(db, &row.id)?;
+        let changed = p["changed"].as_str();
+        let arms: Vec<Value> = stats::arm_summaries(&trials, paid == Some(true))
+            .into_iter()
+            .map(|m| {
+                let asked = p["arms"].as_array().and_then(|all| all.iter().find(|a| a["label"] == m["arm"]));
+                let setting = asked.zip(changed).and_then(|(a, key)| a["settings"].get(key));
+                json!({
+                    "arm": m["arm"],
+                    "model_id": asked.map(|a| &a["model_id"]),
+                    // A recorded null is a skill or adapter that was off.
+                    "setting_recorded": setting.is_some(),
+                    "setting": setting,
+                    "solved": m["solved"],
+                    "graded": m["graded"],
+                    "cost_per_solved_usd": m["cost_per_solved_usd"],
+                    "cost_upper_bound": m["cost_upper_bound"],
+                    "usage_not_reported": m["usage_not_reported"],
+                    "median_ms": m["median_ms"],
+                })
+            })
+            .collect();
+        // This row is not the run going, so one still marked running was cut off.
+        let status = if row.status == "running" { "interrupted" } else { row.status.as_str() };
+        runs.push(json!({
+            "id": row.id, "created_at": row.created_at, "status": status,
+            "provider": p["provider"], "model_id": p["model_id"], "changed": changed,
+            "suite": p["suite"], "suite_version": p["suite_version"], "suite_hash": p["suite_hash"],
+            "grader_version": p["grader_version"], "paid": paid, "unreadable": unreadable, "arms": arms,
+        }));
+    }
+    Ok(json!({ "runs": runs, "more": more }))
+}
+
+async fn table_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response {
+    match tokio::task::spawn_blocking(move || table_of(&state.db)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => internal(e),
+        Err(e) => internal(e.into()),
+    }
 }
 
 /// The most runs [`runs_using_skill`] returns.

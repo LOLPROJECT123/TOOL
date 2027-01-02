@@ -156,6 +156,16 @@ pub fn list_runs(db: &Database) -> Result<Vec<RunRow>> {
     })
 }
 
+/// Up to `limit` runs, newest first, leaving out the run with id `going`
+/// (empty when none is running).
+pub fn runs_other_than(db: &Database, going: &str, limit: usize) -> Result<Vec<RunRow>> {
+    db.with_conn(|c| {
+        Ok(c.prepare(&format!("SELECT {RUN_COLS} FROM eval_runs WHERE id != ?1 ORDER BY created_at DESC, id LIMIT ?2"))?
+            .query_map(params![going, limit as i64], run_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    })
+}
+
 /// The readable trials of a run, and how many rows could not be read.
 pub fn trials(db: &Database, run_id: &str) -> Result<(Vec<Trial>, usize)> {
     db.with_conn(|c| {
