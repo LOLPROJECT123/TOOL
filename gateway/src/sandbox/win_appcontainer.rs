@@ -884,7 +884,25 @@ impl AppContainer {
         cancel: &AtomicBool,
         tail: &OutputTail,
     ) -> Result<ConfinedOutput, String> {
-        let mut out = unsafe { self.run_inner(program, command_line, cwd, env, timeout, cancel, tail) }?;
+        self.run_connected(program, command_line, cwd, env, timeout, cancel, tail, None)
+    }
+
+    /// `run_opts`, plus: with `pipes`, standard input and output are carried
+    /// to and from the caller on that runtime, and standard output is not
+    /// kept.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_connected(
+        &self,
+        program: &Path,
+        command_line: &str,
+        cwd: &Path,
+        env: &[(String, String)],
+        timeout: Duration,
+        cancel: &AtomicBool,
+        tail: &OutputTail,
+        pipes: Option<(super::ProgramEnds, tokio::runtime::Handle)>,
+    ) -> Result<ConfinedOutput, String> {
+        let mut out = unsafe { self.run_inner(program, command_line, cwd, env, timeout, cancel, tail, pipes) }?;
         if !out.timed_out && !out.cancelled {
             let insert_at = if out.not_ended && out.stderr.starts_with(NOT_ENDED_NOTE.as_bytes()) {
                 NOT_ENDED_NOTE.len()
@@ -912,6 +930,7 @@ impl AppContainer {
         timeout: Duration,
         cancel: &AtomicBool,
         tail: &OutputTail,
+        pipes: Option<(super::ProgramEnds, tokio::runtime::Handle)>,
     ) -> Result<ConfinedOutput, String> {
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
@@ -926,11 +945,27 @@ impl AppContainer {
             }
             Ok((OwnedHandle(r), OwnedHandle(w)))
         };
-        // stdin: child reads from `in_r`; we close `in_w` right away (EOF).
-        let (in_r, in_w) = mk_pipe()?;
+        // stdin: child reads from `in_r`. Without a connection we close the
+        // writing end right away (EOF). With one we keep it, and it is never
+        // inheritable: the pipe is made so, and only `in_r` is then marked.
+        let (in_r, in_w) = if pipes.is_none() {
+            let (in_r, in_w) = mk_pipe()?;
+            drop(in_w);
+            (in_r, None)
+        } else {
+            let mut r: Handle = ptr::null_mut();
+            let mut w: Handle = ptr::null_mut();
+            if CreatePipe(&mut r, &mut w, ptr::null(), 0) == 0 {
+                return Err(format!("CreatePipe failed (error {}).", GetLastError()));
+            }
+            let (r, w) = (OwnedHandle(r), OwnedHandle(w));
+            if SetHandleInformation(r.0, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                return Err(format!("SetHandleInformation failed (error {}).", GetLastError()));
+            }
+            (r, Some(w))
+        };
         let (mut out_r, out_w) = mk_pipe()?;
         let (mut err_r, err_w) = mk_pipe()?;
-        drop(in_w);
         // Our ends must not be inherited.
         SetHandleInformation(out_r.0, HANDLE_FLAG_INHERIT, 0);
         SetHandleInformation(err_r.0, HANDLE_FLAG_INHERIT, 0);
@@ -1061,7 +1096,16 @@ impl AppContainer {
         let read_all = |f: std::fs::File, buf: std::sync::Arc<std::sync::Mutex<super::CappedBuf>>| {
             std::thread::spawn(move || super::drain_into(f, &buf))
         };
-        let out_t = read_all(out_file, tail.stdout.clone());
+        // A connected run's output goes to the caller and is not kept. A read
+        // or write that waits on these pipes returns once the job has ended.
+        let (carried, out_t) = match (pipes, in_w) {
+            (Some((ends, runtime)), Some(mut in_w)) => {
+                let stdin = tokio::fs::File::from_std(std::fs::File::from_raw_handle(in_w.take()));
+                let stdout = tokio::fs::File::from_std(out_file);
+                (Some(super::Carrying::start(&runtime, ends, stdin, stdout)), None)
+            }
+            _ => (None, Some(read_all(out_file, tail.stdout.clone()))),
+        };
         let err_t = read_all(err_file, tail.stderr.clone());
 
         if ResumeThread(thread.0) == u32::MAX {
@@ -1107,11 +1151,16 @@ impl AppContainer {
         // sandboxed command outlives this call, and no permission of the run
         // is removed while one does.
         let not_ended = !running.end();
+        if let Some(carried) = carried {
+            carried.finish(timed_out || cancelled);
+        }
         if not_ended {
             // The readers are not joined: a remaining process could hold a
             // pipe open.
         } else {
-            let _ = out_t.join();
+            if let Some(out_t) = out_t {
+                let _ = out_t.join();
+            }
             let _ = err_t.join();
         }
         // The command did run, so this is not an error: an error from here

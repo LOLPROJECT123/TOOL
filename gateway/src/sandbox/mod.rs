@@ -1594,6 +1594,156 @@ pub(crate) fn drain_into<R: std::io::Read>(mut r: R, buf: &Mutex<CappedBuf>) {
     }
 }
 
+/// Bytes a connection holds in each direction before the writing side waits.
+#[cfg_attr(not(test), allow(dead_code))]
+const PIPE_BYTES: usize = 64 * 1024;
+
+/// After the program has ended: how long in all its output is waited for, and
+/// how many more bytes of it are passed on. Something else that still holds
+/// the output open cannot keep the caller's stream open for longer.
+const AFTER_END_WAIT: Duration = Duration::from_secs(1);
+const AFTER_END_BYTES: usize = 4 * 1024 * 1024;
+
+/// A two-way connection with one sandboxed program: what the caller writes is
+/// its standard input, and its standard output reaches the caller while it
+/// runs. It serves one run.
+#[derive(Debug, Clone)]
+pub(crate) struct Pipes(Arc<Mutex<Option<ProgramEnds>>>);
+
+/// The far ends of the two streams, which the run takes.
+#[derive(Debug)]
+pub(crate) struct ProgramEnds {
+    input: tokio::io::DuplexStream,
+    output: tokio::io::DuplexStream,
+}
+
+impl Pipes {
+    /// The connection for `RunOptions::pipes`, then the caller's two ends:
+    /// the one to write to and the one to read from.
+    // Used by tests only until the run manager's launcher, which comes next.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new() -> (Self, tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        let (to_program, input) = tokio::io::duplex(PIPE_BYTES);
+        let (output, from_program) = tokio::io::duplex(PIPE_BYTES);
+        (Self(Arc::new(Mutex::new(Some(ProgramEnds { input, output })))), to_program, from_program)
+    }
+}
+
+/// The ends for one run. `Err`: an earlier run took them, and nothing is to be
+/// started.
+fn take_ends(opts: &RunOptions) -> std::result::Result<Option<ProgramEnds>, String> {
+    let Some(pipes) = &opts.pipes else { return Ok(None) };
+    match pipes.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(ends) => Ok(Some(ends)),
+        None => Err("Not run: this connection was already used.".into()),
+    }
+}
+
+/// The two copying tasks of a connected run. Dropped without `finish`, both
+/// stop at once and the caller's streams close.
+struct Carrying {
+    input: tokio::task::JoinHandle<()>,
+    output: tokio::task::JoinHandle<()>,
+    /// `None` once the output task was told that the program ended by itself.
+    ended: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Carrying {
+    fn start<W, R>(runtime: &tokio::runtime::Handle, ends: ProgramEnds, stdin: W, stdout: R) -> Self
+    where
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        let (ended, told) = tokio::sync::oneshot::channel();
+        Self {
+            input: runtime.spawn(carry_input(ends.input, stdin)),
+            output: runtime.spawn(carry_output(stdout, ends.output, told)),
+            ended: Some(ended),
+        }
+    }
+
+    /// The program's processes are ended. After a run that was not stopped the
+    /// caller still gets the rest of the output, at its own pace.
+    fn finish(mut self, ended_early: bool) {
+        if !ended_early {
+            if let Some(ended) = self.ended.take() {
+                let _ = ended.send(());
+            }
+        }
+    }
+}
+
+impl Drop for Carrying {
+    fn drop(&mut self) {
+        self.input.abort();
+        if self.ended.is_some() {
+            self.output.abort();
+        }
+    }
+}
+
+/// The caller's bytes to the program's standard input, which is closed when
+/// the caller closes its end.
+async fn carry_input<R, W>(mut from: R, mut to: W)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let n = match from.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if to.write_all(&chunk[..n]).await.is_err() || to.flush().await.is_err() {
+            break;
+        }
+    }
+}
+
+/// The program's standard output to the caller, one piece at a time. When the
+/// caller has closed its end, the program's output is closed too.
+async fn carry_output<R, W>(mut from: R, mut to: W, mut ended: tokio::sync::oneshot::Receiver<()>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut chunk = vec![0u8; 8192];
+    let mut over = false;
+    // Counted once the program has ended. The time the caller takes is not.
+    let (mut waited, mut after) = (Duration::ZERO, 0usize);
+    loop {
+        let n = if over {
+            let began = tokio::time::Instant::now();
+            let read = tokio::time::timeout(AFTER_END_WAIT.saturating_sub(waited), from.read(&mut chunk)).await;
+            waited += began.elapsed();
+            match read {
+                Ok(Ok(n)) => n,
+                _ => 0,
+            }
+        } else {
+            tokio::select! {
+                read = from.read(&mut chunk) => read.unwrap_or(0),
+                _ = &mut ended => {
+                    over = true;
+                    continue;
+                }
+            }
+        };
+        if n == 0 || to.write_all(&chunk[..n]).await.is_err() {
+            break;
+        }
+        if over {
+            after += n;
+            if after >= AFTER_END_BYTES {
+                break;
+            }
+        }
+    }
+}
+
 /// How to run one sandboxed command. `RunOptions::new(timeout)` gives the
 /// behaviour of the plain `run_isolated` call.
 #[derive(Debug, Clone)]
@@ -1623,6 +1773,11 @@ pub(crate) struct RunOptions {
     /// None of them runs `echo` or `mkdir`, so nothing is read by cmd.exe.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub exact_args: bool,
+    /// Standard input and output as live streams. The program then never runs
+    /// without an OS sandbox, and its standard output goes to the caller only:
+    /// `LaunchOutput::stdout` and the tail stay empty. `None`: standard input
+    /// is at its end and standard output is kept.
+    pub pipes: Option<Pipes>,
 }
 
 impl RunOptions {
@@ -1636,6 +1791,7 @@ impl RunOptions {
             max_output: DEFAULT_MAX_OUTPUT,
             tail: None,
             exact_args: false,
+            pipes: None,
         }
     }
 
@@ -1964,7 +2120,9 @@ pub(crate) async fn run_isolated_opts(
     if parts.is_empty() {
         return Err("Empty command".into());
     }
-    if opts.require_confinement && *tier == SandboxTier::PolicyOnlyFallback {
+    // Taken first: after any refusal below, the caller's streams are closed.
+    let pipes = take_ends(opts)?;
+    if (opts.require_confinement || pipes.is_some()) && *tier == SandboxTier::PolicyOnlyFallback {
         return Err("Not run: this computer has no OS sandbox for commands, and this command is never run without one.".into());
     }
     validate_run_env(&opts.env).map_err(|e| format!("Not run: {}", e))?;
@@ -1979,7 +2137,7 @@ pub(crate) async fn run_isolated_opts(
         None => None,
     };
     let mut guard = CancelOnDrop { flag: opts.cancel.clone(), armed: true };
-    let res = git_look::watch(tier, sandbox_mode, workspace_dir, opts.tail.as_ref(), run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home, (listing, pinned))).await;
+    let res = git_look::watch(tier, sandbox_mode, workspace_dir, opts.tail.as_ref(), run_isolated_inner(tier, sandbox_mode, workspace_dir, parts, opts, home, (listing, pinned, pipes))).await;
     guard.armed = false;
     res
 }
@@ -1991,8 +2149,9 @@ async fn run_isolated_inner(
     parts: &[&str],
     opts: &RunOptions,
     home: Option<PathBuf>,
-    // For the registration of a run, and the project folder as `pin_dir` gave it.
-    (listing, pinned): (git_rules::Listing, PathBuf),
+    // For the registration of a run, the project folder as `pin_dir` gave it,
+    // and the ends of a connection.
+    (listing, pinned, pipes): (git_rules::Listing, PathBuf, Option<ProgramEnds>),
 ) -> std::result::Result<LaunchOutput, String> {
     // Before anything is mounted or granted.
     let given = PROTECTED_GIVEN.read().map_err(|_| "Not run: TOOL's data folder is not known".to_string())?.clone();
@@ -2018,7 +2177,7 @@ async fn run_isolated_inner(
         o.home = home;
         return tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            launch_in_appcontainer_opts(&journal, &name, &mode, &ws, &refs, &o)
+            launch_connected(&journal, &name, &mode, &ws, &refs, &o, pipes)
         })
         .await
         .map_err(|e| format!("Sandbox launcher task failed: {}", e))?;
@@ -2089,6 +2248,9 @@ async fn run_isolated_inner(
         }
         cmd = stand_in(workspace_dir, git.private.as_ref().map(|run| run.private_git_folder()));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    if pipes.is_some() {
+        cmd.stdin(Stdio::piped());
     }
     // What the mounts are made from is looked at before the start.
     #[cfg(target_os = "linux")]
@@ -2246,6 +2408,11 @@ async fn run_isolated_inner(
     #[cfg(unix)]
     let mut _group = unix_group::KillGroupOnDrop(pid);
     let tail = opts.tail_or_new();
+    // A connected run's output goes to the caller and is not kept.
+    let carried = pipes.and_then(|ends| {
+        let (stdin, stdout) = child.stdin.take().zip(child.stdout.take())?;
+        Some(Carrying::start(&tokio::runtime::Handle::current(), ends, stdin, stdout))
+    });
     let out_task = child.stdout.take().map(|s| tokio::spawn(drain_async(s, tail.stdout.clone())));
     let err_task = child.stderr.take().map(|s| tokio::spawn(drain_async(s, tail.stderr.clone())));
     let deadline = tokio::time::Instant::now() + opts.timeout;
@@ -2296,6 +2463,10 @@ async fn run_isolated_inner(
                 _from_the_start.0 = None;
             }
         }
+    }
+    // Not waited for: the caller may read the rest after the run has returned.
+    if let Some(carried) = carried {
+        carried.finish(timed_out || cancelled);
     }
     for t in [out_task, err_task].into_iter().flatten() {
         let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
@@ -2810,9 +2981,32 @@ pub(crate) fn launch_in_appcontainer_opts(
     parts: &[&str],
     opts: &RunOptions,
 ) -> std::result::Result<LaunchOutput, String> {
+    let pipes = take_ends(opts)?;
+    launch_connected(journal_dir, profile, sandbox_mode, workspace_dir, parts, opts, pipes)
+}
+
+/// `launch_in_appcontainer_opts` with the ends of `opts.pipes` already taken.
+#[cfg(target_os = "windows")]
+fn launch_connected(
+    journal_dir: &Path,
+    profile: &str,
+    sandbox_mode: &SandboxMode,
+    workspace_dir: &Path,
+    parts: &[&str],
+    opts: &RunOptions,
+    pipes: Option<ProgramEnds>,
+) -> std::result::Result<LaunchOutput, String> {
     use win_appcontainer::{builtin_list_words, cmd_builtin_safe, quote_arg, resolve_program, RunScope};
 
     let refuse = |why: String| Err(whole_line_or(why, |why| format!("Not run: {}", why)));
+    // The copying runs on the gateway's runtime.
+    let pipes = match pipes {
+        Some(ends) => match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => Some((ends, runtime)),
+            Err(_) => return refuse("a connection with the program cannot be carried here".into()),
+        },
+        None => None,
+    };
     // Checked before canonicalizing (also when tests call this directly): a
     // junction put in place of the workspace would otherwise be followed and
     // its target granted to the container.
@@ -2920,7 +3114,7 @@ pub(crate) fn launch_in_appcontainer_opts(
         return refuse(e);
     }
     let tail = opts.tail_or_new();
-    let mut out = match scope.container().run_opts(&program, &command_line, &ws, &env, opts.timeout, &opts.cancel, &tail) {
+    let mut out = match scope.container().run_connected(&program, &command_line, &ws, &env, opts.timeout, &opts.cancel, &tail, pipes) {
         Ok(o) => o,
         Err(e) if in_user_profile => return Err(format!("{} {}", e, user_folder_note())),
         Err(e) => return Err(e),
@@ -4585,6 +4779,7 @@ mod tests {
 
     mod gatelog;
     mod run_opts;
+    mod pipes;
     mod artex;
     mod head_binding;
     mod os_confinement;
