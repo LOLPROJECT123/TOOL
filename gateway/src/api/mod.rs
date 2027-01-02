@@ -124,6 +124,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::egress::cred_proxy::routes())
         // PR feedback router (#38): owner only, drafts only.
         .merge(crate::pr_feedback::routes())
+        // Agent passport attenuation, revocation, and replay-safe redemption (#27): owner only.
+        .merge(crate::policy::passport::routes())
         // Messages between the agents of one chat (#33).
         .merge(crate::agents::team::routes())
         // The same functions as MCP tools (#33).
