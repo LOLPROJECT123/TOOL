@@ -326,6 +326,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api", api)
         .route("/v1/models", get(openai_v1_models))
         .route("/v1/chat/completions", post(openai_v1_chat_completions))
+        .route("/v1/embeddings", post(openai_v1::embeddings::openai_v1_embeddings))
         // Auth + CSRF defense on every /api and /v1 route (bootstrap exempted
         // inside the middleware, guarded by loopback + custom header).
         .layer(axum::middleware::from_fn_with_state(

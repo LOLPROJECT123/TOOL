@@ -2,9 +2,6 @@
 //! the same gates as a chat request (`cleared_to_send`): the texts are its
 //! messages, so they are checked and cleaned like any message.
 
-// Nothing calls this yet outside tests: the route comes next.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::*;
 
 /// The refusal for any other provider.

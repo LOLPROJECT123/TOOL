@@ -1127,6 +1127,16 @@ impl Database {
     }
 
     pub fn list_usage(&self, session_id: Option<&str>) -> Result<Vec<UsageRecord>> {
+        self.usage_rows(session_id, false)
+    }
+
+    /// The newest 200 rows that have a speed. Rows without one, such as those
+    /// of embeddings, do not push replies out of the 200.
+    pub fn list_usage_with_speed(&self) -> Result<Vec<UsageRecord>> {
+        self.usage_rows(None, true)
+    }
+
+    fn usage_rows(&self, session_id: Option<&str>, with_speed: bool) -> Result<Vec<UsageRecord>> {
         let conn = self.conn.lock().unwrap();
         let (sql, param_val): (&str, Option<&str>) = match session_id {
             Some(sid) => (
@@ -1134,6 +1144,12 @@ impl Database {
                         cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source, ttft_source
                  FROM usage_ledger WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 200",
                 Some(sid),
+            ),
+            None if with_speed => (
+                "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
+                        cache_write_tokens, cache_reported, prefix_status, prefix_stable_messages, prefix_divergence_index, prefix_divergence_reason, tok_per_sec_source, ttft_source
+                 FROM usage_ledger WHERE tok_per_sec > 0 ORDER BY created_at DESC LIMIT 200",
+                None,
             ),
             None => (
                 "SELECT id, session_id, provider, model_id, residency, input_tokens, output_tokens, cached_tokens, ttft_ms, cold_load_ms, tok_per_sec, cache_hit_rate, context_used, context_limit, est_cost_usd, cost_source, created_at,
