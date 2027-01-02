@@ -1585,12 +1585,35 @@ enum RunOutcome {
     /// Refused by policy before any upstream call (Local Only, egress, endpoint).
     Blocked(String),
     Failed(String),
-    /// A streamed reply that reached a time limit: what had arrived, and why.
-    TooSlow(String, crate::providers::net::TooSlow),
+    /// A streamed reply that broke off or reached a time limit: what had
+    /// arrived, and why.
+    Unfinished(String, String),
     /// The provider declined the request (#48). Already settled.
     Declined(Box<Declined>),
     /// Run was cancelled while producing; nothing more to do.
     Cancelled,
+}
+
+/// What to say when a line of an engine's stream is its error: `error` holds
+/// an object or a string and there are no choices. The engine's own words are
+/// scrubbed and cut short like its other errors.
+fn stream_error_line(v: &serde_json::Value) -> Option<String> {
+    let error = &v["error"];
+    let has_choices = v["choices"].as_array().is_some_and(|c| !c.is_empty());
+    if has_choices || !(error.is_object() || error.is_string()) {
+        return None;
+    }
+    let said = error.as_str().or_else(|| error["message"].as_str()).unwrap_or_default();
+    let said = crate::providers::scrub_upstream_error(said.trim(), "");
+    let mut why = "The engine reported an error while it was replying.".to_string();
+    if !said.is_empty() {
+        why.push_str(" It said: ");
+        why.push_str(&said);
+        if !said.ends_with(['.', '!', '?']) {
+            why.push('.');
+        }
+    }
+    Some(why)
 }
 
 fn frame_to_sse(epoch: &str, f: &Frame) -> SseEvent {
@@ -2142,6 +2165,15 @@ pub(crate) async fn stream_message(
                         let mut ttft_ms: Option<f64> = None;
                         let mut chunk_count: i64 = 0;
                         let mut stream_err: Option<String> = None;
+                        // The reply is finished only once the engine has said so, with
+                        // `[DONE]` or a `finish_reason`, and no error.
+                        let mut ended = false;
+                        let mut engine_error: Option<String> = None;
+                        let mut closed = false;
+                        // When the last piece came, and the same if the wait for
+                        // more then ran out, so that the silence is not measured.
+                        let mut last_piece = std::time::Duration::ZERO;
+                        let mut quiet_after: Option<std::time::Duration> = None;
                         // What the engine says about the model and why it stopped (#48).
                         let mut answered: Option<String> = None;
                         let mut stop = crate::providers::replay::Stop::Complete;
@@ -2149,34 +2181,58 @@ pub(crate) async fn stream_message(
 
                         let mut too_slow = None;
                         'read: loop {
-                            let chunk_res = match wait.within(byte_stream.next()).await {
-                                Ok(Some(chunk_res)) => chunk_res,
-                                Ok(None) => break,
-                                Err(slow) => {
-                                    too_slow = Some(slow);
-                                    break;
+                            let next = wait.within(byte_stream.next()).await;
+                            match next {
+                                Ok(Some(Ok(bytes))) => {
+                                    wait.received();
+                                    raw_buf.extend_from_slice(&bytes);
                                 }
-                            };
-                            wait.received();
-                            let bytes = match chunk_res {
-                                Ok(b) => b,
-                                Err(e) => {
+                                Ok(Some(Err(e))) => {
                                     stream_err = Some(format!("Upstream stream interrupted: {}", e.without_url()));
                                     break;
                                 }
-                            };
-                            raw_buf.extend_from_slice(&bytes);
+                                Ok(None) => {
+                                    closed = true;
+                                    // A last line with no line break is still a line.
+                                    if !raw_buf.is_empty() {
+                                        raw_buf.push(b'\n');
+                                    }
+                                }
+                                Err(slow) => {
+                                    // A reply the engine has ended is whole: only the
+                                    // connection was left open.
+                                    if ended {
+                                        quiet_after = Some(last_piece);
+                                    } else {
+                                        too_slow = Some(slow);
+                                    }
+                                    break;
+                                }
+                            }
                             while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                                 let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
                                 let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
                                 if let Some(payload) = line.strip_prefix("data:") {
                                     let data = payload.trim();
                                     if data == "[DONE]" {
+                                        ended = true;
                                         break 'read;
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                                        if crate::providers::net::is_piece(&v) {
+                                        if let Some(why) = stream_error_line(&v) {
+                                            engine_error = Some(why);
+                                            break 'read;
+                                        }
+                                        // Some servers send an empty reason with every piece.
+                                        let reason = v["choices"][0]["finish_reason"].as_str();
+                                        let ends = reason.is_some_and(|r| !r.is_empty());
+                                        ended |= ends;
+                                        let piece = crate::providers::net::is_piece(&v);
+                                        if piece {
                                             wait.heard();
+                                        }
+                                        if piece || ends {
+                                            last_piece = start.elapsed();
                                         }
                                         answered = answered.or_else(|| crate::providers::reported_model(&v["model"]));
                                         crate::providers::engine_timings::note(&mut engine_timings, &gen_req.provider, gen_req.endpoint.as_deref(), &v);
@@ -2225,14 +2281,21 @@ pub(crate) async fn stream_message(
                                     }
                                 }
                             }
+                            if closed {
+                                break;
+                            }
                         }
 
+                        // Why the reply is not a finished one, if it is not.
+                        let broken = engine_error.or_else(|| {
+                            (!ended).then(|| stream_err.unwrap_or_else(|| "The engine stopped before the reply was finished.".into()))
+                        });
                         // Text held back while checking for a split tag.
                         let tail = think.finish();
-                        if !tail.is_empty() && stream_err.is_none() && too_slow.is_none() {
+                        if !tail.is_empty() && broken.is_none() && too_slow.is_none() {
                             // White space alone is not the first words.
                             if ttft_ms.is_none() && !tail.trim().is_empty() {
-                                ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                                ttft_ms = Some(quiet_after.unwrap_or_else(|| start.elapsed()).as_secs_f64() * 1000.0);
                             }
                             full_text.push_str(&tail);
                             if !emit(
@@ -2252,17 +2315,17 @@ pub(crate) async fn stream_message(
                         // (prevents double-generation and duplicated UI text).
                         let declined = matches!(stop, crate::providers::replay::Stop::Declined { .. });
                         if let Some(slow) = too_slow.filter(|_| !declined) {
-                            return RunOutcome::TooSlow(full_text, slow);
+                            return RunOutcome::Unfinished(full_text, slow.to_string());
                         }
-                        if let Some(err_msg) = stream_err.filter(|_| !declined) {
-                            Some(Err(anyhow::anyhow!(err_msg)))
+                        if let Some(why) = broken.filter(|_| !declined) {
+                            return RunOutcome::Unfinished(full_text, why);
                         } else {
                             // Stored text is exactly what was streamed. Only a
                             // leading think block is reasoning; a pre-filled
                             // template (lone </think>) is not split here.
                             let stored_text = full_text.clone();
                             let reasoning_text = think.reasoning();
-                            let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
+                            let elapsed_sec = quiet_after.unwrap_or_else(|| start.elapsed()).as_secs_f64().max(0.001);
                             let est_out = ((full_text.len() as f64) / 4.0)
                                 .ceil()
                                 .max(chunk_count as f64) as i64;
@@ -2459,11 +2522,11 @@ pub(crate) async fn stream_message(
             RunOutcome::Blocked(msg) => fail_run("idle", msg),
             RunOutcome::Failed(msg) => fail_run("error", crate::autocompact::explain_too_long(msg)),
             // Kept like a stopped reply, saved once: a Stop that won saves it.
-            RunOutcome::TooSlow(partial, slow) => {
+            RunOutcome::Unfinished(partial, why) => {
                 if hub_bg.begin_finish(&sid_bg, &epoch_bg) {
                     #[cfg(test)]
                     stop_while_saving(&hub_bg, &sid_bg);
-                    let mut msg = slow.to_string();
+                    let mut msg = crate::autocompact::explain_too_long(why);
                     // Says that the chat now holds what was shown.
                     let mut saved = false;
                     if !partial.trim().is_empty() {
@@ -6897,6 +6960,194 @@ mod security_tests {
         assert_eq!(again["cancelled"], false);
         // Outbound local payload is still redacted.
         assert!(!fp.request.lock().unwrap().contains("sk-ant-api03-1234567890abcdef1234567890abcdef"));
+    }
+
+    /// One streamed chat reply from a stand-in engine that sends `body` and
+    /// closes. With `missing` above 0 it announces that many bytes more than it
+    /// sends, so the connection is lost instead of ending.
+    struct Closed {
+        events: Vec<Sse_>,
+        /// What the chat holds of the reply.
+        saved: Vec<serde_json::Value>,
+        usage_rows: usize,
+        /// The one spend row, once the run has let go of its permit.
+        ledger: String,
+    }
+
+    async fn reply_from_a_closing_engine(body: String, missing: usize) -> Closed {
+        reply_from_an_engine(body, missing, false).await
+    }
+
+    /// The same, and with `held` the connection stays open and silent.
+    async fn reply_from_an_engine(body: String, missing: usize, held: bool) -> Closed {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut sock, _)) = crate::providers::model_origin::tests::accept_chat(&listener).await {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len() + missing
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                if held {
+                    open.push(sock);
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let db = state.db.clone();
+        let app = build_router(state);
+        let sid = new_ollama_session(&app).await;
+        let ask = serde_json::json!({
+            "text": "hello", "provider": "ollama", "model_id": "llama3",
+            "endpoint": format!("http://{addr}"), "privacy_class": "local_only"
+        });
+        let resp = app
+            .clone()
+            .oneshot(authed_json("POST", &format!("/api/sessions/{sid}/messages/stream"), ask))
+            .await
+            .unwrap();
+        let events = read_sse_to_end(&mut resp.into_body()).await;
+        let ledger_status = || {
+            db.with_conn(|c| Ok(c.query_row("SELECT status FROM spend_ledger", [], |r| r.get::<_, String>(0))?)).unwrap()
+        };
+        for _ in 0..250 {
+            if ledger_status() != "reserved" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let saved = db
+            .list_events_since(&sid, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.actor_kind == "assistant")
+            .map(|e| e.payload)
+            .collect();
+        Closed { events, saved, usage_rows: db.list_usage(Some(&sid)).unwrap().len(), ledger: ledger_status() }
+    }
+
+    const PART: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"one two\"}}]}\n\n";
+    const STOPPED: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const EARLY: &str = "The engine stopped before the reply was finished.";
+
+    /// The words are kept as a reply that was cut off: nothing is measured or
+    /// counted for it, and its reservation stays open.
+    fn assert_unfinished(name: &str, got: &Closed, why: &str) {
+        assert_eq!(count(&got.events, "done"), 0, "{name}: {:?}", got.events);
+        let error = got.events.iter().find(|e| e.event == "error").unwrap_or_else(|| panic!("{name}: {:?}", got.events));
+        assert_eq!(error.data["error"], format!("{why} What had arrived is kept."), "{name}");
+        assert_eq!(error.data["saved"], true, "{name}");
+        assert_eq!(got.saved.len(), 1, "{name}: {:?}", got.saved);
+        assert_eq!(got.saved[0]["text"], format!("one two\n\n{}", crate::chat_queue::CUT_OFF), "{name}");
+        assert_eq!(got.saved[0]["stopped_early"], true, "{name}");
+        assert!(got.saved[0].get("metrics").is_none(), "{name}: {}", got.saved[0]);
+        assert_eq!(got.usage_rows, 0, "{name}");
+        assert_eq!(got.ledger, "unconfirmed", "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_breaks_off_is_kept_as_unfinished() {
+        let got = reply_from_a_closing_engine(PART.into(), 0).await;
+        assert_unfinished("closed early", &got, EARLY);
+
+        let got = reply_from_a_closing_engine(PART.into(), 100).await;
+        assert_eq!(count(&got.events, "done"), 0, "lost: {:?}", got.events);
+        let error = got.events.iter().find(|e| e.event == "error").unwrap();
+        assert!(error.data["error"].as_str().unwrap().starts_with("Upstream stream interrupted"), "{}", error.data);
+        assert_eq!(got.saved.len(), 1, "lost: {:?}", got.saved);
+        assert_eq!(got.saved[0]["stopped_early"], true);
+
+        // Before any word there is nothing to keep.
+        let got = reply_from_a_closing_engine(String::new(), 0).await;
+        let error = got.events.iter().find(|e| e.event == "error").unwrap_or_else(|| panic!("{:?}", got.events));
+        assert_eq!(error.data["error"], EARLY);
+        assert_eq!(error.data["saved"], false);
+        assert!(got.saved.is_empty(), "{:?}", got.saved);
+        assert_eq!((got.usage_rows, got.ledger.as_str()), (0, "unconfirmed"));
+    }
+
+    /// An error line ends the reply, whatever follows it, and its words are
+    /// scrubbed.
+    #[tokio::test]
+    async fn an_error_line_in_a_stream_leaves_the_reply_unfinished() {
+        const KEY: &str = "sk-ant-api03-1234567890abcdef1234567890abcdef";
+        let said = "The engine reported an error while it was replying.";
+        let after = "data: {\"choices\":[{\"delta\":{\"content\":\" after\"}}]}\n\ndata: [DONE]\n\n";
+        let line = format!("data: {{\"error\":{{\"message\":\"out of memory near {KEY}\"}}}}\n\n");
+        let got = reply_from_a_closing_engine(format!("{PART}{line}{after}"), 0).await;
+        let shown = got.events.iter().find(|e| e.event == "error").unwrap().data["error"].as_str().unwrap().to_string();
+        assert!(shown.starts_with(&format!("{said} It said: out of memory near ")), "{shown}");
+        assert!(!shown.contains(KEY) && !format!("{:?}{:?}", got.events, got.saved).contains(KEY), "{shown}");
+        assert_eq!(got.saved[0]["text"], format!("one two\n\n{}", crate::chat_queue::CUT_OFF));
+        assert_eq!((got.usage_rows, got.ledger.as_str()), (0, "unconfirmed"));
+
+        // As a string, and after the engine had said why it stopped.
+        let line = "data: {\"error\":\"it broke\"}\n\n";
+        let got = reply_from_a_closing_engine(format!("{PART}{STOPPED}{line}"), 0).await;
+        assert_unfinished("a string", &got, &format!("{said} It said: it broke."));
+    }
+
+    #[tokio::test]
+    async fn a_reply_the_engine_ended_is_finished() {
+        let last = "data: {\"choices\":[{\"delta\":{\"content\":\" three\"},\"finish_reason\":\"stop\"}]}";
+        let cases = [
+            ("finish_reason without [DONE]", format!("{PART}{STOPPED}"), 0, "one two"),
+            ("[DONE] without finish_reason", format!("{PART}data: [DONE]\n\n"), 0, "one two"),
+            ("[DONE] with no line break", format!("{PART}data: [DONE]"), 0, "one two"),
+            ("last piece with no line break", format!("{PART}{last}"), 0, "one two three"),
+            ("connection lost after the end", format!("{PART}{STOPPED}"), 100, "one two"),
+        ];
+        for (name, body, missing, text) in cases {
+            let got = reply_from_a_closing_engine(body, missing).await;
+            assert_eq!(count(&got.events, "done"), 1, "{name}: {:?}", got.events);
+            assert_eq!(deltas(&got.events), text, "{name}");
+            assert_eq!(got.saved[0]["text"], text, "{name}");
+            assert!(got.saved[0].get("stopped_early").is_none(), "{name}: {}", got.saved[0]);
+            assert_eq!((got.usage_rows, got.ledger.as_str()), (1, "settled"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_finish_reason_does_not_end_a_reply() {
+        let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"one two\"},\"finish_reason\":\"\"}]}\n\n";
+        let got = reply_from_a_closing_engine(piece.into(), 0).await;
+        assert_unfinished("an empty reason", &got, EARLY);
+    }
+
+    /// The engine's word ends the reply, also when it leaves the connection
+    /// open, and the silence after it is not measured.
+    #[tokio::test]
+    async fn a_reply_the_engine_ended_and_left_open_is_finished() {
+        use crate::providers::net::{SHORT_WAITS, TEST_WAITS};
+        TEST_WAITS.set(Some(SHORT_WAITS));
+        let got = reply_from_an_engine(format!("{PART}{STOPPED}"), 100, true).await;
+        assert_eq!(count(&got.events, "done"), 1, "{:?}", got.events);
+        assert_eq!(got.saved[0]["text"], "one two");
+        assert!(got.saved[0].get("stopped_early").is_none(), "{}", got.saved[0]);
+        assert_eq!((got.usage_rows, got.ledger.as_str()), (1, "settled"));
+        // Two tokens by TOOL's count. With the wait counted they would take
+        // at least as long as it, and this figure would be lower.
+        let speed = got.saved[0]["metrics"]["tok_per_sec"].as_f64().unwrap();
+        assert!(speed > 2.0 / SHORT_WAITS.silent_local.as_secs_f64(), "{speed}");
+    }
+
+    /// A refusal is still a refusal when the stream then breaks off.
+    #[tokio::test]
+    async fn a_refusal_wins_over_a_broken_stream() {
+        let refusal = "data: {\"choices\":[{\"delta\":{\"refusal\":\"no\"}}]}\n\n";
+        for after in ["", "data: {\"error\":\"it broke\"}\n\n"] {
+            let got = reply_from_a_closing_engine(format!("{PART}{refusal}{after}"), 0).await;
+            let error = got.events.iter().find(|e| e.event == "error").unwrap();
+            assert!(error.data["declined"].is_object(), "{after:?}: {}", error.data);
+            assert!(got.saved.is_empty(), "{after:?}: {:?}", got.saved);
+            assert_eq!((got.usage_rows, got.ledger.as_str()), (1, "settled"), "{after:?}");
+        }
     }
 
     #[tokio::test]
