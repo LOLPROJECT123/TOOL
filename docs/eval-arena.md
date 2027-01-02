@@ -44,6 +44,21 @@ because this app does not send one to them.
 
 A and B trials alternate, and take turns going first.
 
+## Claim check
+
+On a finished run you can type a token saving that someone claims. It is
+checked for arm B against arm A, the baseline. Nothing is filled in.
+
+- A verdict needs two arms that differ only in TOOL's system prompt. No setting
+  for that exists yet, so today every run reads **Can't compare**, with the
+  settings in which A and B differ.
+- A task with a trial that was not graded, ended in an error or is missing is
+  left out of both arms, and the number left out is shown. With none left there
+  is no verdict.
+- When a call did not report its usage, the token counts are upper bounds:
+  there is no verdict and no saving is worked out.
+- A verdict needs at least 20 tasks. Local and LAN models show "$0 API cost".
+
 ## Runs shown under a skill version
 
 In Skills, an opened version lists the benchmark runs that sent exactly its

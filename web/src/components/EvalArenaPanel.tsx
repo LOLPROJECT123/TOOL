@@ -106,15 +106,24 @@ interface AbArmTotals {
   cost_per_success_usd: number | null;
 }
 
-interface AbEfficiencyReport {
+/** The measured part of an answer; absent when there is no pair to measure. */
+interface AbFigures {
   matched_tasks: number;
   arm_a: AbArmTotals;
   arm_b: AbArmTotals;
   overall_token_savings_pct: number | null;
   token_savings_pct_ci_95: [number, number] | null;
   solve_diff_ci_95: [number, number];
-  verdict: 'reproduced' | 'refuted' | 'inconclusive' | 'insufficient_tasks';
   eval_digest: string;
+  paid: boolean | null;
+  upper_bound: boolean;
+}
+
+interface AbEfficiencyReport extends Partial<AbFigures> {
+  verdict: 'reproduced' | 'refuted' | 'inconclusive' | 'insufficient_tasks' | 'cant_compare' | 'no_verdict';
+  reason?: string;
+  differs: { setting: string; a: unknown; b: unknown }[];
+  left_out_tasks?: number;
 }
 
 const VERDICT_LABEL: Record<AbEfficiencyReport['verdict'], string> = {
@@ -122,7 +131,41 @@ const VERDICT_LABEL: Record<AbEfficiencyReport['verdict'], string> = {
   refuted: 'Refuted',
   inconclusive: 'Inconclusive',
   insufficient_tasks: 'Insufficient tasks (< 20)',
+  cant_compare: "Can't compare",
+  no_verdict: 'No verdict',
 };
+
+const CHANGED: Record<string, string> = {
+  strategy: 'Strategy',
+  temperature: 'Temperature',
+  max_tokens: 'Max output tokens',
+  skill: 'Skill',
+  adapter: 'LoRA adapter',
+  tool_prompt: "TOOL's system prompt",
+  model: 'Model',
+};
+
+/** A stored setting of an arm, as the page says it. */
+function settingValue(setting: string, value: unknown): string {
+  if (value === null) return 'off';
+  if (value === undefined) return 'not recorded';
+  if (typeof value === 'boolean') return value ? 'on' : 'off';
+  if (setting === 'strategy') return STRATEGIES.find(([v]) => v === value)?.[1] ?? String(value);
+  // A stored 0.2 reads back with the noise of a shorter number type.
+  return typeof value === 'number' ? String(Number(value.toPrecision(6))) : String(value);
+}
+
+/** What one arm had of the settings in which the two differ. */
+const armHad = (report: AbEfficiencyReport, arm: 'a' | 'b') =>
+  report.differs.map((d) => `${CHANGED[d.setting] ?? d.setting}: ${settingValue(d.setting, d[arm])}`).join(', ');
+
+/** A cost of a claim check, with the words a run's own table uses. */
+function claimCost(report: AbEfficiencyReport, arm: AbArmTotals): string {
+  if (arm.cost_per_success_usd == null) return 'None solved';
+  if (report.paid == null) return 'not recorded';
+  if (!report.paid) return '$0 API cost';
+  return report.upper_bound ? `${money(arm.cost_per_success_usd)} (upper bound)` : money(arm.cost_per_success_usd);
+}
 
 function isFiniteNumber(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
@@ -148,6 +191,8 @@ function isAbArmTotals(v: unknown): v is AbArmTotals {
 function isAbEfficiencyReport(raw: unknown): raw is AbEfficiencyReport {
   if (!raw || typeof raw !== 'object') return false;
   const o = raw as Record<string, unknown>;
+  if (typeof o.verdict !== 'string' || !(o.verdict in VERDICT_LABEL) || !Array.isArray(o.differs)) return false;
+  if (o.arm_a === undefined) return o.verdict === 'cant_compare' || o.verdict === 'no_verdict';
   return (
     isFiniteNumber(o.matched_tasks) &&
     isAbArmTotals(o.arm_a) &&
@@ -155,9 +200,9 @@ function isAbEfficiencyReport(raw: unknown): raw is AbEfficiencyReport {
     (o.overall_token_savings_pct === null || isFiniteNumber(o.overall_token_savings_pct)) &&
     (o.token_savings_pct_ci_95 === null || isNumberPair(o.token_savings_pct_ci_95)) &&
     isNumberPair(o.solve_diff_ci_95) &&
-    typeof o.verdict === 'string' &&
-    o.verdict in VERDICT_LABEL &&
-    typeof o.eval_digest === 'string'
+    typeof o.eval_digest === 'string' &&
+    (o.paid === null || typeof o.paid === 'boolean') &&
+    typeof o.upper_bound === 'boolean'
   );
 }
 
@@ -269,7 +314,8 @@ export function EvalArenaPanel() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const [claimedSavingsPct, setClaimedSavingsPct] = useState('57');
+  // Typed by the owner; a figure someone else claims is not filled in.
+  const [claimedSavingsPct, setClaimedSavingsPct] = useState('');
   const [maxDropPp, setMaxDropPp] = useState('5');
   const [claimReportState, setClaimReportState] = useState<{ runId: string; report: AbEfficiencyReport } | null>(null);
   const [claimErrorState, setClaimErrorState] = useState<{ runId: string; message: string } | null>(null);
@@ -868,6 +914,10 @@ export function EvalArenaPanel() {
 
                 <section style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border, #333)' }}>
                   <h4 style={{ margin: '0 0 8px' }}>Claim check (A/B efficiency)</h4>
+                  <p>
+                    Checks a claimed token saving of arm B against arm A, the baseline. A verdict needs two arms that
+                    differ only in TOOL's system prompt. No setting for that exists yet, so no run gets a verdict.
+                  </p>
                   <div style={row}>
                     {labelled(
                       'Claimed savings %',
@@ -896,7 +946,7 @@ export function EvalArenaPanel() {
                     <button
                       className="btn"
                       type="button"
-                      disabled={claimBusy}
+                      disabled={claimBusy || !claimedSavingsPct.trim()}
                       onClick={() => void checkClaim(run.id)}
                     >
                       {claimBusy ? 'Checking…' : 'Check claim'}
@@ -910,29 +960,45 @@ export function EvalArenaPanel() {
                   {claimReport && (
                     <div role="status">
                       <p>
-                        <strong>Verdict:</strong> {VERDICT_LABEL[claimReport.verdict]} ({claimReport.matched_tasks} matched tasks)
+                        <strong>Verdict:</strong> {VERDICT_LABEL[claimReport.verdict]}
+                        {claimReport.matched_tasks != null && ` (${claimReport.matched_tasks} matched tasks)`}
                       </p>
+                      {claimReport.reason && <p>{claimReport.reason}</p>}
                       <p>
-                        <strong>Overall token savings:</strong>{' '}
-                        {claimReport.overall_token_savings_pct == null
-                          ? 'n/a'
-                          : `${claimReport.overall_token_savings_pct.toFixed(1)}%`}
-                        {claimReport.token_savings_pct_ci_95 &&
-                          ` (95% CI: [${claimReport.token_savings_pct_ci_95[0].toFixed(1)}%, ${claimReport.token_savings_pct_ci_95[1].toFixed(1)}%])`}
+                        {claimReport.differs.length
+                          ? `A (baseline): ${armHad(claimReport, 'a')}. B: ${armHad(claimReport, 'b')}.`
+                          : 'A (baseline) and B have the same settings.'}
                       </p>
-                      <p>
-                        <strong>Cost per success:</strong> A{' '}
-                        {claimReport.arm_a.cost_per_success_usd == null
-                          ? 'None solved'
-                          : money(claimReport.arm_a.cost_per_success_usd)}
-                        {' · '}B{' '}
-                        {claimReport.arm_b.cost_per_success_usd == null
-                          ? 'None solved'
-                          : money(claimReport.arm_b.cost_per_success_usd)}
-                      </p>
-                      <p className="mono">
-                        <strong>Digest:</strong> {claimReport.eval_digest.slice(0, 16)}
-                      </p>
+                      {!!claimReport.left_out_tasks && (
+                        <p>
+                          Tasks left out of both arms: {claimReport.left_out_tasks}. A trial of theirs was not graded,
+                          ended in an error or is missing. Their tokens and cost are not in these figures.
+                        </p>
+                      )}
+                      {claimReport.arm_a && claimReport.arm_b && (
+                        <>
+                          <p>
+                            <strong>Tokens:</strong> A {claimReport.arm_a.total_tokens} · B{' '}
+                            {claimReport.arm_b.total_tokens}
+                            {claimReport.upper_bound && ' (upper bounds: usage was not reported for some calls)'}
+                          </p>
+                          {claimReport.overall_token_savings_pct != null && (
+                            <p>
+                              <strong>Token savings of B against A:</strong>{' '}
+                              {claimReport.overall_token_savings_pct.toFixed(1)}%
+                              {claimReport.token_savings_pct_ci_95 &&
+                                ` (95% CI: [${claimReport.token_savings_pct_ci_95[0].toFixed(1)}%, ${claimReport.token_savings_pct_ci_95[1].toFixed(1)}%])`}
+                            </p>
+                          )}
+                          <p>
+                            <strong>Cost per solved task:</strong> A {claimCost(claimReport, claimReport.arm_a)} · B{' '}
+                            {claimCost(claimReport, claimReport.arm_b)}
+                          </p>
+                          <p className="mono">
+                            <strong>Digest:</strong> {claimReport.eval_digest?.slice(0, 16)}
+                          </p>
+                        </>
+                      )}
                     </div>
                   )}
                 </section>

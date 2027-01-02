@@ -1,0 +1,104 @@
+// The Eval arena's claim check: when it gives a verdict, and what it says when
+// it cannot.
+
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { button, elements, find, gateway, mount, words } from '../mobile/shell/testing/screenStand.mjs';
+
+globalThis.window.setInterval = () => 0;
+globalThis.window.clearInterval = () => {};
+
+const { EvalArenaPanel } = await import('./EvalArenaPanel.tsx');
+
+const totals = { matched_tasks: 2, solved: 2, solve_rate: 1, total_tokens: 100, total_cost_usd: 0, cost_per_success_usd: 0 };
+const figures = {
+  matched_tasks: 2,
+  arm_a: totals,
+  arm_b: { ...totals, total_tokens: 50 },
+  overall_token_savings_pct: 50,
+  token_savings_pct_ci_95: [40, 60],
+  solve_diff_ci_95: [0, 0],
+  eval_digest: 'abc',
+  paid: false,
+  upper_bound: false,
+  left_out_tasks: 0,
+};
+const promptOnOff = [{ setting: 'tool_prompt', a: true, b: false }];
+
+/** Opens the one stored run, types a claimed saving and checks it. */
+async function checked(answer) {
+  const going = { id: 'r1', measured: true, status: 'done', created_at: '2026-01-02T03:04:05Z', provider: 'llamacpp', model_id: 'm' };
+  const arm = { trials: 1 };
+  gateway({
+    'GET /api/discovery': () => ({}),
+    'GET /api/skill-packs': () => ({ skills: [] }),
+    'GET /api/lora-adapters': () => ({ adapters: [] }),
+    'GET /api/benchmark/runs': () => [going],
+    'GET /api/benchmark/runs/r1': () => ({
+      ...going,
+      results: { arms: [], comparison: { sentence: 'Done.', tasks: 0 }, per_task: [], unreadable: 0, arm },
+    }),
+    'GET /api/benchmark/runs/r1/ab-efficiency?claimed_savings_pct=40&max_drop_pp=5': () => answer,
+  });
+  // The run's own table is not what is tested here: it needs both arms.
+  const full = { arm: 'A', trials: 1, solved: 0, graded: 0, not_graded: 0, errors: 0, stopped: 0, malformed: 0, solve_rate: null, total_tokens: 0, tokens_per_task: null, usage_not_reported: 0, upper_bound: false, cost_upper_bound: false, median_ms: null, total_cost_usd: 0, cost_per_solved_usd: null, cache_hit_rate: null };
+  const read = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const res = await read(url, init);
+    if (url !== '/api/benchmark/runs/r1') return res;
+    const body = await res.json();
+    body.results.arms = [full, { ...full, arm: 'B' }];
+    return new Response(JSON.stringify(body));
+  };
+  const screen = mount(EvalArenaPanel);
+  let tree = await screen.settle();
+  button(tree, 'Show').props.onClick();
+  tree = await screen.settle();
+  assert.equal(button(tree, 'Check claim').props.disabled, true);
+  const claimed = () => elements(tree).filter((e) => e.type === 'input' && e.props.step === 'any')[0];
+  assert.equal(claimed().props.value, '');
+  claimed().props.onChange({ target: { value: '40' } });
+  tree = await screen.settle();
+  button(tree, 'Check claim').props.onClick();
+  tree = await screen.settle();
+  const said = words(find(tree, (e) => e.type === 'div' && e.props.role === 'status' && /Verdict:/.test(words(e))));
+  screen.unmount();
+  return said;
+}
+
+describe('the claim check', () => {
+  it('names what differs when the two arms are not a comparable pair', async () => {
+    const said = await checked({
+      verdict: 'cant_compare',
+      reason: 'No comparable pair.',
+      differs: [{ setting: 'strategy', a: 'solo', b: 'vote' }],
+    });
+    assert.match(said, /Can't compareNo comparable pair\./);
+    assert.match(said, /A \(baseline\): Strategy: One answer\. B: Strategy: Three answers, majority wins\./);
+    assert.doesNotMatch(said, /Tokens|matched/);
+  });
+
+  it('says $0 API cost for a local run and how many tasks were left out', async () => {
+    const said = await checked({ ...figures, verdict: 'insufficient_tasks', differs: promptOnOff, left_out_tasks: 3 });
+    assert.match(said, /A \(baseline\): TOOL's system prompt: on\. B: TOOL's system prompt: off\./);
+    assert.match(said, /Tasks left out of both arms: 3\./);
+    assert.match(said, /Token savings of B against A: 50\.0%/);
+    assert.match(said, /A \$0 API cost · B \$0 API cost/);
+  });
+
+  it('says upper bounds and shows no saving worked out from them', async () => {
+    const said = await checked({
+      ...figures,
+      verdict: 'no_verdict',
+      differs: promptOnOff,
+      upper_bound: true,
+      paid: true,
+      overall_token_savings_pct: null,
+      token_savings_pct_ci_95: null,
+    });
+    assert.match(said, /No verdict/);
+    assert.match(said, /A 100 · B 50 \(upper bounds/);
+    assert.match(said, /\(upper bound\)/);
+    assert.doesNotMatch(said, /Token savings/);
+  });
+});
