@@ -1977,3 +1977,101 @@ async fn a_claim_gets_no_verdict_on_token_counts_that_are_upper_bounds() {
     assert_eq!(v["token_savings_pct_ci_95"], Value::Null);
     assert!(v["reason"].as_str().unwrap().contains("upper bounds"), "{v}");
 }
+
+#[tokio::test]
+async fn the_table_over_runs_is_owner_only() {
+    use crate::principal::{Cap, IssueAgent};
+    let e = env();
+    let session = e.db.create_session("s", "local_only", "m", "llamacpp", "Auto", "Simple", "native").unwrap();
+    let (agent, agent_token) = crate::principal::issue_agent(
+        &e.db,
+        &IssueAgent {
+            agent_id: "table-a1".into(),
+            session_id: session.id.clone(),
+            caps: vec![Cap::ToolsCall],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: Some(1),
+        },
+    )
+    .unwrap();
+    let (st, v) = call(&e.app, "GET", "/api/benchmark/table", &agent_token, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    let bare = Router::new()
+        .nest("/api", super::routes::routes())
+        .layer(Extension(Principal::Agent(agent)))
+        .with_state(e.state.clone());
+    let (st, v) = call(&bare, "GET", "/api/benchmark/table", ROOT, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+}
+
+fn table_trial(arm: &str, outcome: &str, usage_reported: bool) -> store::Trial {
+    store::Trial {
+        format: store::TRIAL_FORMAT,
+        arm: arm.into(),
+        task_id: "t-1".into(),
+        trial: 1,
+        outcome: outcome.into(),
+        usage_reported,
+        cost_usd: 0.5,
+        ms: 20.0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn the_table_over_runs_shows_what_each_ended_run_stored() {
+    let e = env();
+    let provenance = json!({
+        "suite": "s", "suite_version": 1, "suite_hash": "h", "grader_version": 2,
+        "provider": "openai", "model_id": "m", "endpoint_kind": "third_party", "changed": "skill",
+        "arms": [
+            { "label": "A", "model_id": "m", "settings": { "skill": null } },
+            { "label": "B", "model_id": "m", "settings": { "skill": "units" } }
+        ]
+    });
+    store::insert_run(&e.db, "eval_ended", 2, &provenance).unwrap();
+    store::insert_trial(&e.db, "eval_ended", &table_trial("A", "passed", true), 10).unwrap();
+    store::insert_trial(&e.db, "eval_ended", &table_trial("B", "failed", false), 10).unwrap();
+    store::finish_run(&e.db, "eval_ended", "done", None, 10, &[]).unwrap();
+    // Marked as running, and nothing runs it; its record says nothing.
+    store::insert_run(&e.db, "eval_cut_off", 2, &json!({})).unwrap();
+
+    let (st, v) = call(&e.app, "GET", "/api/benchmark/table", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["more"], false);
+    let runs = v["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{v}");
+    let run = |id: &str| runs.iter().find(|r| r["id"] == id).unwrap();
+
+    let ended = run("eval_ended");
+    assert_eq!((&ended["status"], &ended["paid"]), (&json!("done"), &json!(true)));
+    assert_eq!((&ended["suite_hash"], &ended["grader_version"]), (&json!("h"), &json!(2)));
+    let (a, b) = (&ended["arms"][0], &ended["arms"][1]);
+    assert_eq!((&a["solved"], &a["graded"], &a["median_ms"]), (&json!(1), &json!(1), &json!(20.0)));
+    assert_eq!(a["cost_per_solved_usd"], 0.5);
+    assert_eq!((&a["setting_recorded"], &a["setting"]), (&json!(true), &Value::Null));
+    assert_eq!(b["setting"], "units");
+    assert_eq!((&b["solved"], &b["cost_per_solved_usd"]), (&json!(0), &Value::Null));
+    assert_eq!((&b["cost_upper_bound"], &b["usage_not_reported"]), (&json!(true), &json!(1)));
+
+    let cut_off = run("eval_cut_off");
+    assert_eq!((&cut_off["status"], &cut_off["paid"]), (&json!("interrupted"), &Value::Null));
+    assert_eq!(cut_off["grader_version"], Value::Null);
+    assert_eq!(cut_off["arms"][0]["setting_recorded"], false);
+}
+
+#[tokio::test]
+async fn the_table_over_runs_stops_at_its_limit_and_says_so() {
+    let e = env();
+    let most = super::routes::TABLE_RUNS_MAX;
+    for i in 0..most {
+        store::insert_run(&e.db, &format!("eval_{i}"), 2, &json!({})).unwrap();
+    }
+    let (_, v) = call(&e.app, "GET", "/api/benchmark/table", ROOT, None).await;
+    assert_eq!((v["runs"].as_array().unwrap().len(), &v["more"]), (most, &json!(false)));
+    store::insert_run(&e.db, "eval_one_more", 2, &json!({})).unwrap();
+    let (_, v) = call(&e.app, "GET", "/api/benchmark/table", ROOT, None).await;
+    assert_eq!((v["runs"].as_array().unwrap().len(), &v["more"]), (most, &json!(true)));
+}

@@ -59,6 +59,25 @@ checked for arm B against arm A, the baseline. Nothing is filled in.
   there is no verdict and no saving is worked out.
 - A verdict needs at least 20 tasks. Local and LAN models show "$0 API cost".
 
+## Stored runs side by side
+
+A table over the newest 50 runs that are no longer going, one line for each
+arm: model, the setting the run changed and what this arm had, solved /
+graded, cost per solved task and median time per trial. It says when there are
+more runs than it shows.
+
+- Runs are grouped by task set (name, version and hash) and grader version,
+  because only runs of one group can be compared. A run that does not record
+  these stands alone.
+- No winner is named across runs, and no interval is computed between them.
+- A stopped, cancelled, failed or interrupted run is marked **Partial
+  results**. Costs read as in a run's own table: "None solved", "$0 API cost"
+  for local and LAN models, and upper bounds marked as such.
+- Runs saved by the old benchmark were not measured and are left out.
+- Reading it starts nothing and sends nothing to a model.
+- It is part of the computer's Eval arena screen. The phone layout has no Eval
+  arena yet.
+
 ## Runs shown under a skill version
 
 In Skills, an opened version lists the benchmark runs that sent exactly its

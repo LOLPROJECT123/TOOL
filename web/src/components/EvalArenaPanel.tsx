@@ -254,6 +254,64 @@ const bounded = (a: ArmSummary, shown: string) =>
   a.upper_bound ? `${shown} (upper bound: ${a.usage_not_reported} trials did not report usage)` : shown;
 const boundedCost = (a: ArmSummary, shown: string) => (a.cost_upper_bound ? bounded(a, shown) : shown);
 
+interface TableArm {
+  arm: string;
+  setting_recorded: boolean;
+  setting: string | number | null;
+  solved: number;
+  graded: number;
+  cost_per_solved_usd: number | null;
+  cost_upper_bound: boolean;
+  usage_not_reported: number;
+  median_ms: number | null;
+}
+
+interface TableRun {
+  id: string;
+  created_at: string;
+  status: string;
+  provider: string | null;
+  model_id: string | null;
+  changed: string | null;
+  suite: string | null;
+  suite_version: number | null;
+  suite_hash: string | null;
+  grader_version: string | number | null;
+  paid: boolean | null;
+  unreadable: number;
+  arms: TableArm[];
+}
+
+/** What an arm was set to, for the one setting its run changes. */
+function armSetting(run: TableRun, a: TableArm): string {
+  if (!run.changed || !a.setting_recorded) return 'setting not recorded';
+  return `${CHANGED[run.changed] ?? run.changed}: ${settingValue(run.changed, a.setting)}`;
+}
+
+function tableCost(run: TableRun, a: TableArm): string {
+  if (a.cost_per_solved_usd == null) return 'None solved';
+  if (run.paid == null) return 'not recorded';
+  const shown = run.paid ? money(a.cost_per_solved_usd) : '$0 API cost';
+  return a.cost_upper_bound ? `${shown} (upper bound: ${a.usage_not_reported} trials did not report usage)` : shown;
+}
+
+/** Runs that may be compared: the same task set and grader version. A run
+ *  that records neither in full stands alone. Newest group first. */
+function comparable(runs: TableRun[]): { key: string; title: string; runs: TableRun[] }[] {
+  const groups = new Map<string, { key: string; title: string; runs: TableRun[] }>();
+  for (const r of runs) {
+    const known = r.suite != null && r.suite_version != null && r.suite_hash != null && r.grader_version != null;
+    const key = known ? JSON.stringify([r.suite, r.suite_version, r.suite_hash, r.grader_version]) : r.id;
+    const title = known
+      ? `Task set ${r.suite}, version ${r.suite_version} (${String(r.suite_hash).slice(0, 8)}), grader version ${r.grader_version}`
+      : 'Task set or grader version not recorded: not comparable with any other run';
+    const group = groups.get(key);
+    if (group) group.runs.push(r);
+    else groups.set(key, { key, title, runs: [r] });
+  }
+  return [...groups.values()];
+}
+
 async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const body = await res.json().catch(() => null);
@@ -333,7 +391,24 @@ export function EvalArenaPanel() {
 
   const fail = useCallback((e: unknown) => setError(e instanceof Error ? e.message : String(e)), []);
 
+  // The table over stored runs. null until it has been read.
+  const [table, setTable] = useState<{ runs: TableRun[]; more: boolean } | null>(null);
+  const [tableLost, setTableLost] = useState(false);
+
+  const loadTable = useCallback(async () => {
+    try {
+      const t = await getJson<{ runs: TableRun[]; more: boolean }>('/api/benchmark/table');
+      if (!Array.isArray(t?.runs)) throw new Error('The gateway sent no table.');
+      setTable(t);
+      setTableLost(false);
+    } catch {
+      setTableLost(true);
+    }
+  }, []);
+
   const loadRuns = useCallback(async () => {
+    // Read with the list, so that a run that has just ended is in both.
+    void loadTable();
     try {
       const list = await getJson<Run[]>('/api/benchmark/runs');
       if (!Array.isArray(list)) throw new Error('The gateway sent no list of runs.');
@@ -343,7 +418,7 @@ export function EvalArenaPanel() {
       setRunsLost(true);
       throw e;
     }
-  }, []);
+  }, [loadTable]);
 
   const show = useCallback(
     async (id: string) => {
@@ -1043,6 +1118,68 @@ export function EvalArenaPanel() {
               </li>
             ))}
           </ul>
+        </div>
+
+        <div className="card">
+          <h3 className="card-title">Stored runs side by side</h3>
+          <p>
+            Runs can only be compared when they used the same task set and grader version, so they are grouped by these.
+            No winner is named across runs.
+          </p>
+          <div role="status">
+            {tableLost && (
+              <p>
+                This table was not read.{table && ' What is shown is from the last time it was read.'}{' '}
+                <button type="button" className="btn sm" onClick={() => void loadTable()}>Read again</button>
+              </p>
+            )}
+            {!table && !tableLost && <p>Reading the table…</p>}
+          </div>
+          {table && table.runs.length === 0 && <p>No finished runs yet.</p>}
+          {table?.more && <p>Only the newest {table.runs.length} runs are shown. There are more.</p>}
+          {comparable(table?.runs ?? []).map((group) => (
+            <section key={group.key}>
+              <h4 style={{ margin: '12px 0 8px' }}>{group.title}</h4>
+              <div style={scroll}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Run</th>
+                      <th>Model</th>
+                      <th>Arm and setting</th>
+                      <th>Solved / graded</th>
+                      <th>Cost per solved task (one trial)</th>
+                      <th>Median time per trial</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {group.runs.flatMap((r) =>
+                      r.arms.map((a) => (
+                        <tr key={`${r.id} ${a.arm}`}>
+                          <td>
+                            {new Date(r.created_at).toLocaleString()} · {STATUS[r.status] ?? r.status}
+                            {r.status !== 'done' && ' · Partial results'}
+                            {r.unreadable > 0 && ` · ${r.unreadable} trials could not be read`}
+                          </td>
+                          <td>
+                            {r.provider ?? 'not recorded'}: {r.model_id ?? 'not recorded'}
+                          </td>
+                          <td>
+                            {a.arm} · {armSetting(r, a)}
+                          </td>
+                          <td className="mono">
+                            {a.solved} / {a.graded}
+                          </td>
+                          <td className="mono">{tableCost(r, a)}</td>
+                          <td className="mono">{a.median_ms == null ? 'none' : `${Math.round(a.median_ms)} ms`}</td>
+                        </tr>
+                      )),
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ))}
         </div>
       </div>
     </div>
