@@ -3,6 +3,7 @@ pub mod external;
 pub mod external_registry;
 pub mod file_claims;
 pub mod model_gate;
+pub mod run_manager;
 pub mod runs;
 pub mod sessions;
 

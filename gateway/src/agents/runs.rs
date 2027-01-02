@@ -73,6 +73,9 @@ pub enum Ended {
     Expired,
     /// Cut off before an end was recorded. When that was is not known.
     Interrupted,
+    /// The run is over, but its program could not be confirmed as ended. No end
+    /// time is kept.
+    Unconfirmed,
 }
 
 impl Ended {
@@ -89,6 +92,7 @@ impl Ended {
             Ended::Revoked => "revoked",
             Ended::Expired => "expired",
             Ended::Interrupted => "interrupted",
+            Ended::Unconfirmed => "end_unconfirmed",
         }
     }
 }
@@ -277,10 +281,10 @@ fn end(db: &Database, actor: &str, id: &str, outcome: &Outcome) -> Result<bool> 
                        changed_files = ?6, refused_for = ?7
                    WHERE id = ?1 AND state IN ('running', 'interrupted')
                    RETURNING session_id, adapter, sandbox_mode";
-        let now = Utc::now().to_rfc3339();
+        let at = (ended != Ended::Unconfirmed).then(|| Utc::now().to_rfc3339());
         let row = c.query_row(
             sql,
-            params![id, ended.as_str(), now, cost_usd, exit_code, changed_files, refused_for],
+            params![id, ended.as_str(), at, cost_usd, exit_code, changed_files, refused_for],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         );
         Ok(row.optional()?)
@@ -288,7 +292,10 @@ fn end(db: &Database, actor: &str, id: &str, outcome: &Outcome) -> Result<bool> 
     let Some((session_id, adapter, sandbox_mode)) = row else {
         return Ok(false);
     };
-    let reason = format!("Run {id} ended.");
+    let reason = match ended {
+        Ended::Unconfirmed => format!("Run {id} is over; its program may still run."),
+        _ => format!("Run {id} ended."),
+    };
     if let Err(e) = audit(db, &session_id, actor, &adapter, &sandbox_mode, ended.as_str(), &reason)
     {
         tracing::warn!(cause = %e, "The audit log could not record how an outside agent's run ended.");
@@ -326,33 +333,46 @@ pub fn mark_interrupted_at_start(db: &Database) -> Result<usize> {
     interrupt(db, "gateway", "started_by <> ?2", &THIS_START)
 }
 
+const SELECT_RUN: &str = "SELECT state, refused_for, ended_at, model_calls, calls_without_answer,
+        input_tokens, output_tokens, tokens_estimated, bytes_in, bytes_out,
+        cost_usd, exit_code, changed_files, id
+    FROM agent_runs";
+
+fn read_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
+    let whole = |at: usize| r.get::<_, i64>(at).map(|n| n as u64);
+    Ok(Run {
+        state: r.get(0)?,
+        refused_for: r.get(1)?,
+        ended_at: r.get(2)?,
+        tally: Tally {
+            calls: r.get(3)?,
+            calls_without_answer: r.get(4)?,
+            input_tokens: whole(5)?,
+            output_tokens: whole(6)?,
+            estimated: r.get(7)?,
+            bytes_in: whole(8)?,
+            bytes_out: whole(9)?,
+        },
+        cost_usd: r.get(10)?,
+        exit_code: r.get(11)?,
+        changed_files: r.get(12)?,
+    })
+}
+
 pub fn get(db: &Database, id: &str) -> Result<Option<Run>> {
     db.with_conn(|c| {
-        let sql = "SELECT state, refused_for, ended_at, model_calls, calls_without_answer,
-                       input_tokens, output_tokens, tokens_estimated, bytes_in, bytes_out,
-                       cost_usd, exit_code, changed_files
-                   FROM agent_runs WHERE id = ?1";
-        let run = c.query_row(sql, params![id], |r| {
-            let whole = |at: usize| r.get::<_, i64>(at).map(|n| n as u64);
-            Ok(Run {
-                state: r.get(0)?,
-                refused_for: r.get(1)?,
-                ended_at: r.get(2)?,
-                tally: Tally {
-                    calls: r.get(3)?,
-                    calls_without_answer: r.get(4)?,
-                    input_tokens: whole(5)?,
-                    output_tokens: whole(6)?,
-                    estimated: r.get(7)?,
-                    bytes_in: whole(8)?,
-                    bytes_out: whole(9)?,
-                },
-                cost_usd: r.get(10)?,
-                exit_code: r.get(11)?,
-                changed_files: r.get(12)?,
-            })
-        });
-        Ok(run.optional()?)
+        let sql = format!("{SELECT_RUN} WHERE id = ?1");
+        Ok(c.query_row(&sql, params![id], read_run).optional()?)
+    })
+}
+
+/// The newest `most` runs with their ids, newest first.
+pub fn list(db: &Database, most: usize) -> Result<Vec<(String, Run)>> {
+    db.with_conn(|c| {
+        let sql = format!("{SELECT_RUN} ORDER BY created_at DESC, rowid DESC LIMIT ?1");
+        let mut found = c.prepare(&sql)?;
+        let rows = found.query_map(params![most as i64], |r| Ok((r.get(13)?, read_run(r)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })
 }
 
