@@ -11,7 +11,10 @@
 //!
 //! What is deliberately absent: no launch route, no spawn function, no
 //! network capability, no gateway token or provider key in any child
-//! environment, no request-supplied Local Only flag.
+//! environment.
+//!
+//! Runs of a program the owner names are in `run`: so far the owner's switch
+//! and the check before a start (`docs/agent-runs.md`).
 //!
 //! `GET /api/agents/external/adapters` only describes Pi; it never starts a
 //! process. `POST /api/agents/external/adapters/probe` runs `pi --version`
@@ -26,6 +29,8 @@
 //! outcome row is written; if that write fails the response says so
 //! (`outcome_recorded: false` with the error) and the gateway logs it at
 //! `error` level. The probe never claims a recorded outcome it did not write.
+
+mod run;
 
 use crate::principal::OwnerOnly;
 use crate::sandbox::{
@@ -268,6 +273,7 @@ pub fn routes() -> Router<crate::api::AppState> {
         .route("/agents/external/adapters", get(adapters_handler))
         .route("/agents/external/adapters/probe", post(probe_handler))
         .route("/agents/external/registry", get(registry_handler))
+        .merge(run::routes())
 }
 
 fn adapters_body(probe: Option<ProbeReport>) -> Response {
