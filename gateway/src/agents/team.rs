@@ -259,7 +259,7 @@ fn log(db: &Database, session_id: &str) -> anyhow::Result<Value> {
 }
 
 /// The signed-in agent, if its token has `agents.team`.
-fn member(who: &Principal) -> Result<&AgentPrincipal, E> {
+pub(super) fn member(who: &Principal) -> Result<&AgentPrincipal, E> {
     who.as_agent().filter(|a| a.caps.contains(&Cap::Team)).ok_or_else(|| (StatusCode::FORBIDDEN, NOT_PERMITTED.to_string()))
 }
 

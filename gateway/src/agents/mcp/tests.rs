@@ -150,7 +150,8 @@ fn names(listed: &Value) -> Vec<&str> {
     listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect()
 }
 
-const ALL: [&str; 5] = ["list_team", "send_message", "read_messages", "ask_user", "read_answers"];
+const ALL: [&str; 8] =
+    ["list_team", "send_message", "read_messages", "claim_file", "release_file", "list_claims", "ask_user", "read_answers"];
 
 #[tokio::test]
 async fn a_2025_client_initializes_and_calls_a_tool() {
@@ -319,7 +320,7 @@ async fn a_token_sees_and_calls_only_the_tools_of_its_permissions() {
     let talker = agent(&e, &s, "talker", &["agents.team"]).await;
     let asker = agent(&e, &s, "asker", &["inbox.cards"]).await;
     let none = agent(&e, &s, "none", &[]).await;
-    for (who, expected) in [(&talker, &ALL[..3]), (&asker, &ALL[3..]), (&none, &ALL[..0])] {
+    for (who, expected) in [(&talker, &ALL[..6]), (&asker, &ALL[6..]), (&none, &ALL[..0])] {
         let (_, v) = old(&e, who, "tools/list", json!({})).await;
         assert_eq!(names(&v), expected);
     }

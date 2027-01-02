@@ -11,6 +11,7 @@ import {
 } from './agentTokenForm';
 import { AgentApply } from './AgentApply';
 import { AgentTeamMessages } from './AgentTeamMessages';
+import { AgentFileClaims } from './AgentFileClaims';
 
 // Agent worktrees (#32). Owner-only screen.
 // Issue agent tokens (#104) and give an agent its own copy of the workspace
@@ -782,6 +783,7 @@ export function AgentWorktreesPanel() {
       ))}
 
       <AgentTeamMessages sessions={sessions} chats={chatsState} />
+      <AgentFileClaims />
     </div>
   );
 }

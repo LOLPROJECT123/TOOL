@@ -20,6 +20,8 @@ any file. TOOL does not stop that, but it notices before an agent writes over it
   had read the file as it was before the edit.
 - A new file needs no read. Neither does a file that is gone since it was read.
 - File-tool writes run one at a time.
+- A write or edit is also refused while another agent has claimed the file. The
+  answer is `blocked_file_claimed`. See [Claiming a file](agent-team.md).
 
 ## What is not checked
 

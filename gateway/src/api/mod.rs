@@ -128,6 +128,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::agents::team::routes())
         // The same functions as MCP tools (#33).
         .merge(crate::agents::mcp::routes())
+        // Files an agent says it is working on (#33).
+        .merge(crate::agents::file_claims::routes())
         // Phone approvals and inbox lanes (#45, #54).
         .merge(phone::routes())
         // Spend caps, price rows, utility slots, Pareto suggestion (#71).

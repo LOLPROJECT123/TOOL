@@ -9,6 +9,9 @@
 //! owner, Code Mode and spec changes are never refused here. Commands in the
 //! sandbox and other programs are not held back.
 //!
+//! An agent is also refused on a file another agent claimed
+//! (`crate::agents::file_claims`), at the same places.
+//!
 //! The records are in memory only: after a restart an earlier read is not
 //! known, and no hash of a file is stored in the database. The check is made
 //! before the owner is asked (`before_asking`) and again at the write
@@ -16,13 +19,19 @@
 //! `git_guard::turn`. Anything that later copies files into a workspace (for
 //! example applying an agent's worktree) must take the same turn.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use super::git_guard::{self, Over};
-use super::project_files::{self, Missing};
+use super::project_files::{self, Missing, NotOpened};
 use super::{redact_persisted, split_file_write, EditCommand, ToolExecRequest};
+use crate::db::Database;
+
+/// The status of a refusal over another agent's claim.
+pub(super) const CLAIMED: &str = "blocked_file_claimed";
+const NOT_CLAIMABLE: &str = "Only a file inside the project that the file tools may write can be claimed.";
 
 /// Records kept for one agent; the oldest is forgotten and the file is read again.
 pub const MAX_PER_AGENT: usize = 256;
@@ -148,11 +157,51 @@ pub(super) fn stale_edit(req: &ToolExecRequest, resolved: &Path, from: &[u8]) ->
     (Some(seen) != hash(from)).then(|| changed(&name))
 }
 
+/// Why an agent may not write `resolved`: another agent claimed it.
+pub(super) fn claimed(db: &Database, req: &ToolExecRequest, resolved: &Path) -> Option<String> {
+    if !is_agent(req) {
+        return None;
+    }
+    crate::agents::file_claims::refusal(db, &req.session_id, &req.actor, &file_key(resolved))
+}
+
+/// The one file `raw` names in `workspace`, reached as a write reaches it:
+/// `(file_key, path inside the project)`. The file need not exist. What the
+/// file tools do not write, and folders, are refused.
+pub(crate) fn claimable(workspace: &Path, raw: &str) -> Result<(String, String), String> {
+    let refused = || NOT_CLAIMABLE.to_string();
+    if git_guard::names_git_data(raw) {
+        return Err(git_guard::REFUSAL.into());
+    }
+    if raw.ends_with(['/', '\\']) {
+        return Err(refused());
+    }
+    // Where a missing folder leads is only told to this question.
+    let led = RefCell::new(None);
+    let allowed = |real: &Path| -> Result<(), String> {
+        git_guard::check_write(raw, real)?;
+        *led.borrow_mut() = Some(real.to_path_buf());
+        Ok(())
+    };
+    let real = match project_files::place(workspace, raw, Missing::Leave, &allowed) {
+        Ok(place) => place.real,
+        Err(NotOpened::Failed(e)) if e.kind() == std::io::ErrorKind::NotFound => led.take().ok_or_else(refused)?,
+        Err(_) => return Err(refused()),
+    };
+    if real.is_dir() {
+        return Err(refused());
+    }
+    let root = project_files::open_folder(workspace, ".").map_err(|_| refused())?;
+    let inside = real.strip_prefix(&root.real).map_err(|_| refused())?;
+    let shown: Vec<_> = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+    Ok((file_key(&real), shown.join("/")))
+}
+
 /// An agent's `file_write` or `file_edit` that would be refused at the write,
 /// seen before the owner is asked and before an approval is used up:
 /// `(status, reason)`. A path that cannot be resolved or read is left to the
 /// write to answer.
-pub(super) fn before_asking(workspace: &Path, req: &ToolExecRequest) -> Option<(&'static str, String)> {
+pub(super) fn before_asking(db: &Database, workspace: &Path, req: &ToolExecRequest) -> Option<(&'static str, String)> {
     if !is_agent(req) {
         return None;
     }
@@ -168,8 +217,23 @@ pub(super) fn before_asking(workspace: &Path, req: &ToolExecRequest) -> Option<(
     if git_guard::names_git_data(raw_path) {
         return None;
     }
-    let allowed = |real: &Path| git_guard::check_write(raw_path, real);
-    let target = project_files::place(workspace, raw_path, Missing::Leave, &allowed).ok()?;
+    let held = Cell::new(None);
+    let allowed = |real: &Path| -> Result<(), String> {
+        git_guard::check_write(raw_path, real)?;
+        match claimed(db, req, real) {
+            Some(why) => {
+                held.set(Some(why.clone()));
+                Err(why)
+            }
+            None => Ok(()),
+        }
+    };
+    let placed = project_files::place(workspace, raw_path, Missing::Leave, &allowed);
+    // Also for a file, or a folder on the way, that is not there yet.
+    if let Some(why) = held.take() {
+        return Some((CLAIMED, why));
+    }
+    let target = placed.ok()?;
     let now = git_guard::hash_now(&target).ok()??;
     let name = target.real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     match record(req, &target.real) {
@@ -182,3 +246,7 @@ pub(super) fn before_asking(workspace: &Path, req: &ToolExecRequest) -> Option<(
 #[cfg(test)]
 #[path = "tests/seen_files.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/claims.rs"]
+mod claim_tests;

@@ -996,6 +996,10 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     AgentRoute { method: "GET", path: "/api/agents/team", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
     AgentRoute { method: "POST", path: "/api/agents/team/messages", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
     AgentRoute { method: "GET", path: "/api/agents/team/messages", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
+    // #33: claims on files, read and written in memory only.
+    AgentRoute { method: "POST", path: "/api/agents/claims", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
+    AgentRoute { method: "GET", path: "/api/agents/claims", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
+    AgentRoute { method: "POST", path: "/api/agents/claims/release", cap: Some(Cap::Team), body: BodyRule::None, metered: false },
     // #33: MCP. No permission here, each tool checks its own. A tool that runs
     // a program or sends anything out may never be added behind this route.
     // GET and DELETE only answer 405 (there is no stream and no session): the
