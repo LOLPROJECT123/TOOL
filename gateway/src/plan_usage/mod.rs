@@ -92,6 +92,45 @@ struct Reading {
     at: i64,
 }
 
+/// Maximum length in characters for a complimentary tier program label.
+const MAX_PROGRAM_LABEL: usize = 80;
+
+/// Control characters and invisible or reordering Unicode marks.
+fn is_hidden_or_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// Optional complimentary or promotional tier metadata on a plan report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComplimentaryTier {
+    program_label: String,
+    personal_non_transferable: bool,
+    /// Unix seconds; must be positive.
+    expires_at: i64,
+}
+
+impl ComplimentaryTier {
+    fn is_valid(&self) -> bool {
+        let trimmed = self.program_label.trim();
+        !trimmed.is_empty()
+            && trimmed.chars().count() <= MAX_PROGRAM_LABEL
+            && !self.program_label.chars().any(is_hidden_or_control)
+            && self.expires_at > 0
+            && DateTime::<Utc>::from_timestamp(self.expires_at, 0).is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
@@ -102,6 +141,8 @@ struct Report {
     seven_day: Option<Reading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spend_limit: Option<Reading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    complimentary: Option<ComplimentaryTier>,
 }
 
 impl Report {
@@ -152,7 +193,8 @@ fn load(data: &Path) -> Option<Report> {
         return None;
     }
     let report: Report = serde_json::from_slice(&bytes).ok()?;
-    (report.version == VERSION).then_some(report)
+    let valid_complimentary = report.complimentary.as_ref().is_none_or(ComplimentaryTier::is_valid);
+    (report.version == VERSION && valid_complimentary).then_some(report)
 }
 
 fn remove(path: &Path) -> std::io::Result<()> {
@@ -275,7 +317,7 @@ where
         Some(at) if stale => format!("No report since {}.", clock(zone, at, now)),
         Some(at) => format!("Reported by {WHO} at {}.", clock(zone, at, now)),
     };
-    json!({
+    let mut body = json!({
         "enabled": on,
         "available": data.is_absolute(),
         "source": Source::LocalProgram,
@@ -292,7 +334,17 @@ where
             "stale": w.stale,
             "text": sentence(w, zone, now),
         })).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(c) = report.complimentary.as_ref().filter(|c| c.is_valid()) {
+        body["complimentary"] = json!({
+            "program_label": c.program_label.trim(),
+            "personal_non_transferable": c.personal_non_transferable,
+            "expires_at": c.expires_at,
+            "expires_at_iso": rfc3339(c.expires_at),
+            "expired": c.expires_at <= now,
+        });
+    }
+    body
 }
 
 /// The usage meter's answer with the Claude plan slot filled from a report

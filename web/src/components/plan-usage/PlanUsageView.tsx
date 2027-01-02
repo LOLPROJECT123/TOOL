@@ -3,7 +3,7 @@
 
 import { clockWords } from '../provider-balances/logic';
 import type { Card, Copied, View } from './card';
-import { ageWords, UNREADABLE, type Setup } from './logic';
+import { ageWords, complimentaryExpiryWords, UNREADABLE, type Setup } from './logic';
 
 export const OFF_WORDS =
   'Claude Code hands its status line data to TOOL on this computer when you add one line to its settings. ' +
@@ -15,6 +15,7 @@ export const NO_LINE_WORDS = 'TOOL could not work out the line to add here.';
 export const REMOVE_WORDS = "You can now remove the line from Claude Code's settings.";
 export const CANNOT_WORDS = "This can't be turned on here.";
 export const COPY_FAILED = 'Could not copy. Select the text and copy it yourself.';
+export const COMPLIMENTARY_NOTE = 'Eligibility is discretionary and capped; TOOL does not promise a free tier.';
 
 interface CopyProps {
   which: Copied['which'];
@@ -175,6 +176,17 @@ export function PlanUsageView({ view, card }: { view: View; card: Card }) {
       )}
 
       <p className="pu-quiet">Source: Reported by Claude Code.</p>
+
+      {data?.complimentary && (
+        <div className="pu-complimentary">
+          <p>
+            <strong>{data.complimentary.programLabel}</strong>
+            {data.complimentary.personalNonTransferable && ' · Personal, non-transferable'}
+          </p>
+          <p>{complimentaryExpiryWords(data.complimentary, card.now())}</p>
+          <p className="pu-quiet">{COMPLIMENTARY_NOTE}</p>
+        </div>
+      )}
 
       {data?.enabled && data.setup !== null && (
         <details className="pu-setup" open={view.setupOpen === true} onToggle={(e) => card.unfold(e.currentTarget.open)}>

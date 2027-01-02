@@ -644,3 +644,123 @@ async fn only_the_owner_can_ask_or_switch() {
     let (st, _) = call(&bare, "GET", "/plan-usage", ROOT, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[test]
+fn report_without_complimentary_keeps_existing_shape() {
+    let dir = on();
+    feed(dir.path(), &limits(&[("five_hour", window(25, NOW + 600))]), NOW);
+    let body = status(dir.path(), &Utc, NOW);
+    assert!(body.get("complimentary").is_none(), "{body}");
+    assert_eq!(body["windows"][0]["used"]["value"], 25.0);
+}
+
+#[test]
+fn valid_complimentary_surfaces_metadata_and_expiry() {
+    let dir = on();
+    let write_report = |label: &str, personal: bool, expires_at: i64| {
+        let report = json!({
+            "version": 1,
+            "five_hour": { "used": 10.0, "resets_at": NOW + 600, "at": NOW },
+            "complimentary": {
+                "program_label": label,
+                "personal_non_transferable": personal,
+                "expires_at": expires_at,
+            },
+        });
+        std::fs::write(dir.path().join(REPORT), report.to_string()).unwrap();
+    };
+
+    let future = NOW + 5 * 86_400;
+    write_report("  Partner Promo  ", true, future);
+    let body = status(dir.path(), &Utc, NOW);
+    assert_eq!(
+        body["complimentary"],
+        json!({
+            "program_label": "Partner Promo",
+            "personal_non_transferable": true,
+            "expires_at": future,
+            "expires_at_iso": rfc3339(future),
+            "expired": false,
+        })
+    );
+
+    write_report("Early Access", false, NOW);
+    let at_boundary = status(dir.path(), &Utc, NOW);
+    assert_eq!(at_boundary["complimentary"]["expired"], json!(true));
+    assert_eq!(at_boundary["complimentary"]["personal_non_transferable"], json!(false));
+
+    write_report("Early Access", true, NOW - 1);
+    let past = status(dir.path(), &Utc, NOW);
+    assert_eq!(past["complimentary"]["expired"], json!(true));
+    assert_eq!(past["complimentary"]["expires_at_iso"], json!(rfc3339(NOW - 1)));
+}
+
+#[test]
+fn invalid_complimentary_metadata_fails_closed() {
+    let dir = on();
+    let path = dir.path().join(REPORT);
+    let over_limit = "a".repeat(81);
+    let invalid_cases = [
+        json!({ "program_label": "", "personal_non_transferable": true, "expires_at": NOW + 60 }),
+        json!({ "program_label": "   ", "personal_non_transferable": true, "expires_at": NOW + 60 }),
+        json!({ "program_label": "promo\nline", "personal_non_transferable": true, "expires_at": NOW + 60 }),
+        json!({ "program_label": "promo\u{0000}x", "personal_non_transferable": true, "expires_at": NOW + 60 }),
+        json!({ "program_label": "promo\u{200b}x", "personal_non_transferable": true, "expires_at": NOW + 60 }),
+        json!({ "program_label": "promo\u{202e}x", "personal_non_transferable": true, "expires_at": NOW + 60 }),
+        json!({ "program_label": over_limit, "personal_non_transferable": true, "expires_at": NOW + 60 }),
+        json!({ "program_label": "Valid", "personal_non_transferable": true, "expires_at": 0 }),
+        json!({ "program_label": "Valid", "personal_non_transferable": true, "expires_at": -100 }),
+        json!({ "program_label": "Valid", "personal_non_transferable": true, "expires_at": NOW + 60, "extra": 1 }),
+    ];
+    for case in invalid_cases {
+        let report = json!({
+            "version": 1,
+            "five_hour": { "used": 10.0, "resets_at": NOW + 600, "at": NOW },
+            "complimentary": case,
+        });
+        std::fs::write(&path, report.to_string()).unwrap();
+        assert_eq!(load(dir.path()).is_none(), true, "{case}");
+        let body = status(dir.path(), &Utc, NOW);
+        assert!(body.get("complimentary").is_none(), "{case}");
+        assert_eq!(shown(dir.path(), "five_hour", NOW), None, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn route_surfaces_complimentary_only_when_present() {
+    let e = env();
+    set_enabled(e.dir.path(), true).unwrap();
+    let now = Utc::now().timestamp();
+    let plain = json!({
+        "version": 1,
+        "five_hour": { "used": 15.0, "resets_at": now + 600, "at": now },
+    });
+    std::fs::write(e.dir.path().join(REPORT), plain.to_string()).unwrap();
+    let (st, without) = call(&e.app, "GET", "/api/plan-usage", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(without.get("complimentary").is_none());
+
+    let expires = now + 86_400;
+    let with_promo = json!({
+        "version": 1,
+        "five_hour": { "used": 15.0, "resets_at": now + 600, "at": now },
+        "complimentary": {
+            "program_label": "Community Grant",
+            "personal_non_transferable": true,
+            "expires_at": expires,
+        },
+    });
+    std::fs::write(e.dir.path().join(REPORT), with_promo.to_string()).unwrap();
+    let (st, with) = call(&e.app, "GET", "/api/plan-usage", ROOT, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        with["complimentary"],
+        json!({
+            "program_label": "Community Grant",
+            "personal_non_transferable": true,
+            "expires_at": expires,
+            "expires_at_iso": rfc3339(expires),
+            "expired": false,
+        })
+    );
+}

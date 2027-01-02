@@ -32,6 +32,14 @@ export interface Setup {
   terms: Term[];
 }
 
+export interface ComplimentaryTier {
+  programLabel: string;
+  personalNonTransferable: boolean;
+  expiresAt: number;
+  expiresAtIso: string | null;
+  expired: boolean;
+}
+
 export interface Status {
   enabled: boolean;
   available: boolean;
@@ -41,9 +49,11 @@ export interface Status {
   windows: PlanWindow[];
   /** `null`: the gateway gave none. */
   setup: Setup | typeof UNREADABLE | null;
+  complimentary: ComplimentaryTier | null;
 }
 
 const LONGEST = 400;
+const LONGEST_PROGRAM_LABEL = 80;
 const LONGEST_COPIED = 4000;
 const MOST = 10;
 
@@ -117,6 +127,31 @@ function parseWindow(all: unknown[], span: (typeof SPANS)[number], now: number |
   return { key: span.key, text: bounded(w.text), stale: w.stale, age };
 }
 
+/** Strict parser: any malformed complimentary object is ignored as `null`. */
+export function parseComplimentary(v: unknown): ComplimentaryTier | null {
+  const c = record(v);
+  if (!c) return null;
+  if (typeof c.program_label !== 'string') return null;
+  if (c.program_label.replace(HIDDEN, '') !== c.program_label) return null;
+  const programLabel = c.program_label.trim();
+  if (programLabel === '' || [...programLabel].length > LONGEST_PROGRAM_LABEL) return null;
+  if (typeof c.personal_non_transferable !== 'boolean') return null;
+  if (typeof c.expires_at !== 'number' || !Number.isInteger(c.expires_at) || c.expires_at <= 0) return null;
+  if (typeof c.expired !== 'boolean') return null;
+  let expiresAtIso: string | null = null;
+  if (c.expires_at_iso !== undefined && c.expires_at_iso !== null) {
+    if (typeof c.expires_at_iso !== 'string' || moment(c.expires_at_iso) === null) return null;
+    expiresAtIso = c.expires_at_iso;
+  }
+  return {
+    programLabel,
+    personalNonTransferable: c.personal_non_transferable,
+    expiresAt: c.expires_at,
+    expiresAtIso,
+    expired: c.expired,
+  };
+}
+
 /** `null` when the answer cannot be understood at all. */
 export function parseStatus(v: unknown): Status | null {
   const s = record(v);
@@ -133,7 +168,15 @@ export function parseStatus(v: unknown): Status | null {
     reported: typeof s.reported_at === 'string',
     windows: SPANS.map((span) => parseWindow(windows, span, now)),
     setup: parseSetup(s.setup),
+    complimentary: parseComplimentary(s.complimentary),
   };
+}
+
+export function complimentaryExpiryWords(tier: ComplimentaryTier, nowMs: number = Date.now()): string {
+  const date = new Date(tier.expiresAt * 1000).toISOString().slice(0, 10);
+  if (tier.expired) return `Expired ${date}`;
+  const daysLeft = Math.max(0, Math.ceil((tier.expiresAt * 1000 - nowMs) / 86_400_000));
+  return `Expires ${date} (${daysLeft} day${daysLeft === 1 ? '' : 's'} left)`;
 }
 
 export function ageWords(seconds: number): string {
