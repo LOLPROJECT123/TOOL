@@ -25,10 +25,8 @@ class HarnessStatusWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray,
     ) {
-        val views = buildRemoteViews(context)
-        for (appWidgetId in appWidgetIds) {
-            appWidgetManager.updateAppWidget(appWidgetId, views)
-        }
+        if (appWidgetIds.isEmpty()) return
+        appWidgetManager.updateAppWidget(appWidgetIds, buildRemoteViews(context))
     }
 
     companion object {
@@ -60,7 +58,7 @@ class HarnessStatusWidgetProvider : AppWidgetProvider() {
             return views
         }
 
-        fun buildExplicitLaunchPendingIntent(
+        private fun buildExplicitLaunchPendingIntent(
             context: Context,
             requestCode: Int,
             uriString: String,
