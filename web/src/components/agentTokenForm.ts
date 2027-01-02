@@ -47,6 +47,11 @@ export const AGENT_CAPABILITIES = [
     label: 'Pull request fixes',
     description: 'Read pull request fixes you approved for it, and report back.',
   },
+  {
+    id: 'agents.team',
+    label: 'Team messages',
+    description: 'See the other agents of this chat and exchange short messages with them.',
+  },
 ] as const;
 
 export type AgentCapId = (typeof AGENT_CAPABILITIES)[number]['id'];

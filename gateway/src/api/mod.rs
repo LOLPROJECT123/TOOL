@@ -124,6 +124,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::egress::cred_proxy::routes())
         // PR feedback router (#38): owner only, drafts only.
         .merge(crate::pr_feedback::routes())
+        // Messages between the agents of one chat (#33).
+        .merge(crate::agents::team::routes())
         // Phone approvals and inbox lanes (#45, #54).
         .merge(phone::routes())
         // Spend caps, price rows, utility slots, Pareto suggestion (#71).

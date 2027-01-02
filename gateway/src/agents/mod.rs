@@ -7,6 +7,7 @@ pub mod run_manager;
 pub mod runs;
 pub mod sandbox_launcher;
 pub mod sessions;
+pub mod team;
 
 #[cfg(test)]
 mod external_registry_tests;

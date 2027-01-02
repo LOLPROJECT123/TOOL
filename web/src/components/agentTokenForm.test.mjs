@@ -19,6 +19,7 @@ const EXPECTED_CAPS = [
   'egress.proxy',
   'agents.delegate',
   'pr.requests',
+  'agents.team',
 ];
 
 const ALLOWED_KEYS = new Set([
@@ -32,7 +33,7 @@ const ALLOWED_KEYS = new Set([
 ]);
 
 describe('agentTokenForm', () => {
-  it('exposes all 8 gateway capabilities with labels and descriptions', () => {
+  it('exposes all 9 gateway capabilities with labels and descriptions', () => {
     assert.deepEqual(
       AGENT_CAPABILITIES.map((c) => c.id),
       EXPECTED_CAPS,
