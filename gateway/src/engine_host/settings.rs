@@ -7,7 +7,7 @@
 //! are never returned for a file with another.
 
 use super::program::{self, FlashAttention, KvType, StartRequest};
-use super::{audit, model_id_of, refuse, Refusal};
+use super::{audit, model_id_of, refuse, vision, Refusal};
 use crate::api::AppState;
 use crate::db::model_files::ModelFileRecord;
 use crate::db::Database;
@@ -48,6 +48,15 @@ pub(super) const FILE_CHANGED: &str =
 pub(super) struct Save {
     sha256: String,
     settings: Saved,
+    /// SHA-256 of the vision file to start with; `null` is none. Left out: what
+    /// is saved about it stays.
+    #[serde(default, deserialize_with = "sent")]
+    vision: Option<Option<String>>,
+}
+
+/// A field that was sent, also as `null`.
+fn sent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 /// What a removal sends: the file it was asked for.
@@ -74,6 +83,10 @@ pub(crate) struct Saved {
     pub top_p: Option<f64>,
     pub min_p: Option<f64>,
     pub repeat_penalty: Option<f64>,
+    /// The vision file a measurement ran with. Not one of the saved load
+    /// settings, whose vision file has a column of its own: a save drops it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_sha256: Option<String>,
 }
 
 impl Saved {
@@ -92,6 +105,7 @@ impl Saved {
         r.top_p = r.top_p.or(self.top_p);
         r.min_p = r.min_p.or(self.min_p);
         r.repeat_penalty = r.repeat_penalty.or(self.repeat_penalty);
+        r.vision_sha256 = r.vision_sha256.take().or_else(|| self.vision_sha256.clone());
     }
 
     /// The same ranges and rules as a start.
@@ -118,9 +132,19 @@ pub(crate) fn migrate(conn: &Connection) -> anyhow::Result<()> {
         "CREATE TABLE IF NOT EXISTS engine_model_settings (
             model_sha256 TEXT PRIMARY KEY,
             settings TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            vision_sha256 TEXT
         );",
     )?;
+    // A table from before vision files.
+    let has: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('engine_model_settings') WHERE name = 'vision_sha256'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has == 0 {
+        conn.execute_batch("ALTER TABLE engine_model_settings ADD COLUMN vision_sha256 TEXT;")?;
+    }
     Ok(())
 }
 
@@ -143,15 +167,31 @@ fn load(db: &Database, sha256: &str) -> anyhow::Result<Option<Saved>> {
     .transpose()
 }
 
-fn store(db: &Database, sha256: &str, saved: &Saved) -> anyhow::Result<()> {
+/// `vision` `None`: what is saved about the vision file stays.
+fn store(db: &Database, sha256: &str, saved: &Saved, vision: Option<Option<&str>>) -> anyhow::Result<()> {
     let text = serde_json::to_string(saved)?;
     db.with_conn(|c| {
         c.execute(
-            "INSERT INTO engine_model_settings (model_sha256, settings, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(model_sha256) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
-            params![sha256, text, chrono::Utc::now().to_rfc3339()],
+            "INSERT INTO engine_model_settings (model_sha256, settings, updated_at, vision_sha256)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(model_sha256) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at,
+             vision_sha256 = CASE WHEN ?5 THEN excluded.vision_sha256 ELSE vision_sha256 END",
+            params![sha256, text, chrono::Utc::now().to_rfc3339(), vision.flatten(), vision.is_some()],
         )?;
         Ok(())
+    })
+}
+
+/// The vision file saved for this model file, by its SHA-256.
+fn saved_vision(db: &Database, sha256: &str) -> anyhow::Result<Option<String>> {
+    db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT vision_sha256 FROM engine_model_settings WHERE model_sha256 = ?1",
+            params![sha256],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
     })
 }
 
@@ -201,6 +241,7 @@ fn view(db: &Database, record: &ModelFileRecord) -> anyhow::Result<Value> {
     Ok(json!({
         "sha256": record.sha256,
         "saved": saved,
+        "saved_vision": saved_vision(db, &record.sha256)?,
         "file_context": file_context,
         "default_cache_ram_mib": DEFAULT_CACHE_RAM_MIB,
         "effective": {
@@ -258,9 +299,11 @@ pub(super) async fn put_handler(
     UrlPath(model): UrlPath<String>,
     body: Result<Json<Save>, JsonRejection>,
 ) -> Response {
-    let Ok(Json(Save { sha256, settings: saved })) = body else {
+    let Ok(Json(Save { sha256, settings: mut saved, vision: wanted })) = body else {
         return json_error(StatusCode::BAD_REQUEST, UNREADABLE);
     };
+    // "Use B" sends what B ran with; the saved vision choice is not changed by it.
+    saved.vision_sha256 = None;
     if let Err(why) = saved.check() {
         return json_error(StatusCode::BAD_REQUEST, &why);
     }
@@ -272,7 +315,16 @@ pub(super) async fn put_handler(
         if record.sha256 != sha256 {
             return Err(refuse(StatusCode::CONFLICT, FILE_CHANGED));
         }
-        store(db, &record.sha256, &saved).map_err(not_stored)?;
+        // A new choice is a file that can be used now. The one already saved
+        // may be sent again, so the rest can still be saved when it is gone.
+        if let Some(Some(file)) = &wanted {
+            if saved_vision(db, &record.sha256).map_err(not_stored)?.as_ref() != Some(file) {
+                let records = db.list_model_files().map_err(not_stored)?;
+                vision::pick(&records, Path::new(&record.path), file)?;
+            }
+        }
+        let wanted = wanted.as_ref().map(Option::as_deref);
+        store(db, &record.sha256, &saved, wanted).map_err(not_stored)?;
         audit(db, &actor, "save_settings", None, "ok", "");
         view(db, record).map_err(not_stored)
     })

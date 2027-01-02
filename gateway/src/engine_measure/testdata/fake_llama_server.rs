@@ -23,6 +23,7 @@ const HELP: &str = "
 --metrics
 --offline
 --api-key KEY (env: LLAMA_API_KEY)
+-mm, --mmproj FILE
 ";
 
 /// What one run of the server knows.

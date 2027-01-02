@@ -192,14 +192,58 @@ export interface Stored {
   /** Of the file as it was opened; sent back with every change and start. */
   sha256: string;
   saved: Settings | null;
+  /** SHA-256 of the saved vision file; null: none. */
+  saved_vision?: string | null;
   file_context: number | null;
   default_cache_ram_mib: number;
+}
+
+/** A vision file recorded beside a model file, as the gateway offers it. */
+export interface VisionFile {
+  sha256: string;
+  name: string;
+  size: number;
+  status: string;
+  usable: boolean;
+}
+
+export const fileSize = (bytes: number) =>
+  bytes >= 1024 ** 3
+    ? `${(bytes / 1024 ** 3).toFixed(1)} GiB`
+    : bytes >= 1024 ** 2
+      ? `${Math.round(bytes / 1024 ** 2)} MiB`
+      : `${bytes} bytes`;
+
+export const VISION_GONE = 'The saved vision file is not beside this model';
+
+export const NO_PICTURES_IN_CHAT = "TOOL's chats can't send pictures yet; for now only Check this model uses it.";
+
+/** The picked vision file by name; empty: off. */
+export const visionName = (sha: string, files: VisionFile[]) =>
+  sha === '' ? 'Off' : (files.find((f) => f.sha256 === sha)?.name ?? VISION_GONE);
+
+/** What saving would change about the vision file; null: nothing. */
+export function visionChange(saved: string, next: string, files: VisionFile[]): string | null {
+  if (saved === next) return null;
+  return `Vision file: ${visionName(saved, files)} -> ${visionName(next, files)}`;
+}
+
+/**
+ * Pictures, by what the running server reports. `reported` is `null` when it
+ * says nothing about them.
+ */
+export function picturesText(file: string, reported: boolean | null | undefined): string {
+  if (reported === true) return `Pictures: on, ${file}`;
+  const no = reported === false ? ': the server reports that it takes no pictures' : '';
+  return `Pictures: asked for (${file}), not confirmed${no}`;
 }
 
 export interface ModelSettings {
   /** The model file picked; empty: none. */
   model: string;
   typed: SettingsForm;
+  /** SHA-256 of the vision file picked; empty: none. */
+  vision: string;
   stored: Stored | null;
   /** What is saved cannot be used and can only be removed. */
   unusable: boolean;
@@ -229,7 +273,7 @@ type Send = (url: string, init: RequestInit) => Promise<Response>;
 
 /** The picked model, its fields and what is saved for it. */
 export function modelSettingsStore(send: Send = (url, init) => fetch(url, init), waitMs = SETTINGS_WAIT_MS) {
-  const closed = { typed: EMPTY_SETTINGS, stored: null, unusable: false, readFailed: false };
+  const closed = { typed: EMPTY_SETTINGS, vision: '', stored: null, unusable: false, readFailed: false };
   let view: ModelSettings = { model: '', ...closed, saving: [], error: '' };
   const listeners = new Set<() => void>();
   const set = (next: Partial<ModelSettings>) => {
@@ -244,7 +288,13 @@ export function modelSettingsStore(send: Send = (url, init) => fetch(url, init),
       signal: AbortSignal.timeout(waitMs),
     });
   const show = (model: string, answer: Omit<Stored, 'model'>) =>
-    set({ stored: { ...answer, model }, typed: toForm(answer.saved), unusable: false, readFailed: false });
+    set({
+      stored: { ...answer, model },
+      typed: toForm(answer.saved),
+      vision: answer.saved_vision ?? '',
+      unusable: false,
+      readFailed: false,
+    });
 
   // Only the answer to the latest read counts.
   let reads = 0;
@@ -275,10 +325,10 @@ export function modelSettingsStore(send: Send = (url, init) => fetch(url, init),
   };
 
   const change = async (method: 'PUT' | 'DELETE') => {
-    const { model, stored, typed, unusable } = view;
+    const { model, stored, typed, vision, unusable } = view;
     if (!model || view.saving.includes(model) || (method === 'PUT' && !stored)) return;
     const seen = stored && !unusable ? { sha256: stored.sha256 } : undefined;
-    const body = method === 'PUT' ? { ...seen, settings: toSettings(typed) } : seen;
+    const body = method === 'PUT' ? { ...seen, settings: toSettings(typed), vision: vision || null } : seen;
     set({ saving: [...view.saving, model], error: '' });
     const done = () => set({ saving: view.saving.filter((m) => m !== model) });
     try {
@@ -318,6 +368,7 @@ export function modelSettingsStore(send: Send = (url, init) => fetch(url, init),
     },
     retry: () => (view.model ? read(view.model) : Promise.resolve()),
     type: (key: keyof SettingsForm, value: string) => set({ typed: { ...view.typed, [key]: value } }),
+    pickVision: (vision: string) => set({ vision }),
     save: () => change('PUT'),
     remove: () => change('DELETE'),
     refused,

@@ -246,6 +246,12 @@ impl Ctx {
         self.step("Restarting the server with the changed setting");
         self.progress.swapped.store(true, SeqCst);
         if let Err(why) = self.swap(req).await? {
+            // The count moves with a stop: refused before one, the old server
+            // still runs and there is nothing to go back from.
+            if self.progress.count.load(SeqCst) == self.plan.count {
+                self.progress.swapped.store(false, SeqCst);
+                return Err(self.told(Halt::Failed(format!("The comparison was not made and nothing was stopped: {why}"))));
+            }
             // Told as someone else's act if that is what refused it.
             return Err(self.told(Halt::Failed(format!("The server did not start with the changed setting: {why}"))));
         }
@@ -268,6 +274,7 @@ impl Ctx {
             return (true, LEFT_ALONE.into());
         }
         self.step("Going back to your old settings");
+        let before = self.progress.count.load(SeqCst);
         let gone_back = match self.swap(self.plan.old.clone()).await {
             Ok(Ok(())) => self.ready(None).await.map(|_| ()),
             Ok(Err(why)) => Err(Halt::Failed(why)),
@@ -284,7 +291,12 @@ impl Ctx {
                     Halt::Failed(why) => why,
                     Halt::Cancelled => "It was cancelled.".into(),
                 };
-                (false, not_back(&why))
+                let mut note = not_back(&why);
+                // Refused before a stop, so B's server is the one still there.
+                if self.progress.count.load(SeqCst) == before && engine_host::running(self.host()).is_some() {
+                    note.push_str(" It still runs with the changed setting.");
+                }
+                (false, note)
             }
         }
     }

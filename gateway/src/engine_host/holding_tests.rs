@@ -21,6 +21,7 @@ fn a_stopped_server_holds_its_file_until_the_process_has_ended() {
             settings: StartRequest { model_id: "the-file".into(), ..Default::default() },
             cache_ram_mib: None,
             file_sha256: String::new(),
+            vision: None,
         });
         inner.phase = Phase::Stopped;
         inner.busy = 1;

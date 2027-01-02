@@ -320,6 +320,10 @@ pub struct StartRequest {
     /// hash is not started. Not passed to the program.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// SHA-256 of the vision file beside the model file. `None`: the server is
+    /// not given one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_sha256: Option<String>,
 }
 
 pub const CONTEXT_RANGE: std::ops::RangeInclusive<u32> = 256..=1_048_576;
@@ -472,6 +476,16 @@ pub(super) fn arguments(
         args.push("--metrics".into());
     }
     Ok(Arguments { args, metrics, cache_ram_mib })
+}
+
+/// The arguments that give the server its vision file.
+pub(super) fn vision_arguments(help: &Help, file: &str) -> Result<[String; 2], String> {
+    if !help.has("--mmproj") {
+        return Err("This llama-server does not list --mmproj in its help, so TOOL will not start it with a vision \
+                    file. Update llama.cpp, or set the vision file to Off."
+            .to_string());
+    }
+    Ok(["--mmproj".to_string(), file.to_string()])
 }
 
 #[cfg(test)]

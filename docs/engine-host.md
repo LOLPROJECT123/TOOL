@@ -13,6 +13,8 @@ Models screen, for the owner only.
   right before the start. A changed or quarantined file is refused. Models
   split over several files are not supported yet.
 * **Settings:** see the table. There is no free-text field for arguments.
+* **Vision file** (optional): lets the model take pictures. TOOL's chats can't
+  send pictures yet; for now only Check this model uses it. See below.
 
 | Setting | Values | When not set | llama.cpp flag |
 |---|---|---|---|
@@ -52,6 +54,41 @@ A flag is used only when the program's `--help` names it:
 llama.cpp's own default for the prompt cache is 8192 MiB. The cache is RAM used
 besides the model and its context. The model picker's memory figures do not
 include it yet.
+
+## Vision file
+
+llama-server needs a second file, usually named `mmproj…gguf`, for a model to
+take pictures. TOOL's chats can't send pictures yet; for now only Check this
+model uses it.
+
+The page offers the ones TOOL has recorded in the model file's own folder (a
+`.gguf` with `mmproj` in its name), each with its name and size. It is **off**
+until you pick one. TOOL records a file when its model scan finds it (at start
+and on Rescan): in TOOL's models folder, `~/models`, LM Studio's models, the
+Hugging Face cache and the folders in `HARNESS_MODEL_DIRS`. So put the vision
+file beside the model file and rescan. The llama.cpp panel is not on the phone
+page.
+
+* The picked file is checked like the model file (hashed and scanned right
+  before the start) and passed with `--mmproj`. If it is gone, changed,
+  quarantined or somewhere else, or if the program's help does not list
+  `--mmproj`, nothing is started.
+* A start that fails with a vision file says so. TOOL does not start the server
+  again without it.
+* "Save for this model" keeps the choice with the other settings, by the file's
+  SHA-256. Restart, and a measurement that restarts the server, keep it. "Use
+  B" on the measurement keeps the saved choice. The model picker starts without
+  one.
+* While the server is starting or ready, the page says "Pictures: on" only if
+  the server's `/props` answer says `modalities.vision` is true. Otherwise it
+  says "asked for, not confirmed", and "not known" while the status can't be
+  read.
+* The model picker's memory estimate counts the largest vision file beside a
+  model, whether or not you pick one. This panel makes no estimate.
+
+The flag and the `modalities.vision` field are as llama.cpp's server names them;
+they were tested with a stand-in program only, not with a real llama-server or
+vision model.
 
 ## Saved settings
 
@@ -110,4 +147,4 @@ uses what you type, or the model's own setting.
   report nothing for this server. To time it, use "Measure this model" (see
   engine-measure.md).
 * No downloads here, no presets, automatic tuning, several models at once, embeddings,
-  vision, or control of Ollama or LM Studio. LM Studio is never bundled.
+  or control of Ollama or LM Studio. LM Studio is never bundled.
