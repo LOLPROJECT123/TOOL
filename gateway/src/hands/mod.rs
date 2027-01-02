@@ -84,6 +84,7 @@ async fn status(_owner: OwnerOnly) -> Json<Value> {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TraceReportQuery {
     session_id: Option<String>,
 }
@@ -91,8 +92,22 @@ struct TraceReportQuery {
 async fn trace_report_route(
     _owner: OwnerOnly,
     State(state): State<crate::api::AppState>,
-    Query(query): Query<TraceReportQuery>,
+    request: axum::http::Request<axum::body::Body>,
 ) -> (StatusCode, Json<Value>) {
+    let query = match Query::<TraceReportQuery>::try_from_uri(request.uri()) {
+        Ok(Query(q)) => q,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "available": false,
+                    "state": "off",
+                    "why": NOT_BUILT,
+                    "error": "Invalid trace report query parameters.",
+                })),
+            );
+        }
+    };
     let db_path = state.config.data_dir.join(record_db::RECORD_DB_FILE);
     match record_db::read_trace_report(&db_path, query.session_id.as_deref()) {
         Ok(report) => (
@@ -110,17 +125,20 @@ async fn trace_report_route(
                 "available": false,
                 "state": "off",
                 "why": NOT_BUILT,
-                "error": trace_report::ReportError::EmptySessionId.to_string(),
+                "error": "Invalid session_id.",
             })),
         ),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "available": false,
-                "state": "off",
-                "why": NOT_BUILT,
-                "error": err.to_string(),
-            })),
-        ),
+        Err(err) => {
+            tracing::warn!(error = %err, "hands trace-report failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "available": false,
+                    "state": "off",
+                    "why": NOT_BUILT,
+                    "error": "Failed to read hands trace report.",
+                })),
+            )
+        }
     }
 }

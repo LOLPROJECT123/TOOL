@@ -181,9 +181,9 @@ async fn trace_report_route_is_owner_only_read_only_and_deterministic() {
     verify_report(&empty_report).unwrap();
     assert!(!db_path.exists(), "GET /hands/trace-report must not create hands.db");
 
-    // Invalid session_id query param -> 400 Bad Request, available == false.
+    // Unknown query param -> JSON 400 with available == false.
     let req = Request::builder()
-        .uri("/api/hands/trace-report?session_id=%20")
+        .uri("/api/hands/trace-report?unexpected=1")
         .header("host", "127.0.0.1:7700")
         .header("authorization", format!("Bearer {ROOT}"))
         .body(Body::empty())
@@ -193,6 +193,32 @@ async fn trace_report_route_is_owner_only_read_only_and_deterministic() {
     let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["available"], serde_json::json!(false));
+    assert_eq!(body["error"], serde_json::json!("Invalid trace report query parameters."));
+
+    // Invalid session_id query params -> JSON 400 with available == false.
+    let too_long = "a".repeat(129);
+    for bad_uri in [
+        "/api/hands/trace-report?session_id=%20".to_string(),
+        "/api/hands/trace-report?session_id=../x".to_string(),
+        "/api/hands/trace-report?session_id=..%2Fx".to_string(),
+        "/api/hands/trace-report?session_id=a%5Cb".to_string(),
+        "/api/hands/trace-report?session_id=a%00b".to_string(),
+        "/api/hands/trace-report?session_id=a%E2%80%8Bb".to_string(),
+        format!("/api/hands/trace-report?session_id={too_long}"),
+    ] {
+        let req = Request::builder()
+            .uri(&bad_uri)
+            .header("host", "127.0.0.1:7700")
+            .header("authorization", format!("Bearer {ROOT}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["available"], serde_json::json!(false));
+        assert_eq!(body["error"], serde_json::json!("Invalid session_id."));
+    }
 
     // Persist real rows in hands.db and confirm deterministic canonical SHA-256.
     let session = Uuid::new_v4();

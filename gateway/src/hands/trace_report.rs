@@ -128,7 +128,16 @@ impl fmt::Display for ReportError {
 impl std::error::Error for ReportError {}
 
 pub(in crate::hands) fn is_valid_session_id(session_id: &str) -> bool {
-    !session_id.is_empty() && session_id.trim() == session_id
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id.trim() == session_id
+        && !session_id.contains("..")
+        && session_id.chars().all(|c| {
+            !c.is_control()
+                && !crate::pr_feedback::classify::is_hidden(c)
+                && c != '/'
+                && c != '\\'
+        })
 }
 
 /// Strict allowlist of the 13 non-password `Kind` strings from `record_db::kind_word`.
