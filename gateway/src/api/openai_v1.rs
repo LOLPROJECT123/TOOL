@@ -739,6 +739,10 @@ async fn v1_call(
             if ignored_more > 0 {
                 telemetry["ignored_fields_more"] = json!(ignored_more);
             }
+            // The provider gave no count: `usage` holds TOOL's own.
+            if !gen_resp.metrics.usage_reported {
+                telemetry["tokens_estimated"] = Value::Bool(true);
+            }
             // The built-in diagnostic only echoes: no model wrote the reply.
             if gen_resp.provider_used == "local_builtin" {
                 telemetry["diagnostic"] = Value::Bool(true);
