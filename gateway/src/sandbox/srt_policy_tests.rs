@@ -211,3 +211,97 @@ fn srt_path_blocks_unsafe_paths() {
     let over_limit = "a".repeat(MAX_PATH_BYTES + 1);
     assert!(!is_path_allowed_for_srt(&over_limit));
 }
+
+#[test]
+fn srt_path_escape_matrix_matches_or_exceeds_resolve_confined_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path();
+
+    let hostile_vectors: &[&str] = &[
+        // traversal
+        "../etc/passwd",
+        "a/../../b",
+        "src/../main.rs",
+        "..",
+        "...",
+        // absolute / UNC / NT prefix
+        "/etc/passwd",
+        "\\Windows\\System32",
+        "\\\\server\\share",
+        "//server/share",
+        "\\??\\C:\\Windows",
+        // drive / ADS
+        "C:\\foo",
+        "note.txt:stream",
+        "a.txt:$DATA",
+        // Win32 reserved DOS device stems
+        "CON",
+        "NUL.txt",
+        "COM\u{00B9}",
+        "LPT1.log",
+        "CLOCK$",
+        "CONIN$",
+        "CONOUT$.txt",
+        // hidden Unicode
+        "a\u{200B}b",
+        "\u{202E}txt",
+        "src/\u{feff}.git",
+        // control characters
+        "a\0b",
+        "src/ma\nin.rs",
+        "src/ma\tin.rs",
+        // git metadata
+        ".git",
+        ".git/config",
+        "sub/.GIT/hooks/pre-commit",
+        "GIT~1",
+        "src/git~1/config",
+        // trailing dot / space
+        "dir./file",
+        "file ",
+        "src/foo.",
+        // wildcard / quotes
+        "a*b",
+        "src/?.rs",
+        "\"../secret\"",
+        "'/etc/passwd'",
+        // home expansion
+        "~",
+        "~/.ssh/id_rsa",
+    ];
+
+    let mut stricter_rejections = Vec::new();
+    for path in hostile_vectors {
+        let srt_allowed = is_path_allowed_for_srt(path);
+        let confined = super::resolve_confined_path(ws, path);
+
+        // Every hostile vector in the escape matrix must be rejected by srt_policy.
+        assert!(
+            !srt_allowed,
+            "is_path_allowed_for_srt unexpectedly allowed hostile vector {path:?} (resolve_confined_path: {confined:?})"
+        );
+
+        // If resolve_confined_path rejects a path, srt_policy must also reject it.
+        if confined.is_err() {
+            assert!(!srt_allowed, "parity breach for {path:?}");
+        } else {
+            // Intentionally stricter srt_policy rejection (e.g. syntactic guards on
+            // relative names like reserved DOS stems, wildcards, hidden Unicode,
+            // trailing dot/space, or `.git` segments that resolve_confined_path
+            // leaves to higher-level guards).
+            stricter_rejections.push(*path);
+        }
+    }
+
+    // Benign relative paths must be accepted by both guards.
+    for benign in ["src/main.rs", "docs/README.md", "web/src/App.tsx"] {
+        assert!(is_path_allowed_for_srt(benign), "srt rejected benign {benign:?}");
+        assert!(
+            super::resolve_confined_path(ws, benign).is_ok(),
+            "resolve_confined_path rejected benign {benign:?}"
+        );
+    }
+
+    // Keep track of intentionally stricter rejections without failing the test.
+    let _ = stricter_rejections;
+}

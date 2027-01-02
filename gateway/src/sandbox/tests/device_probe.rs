@@ -1147,6 +1147,12 @@ fn parity_for_tier_accepts_confined_native_backends() {
         assert_eq!(v["verdict"]["parity_ok"], true, "{v}");
         assert_eq!(v["verdict"]["blockers"].as_array().unwrap().len(), 0, "{v}");
         assert!(v["note"].as_str().unwrap().contains("never enabled"), "{v}");
+        let pg = &v["path_guard_self_check"];
+        assert_eq!(pg["path_guard_ok"], true, "{v}");
+        assert_eq!(pg["rejected_hostile_cases"], pg["total_hostile_cases"], "{v}");
+        assert_eq!(pg["allowed_benign_cases"], pg["total_benign_cases"], "{v}");
+        assert!(pg["total_hostile_cases"].as_u64().unwrap() > 0, "{v}");
+        assert!(pg["total_benign_cases"].as_u64().unwrap() > 0, "{v}");
     }
 }
 
@@ -1233,4 +1239,8 @@ async fn parity_route_returns_expected_shape_for_owner_and_forbids_others() {
     assert!(v["verdict"]["parity_ok"].is_boolean(), "{v}");
     assert!(v["verdict"]["blockers"].is_array(), "{v}");
     assert!(v["note"].is_string(), "{v}");
+    let pg = &v["path_guard_self_check"];
+    assert_eq!(pg["path_guard_ok"], true, "{v}");
+    assert_eq!(pg["rejected_hostile_cases"], pg["total_hostile_cases"], "{v}");
+    assert_eq!(pg["allowed_benign_cases"], pg["total_benign_cases"], "{v}");
 }
