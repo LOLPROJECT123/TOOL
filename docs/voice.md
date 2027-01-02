@@ -51,7 +51,8 @@ itself; you read it and press **Send**.
   have not seen is not sent. **Stop** still stops the reply.
 - A recording that waits (**Write it down** or **Try again**) stays while you
   press **Check again** after a set-up problem.
-- Leaving Home discards a recording. A hidden page or a call keeps it, unsent,
+- Leaving Home discards a recording, unless it is already being written down:
+  its text then goes into the draft. A hidden page or a call keeps it, unsent,
   as on the Voice screen. Signing out or pairing again discards it and any text
   not yet added.
 - One recording at a time: the Voice screen and the message box share the

@@ -1,20 +1,9 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
-//! Fail-closed voice provider license & offline policy gate, plus bounded
-//! cross-tab dictation draft buffer (refs #46).
-
-use std::fmt;
+//! Fail-closed voice provider license & offline policy gate (refs #46). It is a
+//! report only: nothing here stops an engine from running.
 
 use super::{VoiceProviderInfo, VoiceRole, VoiceSettings};
-
-/// Maximum number of characters allowed in a single dictation draft.
-pub const MAX_DICTATION_CHARS: usize = 8000;
-
-/// Maximum number of segments allowed in a single dictation draft.
-pub const MAX_SEGMENTS: usize = 128;
-
-/// Maximum number of characters allowed in a session identifier.
-pub const MAX_SESSION_ID_CHARS: usize = 128;
 
 const ALLOWED_LICENSES: &[&str] = &[
     "mit",
@@ -176,131 +165,6 @@ pub fn evaluate_voice_provider_gate(
         allowed,
         license_status,
         blockers,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftError {
-    TemporaryChatRefused,
-    EmptySessionId,
-    TooManySegments,
-    DraftTooLong,
-}
-
-impl fmt::Display for DraftError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DraftError::TemporaryChatRefused => {
-                write!(f, "dictation draft refused for temporary chat")
-            }
-            DraftError::EmptySessionId => write!(f, "session id must not be empty or contain hidden/control chars"),
-            DraftError::TooManySegments => write!(f, "dictation draft exceeded maximum segment count ({MAX_SEGMENTS})"),
-            DraftError::DraftTooLong => write!(f, "dictation draft exceeded maximum length ({MAX_DICTATION_CHARS} chars)"),
-        }
-    }
-}
-
-impl std::error::Error for DraftError {}
-
-/// Bounded cross-tab dictation draft buffer.
-#[derive(Debug, Clone)]
-pub struct DictationDraft {
-    session_id: String,
-    segments: Vec<String>,
-    total_chars: usize,
-}
-
-impl DictationDraft {
-    pub fn new(session_id: &str, is_temporary: bool) -> Result<Self, DraftError> {
-        if session_id
-            .chars()
-            .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
-        {
-            return Err(DraftError::EmptySessionId);
-        }
-        let trimmed = session_id.trim();
-        if trimmed.is_empty() || trimmed.chars().count() > MAX_SESSION_ID_CHARS {
-            return Err(DraftError::EmptySessionId);
-        }
-        let normalized = crate::pr_feedback::classify::normalize_for_match(trimmed);
-        if is_temporary || normalized == crate::temp_chat::LABEL {
-            return Err(DraftError::TemporaryChatRefused);
-        }
-        Ok(Self {
-            session_id: trimmed.to_string(),
-            segments: Vec::new(),
-            total_chars: 0,
-        })
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.session_id
-    }
-
-    pub fn append_segment(&mut self, text: &str) -> Result<usize, DraftError> {
-        let sep = if self.segments.is_empty() { 0 } else { 1 };
-        let remaining = MAX_DICTATION_CHARS.saturating_sub(self.total_chars.saturating_add(sep));
-        let mut cleaned = String::new();
-        let mut cleaned_chars = 0usize;
-        let mut pending_space = false;
-
-        for c in text.chars() {
-            if crate::pr_feedback::classify::is_hidden(c) {
-                continue;
-            }
-            if c.is_whitespace() {
-                if !cleaned.is_empty() {
-                    pending_space = true;
-                }
-                continue;
-            }
-            if c.is_control() {
-                continue;
-            }
-            let add = if pending_space { 2 } else { 1 };
-            if cleaned_chars.saturating_add(add) > remaining {
-                return Err(DraftError::DraftTooLong);
-            }
-            if pending_space {
-                cleaned.push(' ');
-                cleaned_chars += 1;
-                pending_space = false;
-            }
-            cleaned.push(c);
-            cleaned_chars += 1;
-        }
-
-        if cleaned.is_empty() {
-            return Ok(self.char_count());
-        }
-        if self.segments.len() >= MAX_SEGMENTS {
-            return Err(DraftError::TooManySegments);
-        }
-        let next_total = self.total_chars.saturating_add(sep).saturating_add(cleaned_chars);
-        if next_total > MAX_DICTATION_CHARS {
-            return Err(DraftError::DraftTooLong);
-        }
-        self.segments.push(cleaned);
-        self.total_chars = next_total;
-        Ok(self.total_chars)
-    }
-
-    pub fn redacted_export(&self) -> String {
-        let joined = self.segments.join(" ");
-        crate::images::redact_delimited_secrets(&joined)
-    }
-
-    pub fn segment_count(&self) -> usize {
-        self.segments.len()
-    }
-
-    pub fn char_count(&self) -> usize {
-        self.total_chars
-    }
-
-    pub fn clear(&mut self) {
-        self.segments.clear();
-        self.total_chars = 0;
     }
 }
 

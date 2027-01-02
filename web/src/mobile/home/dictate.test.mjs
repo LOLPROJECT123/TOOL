@@ -218,6 +218,56 @@ describe('dictating into the message box', () => {
     view.unmount();
   });
 
+  const leave = (view, active = false) => {
+    view.props.active = active;
+    view.props.render();
+    return view.settle();
+  };
+
+  it('keeps the text still being written down when Home is left, as a draft that takes no focus', async () => {
+    const answerIt = held();
+    const view = await open({ [POST]: () => answerIt.promise });
+    view.chat.prompt = 'Typed.';
+    await view.dictate();
+    await view.stop();
+    await leave(view);
+    answerIt.give({ text: 'Spoken.' });
+    await view.settle();
+    assert.equal(view.chat.prompt, 'Typed. Spoken.');
+    await leave(view, true);
+    assert.deepEqual(view.caret, []);
+    view.unmount();
+  });
+
+  it('offers text written down after Home was left, if another chat is open by then', async () => {
+    const answerIt = held();
+    const view = await open({ [POST]: () => answerIt.promise });
+    await view.dictate();
+    await view.stop();
+    await leave(view);
+    view.chat.id = 'b';
+    answerIt.give({ text: 'For the first one.' });
+    await view.settle();
+    const tree = await leave(view, true);
+    assert.equal(view.chat.prompt, '');
+    assert.match(words(tree), /For the first one\./);
+    assert.ok(has(tree, 'Add it here'));
+    view.unmount();
+  });
+
+  it('keeps a recording whose answer was lost while Home was away', async () => {
+    let fail;
+    const view = await open({ [POST]: () => new Promise((_, reject) => (fail = reject)) });
+    await view.dictate();
+    await view.stop();
+    await leave(view);
+    fail(new TypeError('lost'));
+    await view.settle();
+    const tree = await leave(view, true);
+    assert.match(words(tree), /kept for one more try/);
+    view.unmount();
+  });
+
   it('keeps a recording made while the page was hidden, unsent', async () => {
     const view = await open({ [POST]: () => ({ text: 'Sent by hand.' }) });
     await view.dictate();
