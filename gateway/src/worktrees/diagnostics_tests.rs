@@ -164,7 +164,9 @@ async fn tool_that_cannot_start_is_not_checked_and_python_is_isolated() {
     assert!(r.message.starts_with("Checked in the sandbox"), "{}", r.message);
 
     // TypeScript: the project's own compiler via node, never npx.
-    let ts = tempfile::tempdir().unwrap();
+    // The folder's name holds "npx", as a random one may by chance: only the
+    // name of a program or file counts, not the folders it is in.
+    let ts = tempfile::Builder::new().prefix("npx-").tempdir().unwrap();
     std::fs::write(ts.path().join("tsconfig.json"), "{}").unwrap();
     let bin = ts.path().join("node_modules").join("typescript").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -182,7 +184,8 @@ async fn tool_that_cannot_start_is_not_checked_and_python_is_isolated() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0][0], "node");
     assert!(seen[0][3].ends_with("tsc") && seen[0][4] == "--noEmit", "{:?}", seen[0]);
-    assert!(!seen.iter().flatten().any(|a| a.contains("npx")));
+    let is_npx = |a: &String| Path::new(a).file_stem().is_some_and(|name| name.eq_ignore_ascii_case("npx"));
+    assert!(!seen[0].iter().any(is_npx), "{:?}", seen[0]);
 }
 
 /// Real launch (Windows AppContainer). A project "compiler" tries to write
