@@ -305,6 +305,55 @@ async fn standard_error_is_still_capped_and_in_the_result() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_end_is_signalled_only_when_it_is_confirmed() {
+    limited(async {
+        for confirmed in [true, false] {
+            let (o, _input, _output) = connected(LONG);
+            let (mut started, over) = o.pipes.as_ref().unwrap().signals();
+            assert!(started.try_recv().is_err(), "signalled before anything was started");
+            let ends = take_ends(&o).unwrap().unwrap();
+            let (stdin, _stdin_end) = tokio::io::duplex(1024);
+            let (_stdout_end, stdout) = tokio::io::duplex(1024);
+            let mut carried = Carrying::start(&tokio::runtime::Handle::current(), ends, stdin, stdout);
+            started.await.expect("the launch was not signalled");
+            carried.ended(confirmed);
+            carried.finish(false);
+            assert_eq!(over.await.is_ok(), confirmed);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_program_that_ends_by_itself_is_signalled_as_ended() {
+    let Some(tier) = tier("a_program_that_ends_by_itself_is_signalled_as_ended") else { return };
+    limited(async {
+        let (_d, ws) = ws();
+        let (o, _input, _output) = connected(LONG);
+        let (started, over) = o.pipes.as_ref().unwrap().signals();
+        let out = finished(start(tier, ws, script("exit 0", "exit 0"), o)).await;
+        assert!(!out.timed_out && !out.cancelled, "{:?}", out);
+        started.await.expect("the launch was not signalled");
+        over.await.expect("the end was not signalled");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_run_sends_neither_signal() {
+    limited(async {
+        let (_d, ws) = ws();
+        let marker = ws.join("ran");
+        let (o, _input, _output) = connected(LONG);
+        let (started, over) = o.pipes.as_ref().unwrap().signals();
+        let r = start(SandboxTier::PolicyOnlyFallback, ws, mkdir(&marker), o).await.unwrap();
+        assert!(r.is_err(), "{:?}", r);
+        assert!(started.await.is_err() && over.await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn output_still_held_open_after_the_end_is_closed() {
     limited(async {
         let (mut holder, from) = tokio::io::duplex(1024);

@@ -1615,17 +1615,36 @@ pub(crate) struct Pipes(Arc<Mutex<Option<ProgramEnds>>>);
 pub(crate) struct ProgramEnds {
     input: tokio::io::DuplexStream,
     output: tokio::io::DuplexStream,
+    /// Sent once the sandboxed launch has begun; see `Pipes::signals`.
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Sent only when the end is confirmed.
+    over: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Pipes {
     /// The connection for `RunOptions::pipes`, then the caller's two ends:
     /// the one to write to and the one to read from.
-    // Used by tests only until the run manager's launcher, which comes next.
+    // Used by the launcher of the run manager, which nothing calls yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> (Self, tokio::io::DuplexStream, tokio::io::DuplexStream) {
         let (to_program, input) = tokio::io::duplex(PIPE_BYTES);
         let (output, from_program) = tokio::io::duplex(PIPE_BYTES);
-        (Self(Arc::new(Mutex::new(Some(ProgramEnds { input, output })))), to_program, from_program)
+        let ends = ProgramEnds { input, output, started: None, over: None };
+        (Self(Arc::new(Mutex::new(Some(ends)))), to_program, from_program)
+    }
+
+    /// Two signals of the run that takes this connection, to be asked for
+    /// before it. The first: the sandboxed launch has begun (not: the program
+    /// itself runs). The second: all of it has ended, as a sandboxed run
+    /// counts it. A signal that will not come is closed without being sent.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn signals(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Receiver<()>) {
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (over, end) = tokio::sync::oneshot::channel();
+        if let Some(ends) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            (ends.started, ends.over) = (Some(started), Some(over));
+        }
+        (start, end)
     }
 }
 
@@ -1646,6 +1665,8 @@ struct Carrying {
     output: tokio::task::JoinHandle<()>,
     /// `None` once the output task was told that the program ended by itself.
     ended: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Dropped unsent unless the end is confirmed.
+    over: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Carrying {
@@ -1655,10 +1676,28 @@ impl Carrying {
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
         let (ended, told) = tokio::sync::oneshot::channel();
+        // This says that the sandboxed launch has begun, not that the program
+        // itself runs: on Linux and macOS the process here is the sandbox's
+        // own launcher. On Windows it is the program's, in its job, with its
+        // first thread not resumed yet; one that cannot be resumed is ended
+        // and reported like any other.
+        if let Some(started) = ends.started {
+            let _ = started.send(());
+        }
         Self {
             input: runtime.spawn(carry_input(ends.input, stdin)),
             output: runtime.spawn(carry_output(stdout, ends.output, told)),
             ended: Some(ended),
+            over: ends.over,
+        }
+    }
+
+    /// Whether all of the run has ended, as a sandboxed run counts it.
+    fn ended(&mut self, confirmed: bool) {
+        if confirmed {
+            if let Some(over) = self.over.take() {
+                let _ = over.send(());
+            }
         }
     }
 
@@ -2409,7 +2448,8 @@ async fn run_isolated_inner(
     let mut _group = unix_group::KillGroupOnDrop(pid);
     let tail = opts.tail_or_new();
     // A connected run's output goes to the caller and is not kept.
-    let carried = pipes.and_then(|ends| {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut carried = pipes.and_then(|ends| {
         let (stdin, stdout) = child.stdin.take().zip(child.stdout.take())?;
         Some(Carrying::start(&tokio::runtime::Handle::current(), ends, stdin, stdout))
     });
@@ -2456,6 +2496,9 @@ async fn run_isolated_inner(
                 false
             }
         };
+        if let Some(carried) = carried.as_mut() {
+            carried.ended(gone);
+        }
         if gone {
             _group.0 = None;
             #[cfg(target_os = "linux")]

@@ -5,6 +5,7 @@ pub mod file_claims;
 pub mod model_gate;
 pub mod run_manager;
 pub mod runs;
+pub mod sandbox_launcher;
 pub mod sessions;
 
 #[cfg(test)]
