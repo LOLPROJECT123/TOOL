@@ -38,13 +38,17 @@ interface PolicyCheckResult {
 }
 
 function isPolicyCheckResult(d: unknown): d is PolicyCheckResult {
-  if (!d || typeof d !== 'object') return false;
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
   const o = d as Record<string, unknown>;
+  if (typeof o.name !== 'string') return false;
+  if (typeof o.version_no !== 'number') return false;
+  if (typeof o.target_provider !== 'string') return false;
+  if (typeof o.target_model !== 'string') return false;
   if (typeof o.allowed !== 'boolean') return false;
   if (typeof o.inferred_vendor !== 'string') return false;
   if (!Array.isArray(o.findings)) return false;
   return o.findings.every((item) => {
-    if (!item || typeof item !== 'object') return false;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
     const f = item as Record<string, unknown>;
     return (
       typeof f.code === 'string' &&
@@ -141,6 +145,8 @@ export function LoraAdaptersPanel() {
   const policyAbortRef = useRef<AbortController | null>(null);
 
   const selectedName = open?.name ?? '';
+  const selectedVersion = open?.version_no ?? -1;
+  const selectedManifestSha = open?.manifest_sha256 ?? '';
   useEffect(() => {
     policySeqRef.current += 1;
     policyAbortRef.current?.abort();
@@ -148,10 +154,11 @@ export function LoraAdaptersPanel() {
     setPolicyResult(null);
     setPolicyError('');
     setPolicyBusy(false);
-  }, [selectedName]);
+  }, [selectedName, selectedVersion, selectedManifestSha]);
 
   useEffect(() => {
     return () => {
+      policySeqRef.current += 1;
       policyAbortRef.current?.abort();
     };
   }, []);
@@ -193,7 +200,7 @@ export function LoraAdaptersPanel() {
       setPolicyResult(data);
     } catch (e) {
       if (seq !== policySeqRef.current) return;
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       setPolicyError(e instanceof Error ? e.message : String(e));
     } finally {
       if (seq === policySeqRef.current) {
@@ -418,14 +425,22 @@ export function LoraAdaptersPanel() {
             aria-label="Target provider"
             placeholder="Provider (e.g. ollama, anthropic)"
             value={policyProvider}
-            onChange={(e) => setPolicyProvider(e.target.value)}
+            onChange={(e) => {
+              setPolicyProvider(e.target.value);
+              setPolicyResult(null);
+              setPolicyError('');
+            }}
           />
           <input
             type="text"
             aria-label="Target model"
             placeholder="Model (e.g. qwen3, claude-sonnet-4)"
             value={policyModel}
-            onChange={(e) => setPolicyModel(e.target.value)}
+            onChange={(e) => {
+              setPolicyModel(e.target.value);
+              setPolicyResult(null);
+              setPolicyError('');
+            }}
           />
           <button className="btn sm" type="submit" disabled={policyBusy}>
             {policyBusy ? 'Checking…' : 'Check compatibility'}
@@ -440,7 +455,9 @@ export function LoraAdaptersPanel() {
               <strong style={policyResult.allowed ? undefined : danger}>
                 {policyResult.allowed ? 'Allowed' : 'Blocked'}
               </strong>{' '}
-              <span style={small}>Inferred vendor: {policyResult.inferred_vendor}</span>
+              <span style={small}>
+                Target: {policyResult.target_provider} / {policyResult.target_model} · Inferred vendor: {policyResult.inferred_vendor}
+              </span>
             </div>
             {policyResult.findings.length > 0 && (
               <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
