@@ -4,7 +4,7 @@
 
 use super::budget::{self, TrialUse};
 use super::grade::{answer_key, format_ok, grade, Outcome, MAX_REPLY_BYTES};
-use super::plan::{load_skill, privacy_refusal, Arm, Plan, Refused, Strategy};
+use super::plan::{load_skill, privacy_refusal, Arm, Plan, Refused, Strategy, Switch};
 use super::store::{self, Trial, MAX_EXCERPT_BYTES, TRIAL_FORMAT};
 use super::tasks::{self, Task};
 use super::Verifier;
@@ -95,12 +95,16 @@ fn request(plan: &Plan, arm: &Arm, content: &str, privacy_class: &str) -> Genera
         messages.push(ChatMessage { role: "system".into(), content: skill.text.clone() });
     }
     messages.push(user(content.to_string()));
+    let level = match arm.settings.tool_prompt {
+        Switch::On => EXPLANATION_LEVEL,
+        Switch::Off => crate::providers::no_tool_prompt_level(),
+    };
     GenerationRequest {
         provider: plan.provider.clone(),
         model_id: arm.model_id.clone(),
         endpoint: plan.endpoint.clone(),
         privacy_class: privacy_class.to_string(),
-        explanation_level: EXPLANATION_LEVEL.into(),
+        explanation_level: level.into(),
         messages,
         temperature: arm.settings.temperature,
         max_tokens: arm.settings.max_tokens,

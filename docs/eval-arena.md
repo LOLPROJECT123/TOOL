@@ -25,7 +25,8 @@ new suite or grader version.
 - Expected answers are never sent to the model or logged, and are not returned
   by the API while a run is going. A run in progress returns progress only, no
   reply text.
-- Every call carries the gateway's default system prompt, as well as the task.
+- Every call carries the gateway's default system prompt (TOOL's own
+  instructions), as well as the task, unless an arm switches it off.
   A skill is sent as its own system message, wrapped differently from chat.
 
 ## What can differ between A and B
@@ -34,6 +35,14 @@ One of: strategy, temperature, max output tokens (512 to 4096), one approved
 skill, or one registered llama.cpp LoRA adapter (the model you pick must be
 the adapter's base). Temperature cannot be compared for Claude or Gemini,
 because this app does not send one to them.
+
+Or TOOL's own instructions: choose **With and without TOOL's own
+instructions** and A is sent without them, B with them, to the same model with
+everything else the same. This measures TOOL's prompt on a model, not TOOL
+against another program. A skill's text and the task are sent in both. Some
+models' chat templates put in a default text of their own when no system
+message is sent; arm A then carries that one, and TOOL cannot see it. Runs
+from before this could be switched off sent the instructions in both arms.
 
 - **Vote** takes three replies and compares the parsed answers.
 - **Debate** is answer, critique, revise.
@@ -49,9 +58,9 @@ A and B trials alternate, and take turns going first.
 On a finished run you can type a token saving that someone claims. It is
 checked for arm B against arm A, the baseline. Nothing is filled in.
 
-- A verdict needs two arms that differ only in TOOL's system prompt. No setting
-  for that exists yet, so today every run reads **Can't compare**, with the
-  settings in which A and B differ.
+- A verdict needs two arms that differ only in TOOL's own instructions: A, the
+  baseline, without them and B with them. Every other run reads **Can't
+  compare**, with the settings in which A and B differ.
 - A task with a trial that was not graded, ended in an error or is missing is
   left out of both arms, and the number left out is shown. With none left there
   is no verdict.

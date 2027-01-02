@@ -602,6 +602,38 @@ async fn arm_b_changes_exactly_one_setting() {
 }
 
 #[tokio::test]
+async fn a_run_compares_the_model_with_and_without_tools_prompt() {
+    let e = env();
+    let m = mock(OPEN, Arc::new(|b: &Value| ok(right(&task_of(b))))).await;
+    let mut req = local(&m);
+    req["a"] = json!({ "tool_prompt": "maybe" });
+    assert!(build(&e, &req).unwrap_err().1.contains("on or off"));
+    req["a"] = json!({ "tool_prompt": "off" });
+    req["b"] = json!({ "tool_prompt": "on" });
+    let run = finished(&e, &req).await;
+    assert_eq!((&run["status"], &run["changed"]), (&json!("done"), &json!("tool_prompt")), "{run}");
+    let arms = &run["provenance"]["arms"];
+    assert_eq!((&arms[0]["settings"]["tool_prompt"], &arms[1]["settings"]["tool_prompt"]), (&json!("off"), &json!("on")));
+
+    // Half of the calls carried TOOL's prompt; the others no system message.
+    let prompt = crate::providers::explanation_system_prompt("Eval");
+    let bodies = m.bodies.lock().unwrap().clone();
+    let systems: Vec<&Value> = bodies
+        .iter()
+        .flat_map(|b| b["messages"].as_array().unwrap())
+        .filter(|x| x["role"] == "system")
+        .collect();
+    assert_eq!((bodies.len(), systems.len()), (50, 25));
+    assert!(systems.iter().all(|x| x["content"] == prompt));
+
+    let uri = format!("/api/benchmark/runs/{}/ab-efficiency?claimed_savings_pct=50", run["id"].as_str().unwrap());
+    let (st, v) = call(&e.app, "GET", &uri, ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!((&v["matched_tasks"], &v["left_out_tasks"]), (&json!(25), &json!(0)), "{v}");
+    assert_ne!(v["verdict"], "cant_compare", "{v}");
+}
+
+#[tokio::test]
 async fn all_four_strategies_run_for_real() {
     // Replaces the Phase 2 acceptance test, which checked the built-in echo.
     for (strategy, calls_b) in [("vote", 3), ("debate", 3), ("cascade", 1)] {
@@ -1902,8 +1934,8 @@ fn claim_record(trials: u32) -> Value {
         "endpoint_kind": "local",
         "trials": trials,
         "arms": [
-            { "label": "A", "model_id": "test-model", "settings": { "tool_prompt": true, "temperature": 0.2 } },
-            { "label": "B", "model_id": "test-model", "settings": { "tool_prompt": false, "temperature": 0.2 } }
+            { "label": "A", "model_id": "test-model", "settings": { "tool_prompt": "off", "temperature": 0.2 } },
+            { "label": "B", "model_id": "test-model", "settings": { "tool_prompt": "on", "temperature": 0.2 } }
         ]
     })
 }
@@ -1946,7 +1978,13 @@ async fn a_claim_gets_no_verdict_unless_only_the_claimed_setting_differs() {
     assert!(v.get("arm_a").is_none(), "{v}");
 
     let mut same = claim_record(1);
-    same["arms"][1]["settings"]["tool_prompt"] = json!(true);
+    let mut reversed = claim_record(1);
+    reversed["arms"][0]["settings"]["tool_prompt"] = json!("on");
+    reversed["arms"][1]["settings"]["tool_prompt"] = json!("off");
+    let v = claim_on(&reversed, &[("passed", true)]).await;
+    assert_eq!(v["verdict"], "cant_compare", "{v}");
+
+    same["arms"][1]["settings"]["tool_prompt"] = json!("off");
     same["arms"][1]["model_id"] = json!("another-model");
     let v = claim_on(&same, &[("passed", true)]).await;
     assert_eq!(v["verdict"], "cant_compare", "{v}");

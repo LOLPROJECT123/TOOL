@@ -434,3 +434,68 @@ async fn local_only_still_blocks_session_calls_to_apis() {
         .unwrap_err();
     assert!(err.to_string().contains("Local Only"));
 }
+
+// ---------- A request without TOOL's own system prompt (#42) ----------
+
+/// A system message of the request first, as a skill's text is sent.
+fn with_skill() -> Vec<ChatMessage> {
+    vec![msg("system", "skill text"), msg("user", "what is 2+2?")]
+}
+
+fn at_level(level: &str, messages: Vec<ChatMessage>) -> GenerationRequest {
+    let mut r = req("llamacpp", "m", messages);
+    r.explanation_level = level.into();
+    r
+}
+
+#[test]
+fn every_other_level_sends_the_same_bytes_as_before() {
+    let history = ReplayHistory::default();
+    for level in ["Simple", "Standard", "Technical", "Expert", "Eval", "", "no-tool-prompt"] {
+        let r = at_level(level, with_skill());
+        let prompt = explanation_system_prompt(level);
+        let joined = format!("{prompt}\n\nskill text");
+        let user = json!({ "role": "user", "content": "what is 2+2?" });
+        let openai = json!([{ "role": "system", "content": prompt }, { "role": "system", "content": "skill text" }, user]);
+        assert_eq!(bytes(&json!(openai_messages(&r))), bytes(&openai), "{level}");
+        let local = json!([{ "role": "system", "content": joined }, user]);
+        assert_eq!(bytes(&json!(local_openai_messages(&r))), bytes(&local), "{level}");
+        let claude = json!({ "model": "m", "max_tokens": effective_max_tokens(&r), "system": joined, "messages": [user] });
+        assert_eq!(bytes(&anthropic_body(&r, &history).0), bytes(&claude), "{level}");
+        let gemini = json!({
+            "systemInstruction": { "parts": [{ "text": joined }] },
+            "contents": [{ "role": "user", "parts": [{ "text": "what is 2+2?" }] }],
+            "generationConfig": { "maxOutputTokens": effective_max_tokens(&r) }
+        });
+        assert_eq!(bytes(&gemini_body(&r).0), bytes(&gemini), "{level}");
+    }
+}
+
+#[test]
+fn without_tools_prompt_only_the_request_own_messages_are_sent() {
+    let history = ReplayHistory::default();
+    let off = no_tool_prompt_level();
+    let r = at_level(off, with_skill());
+    let own = json!([{ "role": "system", "content": "skill text" }, { "role": "user", "content": "what is 2+2?" }]);
+    assert_eq!(json!(openai_messages(&r)), own);
+    assert_eq!(json!(local_openai_messages(&r)), own);
+    assert_eq!(anthropic_body(&r, &history).0["system"], "skill text");
+    assert_eq!(gemini_body(&r).0["systemInstruction"]["parts"][0]["text"], "skill text");
+
+    // With no system message of its own there is none at all, not an empty one.
+    let r = at_level(off, turn1());
+    let alone = json!([{ "role": "user", "content": "what is 2+2?" }]);
+    assert_eq!(json!(openai_messages(&r)), alone);
+    assert_eq!(json!(local_openai_messages(&r)), alone);
+    assert!(anthropic_body(&r, &history).0.get("system").is_none());
+    assert!(gemini_body(&r).0.get("systemInstruction").is_none());
+
+    // The bound the spending reserve uses follows what is sent.
+    for provider in ["llamacpp", "claude", "openai"] {
+        let mut with = at_level("Eval", turn1());
+        with.provider = provider.into();
+        let mut without = with.clone();
+        without.explanation_level = off.into();
+        assert!(input_token_bound(&without, &history) < input_token_bound(&with, &history), "{provider}");
+    }
+}

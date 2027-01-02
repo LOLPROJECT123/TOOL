@@ -772,6 +772,21 @@ pub fn explanation_system_prompt(level: &str) -> &'static str {
     }
 }
 
+/// The level name under which none of TOOL's own system prompt is sent, for
+/// the Eval arena's comparison with and without it. It is drawn at random in
+/// each process, so a request cannot write it; only code here can ask for it.
+/// Not for calls with tools.
+pub(crate) fn no_tool_prompt_level() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| format!("no-tool-prompt-{}", uuid::Uuid::new_v4().simple()))
+}
+
+/// TOOL's system prompt as a request of this level carries it, or `None`
+/// where it carries none.
+pub(crate) fn tool_prompt(level: &str) -> Option<&'static str> {
+    (level != no_tool_prompt_level()).then(|| explanation_system_prompt(level))
+}
+
 /// Approximate token count (4 chars ~ 1 token) when provider doesn't return an exact count.
 pub fn approx_tokens(text: &str) -> i64 {
     ((text.len() as f64) / 3.8).ceil().max(1.0) as i64
@@ -1815,12 +1830,18 @@ pub(crate) fn anthropic_body(req: &GenerationRequest, history: &replay::ReplayHi
     let system = replay::anthropic_system(&req.explanation_level, &req.messages);
     let target = replay::target_for(req, &system);
     let chosen = replay::select_replay(&req.messages, history, &target);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": req.model_id,
         "max_tokens": effective_max_tokens(req),
         "system": system,
         "messages": replay::anthropic_messages(&req.messages, &chosen)
     });
+    // No system text at all is no field, not an empty one.
+    if system.is_empty() {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("system");
+        }
+    }
     (body, target)
 }
 
@@ -1847,10 +1868,10 @@ fn anthropic_fingerprint(req: &GenerationRequest, body: &serde_json::Value) -> p
 /// explanation prompt first, then the redacted messages in order. Local
 /// engines use `local_openai_messages` (one system message).
 pub fn openai_messages(req: &GenerationRequest) -> Vec<serde_json::Value> {
-    let mut msgs = vec![serde_json::json!({
-        "role": "system",
-        "content": explanation_system_prompt(&req.explanation_level)
-    })];
+    let mut msgs: Vec<serde_json::Value> = tool_prompt(&req.explanation_level)
+        .map(|prompt| serde_json::json!({ "role": "system", "content": prompt }))
+        .into_iter()
+        .collect();
     for m in &req.messages {
         msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
     }
@@ -1868,12 +1889,12 @@ fn openai_fingerprint(req: &GenerationRequest) -> prefix::Fingerprint {
 /// every turn. Later system messages are left where they are.
 pub fn local_openai_messages(req: &GenerationRequest) -> Vec<serde_json::Value> {
     let lead = req.messages.iter().take_while(|m| m.role == "system").count();
-    let mut system = explanation_system_prompt(&req.explanation_level).to_string();
-    for m in &req.messages[..lead] {
-        system.push_str("\n\n");
-        system.push_str(&m.content);
+    let mut system: Vec<&str> = tool_prompt(&req.explanation_level).into_iter().collect();
+    system.extend(req.messages[..lead].iter().map(|m| m.content.as_str()));
+    let mut msgs = Vec::new();
+    if !system.is_empty() {
+        msgs.push(serde_json::json!({ "role": "system", "content": system.join("\n\n") }));
     }
-    let mut msgs = vec![serde_json::json!({ "role": "system", "content": system })];
     for m in &req.messages[lead..] {
         msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
     }
@@ -2169,6 +2190,38 @@ async fn call_anthropic_claude(
     Ok((finish_call(req, outcome, stop, output_started, &api_key)?, Some(fp)))
 }
 
+/// The Gemini request body, and the parts of its system instruction.
+fn gemini_body(req: &GenerationRequest) -> (serde_json::Value, Vec<String>) {
+    let mut system_parts: Vec<String> =
+        tool_prompt(&req.explanation_level).map(str::to_string).into_iter().collect();
+    let mut contents = Vec::new();
+    for m in &req.messages {
+        if m.role == "system" {
+            system_parts.push(m.content.clone());
+        } else {
+            contents.push(serde_json::json!({
+                "role": if m.role == "assistant" { "model" } else { "user" },
+                "parts": [{"text": m.content}]
+            }));
+        }
+    }
+    let mut body = serde_json::json!({
+        "systemInstruction": {
+            "parts": [{"text": system_parts.join("\n\n")}]
+        },
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": effective_max_tokens(req)
+        }
+    });
+    if system_parts.is_empty() {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("systemInstruction");
+        }
+    }
+    (body, system_parts)
+}
+
 async fn call_google_gemini(
     req: &GenerationRequest,
     vault: &SecretVault,
@@ -2182,33 +2235,12 @@ async fn call_google_gemini(
     let start = Instant::now();
     let client = shared_http_client();
 
-    let mut system_parts = vec![explanation_system_prompt(&req.explanation_level).to_string()];
-    let mut contents = Vec::new();
-    for m in &req.messages {
-        if m.role == "system" {
-            system_parts.push(m.content.clone());
-        } else {
-            contents.push(serde_json::json!({
-                "role": if m.role == "assistant" { "model" } else { "user" },
-                "parts": [{"text": m.content}]
-            }));
-        }
-    }
-
+    let (body, system_parts) = gemini_body(req);
     let url = format!(
         "{}/v1beta/models/{}:generateContent",
         remote_base(req, "https://generativelanguage.googleapis.com"),
         req.model_id
     );
-    let body = serde_json::json!({
-        "systemInstruction": {
-            "parts": [{"text": system_parts.join("\n\n")}]
-        },
-        "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": effective_max_tokens(req)
-        }
-    });
 
     let limit = net::answer_wait(true);
     let resp = client
@@ -2401,7 +2433,7 @@ async fn call_remote_openai_compat(
     let (text, reasoning_text) = replay::parse_openai_compat_message(&json["choices"][0]["message"]);
     let reasoning = reasoning_text.map(|r| {
         replay::record(
-            &replay::target_for(req, explanation_system_prompt(&req.explanation_level)),
+            &replay::target_for(req, tool_prompt(&req.explanation_level).unwrap_or("")),
             replay::FORMAT_OPENAI_REASONING,
             serde_json::json!({ "text": r }),
         )

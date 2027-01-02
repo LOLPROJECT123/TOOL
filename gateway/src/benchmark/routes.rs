@@ -310,7 +310,7 @@ pub fn runs_using_skill(db: &Database, name: &str, version_id: &str, content_sha
 
 const DEFAULT_MAX_DROP_PP: f64 = 5.0;
 /// What a run's record calls the one setting an efficiency claim is about:
-/// TOOL's system prompt on or off. No run can switch it yet.
+/// TOOL's system prompt, off in arm A (the baseline) and on in arm B.
 const CLAIM_SETTING: &str = "tool_prompt";
 
 #[derive(Debug, Deserialize)]
@@ -470,9 +470,13 @@ fn arm_differences(provenance: &Value) -> Result<Vec<Value>, (StatusCode, String
 
 /// Why the two arms are not a pair the claim can be checked on, or `None`.
 fn not_comparable(provenance: &Value, differs: &[Value]) -> Option<&'static str> {
-    if !(differs.len() == 1 && differs[0]["setting"] == CLAIM_SETTING) {
+    let pair = differs.len() == 1
+        && differs[0]["setting"] == CLAIM_SETTING
+        && differs[0]["a"] == "off"
+        && differs[0]["b"] == "on";
+    if !pair {
         return Some(
-            "No comparable pair. This check needs two arms that differ only in TOOL's system prompt, and no setting for that exists yet.",
+            "No comparable pair. This check needs two arms that differ only in TOOL's own instructions, A without them and B with them.",
         );
     }
     // More than one other name: the arms may not have been answered by one model.

@@ -30,6 +30,8 @@ pub struct ArmRequest {
     pub max_tokens: Option<u32>,
     pub skill: Option<String>,
     pub adapter: Option<String>,
+    /// TOOL's own system prompt: "on" (the default) or "off".
+    pub tool_prompt: Option<String>,
 }
 
 /// The caller is never read from here: it comes from the sign-in.
@@ -57,6 +59,13 @@ pub enum Strategy {
     Cascade,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Switch {
+    On,
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Settings {
     pub strategy: Strategy,
@@ -64,6 +73,7 @@ pub struct Settings {
     pub max_tokens: u32,
     pub skill: Option<String>,
     pub adapter: Option<String>,
+    pub tool_prompt: Switch,
 }
 
 /// An approved skill version, fixed for the whole run.
@@ -223,7 +233,14 @@ fn settings(req: &ArmRequest) -> Result<Settings, Refused> {
             other => Ok(other.clone().filter(|s| !s.is_empty())),
         }
     };
-    Ok(Settings { strategy, temperature, max_tokens, skill: named(&req.skill)?, adapter: named(&req.adapter)? })
+    let tool_prompt = match req.tool_prompt.as_deref().unwrap_or("on") {
+        "on" => Switch::On,
+        "off" => Switch::Off,
+        _ => return Err(bad("TOOL's own instructions must be on or off.")),
+    };
+    let skill = named(&req.skill)?;
+    let adapter = named(&req.adapter)?;
+    Ok(Settings { strategy, temperature, max_tokens, skill, adapter, tool_prompt })
 }
 
 /// The one setting in which `b` differs from `a`.
@@ -234,6 +251,7 @@ fn one_change(a: &Settings, b: &Settings) -> Result<&'static str, Refused> {
         (a.max_tokens != b.max_tokens, "max_tokens"),
         (a.skill != b.skill, "skill"),
         (a.adapter != b.adapter, "adapter"),
+        (a.tool_prompt != b.tool_prompt, "tool_prompt"),
     ]
     .iter()
     .filter_map(|(differs, name)| differs.then_some(*name))

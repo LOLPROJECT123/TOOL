@@ -223,7 +223,8 @@ pub fn parse_gemini(json: &Value) -> (String, Option<Value>) {
 
 /// The exact `system` string the Claude path sends.
 pub fn anthropic_system(explanation_level: &str, messages: &[ChatMessage]) -> String {
-    let mut parts = vec![super::explanation_system_prompt(explanation_level).to_string()];
+    let mut parts: Vec<String> =
+        super::tool_prompt(explanation_level).map(str::to_string).into_iter().collect();
     parts.extend(messages.iter().filter(|m| m.role == "system").map(|m| m.content.clone()));
     parts.join("\n\n")
 }
@@ -474,7 +475,7 @@ pub fn record(target: &ReplayTarget, format: &str, native: Value) -> ReasoningRe
 /// Record for inline think text from a local engine (stored, never replayed).
 pub fn think_record(req: &super::GenerationRequest, reasoning: Option<String>) -> Option<ReasoningRecord> {
     let r = reasoning?;
-    let t = target_for(req, super::explanation_system_prompt(&req.explanation_level));
+    let t = target_for(req, super::tool_prompt(&req.explanation_level).unwrap_or(""));
     Some(record(&t, FORMAT_THINK_TAGS, serde_json::json!({ "text": r })))
 }
 
