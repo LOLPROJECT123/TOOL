@@ -50,7 +50,7 @@ export const AGENT_CAPABILITIES = [
   {
     id: 'agents.team',
     label: 'Team messages',
-    description: 'See the other agents of this chat and exchange short messages with them.',
+    description: 'See the other agents of this chat, exchange short messages with them and claim files.',
   },
 ] as const;
 

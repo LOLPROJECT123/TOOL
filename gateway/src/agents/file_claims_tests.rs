@@ -1,428 +1,324 @@
+//! Claims on files (#33): the limits, and through the real router (sign-in,
+//! agent tokens, helpers, tool calls).
+
 use super::*;
+use axum::body::Body;
+use axum::http::Request;
+use std::sync::{Arc, RwLock};
+use tower::ServiceExt;
 
-fn h(ch: char) -> String {
-    std::iter::repeat(ch).take(64).collect()
+const ROOT: &str = "rootSENTINELfileclaims0123456789abcdef01";
+const CLAIMS_AT: &str = "/api/agents/claims";
+const RELEASE: &str = "/api/agents/claims/release";
+const ALL: &str = "/api/agents/claims/all";
+const FREE: &str = "/api/agents/claims/free";
+
+fn holder(session: &str, name: &str) -> Holder {
+    Holder { session_id: session.into(), actor: format!("agent:{name}"), name: name.into(), chain: Vec::new() }
+}
+
+fn take(r: &mut Registry, db: &Database, who: &Holder, file: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, E> {
+    r.claim(db, file.into(), who.clone(), file.into(), DEFAULT_MINUTES, now)
 }
 
 #[test]
-fn acceptance_stale_read_blocked_until_reread() {
-    let reg = ClaimRegistry::new();
-    let hash1 = h('1');
-    let hash2 = h('2');
-    let hash3 = h('3');
-
-    // Both Agent A and Agent B read src/app.rs at hash1.
-    let ra = reg.record_read("agent-a", "src/app.rs", &hash1, 100).unwrap();
-    let rb = reg.record_read("agent-b", "src/app.rs", &hash1, 101).unwrap();
-    assert_eq!(ra.observed_version, 0);
-    assert_eq!(rb.observed_version, 0);
-    assert!(!ra.invalidated && !rb.invalidated);
-
-    // Agent A claims, commits hash2, and releases.
-    reg.acquire_claim("agent-a", "src/app.rs", 60, 102).unwrap();
-    reg.check_write_freshness("agent-a", "src/app.rs", &hash1, 103)
-        .unwrap();
-    let receipt = reg
-        .commit_write("agent-a", "src/app.rs", &hash1, &hash2, 104)
-        .unwrap();
-    assert_eq!(receipt.path, "src/app.rs");
-    assert_eq!(receipt.version, 1);
-    assert_eq!(receipt.invalidated_agents, vec!["agent-b".to_string()]);
-    assert!(reg.release_claim("agent-a", "src/app.rs", 105).unwrap());
-
-    // Agent B claims and tries to write without re-reading — blocked for BOTH hash1 and hash2.
-    reg.acquire_claim("agent-b", "src/app.rs", 60, 106).unwrap();
-
-    let err_h1 = reg
-        .check_write_freshness("agent-b", "src/app.rs", &hash1, 107)
-        .unwrap_err();
-    assert_eq!(
-        err_h1,
-        ClaimError::StaleRead {
-            path: "src/app.rs".into(),
-            observed_version: 0,
-            current_version: 1,
-            observed_sha256: hash1.clone(),
-            current_sha256: hash2.clone(),
-        }
-    );
-    let err_h2 = reg
-        .check_write_freshness("agent-b", "src/app.rs", &hash2, 107)
-        .unwrap_err();
-    assert!(matches!(err_h2, ClaimError::StaleRead { .. }));
-
-    assert!(matches!(
-        reg.commit_write("agent-b", "src/app.rs", &hash1, &hash3, 108),
-        Err(ClaimError::StaleRead { .. })
-    ));
-    assert!(matches!(
-        reg.commit_write("agent-b", "src/app.rs", &hash2, &hash3, 108),
-        Err(ClaimError::StaleRead { .. })
-    ));
-
-    // Agent B re-reads at hash2 -> freshness check and commit hash3 succeed.
-    let rb2 = reg.record_read("agent-b", "src/app.rs", &hash2, 109).unwrap();
-    assert_eq!(rb2.observed_version, 1);
-    assert!(!rb2.invalidated);
-
-    reg.check_write_freshness("agent-b", "src/app.rs", &hash2, 110)
-        .unwrap();
-    let receipt2 = reg
-        .commit_write("agent-b", "src/app.rs", &hash2, &hash3, 111)
-        .unwrap();
-    assert_eq!(receipt2.version, 2);
-    assert_eq!(receipt2.invalidated_agents, vec!["agent-a".to_string()]);
-}
-
-#[test]
-fn path_validation_rejects_unsafe_inputs_and_normalizes() {
-    let bad = vec![
-        "",
-        "   ",
-        " src/app.rs",
-        "src/app.rs ",
-        "/etc/passwd",
-        "\\windows\\system32",
-        "C:\\Users\\a\\file.rs",
-        "c:relative.rs",
-        "../secret.rs",
-        "src/../../secret.rs",
-        "src/app.rs/",
-        "src/app.rs\\",
-        "foo.txt:stream",
-        "src/a:b/c.rs",
-        "src/a\0b.rs",
-        "src/a\nb.rs",
-        ".",
-        "././",
-        "src/.",
-        "src/..",
-        "src/trailing.",
-        "src/ leading/file.rs",
-        "src/file.rs /other.rs",
-        "CON",
-        "src/NUL.rs",
-        "LPT1.md",
-        "com9.txt",
-        "src/aux",
-        "conin$",
-    ];
-    for p in bad {
-        assert!(
-            matches!(normalize_workspace_rel_path(p), Err(ClaimError::InvalidPath(_))),
-            "expected InvalidPath for {p:?}"
-        );
+fn one_holder_and_all_together_are_limited_and_old_claims_make_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("h.db")).unwrap();
+    let mut r = Registry::default();
+    let now = Utc::now();
+    let a = holder("s", "a");
+    for i in 0..MAX_PER_HOLDER {
+        take(&mut r, &db, &a, &format!("f{i}"), now).unwrap();
     }
-
-    let too_long = "a".repeat(MAX_PATH_BYTES + 1);
-    assert!(matches!(
-        normalize_workspace_rel_path(&too_long),
-        Err(ClaimError::InvalidPath(_))
-    ));
-
-    assert_eq!(
-        normalize_workspace_rel_path("./src\\\\nested//./File.rs").unwrap(),
-        ("src/nested/File.rs".to_string(), "src/nested/file.rs".to_string())
-    );
-}
-
-#[test]
-fn case_variant_and_separator_collision() {
-    let reg = ClaimRegistry::new();
-    let hash1 = h('a');
-    let hash2 = h('b');
-
-    reg.record_read("agent-a", "src/App.rs", &hash1, 10).unwrap();
-    reg.acquire_claim("agent-a", "src/app.rs", 30, 11).unwrap();
-
-    // Another agent attempting a Windows-separator / case variant gets HeldByOther.
-    let err = reg
-        .acquire_claim("agent-b", "SRC\\APP.RS", 30, 12)
-        .unwrap_err();
-    assert!(matches!(err, ClaimError::HeldByOther { holder, .. } if holder == "agent-a"));
-
-    // Committing via variant still matches Agent A's read and invalidates Agent B if present.
-    reg.record_read("agent-b", "src\\app.rs", &hash1, 13).unwrap();
-    let receipt = reg
-        .commit_write("agent-a", "SRC/app.rs", &hash1, &hash2, 14)
-        .unwrap();
-    assert_eq!(receipt.version, 1);
-    assert_eq!(receipt.invalidated_agents, vec!["agent-b".to_string()]);
-}
-
-#[test]
-fn claim_conflict_renewal_expiry_and_release() {
-    let reg = ClaimRegistry::new();
-
-    let c1 = reg.acquire_claim("agent-a", "a.rs", 10, 100).unwrap();
-    assert_eq!(c1.expires_at, 110);
-
-    // Renewal by same owner succeeds and extends expiry.
-    let c2 = reg.acquire_claim("agent-a", "a.rs", 20, 105).unwrap();
-    assert_eq!(c2.acquired_at, 105);
-    assert_eq!(c2.expires_at, 125);
-
-    // Conflict while active.
-    assert!(matches!(
-        reg.acquire_claim("agent-b", "a.rs", 10, 124),
-        Err(ClaimError::HeldByOther { holder, expires_at: 125, .. }) if holder == "agent-a"
-    ));
-
-    // Non-owner cannot release active claim.
-    assert!(matches!(
-        reg.release_claim("agent-b", "a.rs", 124),
-        Err(ClaimError::HeldByOther { .. })
-    ));
-
-    // Expired claim can be taken over at now == expires_at.
-    let c3 = reg.acquire_claim("agent-b", "a.rs", 15, 125).unwrap();
-    assert_eq!(c3.agent_id, "agent-b");
-
-    // Release absent or already-expired claim returns Ok(false).
-    assert!(!reg.release_claim("agent-b", "missing.rs", 126).unwrap());
-    assert!(!reg.release_claim("agent-b", "a.rs", 140).unwrap());
-
-    // release_all_for_agent removes only that agent's claims.
-    reg.acquire_claim("agent-a", "x.rs", 60, 200).unwrap();
-    reg.acquire_claim("agent-a", "y.rs", 60, 200).unwrap();
-    reg.acquire_claim("agent-b", "z.rs", 60, 200).unwrap();
-    assert_eq!(reg.release_all_for_agent("agent-a").unwrap(), 2);
-    assert!(reg.release_claim("agent-b", "z.rs", 201).unwrap());
-}
-
-#[test]
-fn must_read_before_write_and_no_active_claim() {
-    let reg = ClaimRegistry::new();
-    let hash1 = h('1');
-
-    // No claim held.
-    assert!(matches!(
-        reg.check_write_freshness("agent-a", "lib.rs", &hash1, 10),
-        Err(ClaimError::NoActiveClaim { .. })
-    ));
-
-    // Claim held by another agent.
-    reg.acquire_claim("agent-b", "lib.rs", 30, 10).unwrap();
-    assert!(matches!(
-        reg.check_write_freshness("agent-a", "lib.rs", &hash1, 11),
-        Err(ClaimError::HeldByOther { .. })
-    ));
-    reg.release_claim("agent-b", "lib.rs", 12).unwrap();
-
-    // Claim held without reading first.
-    reg.acquire_claim("agent-a", "lib.rs", 30, 13).unwrap();
-    assert!(matches!(
-        reg.check_write_freshness("agent-a", "lib.rs", &hash1, 14),
-        Err(ClaimError::MustReadBeforeWrite { .. })
-    ));
-}
-
-#[test]
-fn stale_reads_for_agent_lists_and_clears() {
-    let reg = ClaimRegistry::new();
-    let h1 = h('1');
-    let h2 = h('2');
-
-    reg.record_read("agent-a", "z.rs", &h1, 1).unwrap();
-    reg.record_read("agent-a", "a.rs", &h1, 1).unwrap();
-    reg.record_read("agent-b", "z.rs", &h1, 1).unwrap();
-    reg.record_read("agent-b", "a.rs", &h1, 1).unwrap();
-
-    assert!(reg.stale_reads_for_agent("agent-b").unwrap().is_empty());
-
-    reg.acquire_claim("agent-a", "z.rs", 30, 2).unwrap();
-    reg.commit_write("agent-a", "z.rs", &h1, &h2, 3).unwrap();
-    reg.acquire_claim("agent-a", "a.rs", 30, 4).unwrap();
-    reg.commit_write("agent-a", "a.rs", &h1, &h2, 5).unwrap();
-
-    let stale = reg.stale_reads_for_agent("agent-b").unwrap();
-    assert_eq!(stale.len(), 2);
-    assert_eq!(stale[0].path, "a.rs");
-    assert_eq!(stale[1].path, "z.rs");
-    assert!(stale.iter().all(|e| e.invalidated));
-
-    reg.record_read("agent-b", "a.rs", &h2, 6).unwrap();
-    let stale_after = reg.stale_reads_for_agent("agent-b").unwrap();
-    assert_eq!(stale_after.len(), 1);
-    assert_eq!(stale_after[0].path, "z.rs");
-}
-
-#[test]
-fn disk_hash_drift_detected_even_without_registry_commit() {
-    let reg = ClaimRegistry::new();
-    let h1 = h('1');
-    let h_drift = h('d');
-    let h_new = h('9');
-
-    reg.record_read("agent-a", "main.rs", &h1, 10).unwrap();
-    reg.acquire_claim("agent-a", "main.rs", 30, 11).unwrap();
-
-    let err = reg
-        .commit_write("agent-a", "main.rs", &h_drift, &h_new, 12)
-        .unwrap_err();
-    assert_eq!(
-        err,
-        ClaimError::StaleRead {
-            path: "main.rs".into(),
-            observed_version: 0,
-            current_version: 0,
-            observed_sha256: h1,
-            current_sha256: h_drift,
-        }
-    );
-}
-
-#[test]
-fn invalid_sha256_agent_id_and_ttl_rejected() {
-    let upper = "A".repeat(64);
-    assert_eq!(validate_sha256(&upper), Err(ClaimError::InvalidSha256));
-    assert_eq!(validate_sha256("abcd"), Err(ClaimError::InvalidSha256));
-    let non_hex = format!("{}g", "a".repeat(63));
-    assert_eq!(validate_sha256(&non_hex), Err(ClaimError::InvalidSha256));
-
-    assert_eq!(validate_agent_id(""), Err(ClaimError::InvalidAgentId));
-    assert_eq!(validate_agent_id(" a"), Err(ClaimError::InvalidAgentId));
-    assert_eq!(validate_agent_id("a "), Err(ClaimError::InvalidAgentId));
-    assert_eq!(validate_agent_id("a\nb"), Err(ClaimError::InvalidAgentId));
-    let long_id = "x".repeat(MAX_AGENT_ID_CHARS + 1);
-    assert_eq!(validate_agent_id(&long_id), Err(ClaimError::InvalidAgentId));
-
-    assert_eq!(validate_ttl(0), Err(ClaimError::InvalidTtl(0)));
-    assert_eq!(
-        validate_ttl(MAX_TTL_SECS + 1),
-        Err(ClaimError::InvalidTtl(MAX_TTL_SECS + 1))
-    );
-    assert_eq!(validate_ttl(MIN_TTL_SECS), Ok(MIN_TTL_SECS));
-    assert_eq!(validate_ttl(MAX_TTL_SECS), Ok(MAX_TTL_SECS));
-}
-
-#[test]
-fn capacity_bounds_enforced() {
-    let h1 = h('1');
-
-    // MAX_CLAIMS
-    let reg_claims = ClaimRegistry::with_limits(2, 10, 10, 10);
-    reg_claims.acquire_claim("a", "f1.rs", 10, 100).unwrap();
-    reg_claims.acquire_claim("a", "f2.rs", 10, 100).unwrap();
-    assert_eq!(
-        reg_claims.acquire_claim("a", "f3.rs", 10, 100),
-        Err(ClaimError::CapacityExceeded("claims"))
-    );
-    // Once expired, capacity is reclaimed automatically.
-    reg_claims.acquire_claim("a", "f3.rs", 10, 110).unwrap();
-
-    // MAX_TRACKED_FILES
-    let reg_files = ClaimRegistry::with_limits(10, 10, 2, 10);
-    reg_files.record_read("a", "f1.rs", &h1, 1).unwrap();
-    reg_files.record_read("a", "f2.rs", &h1, 1).unwrap();
-    assert_eq!(
-        reg_files.record_read("a", "f3.rs", &h1, 1),
-        Err(ClaimError::CapacityExceeded("tracked_files"))
-    );
-    // Releasing agent "a" drops its reads and GCs unreferenced version==0 files.
-    assert_eq!(reg_files.release_all_for_agent("a").unwrap(), 0);
-    reg_files.record_read("b", "f3.rs", &h1, 2).unwrap();
-    reg_files.record_read("b", "f4.rs", &h1, 2).unwrap();
-
-    // MAX_READ_ENTRIES_PER_AGENT
-    let reg_reads = ClaimRegistry::with_limits(10, 2, 10, 10);
-    reg_reads.record_read("a", "f1.rs", &h1, 1).unwrap();
-    reg_reads.record_read("a", "f2.rs", &h1, 1).unwrap();
-    // Updating an existing entry stays within capacity.
-    reg_reads.record_read("a", "f1.rs", &h1, 2).unwrap();
-    assert_eq!(
-        reg_reads.record_read("a", "f3.rs", &h1, 3),
-        Err(ClaimError::CapacityExceeded("read_entries_per_agent"))
-    );
-
-    // MAX_TRACKED_AGENTS
-    let reg_agents = ClaimRegistry::with_limits(10, 10, 10, 2);
-    reg_agents.record_read("agent-1", "f1.rs", &h1, 1).unwrap();
-    reg_agents.record_read("agent-2", "f1.rs", &h1, 1).unwrap();
-    assert_eq!(
-        reg_agents.record_read("agent-3", "f1.rs", &h1, 1),
-        Err(ClaimError::CapacityExceeded("tracked_agents"))
-    );
-    // Releasing agent-1 frees a tracked-agent slot.
-    assert_eq!(reg_agents.release_all_for_agent("agent-1").unwrap(), 0);
-    reg_agents.record_read("agent-3", "f1.rs", &h1, 2).unwrap();
-}
-
-#[test]
-fn external_disk_edit_recovery_and_other_agent_invalidation() {
-    let reg = ClaimRegistry::new();
-    let h1 = h('1');
-    let h2 = h('2');
-    let h3 = h('3');
-    let h4 = h('4');
-
-    reg.record_read("agent-a", "src/lib.rs", &h1, 1).unwrap();
-    reg.acquire_claim("agent-a", "src/lib.rs", 60, 2).unwrap();
-    let r1 = reg
-        .commit_write("agent-a", "src/lib.rs", &h1, &h2, 3)
-        .unwrap();
-    assert_eq!(r1.version, 1);
-
-    // Agent B reads at committed h2.
-    reg.record_read("agent-b", "src/lib.rs", &h2, 4).unwrap();
-
-    // External disk edit changes file from h2 to h3. Freshness check reports h3.
-    let err = reg
-        .check_write_freshness("agent-a", "src/lib.rs", &h3, 5)
-        .unwrap_err();
-    assert_eq!(
-        err,
-        ClaimError::StaleRead {
-            path: "src/lib.rs".into(),
-            observed_version: 1,
-            current_version: 1,
-            observed_sha256: h2.clone(),
-            current_sha256: h3.clone(),
-        }
-    );
-
-    // Agent A re-reads h3 -> advances version to 2 and invalidates Agent B.
-    let ra = reg.record_read("agent-a", "src/lib.rs", &h3, 6).unwrap();
-    assert_eq!(ra.observed_version, 2);
-    assert!(!ra.invalidated);
-
-    let stale_b = reg.stale_reads_for_agent("agent-b").unwrap();
-    assert_eq!(stale_b.len(), 1);
-    assert_eq!(stale_b[0].path, "src/lib.rs");
-    assert!(stale_b[0].invalidated);
-
-    // Agent A commits h3 -> h4 cleanly.
-    let r2 = reg
-        .commit_write("agent-a", "src/lib.rs", &h3, &h4, 7)
-        .unwrap();
-    assert_eq!(r2.version, 3);
-}
-
-#[test]
-fn stale_reads_for_agent_detects_sha_mismatch() {
-    let reg = ClaimRegistry::new();
-    let h1 = h('1');
-    let h2 = h('2');
-
-    reg.record_read("agent-a", "cfg.rs", &h1, 1).unwrap();
-    reg.record_read("agent-b", "cfg.rs", &h1, 1).unwrap();
-    assert!(reg.stale_reads_for_agent("agent-b").unwrap().is_empty());
-
-    // Simulate a state where current_sha256 differs from agent-b's entry without
-    // relying on the invalidated flag.
-    {
-        let mut inner = reg.inner.lock().unwrap();
-        let file = inner.files.get_mut("cfg.rs").unwrap();
-        file.current_sha256 = Some(h2);
+    assert_eq!(take(&mut r, &db, &a, "more", now).unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    // Renewing is not one more.
+    take(&mut r, &db, &a, "f0", now).unwrap();
+    let mut others = 0;
+    while r.0.len() < MAX_ALL {
+        take(&mut r, &db, &holder("s", &format!("b{}", others / MAX_PER_HOLDER)), &format!("g{others}"), now).unwrap();
+        others += 1;
     }
-
-    let stale = reg.stale_reads_for_agent("agent-b").unwrap();
-    assert_eq!(stale.len(), 1);
-    assert_eq!(stale[0].path, "cfg.rs");
-    assert!(!stale[0].invalidated);
+    let late = holder("s", "late");
+    assert_eq!(take(&mut r, &db, &late, "more", now).unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    let after = now + chrono::Duration::minutes(DEFAULT_MINUTES + 1);
+    take(&mut r, &db, &late, "more", after).unwrap();
+    assert_eq!(r.0.len(), 1);
 }
 
 #[test]
-fn now_secs_is_positive() {
-    assert!(now_secs() > 0);
+fn of_two_claims_on_one_file_one_wins_and_the_holder_renews() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("h.db")).unwrap();
+    let mut r = Registry::default();
+    let now = Utc::now();
+    let (a, b) = (holder("s", "a"), holder("s", "b"));
+    let first = take(&mut r, &db, &a, "f", now).unwrap();
+    assert_eq!(take(&mut r, &db, &b, "f", now).unwrap_err().0, StatusCode::CONFLICT);
+    let later = now + chrono::Duration::minutes(5);
+    assert!(take(&mut r, &db, &a, "f", later).unwrap() > first);
+    // The same name in another chat is another holder.
+    assert_eq!(take(&mut r, &db, &holder("t", "a"), "f", later).unwrap_err().0, StatusCode::CONFLICT);
+    assert!(!r.release("f", "s", "agent:b", later));
+    assert!(r.release("f", "s", "agent:a", later));
+    take(&mut r, &db, &b, "f", later).unwrap();
+}
+
+struct Env {
+    state: AppState,
+    app: Router,
+    _dir: tempfile::TempDir,
+}
+
+fn env() -> Env {
+    if !crate::sandbox::active_sandbox_tier().filesystem_confined {
+        let mut t = crate::sandbox::fallback_tier_for_test();
+        t.filesystem_confined = true;
+        t.notes = "test override: labelled sandboxed so agent tokens reach the middleware allowlist".into();
+        crate::sandbox::set_tier_override_for_test(Some(t));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    std::fs::write(data_dir.join("auth-token"), format!("{}\n", ROOT)).unwrap();
+    std::fs::create_dir_all(data_dir.join("workspace")).unwrap();
+    let mut cfg = crate::config::GatewayConfig::default();
+    cfg.data_dir = data_dir.clone();
+    cfg.db_path = data_dir.join("harness.db");
+    cfg.auth_token = ROOT.into();
+    cfg.port = 7700;
+    let state = AppState {
+        db: Database::open(&cfg.db_path).unwrap(),
+        durable: crate::durable::DurableStore::open(&cfg.db_path).unwrap(),
+        superbot: crate::superbot::SuperBotStore::open(&cfg.db_path).unwrap(),
+        collab: crate::workspace_collab::CollabStore::open(&cfg.db_path).unwrap(),
+        inbox: crate::inbox::InboxState::open(&cfg.db_path, ROOT).unwrap(),
+        config: cfg,
+        vault: crate::providers::SecretVault::with_backend(Arc::new(crate::providers::keychain::MemoryFallbackKeychain::default())),
+        warm_pool: crate::runtime::WarmPool::new(1),
+        discovery: Arc::new(RwLock::new(None)),
+        pricing: crate::pricing::PricingRegistry::new_with_defaults(),
+        fleet: crate::fleet::FleetState::default(),
+        agents: crate::agents::AgentState::default(),
+        messaging: crate::messaging::MessagingState::default(),
+        blackboard: crate::blackboard::BlackboardState::default(),
+        offline: crate::offline::OfflineState::default(),
+        engine: crate::harness_engine::EngineRuntimeState::default(),
+        ecosystem: crate::local_engines::EcosystemState::default(),
+        bg_procs: crate::sandbox::lifecycle::BgProcessManager::new(),
+    };
+    let app = crate::api::build_router(state.clone());
+    Env { _dir: dir, state, app }
+}
+
+async fn call(e: &Env, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let b = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7700").header("authorization", format!("Bearer {token}"));
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let res = e.app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+struct Agent {
+    id: String,
+    token: String,
+    session: String,
+}
+
+fn chat(e: &Env, title: &str) -> String {
+    e.state.db.create_session(title, "api_ok", "qwen3", "ollama", "Auto", "Standard", "native").unwrap().id
+}
+
+async fn agent(e: &Env, session: &str, name: &str) -> Agent {
+    let body = json!({ "agent_id": name, "session_id": session, "max_depth": 2, "max_sandbox_mode": "workspace_write",
+        "caps": ["agents.team", "agents.delegate", "tools.call"] });
+    let (st, v) = call(e, "POST", "/api/principals/agents", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    Agent { id: v["principal"]["id"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), session: session.into() }
+}
+
+async fn helper(e: &Env, parent: &Agent) -> Agent {
+    let body = json!({ "caps": ["agents.team"] });
+    let (st, v) = call(e, "POST", "/api/principals/agents/delegate", &parent.token, Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    Agent { id: v["principal"]["id"].as_str().unwrap().into(), token: v["token"].as_str().unwrap().into(), session: parent.session.clone() }
+}
+
+async fn claim_of(e: &Env, who: &Agent, path: &str) -> (StatusCode, Value) {
+    call(e, "POST", CLAIMS_AT, &who.token, Some(json!({ "path": path }))).await
+}
+
+/// `who` asks to write a new text over `path` through the tool call route.
+async fn write_by(e: &Env, who: &Agent, path: &str) -> Value {
+    let body = json!({ "tool": "file_write", "args": { "path": path, "content": "text" }, "session_id": who.session,
+        "actor": "x", "source_trust": "agent", "sandbox_mode": "workspace_write", "approval_policy": "granular" });
+    let (st, v) = call(e, "POST", "/api/tools/call", &who.token, Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+async fn listed(e: &Env, who: &Agent) -> Vec<(String, String, bool)> {
+    let (st, v) = call(e, "GET", CLAIMS_AT, &who.token, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let text = |c: &Value, key: &str| c[key].as_str().unwrap().to_string();
+    v["claims"].as_array().unwrap().iter().map(|c| (text(c, "path"), text(c, "agent"), c["you"].as_bool().unwrap())).collect()
+}
+
+#[tokio::test]
+async fn a_claim_holds_other_agents_back_until_it_is_released_or_its_token_ends() {
+    let e = env();
+    let s = chat(&e, "one");
+    let (a, b) = (agent(&e, &s, "a").await, agent(&e, &s, "b").await);
+    let (st, v) = claim_of(&e, &a, "a.txt").await;
+    assert_eq!((st, &v["path"]), (StatusCode::OK, &json!("a.txt")), "{v}");
+    let (st, v) = claim_of(&e, &b, "a.txt").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    let r = write_by(&e, &b, "a.txt").await;
+    assert_eq!((&r["status"], &r["reason"]), (&json!("blocked_file_claimed"), &v["error"]), "{r}");
+    assert_eq!(write_by(&e, &a, "a.txt").await["status"], "approval_required");
+
+    let (_, v) = call(&e, "POST", RELEASE, &b.token, Some(json!({ "path": "a.txt" }))).await;
+    assert_eq!(v, json!({ "released": false }));
+    let (_, v) = call(&e, "POST", RELEASE, &a.token, Some(json!({ "path": "a.txt" }))).await;
+    assert_eq!(v, json!({ "released": true }));
+    assert_eq!(write_by(&e, &b, "a.txt").await["status"], "approval_required");
+
+    // A revoked token.
+    claim_of(&e, &a, "b.txt").await;
+    let (st, v) = call(&e, "DELETE", &format!("/api/principals/{}", a.id), ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(write_by(&e, &b, "b.txt").await["status"], "approval_required");
+    let (st, v) = claim_of(&e, &b, "b.txt").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn a_helpers_claim_ends_with_its_parent() {
+    let e = env();
+    let s = chat(&e, "one");
+    let (parent, other) = (agent(&e, &s, "parent").await, agent(&e, &s, "other").await);
+    let child = helper(&e, &parent).await;
+    let (st, v) = claim_of(&e, &child, "a.txt").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(write_by(&e, &other, "a.txt").await["status"], "blocked_file_claimed");
+    // Only the parent's own row: its helper's still looks unrevoked.
+    e.state.db.with_conn(|c| Ok(c.execute("UPDATE principals SET expires_at = 0 WHERE id = ?1", [&parent.id])?)).unwrap();
+    assert_eq!(write_by(&e, &other, "a.txt").await["status"], "approval_required");
+}
+
+#[tokio::test]
+async fn each_chat_sees_its_own_claims_and_the_owner_sees_and_frees_all() {
+    let e = env();
+    let (one, two) = (chat(&e, "one"), chat(&e, "two"));
+    let (a, b) = (agent(&e, &one, "a").await, agent(&e, &one, "b").await);
+    let c = agent(&e, &two, "c").await;
+    claim_of(&e, &a, "a.txt").await;
+    claim_of(&e, &c, "c.txt").await;
+    assert_eq!(listed(&e, &b).await, [("a.txt".to_string(), "a".to_string(), false)]);
+    assert_eq!(listed(&e, &c).await, [("c.txt".to_string(), "c".to_string(), true)]);
+    let (_, v) = claim_of(&e, &c, "a.txt").await;
+    assert!(v["error"].as_str().unwrap().starts_with("a.txt is claimed by another agent until "), "{v}");
+
+    for (method, uri) in [("GET", ALL), ("POST", FREE)] {
+        let (st, _) = call(&e, method, uri, &a.token, Some(json!({ "id": "x" }))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{uri}");
+    }
+    let (_, v) = call(&e, "POST", CLAIMS_AT, ROOT, Some(json!({ "path": "a.txt" }))).await;
+    assert_eq!(v["error"], team::NOT_PERMITTED);
+
+    let (st, v) = call(&e, "GET", ALL, ROOT, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Other tests of this run hold claims too; only these chats' are counted.
+    let all: Vec<&Value> =
+        v["claims"].as_array().unwrap().iter().filter(|c| c["session_id"] == one.as_str() || c["session_id"] == two.as_str()).collect();
+    assert_eq!(all.len(), 2, "{v}");
+    assert_eq!((&all[0]["path"], &all[0]["agent"], &all[0]["chat"]), (&json!("a.txt"), &json!("a"), &json!("one")));
+    let id = all[0]["id"].as_str().unwrap().to_string();
+    let (_, v) = call(&e, "POST", FREE, ROOT, Some(json!({ "id": id }))).await;
+    assert_eq!(v, json!({ "released": true }));
+    let (_, v) = call(&e, "POST", FREE, ROOT, Some(json!({ "id": id }))).await;
+    assert_eq!(v, json!({ "released": false }));
+    assert_eq!(write_by(&e, &b, "a.txt").await["status"], "approval_required");
+    let audit = serde_json::to_string(&e.state.db.list_audit_log().unwrap()).unwrap();
+    assert!(audit.contains("claim path=a.txt until=") && audit.contains("freed path=a.txt holder=agent:a"), "{audit}");
+}
+
+/// The owner's two routes ask for the owner themselves, without the sign-in
+/// layer in front of them.
+#[tokio::test]
+async fn the_owners_routes_refuse_an_agent_by_themselves() {
+    use crate::principal::{AgentPrincipal, Cap};
+    let e = env();
+    let s = chat(&e, "one");
+    let a = agent(&e, &s, "a").await;
+    claim_of(&e, &a, "a.txt").await;
+    let (_, v) = call(&e, "GET", ALL, ROOT, None).await;
+    let id = v["claims"].as_array().unwrap().iter().find(|c| c["session_id"] == s.as_str()).unwrap()["id"].clone();
+
+    let bare: Router = Router::new().nest("/api", routes()).with_state(e.state.clone());
+    for (method, uri) in [("GET", ALL), ("POST", FREE)] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "id": id }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(Principal::Agent(AgentPrincipal {
+            id: a.id.clone(),
+            agent_id: "a".into(),
+            session_id: s.clone(),
+            caps: vec![Cap::Team],
+            max_sandbox_mode: crate::sandbox::SandboxMode::ReadOnly,
+            expires_at: i64::MAX,
+            lineage: Default::default(),
+        }));
+        assert_eq!(bare.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+    assert_eq!(listed(&e, &a).await.len(), 1);
+}
+
+#[tokio::test]
+async fn what_is_asked_for_is_checked() {
+    let e = env();
+    let s = chat(&e, "one");
+    let a = agent(&e, &s, "a").await;
+    for body in [
+        json!({ "path": "a.txt", "minutes": 0 }),
+        json!({ "path": "a.txt", "minutes": 31 }),
+        json!({ "path": "a.txt", "holder": "b" }),
+        json!({ "path": "../outside.txt" }),
+        json!({ "path": ".git/config" }),
+    ] {
+        let (st, v) = call(&e, "POST", CLAIMS_AT, &a.token, Some(body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body} {v}");
+        assert!(!v["error"].as_str().unwrap().contains("outside.txt"), "{v}");
+    }
+    assert!(listed(&e, &a).await.is_empty());
+    let (st, v) = call(&e, "POST", CLAIMS_AT, &a.token, Some(json!({ "path": "a.txt", "minutes": 30 }))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn the_mcp_tools_are_the_same_claims() {
+    let e = env();
+    let s = chat(&e, "one");
+    let (a, b) = (agent(&e, &s, "a").await, agent(&e, &s, "b").await);
+    let tool = |name: &str, arguments: Value| {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+    };
+    let (_, v) = call(&e, "POST", "/api/agents/mcp", &a.token, Some(tool("claim_file", json!({ "path": "a.txt" })))).await;
+    assert_eq!(v["result"]["structuredContent"]["path"], "a.txt", "{v}");
+    let (_, refused) = claim_of(&e, &b, "a.txt").await;
+    let (_, v) = call(&e, "POST", "/api/agents/mcp", &b.token, Some(tool("claim_file", json!({ "path": "a.txt" })))).await;
+    assert_eq!((&v["result"]["isError"], &v["result"]["content"][0]["text"]), (&json!(true), &refused["error"]));
+    let (_, v) = call(&e, "POST", "/api/agents/mcp", &b.token, Some(tool("list_claims", json!({})))).await;
+    let (_, plain) = call(&e, "GET", CLAIMS_AT, &b.token, None).await;
+    assert_eq!(v["result"]["structuredContent"], plain);
+    let (_, v) = call(&e, "POST", "/api/agents/mcp", &a.token, Some(tool("release_file", json!({ "path": "a.txt" })))).await;
+    assert_eq!(v["result"]["structuredContent"], json!({ "released": true }), "{v}");
+    assert!(listed(&e, &b).await.is_empty());
 }

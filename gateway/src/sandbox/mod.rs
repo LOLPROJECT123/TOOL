@@ -498,7 +498,7 @@ fn effect_err(status: &str, reason: String) -> EffectOut {
     (status.to_string(), None, String::new(), reason.clone(), reason)
 }
 
-fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxTier) -> EffectOut {
+fn file_edit_effect(db: &Database, workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxTier) -> EffectOut {
     let Ok(e) = serde_json::from_str::<EditCommand>(&req.command) else {
         return effect_err("error", "Malformed edit request; nothing was changed.".into());
     };
@@ -508,10 +508,22 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
     if git_guard::names_git_data(&e.path) {
         return effect_err("blocked_confinement", git_guard::REFUSAL.into());
     }
-    let allowed = |real: &Path| git_guard::check_write(&e.path, real);
+    // Asked about every place handed back, the second one under the turn.
+    let claimed = std::cell::Cell::new(false);
+    let allowed = |real: &Path| -> std::result::Result<(), String> {
+        git_guard::check_write(&e.path, real)?;
+        match seen_files::claimed(db, req, real) {
+            Some(why) => {
+                claimed.set(true);
+                Err(why)
+            }
+            None => Ok(()),
+        }
+    };
+    let refused = |why| effect_err(if claimed.get() { seen_files::CLAIMED } else { "blocked_confinement" }, why);
     let first = match project_files::place(workspace_dir, &e.path, Missing::Leave, &allowed) {
         Ok(p) => p,
-        Err(NotOpened::Refused(r)) => return effect_err("blocked_confinement", r),
+        Err(NotOpened::Refused(r)) => return refused(r),
         Err(NotOpened::Failed(err)) => return effect_err("error", format!("Failed to read file for edit: {}", err)),
     };
     let src = match first.reader().and_then(std::io::read_to_string).map_err(NotOpened::from_open) {
@@ -545,7 +557,7 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
     let name = first.real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let target = match project_files::place_again(first, workspace_dir, &e.path, &allowed) {
         Ok(p) => p,
-        Err(NotOpened::Refused(r)) => return effect_err("blocked_confinement", r),
+        Err(NotOpened::Refused(r)) => return refused(r),
         // A folder on the way went away since the file was read.
         Err(NotOpened::Failed(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             return effect_err("error", format!("Failed to write file: {}", git_guard::NotWritten::Changed(name)));
@@ -574,23 +586,35 @@ fn file_edit_effect(workspace_dir: &Path, req: &ToolExecRequest, tier: &SandboxT
     }
 }
 
-/// `file_write`'s work on the project: `Err` is a refusal of the path. The
-/// turn is held from before the first folder is made until the new text is
-/// noted.
+/// `file_write`'s work on the project: `Err` is a refusal of the path, with
+/// its status. The turn is held from before the first folder is made until the
+/// new text is noted.
 fn file_write_effect(
+    db: &Database,
     workspace_dir: &Path,
     req: &ToolExecRequest,
     raw_path: &str,
     content: &str,
-) -> std::result::Result<std::result::Result<(), git_guard::NotWritten>, String> {
+) -> std::result::Result<std::result::Result<(), git_guard::NotWritten>, (&'static str, String)> {
     if git_guard::names_git_data(raw_path) {
-        return Err(git_guard::REFUSAL.into());
+        return Err(("blocked_confinement", git_guard::REFUSAL.into()));
     }
-    let allowed = |real: &Path| git_guard::check_write(raw_path, real);
+    // Asked before any folder is made.
+    let claimed = std::cell::Cell::new(false);
+    let allowed = |real: &Path| -> std::result::Result<(), String> {
+        git_guard::check_write(raw_path, real)?;
+        match seen_files::claimed(db, req, real) {
+            Some(why) => {
+                claimed.set(true);
+                Err(why)
+            }
+            None => Ok(()),
+        }
+    };
     let turn = git_guard::turn();
     let target = match project_files::place(workspace_dir, raw_path, Missing::MakeFolders, &allowed) {
         Ok(p) => p,
-        Err(NotOpened::Refused(r)) => return Err(r),
+        Err(NotOpened::Refused(r)) => return Err((if claimed.get() { seen_files::CLAIMED } else { "blocked_confinement" }, r)),
         Err(NotOpened::Failed(e)) => return Ok(Err(git_guard::NotWritten::Io(e))),
     };
     let over = seen_files::may_replace(req, &target.real);
@@ -4209,7 +4233,7 @@ pub(crate) fn authorize(
     if needs_approval {
         // An agent's write or edit that cannot happen is refused here: the owner
         // is not asked, and an approval already given is not used up.
-        if let Some((status, reason)) = seen_files::before_asking(workspace_dir, req) {
+        if let Some((status, reason)) = seen_files::before_asking(db, workspace_dir, req) {
             let audit_id = db.record_audit(
                 &req.session_id,
                 &req.actor,
@@ -4517,7 +4541,7 @@ async fn perform_effect(
     // 6a. Canonical edit / search (in-process, workspace-confined).
     if req.tool_name == "file_edit" || req.tool_name == "file_search" {
         let (status, exit_code, stdout, stderr, reason) = if req.tool_name == "file_edit" {
-            file_edit_effect(workspace_dir, req, &tier_info.tier)
+            file_edit_effect(db, workspace_dir, req, &tier_info.tier)
         } else {
             file_search_effect(workspace_dir, &req.command, &tier_info.tier)
         };
@@ -4626,7 +4650,7 @@ async fn perform_effect(
     if req.tool_name == "file_write" {
         // Format: "<path>\n<content>" or "<path> <content>"
         let (raw_path, content) = split_file_write(&req.command);
-        match file_write_effect(workspace_dir, req, raw_path, content) {
+        match file_write_effect(db, workspace_dir, req, raw_path, content) {
             Ok(written) => {
                 let (status, exit_code, stderr, reason) = match written {
                     Ok(()) => (
@@ -4677,7 +4701,7 @@ async fn perform_effect(
                     sandbox_tier: tier_info,
                 });
             }
-            Err(reason) => {
+            Err((status, reason)) => {
                 let audit_id = db.record_audit(
                     &req.session_id,
                     &req.actor,
@@ -4686,11 +4710,11 @@ async fn perform_effect(
                     &mode_str,
                     approved_id.as_deref(),
                     approver_name.as_deref(),
-                    "blocked_confinement",
+                    status,
                     &reason,
                 )?;
                 return Ok(ToolExecResult {
-                    status: "blocked_confinement".into(),
+                    status: status.into(),
                     exit_code: None,
                     stdout: String::new(),
                     stderr: reason.clone(),

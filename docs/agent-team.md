@@ -65,6 +65,40 @@ Messages stay on this computer and are deleted with their chat. The audit log
 records who wrote to whom and how long the text was, never the text. TOOL wakes
 no agent, starts nothing and gives no message to a model by itself.
 
+## Claiming a file
+
+Agents that work in the same folder can say which file they are working on. With
+the same `agents.team` permission:
+
+- `POST /api/agents/claims` `{ "path": "src/app.rs", "minutes": 10 }` answers
+  `{ "path": "…", "until": "…" }`. `minutes` is 1 to 30 and 10 when left out;
+  claiming again keeps the claim. Another agent's file answers 409.
+- `POST /api/agents/claims/release` `{ "path": "…" }` gives up your own claim
+  and answers `{ "released": true }` or `false`.
+- `GET /api/agents/claims` lists your claims and those of the other agents of
+  your chat, with their names.
+
+While a claim holds, another agent's `file_write` or `file_edit` on that file is
+refused with `blocked_file_claimed`, before you are asked to approve it and
+again at the write. The file need not exist yet. Two agents with the same name
+in one chat count as one.
+
+A claim ends when its time is up, when it is released, or when the token that
+made it (or a token above it) is revoked or expires. One agent holds at most 20
+claims, all agents together 2000. Claims are kept in memory: after a restart
+there are none.
+
+A claim gives no right to write and is no approval. What it does not hold back:
+
+- You, Code Mode, spec changes and applying an agent's copy.
+- Commands in the sandbox, your editor and other programs.
+- An agent that works in its own copy of the project: it works on other files,
+  so claims do not meet there.
+
+On the computer, where agent tokens are managed, "Files agents have claimed"
+shows every claim and lets you release one. The phone layout does not show it.
+The audit log records claims and releases with the file's path.
+
 ## Connecting an MCP program
 
 The same things are offered as MCP tools, over Streamable HTTP. A program that
@@ -78,7 +112,7 @@ settings. The token's permissions decide which tools it gets:
 
 | Permission | Tools |
 | --- | --- |
-| `agents.team` | `list_team`, `send_message`, `read_messages` |
+| `agents.team` | `list_team`, `send_message`, `read_messages`, `claim_file`, `release_file`, `list_claims` |
 | `inbox.cards` | `ask_user`, `read_answers` |
 
 The tools have the same limits as the addresses above and add no permission.
