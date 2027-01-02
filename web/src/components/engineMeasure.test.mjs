@@ -72,7 +72,7 @@ test('a comparison is only sent after the restarts are confirmed', async () => {
   };
   const s = mount(EngineMeasurePanel);
   let tree = await s.settle();
-  const input = elements(tree).find((e) => e.type === 'input');
+  const input = elements(tree).find((e) => e.props.type === 'number');
   input.props.onChange({ target: { value: '8192' } });
   tree = await s.settle();
   button(tree, 'Compare').props.onClick();
@@ -178,7 +178,7 @@ test('the confirmation takes the focus, and it returns to a place that stays', a
     'DELETE /api/engine-measure/r1': () => ({}),
   });
   elements(first).find((e) => e.type === 'h3').props.ref.current = at('heading');
-  elements(first).find((e) => e.type === 'input').props.onChange({ target: { value: '8192' } });
+  elements(first).find((e) => e.props.type === 'number').props.onChange({ target: { value: '8192' } });
   let tree = await s.settle();
   button(tree, 'Compare').props.ref.current = at('compare');
   button(tree, 'Compare').props.onClick();
@@ -221,6 +221,57 @@ test('a server left without the old settings reads as an error, with the figure 
   assert.ok(errors.includes('Old settings not restored') && errors.includes('could not go back'), errors);
   assert.ok(words(tree).includes('Mostly from the cache.'));
   s.unmount();
+});
+
+test('several at once is off until ticked, and then asked for', async () => {
+  const sent = [];
+  gateway({ 'GET /api/engine-measure': () => view(), 'POST /api/engine-measure': () => ({}) });
+  const real = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    if (init?.method === 'POST') sent.push(JSON.parse(init.body));
+    return real(input, init);
+  };
+  const s = mount(EngineMeasurePanel);
+  let tree = await s.settle();
+  const box = () => elements(tree).find((e) => e.props.type === 'checkbox');
+  assert.equal(box().props.checked, false);
+  button(tree, 'Measure').props.onClick();
+  tree = await s.settle();
+  box().props.onChange({ target: { checked: true } });
+  tree = await s.settle();
+  button(tree, 'Measure').props.onClick();
+  await s.settle();
+  assert.deepEqual(sent, [{ sha256: 'abc' }, { sha256: 'abc', together: true }]);
+  s.unmount();
+});
+
+test('each level says what a request got, and unknown is never 0', async () => {
+  const level = (more) => ({
+    level: 2, speed_median: 91, speed_min: 90, speed_max: 92, speeds: 6, time_median: 500, time_max: 700, times: 6,
+    too_few: false, overlapped: true, disturbed: false, could_tell: true, failed: null, ...more,
+  });
+  const noSpeed = { speed_median: null, speed_min: null, speed_max: null, speeds: 0 };
+  const shown = async (together) => {
+    const with_ = result({
+      sides: [{ side: 'A', settings: {}, figures: { ...figures([row()]), together }, current: true, other: null }],
+    });
+    const { s, tree } = await screen({ 'GET /api/engine-measure': () => view({ results: [with_] }) });
+    const text = words(tree);
+    s.unmount();
+    return text;
+  };
+  assert.ok((await shown(undefined)).includes('Several requests at once: not measured.'));
+  assert.ok((await shown({ not_run: 'Not run: the server has 1 slot.', levels: [] })).includes('Not run: the server has 1 slot.'));
+  const text = await shown({ not_run: null, levels: [level()] });
+  assert.ok(text.includes('2 at once') && text.includes('91 tokens/s (slowest 90, fastest 92; 6 values)'), text);
+  assert.ok(text.includes('500 ms (longest 700; 6 values)'), text);
+  assert.ok(!text.includes('Not all') && !text.includes('Something else'), text);
+  const few = await shown({ not_run: null, levels: [level({ ...noSpeed, too_few: true })] });
+  assert.ok(few.includes('unknown: too few tokens were written to give a speed') && !few.includes('0 tokens/s'), few);
+  const odd = await shown({ not_run: null, levels: [level({ overlapped: false, disturbed: true })] });
+  assert.ok(odd.includes('requests were seen being answered at the same time') && odd.includes('Something else used'), odd);
+  const failed = await shown({ not_run: null, levels: [level({ ...noSpeed, failed: 'The server did not answer.' })] });
+  assert.ok(failed.includes('The server did not answer.') && !failed.includes('Writing speed per request'), failed);
 });
 
 test('every control is a native one, and the panel wraps at 320 px', async () => {

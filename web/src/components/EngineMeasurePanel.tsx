@@ -13,6 +13,7 @@ import {
   settingsText,
   stateText,
   usable,
+  type Figures,
   type Result,
   type View,
 } from './engineMeasure';
@@ -25,6 +26,77 @@ import './EngineMeasurePanel.css';
 const RUNNING_POLL_MS = 1500;
 const IDLE_POLL_MS = 5000;
 
+/** What each request got when `level` of them were sent together. */
+interface Level {
+  level: number;
+  speed_median: number | null;
+  speed_min: number | null;
+  speed_max: number | null;
+  speeds: number;
+  time_median: number | null;
+  time_max: number | null;
+  times: number;
+  too_few: boolean;
+  overlapped: boolean;
+  disturbed: boolean;
+  could_tell: boolean;
+  failed: string | null;
+}
+
+interface Together {
+  not_run: string | null;
+  levels: Level[];
+}
+
+const values = (n: number) => (n === 1 ? '1 value' : `${n} values`);
+
+function speedText(l: Level) {
+  if (l.speed_median == null) return l.too_few ? 'unknown: too few tokens were written to give a speed' : 'unknown';
+  return `${l.speed_median} tokens/s (slowest ${l.speed_min}, fastest ${l.speed_max}; ${values(l.speeds)})`;
+}
+
+const timeText = (l: Level) =>
+  l.time_median == null ? 'unknown' : `${l.time_median} ms (longest ${l.time_max}; ${values(l.times)})`;
+
+function levelView(l: Level) {
+  return (
+    <div key={l.level}>
+      <dt>{l.level === 1 ? '1 at a time, with the same prompt' : `${l.level} at once`}</dt>
+      {l.failed ? (
+        <dd className="em-error">Failed: {l.failed}</dd>
+      ) : (
+        <dd>
+          <div>Writing speed per request: {speedText(l)}</div>
+          <div>Total time per request, measured by TOOL: {timeText(l)}</div>
+          {l.too_few && l.speed_median != null && <div className="em-note">Some replies were too short to give a speed.</div>}
+          {!l.overlapped && (
+            <div className="em-error">
+              Not all {l.level} requests were seen being answered at the same time, so these are not the figures for {l.level}{' '}
+              at once.
+            </div>
+          )}
+          {l.disturbed && <div className="em-error">Something else used the model while measuring.</div>}
+          {!l.disturbed && !l.could_tell && (
+            <div className="em-note">TOOL could not tell whether something else used the model while measuring.</div>
+          )}
+        </dd>
+      )}
+    </div>
+  );
+}
+
+function togetherView(figures: Figures & { together?: Together | null }) {
+  const together = figures.together;
+  if (!together) return <div className="em-note">Several requests at once: not measured.</div>;
+  if (together.not_run) return <div className="em-note">Several requests at once: {together.not_run}</div>;
+  return (
+    <>
+      <h5>Several requests at once</h5>
+      <dl>{together.levels.map(levelView)}</dl>
+    </>
+  );
+}
+
 export function EngineMeasurePanel() {
   const [view, setView] = useState<View | null>(null);
   const [unknown, setUnknown] = useState(false);
@@ -33,10 +105,12 @@ export function EngineMeasurePanel() {
   const [setting, setSetting] = useState(SETTINGS[0].key);
   const [value, setValue] = useState('');
   const [confirming, setConfirming] = useState(false);
+  const [together, setTogether] = useState(false);
   const [busy, setBusy] = useState(false);
   /** The measurement last seen running: its end is said in the status line. */
   const [followed, setFollowed] = useState('');
   const restartNote = useId();
+  const togetherNote = useId();
   const open = useRef(true);
   const heading = useRef<HTMLHeadingElement>(null);
   const compareButton = useRef<HTMLButtonElement>(null);
@@ -104,7 +178,9 @@ export function EngineMeasurePanel() {
   const chosen = SETTINGS.find((s) => s.key === setting)!;
   const server = view?.server ?? null;
   const measure = () =>
-    thenFocus(() => send('/api/engine-measure', 'POST', NOT_CONFIRMED_START, { sha256: server?.sha256 }));
+    thenFocus(() =>
+      send('/api/engine-measure', 'POST', NOT_CONFIRMED_START, { sha256: server?.sha256, ...(together && { together }) }),
+    );
   const compare = () => {
     setConfirming(false);
     thenFocus(() =>
@@ -112,6 +188,7 @@ export function EngineMeasurePanel() {
         sha256: server?.sha256,
         change: one,
         confirm_restart: true,
+        ...(together && { together }),
       }),
     );
   };
@@ -158,6 +235,19 @@ export function EngineMeasurePanel() {
         {ended && <div>The measurement ended: {stateText(ended.state)}.</div>}
         {view && !server && !running && <div>Start the server first and wait until it is ready.</div>}
         {server && !running && <div>Server ready with {server.model_name}.</div>}
+      </div>
+
+      <label className="em-check">
+        <input
+          type="checkbox"
+          checked={together}
+          aria-describedby={togetherNote}
+          onChange={(e) => setTogether(e.target.checked)}
+        />
+        Also measure several requests at once
+      </label>
+      <div id={togetherNote} className="em-note">
+        This takes longer: 3 more rounds each with 1, 2 and 4 requests, as far as the server has slots.
       </div>
 
       <div className="em-controls">
@@ -272,6 +362,7 @@ export function EngineMeasurePanel() {
                     </div>
                   ))}
                 </dl>
+                {togetherView(side.figures)}
               </div>
             ) : null,
           )}

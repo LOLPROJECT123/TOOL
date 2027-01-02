@@ -3,7 +3,7 @@
 //! anyone else always wins: the server is then left as it is.
 
 use super::calls::{self, cancelled, Halt, Target};
-use super::report::{self, Figures, Round, ROUNDS};
+use super::report::{self, Figures, Level, Round, Sample, Together, ROUNDS};
 use super::{store, Measurer};
 use crate::api::AppState;
 use crate::engine_host::{self, ask, Phase, StartRequest, Status, Swapped};
@@ -21,6 +21,10 @@ const LEFT_ALONE: &str = "Someone else stopped or started the server during the 
 const RESTORED: &str = "The old settings are running again.";
 const NOT_READY: &str = "The server is not ready any more.";
 const TOO_SMALL: &str = "Not measured: the context is too small.";
+const NO_SLOTS: &str = "Not run: the server did not say how many slots it has.";
+const ONE_SLOT: &str = "Not run: the server has 1 slot, so it answers one request at a time.";
+/// Requests sent together; 1 is there to compare with. Never above the slots.
+const LEVELS: [u32; 3] = [1, 2, 4];
 
 /// What a measurement was started with.
 pub(super) struct Plan {
@@ -34,6 +38,8 @@ pub(super) struct Plan {
     pub count: u64,
     /// Slot size B is expected to have, to give both sides one long prompt.
     pub new_per_slot: Option<u64>,
+    /// Also measure several requests at once.
+    pub together: bool,
 }
 
 /// Shared with the part that may end early, so that going back still knows what
@@ -127,7 +133,8 @@ impl Ctx {
         let per_slot = status.metrics.context_per_slot.or_else(|| {
             settings.context.map(|c| u64::from(c) / u64::from(settings.parallel.unwrap_or(1).max(1)))
         });
-        Ok(Target { base_url: base_url.clone(), model: run.model_name.clone(), per_slot })
+        let slots = status.metrics.slots;
+        Ok(Target { base_url: base_url.clone(), model: run.model_name.clone(), per_slot, slots })
     }
 
     /// One warm-up, then the rounds. A round something else disturbed is
@@ -142,7 +149,7 @@ impl Ctx {
         self.step(format!("Measuring {side}: warm-up"));
         self.server_is_ours()?;
         let tag = format!("{}-{side}w", &self.plan.id[..8]);
-        self.send(target, &tag, calls::SHORT_PROMPT.into(), cancel).await?;
+        self.send(target, &tag, calls::SHORT_PROMPT.into(), 1, cancel).await?;
 
         let mut rounds: Vec<Round> = Vec::new();
         let mut disturbed = false;
@@ -169,7 +176,12 @@ impl Ctx {
         }
         let counted = rounds.iter().find_map(|r| r.long.as_ref()?.prompt_tokens);
         let estimated = long.filter(|_| counted.is_none()).map(|chars| (chars / 4) as i64);
+        let together = match self.plan.together {
+            true => Some(self.together(side, target, cancel).await?),
+            false => None,
+        };
         Ok(Figures {
+            together,
             rows: report::rows(&rounds),
             long_chars: long.unwrap_or(0),
             long_tokens: counted.or(estimated),
@@ -181,15 +193,121 @@ impl Ctx {
         })
     }
 
-    /// One call of this measurement.
+    /// One call of this measurement, one of `alongside` sent together.
     async fn send(
         &self,
         target: &Target,
         tag: &str,
         prompt: String,
+        alongside: u32,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<calls::Reply, Halt> {
-        calls::call(&self.state, target, tag, prompt, self.client.as_ref(), cancel).await.map_err(|h| self.told(h))
+        let client = self.client.as_ref();
+        calls::call(&self.state, target, tag, prompt, alongside, client, cancel).await.map_err(|h| self.told(h))
+    }
+
+    /// Every level the server has slots for.
+    async fn together(&self, side: &str, target: &Target, cancel: &mut watch::Receiver<bool>) -> Result<Together, Halt> {
+        let slots = target.slots;
+        let not_run = match slots {
+            None => Some(NO_SLOTS),
+            Some(n) if n < 2 => Some(ONE_SLOT),
+            Some(_) => None,
+        };
+        let mut levels = Vec::new();
+        if not_run.is_none() {
+            for level in LEVELS.into_iter().filter(|n| slots.is_some_and(|s| u64::from(*n) <= s)) {
+                levels.push(self.level(side, target, level, cancel).await?);
+            }
+        }
+        Ok(Together { slots, not_run: not_run.map(String::from), levels })
+    }
+
+    /// The rounds of one level. A failed call ends the level, not the
+    /// measurement. A disturbed round is repeated once.
+    async fn level(
+        &self,
+        side: &str,
+        target: &Target,
+        level: u32,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Level, Halt> {
+        let mut samples = Vec::new();
+        let (mut overlapped, mut disturbed, mut could_tell) = (true, false, true);
+        for number in 1..=ROUNDS {
+            let mut kept = None;
+            for attempt in 0..2 {
+                self.step(format!(
+                    "Measuring {side}: {level} at once, round {number} of {ROUNDS}{}",
+                    if attempt > 0 { ", once more" } else { "" }
+                ));
+                let tag = format!("{}-{side}-l{level}-r{number}{attempt}", &self.plan.id[..8]);
+                let batch = match self.batch(target, &tag, level, cancel).await {
+                    Ok(batch) => batch,
+                    Err(Halt::Cancelled) => return Err(Halt::Cancelled),
+                    Err(Halt::Failed(why)) => {
+                        // Someone else's stop is not the level's failure.
+                        self.server_is_ours()?;
+                        return Ok(Level { level, failed: Some(why), ..Default::default() });
+                    }
+                };
+                could_tell &= batch.told;
+                let busy = batch.busy;
+                kept = Some(batch);
+                if !busy {
+                    break;
+                }
+            }
+            if let Some(batch) = kept {
+                disturbed |= batch.busy;
+                overlapped &= batch.overlapped;
+                samples.extend(batch.samples);
+            }
+        }
+        Ok(Level { overlapped, disturbed, could_tell, ..report::level(level, &samples) })
+    }
+
+    /// `level` calls begun together.
+    async fn batch(
+        &self,
+        target: &Target,
+        tag: &str,
+        level: u32,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Batch, Halt> {
+        let model = &target.model;
+        let began = Utc::now();
+        let open = calls::ledger(&self.state.db, model, self.measurer.since, began, &[]);
+        let own = ask::asked(&self.measurer.host);
+        self.server_is_ours()?;
+        let calls: Vec<_> = (0..level)
+            .map(|i| {
+                let mut cancel = cancel.clone();
+                let tag = format!("{tag}-c{i}");
+                async move { self.send(target, &tag, calls::TOGETHER_PROMPT.into(), level, &mut cancel).await }
+            })
+            .collect();
+        let replies = futures_util::future::try_join_all(calls).await?;
+        let runs: Vec<String> = replies.iter().map(|r| r.run.clone()).collect();
+        let after = calls::ledger(&self.state.db, model, self.measurer.since, began, &runs);
+        let mut busy = open.is_some_and(|(open, _)| open > 0) || after.is_some_and(|(_, begun)| begun > 0);
+        // A check of the model asks the server without the ledger.
+        busy |= ask::asked_since(&self.measurer.host, own);
+        busy |= replies.iter().any(|r| r.busy);
+        let load_told = replies.iter().all(|r| r.could_tell);
+        // The server's count where it gives one, the call times where not.
+        let overlapped = level == 1
+            || if load_told {
+                replies.iter().any(|r| r.working >= u64::from(level))
+            } else {
+                replies.iter().map(|r| r.started).max() < replies.iter().map(|r| r.ended).min()
+            };
+        Ok(Batch {
+            busy,
+            told: load_told && open.is_some() && after.is_some(),
+            overlapped,
+            samples: replies.into_iter().map(|r| r.sample).collect(),
+        })
     }
 
     /// The round, whether something else used the server, and whether that
@@ -203,7 +321,8 @@ impl Ctx {
     ) -> Result<(Round, bool, bool), Halt> {
         let model = &target.model;
         let began = Utc::now();
-        let open = |busy: &mut bool, told: &mut bool| match calls::ledger(&self.state.db, model, self.measurer.since, began) {
+        let gateway = self.measurer.since;
+        let open = |busy: &mut bool, told: &mut bool| match calls::ledger(&self.state.db, model, gateway, began, &[]) {
             Some((open, _)) => *busy |= open > 0,
             None => *told = false,
         };
@@ -220,14 +339,14 @@ impl Ctx {
         for (tag, prompt) in prompts {
             self.server_is_ours()?;
             open(&mut busy, &mut told);
-            let reply = self.send(target, &tag, prompt, cancel).await?;
+            let reply = self.send(target, &tag, prompt, 1, cancel).await?;
             sent += 1;
             busy |= reply.busy;
             told &= reply.could_tell;
             samples.push(reply.sample);
         }
         // More calls than this round made: a chat or another call of TOOL's.
-        match calls::ledger(&self.state.db, model, self.measurer.since, began) {
+        match calls::ledger(&self.state.db, model, self.measurer.since, began, &[]) {
             Some((_, begun)) => busy |= begun > sent,
             None => told = false,
         }
@@ -300,6 +419,14 @@ impl Ctx {
             }
         }
     }
+}
+
+/// What one round of a level gave.
+struct Batch {
+    samples: Vec<Sample>,
+    busy: bool,
+    told: bool,
+    overlapped: bool,
 }
 
 /// What came of the measurement, as it is stored.
