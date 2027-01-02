@@ -4,6 +4,7 @@ import { NeedsYouInboxPanel } from './NeedsYouInboxPanel';
 import { ModelIntegrityPanel } from './ModelIntegrityPanel';
 import { PrFeedbackPanel } from './PrFeedbackPanel';
 import { SandboxHealthCard } from './SandboxHealthCard';
+import { PhoneAccessCard } from './PhoneAccessCard';
 
 interface ToolExecResult {
   status: string;
@@ -148,6 +149,7 @@ export function TerminalAndSecurityView({ activeSessionId }: { activeSessionId: 
       <div className="container-wide">
         <NeedsYouInboxPanel />
         <SandboxHealthCard />
+        <PhoneAccessCard />
         <ModelIntegrityPanel />
         <PrFeedbackPanel activeSessionId={activeSessionId} />
         <div className="card" style={{ marginBottom: 20 }}>
