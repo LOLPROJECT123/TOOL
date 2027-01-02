@@ -35,9 +35,10 @@ Stop keeps it from being sent to the model.
 
 ## What stays
 
-The last four messages and pinned messages. A message and the tool results
-after it stay or go together. A later compaction takes an earlier summary's
-lines over into the new one, which keeps the whole list. The model is sent at
+The last four messages and pinned messages. When a chat holds tool outputs, a
+message and the tool outputs after it stay or go together. A later compaction
+takes an earlier summary's lines over into the new one, which keeps the whole
+list. The model is sent at
 most an eighth of the window of it (less where a small window cuts every
 message shorter): the newest lines, and how many earlier ones are left out. If
 what stays fills the window and folding would free little, nothing is done and
