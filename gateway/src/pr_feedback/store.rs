@@ -3,6 +3,7 @@
 //! capped excerpt (`body_redacted`).
 
 use crate::db::Database;
+use crate::principal::Cap;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -54,7 +55,16 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_pr_feedback_item_pr ON pr_feedback_item(repo, pr_number);
         "#,
-    )
+    )?;
+    // What the agent asked to fix an item has done with the request. NULL:
+    // nothing yet.
+    for column in AGENT_COLS.split(", ") {
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('pr_feedback_item') WHERE name = ?1")?.exists([column])?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE pr_feedback_item ADD COLUMN {column} TEXT;"))?;
+        }
+    }
+    Ok(())
 }
 
 fn now() -> String {
@@ -83,9 +93,23 @@ pub struct Item {
     pub approval_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(flatten)]
+    pub agent: AgentReport,
+}
+
+/// What the agent an approved request is for has done with it. Times are
+/// TOOL's; the state and commit are the agent's own word.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct AgentReport {
+    pub agent_read_at: Option<String>,
+    pub agent_state: Option<String>,
+    pub agent_state_at: Option<String>,
+    pub agent_commit: Option<String>,
 }
 
 const COLS: &str = "id, repo, pr_number, head_sha, source_kind, author_login, author_assoc, body_hash, body_redacted, flags, class, classified_by, route_to, card_id, status, action, action_hash, approval_id, created_at, updated_at";
+/// The columns of `AgentReport`, added after the table was first made.
+const AGENT_COLS: &str = "agent_read_at, agent_state, agent_state_at, agent_commit";
 
 fn map(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     let flags: String = r.get(9)?;
@@ -110,6 +134,7 @@ fn map(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         approval_id: r.get(17)?,
         created_at: r.get(18)?,
         updated_at: r.get(19)?,
+        agent: AgentReport { agent_read_at: r.get(20)?, agent_state: r.get(21)?, agent_state_at: r.get(22)?, agent_commit: r.get(23)? },
     })
 }
 
@@ -249,12 +274,12 @@ pub fn insert(db: &Database, it: &Item) -> Result<bool> {
 }
 
 pub fn get(db: &Database, id: &str) -> Result<Option<Item>> {
-    db.with_conn(|c| Ok(c.query_row(&format!("SELECT {} FROM pr_feedback_item WHERE id = ?1", COLS), params![id], map).optional()?))
+    db.with_conn(|c| Ok(c.query_row(&format!("SELECT {COLS}, {AGENT_COLS} FROM pr_feedback_item WHERE id = ?1"), params![id], map).optional()?))
 }
 
 pub fn list(db: &Database, limit: i64) -> Result<Vec<Item>> {
     db.with_conn(|c| {
-        let mut st = c.prepare(&format!("SELECT {} FROM pr_feedback_item ORDER BY created_at DESC, id LIMIT ?1", COLS))?;
+        let mut st = c.prepare(&format!("SELECT {COLS}, {AGENT_COLS} FROM pr_feedback_item ORDER BY created_at DESC, id LIMIT ?1"))?;
         let rows = st.query_map(params![limit], map)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
@@ -283,6 +308,71 @@ pub fn set_status(db: &Database, id: &str, status: &str) -> Result<()> {
     db.with_conn(|c| {
         c.execute("UPDATE pr_feedback_item SET status = ?1, updated_at = ?2 WHERE id = ?3", params![status, now(), id])?;
         Ok(())
+    })
+}
+
+/// An agent token that still works: its agent id and permissions.
+pub fn active_agent(db: &Database, principal_id: &str) -> Result<Option<(String, Vec<Cap>)>> {
+    let t = chrono::Utc::now().timestamp();
+    db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT agent_id, caps_json FROM principals WHERE id = ?1 AND kind = 'agent' AND revoked_at IS NULL AND expires_at > ?2",
+            params![principal_id, t],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        // Permissions that cannot be read are none.
+        .map(|(agent, caps)| (agent, serde_json::from_str(&caps).unwrap_or_default())))
+    })
+}
+
+/// An owner-approved "ask the agent to fix it" request for `?1`.
+const MINE: &str = "action = 'ask_agent_to_fix' AND status = 'approved' AND route_to = ?1";
+const NOT_FINAL: &str = "(agent_state IS NULL OR agent_state NOT IN ('done', 'could_not'))";
+
+/// The requests an agent is shown, oldest first: its own, without a final
+/// report, and either already read or still at the newest known commit of
+/// their pull request. Also says whether there is that commit.
+pub fn requests_for(db: &Database, route_to: &str, limit: i64) -> Result<Vec<(Item, bool)>> {
+    db.with_conn(|c| {
+        let at_head = "head_sha IS (SELECT h.head_sha FROM pr_head h WHERE h.repo = i.repo AND h.pr_number = i.pr_number)";
+        let mut st = c.prepare(&format!(
+            "SELECT {COLS}, {AGENT_COLS}, {at_head} FROM pr_feedback_item i
+             WHERE {MINE} AND {NOT_FINAL} AND (agent_read_at IS NOT NULL OR {at_head})
+             ORDER BY created_at, id LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![route_to, limit], |r| Ok((map(r)?, r.get::<_, bool>(24)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+/// Record the first read. `true` when this was it.
+pub fn mark_read(db: &Database, id: &str, at: &str) -> Result<bool> {
+    db.with_conn(|c| Ok(c.execute("UPDATE pr_feedback_item SET agent_read_at = ?1 WHERE id = ?2 AND agent_read_at IS NULL", params![at, id])? == 1))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reported {
+    Saved,
+    /// A final report is already stored.
+    Final,
+    /// No request of this agent that it has read has this id.
+    NotFound,
+}
+
+/// Store the agent's report. Only the report columns change.
+pub fn report(db: &Database, route_to: &str, id: &str, state: &str, commit: Option<&str>) -> Result<Reported> {
+    db.with_conn(|c| {
+        let read = format!("{MINE} AND id = ?2 AND agent_read_at IS NOT NULL");
+        let n = c.execute(
+            &format!("UPDATE pr_feedback_item SET agent_state = ?3, agent_commit = ?4, agent_state_at = ?5 WHERE {read} AND {NOT_FINAL}"),
+            params![route_to, id, state, commit, now()],
+        )?;
+        if n == 1 {
+            return Ok(Reported::Saved);
+        }
+        let mine = c.query_row(&format!("SELECT 1 FROM pr_feedback_item WHERE {read}"), params![route_to, id], |_| Ok(())).optional()?;
+        Ok(if mine.is_some() { Reported::Final } else { Reported::NotFound })
     })
 }
 

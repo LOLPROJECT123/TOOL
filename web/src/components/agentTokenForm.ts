@@ -42,6 +42,11 @@ export const AGENT_CAPABILITIES = [
     label: 'Create helper tokens',
     description: 'Let this agent issue helper tokens for itself with at most its own rights (also needs helper depth > 0).',
   },
+  {
+    id: 'pr.requests',
+    label: 'Pull request fixes',
+    description: 'Read pull request fixes you approved for it, and report back.',
+  },
 ] as const;
 
 export type AgentCapId = (typeof AGENT_CAPABILITIES)[number]['id'];

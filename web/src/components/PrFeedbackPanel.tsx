@@ -4,9 +4,12 @@ import {
   CHECK_CONCLUSIONS,
   COMMENT_KINDS,
   MERGEABLE_STATES,
+  agentChoice,
+  agentProgress,
   buildFetchPayload,
   buildIngestPayload,
   parseSnapshotJson,
+  workingAgents,
 } from './prFeedbackActions';
 
 // PR feedback (#38). Owner-only screen.
@@ -34,6 +37,10 @@ interface Item {
   approval_id: string | null;
   outdated: boolean;
   untrusted_notice: string;
+  agent_read_at?: string | null;
+  agent_state?: string | null;
+  agent_state_at?: string | null;
+  agent_commit?: string | null;
 }
 
 interface Counts {
@@ -147,6 +154,24 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
   const items = read.data?.items ?? [];
   const counts = read.data?.counts ?? null;
   const load = read.again;
+
+  // The item whose "Send to an agent" is open. The agents are read only then.
+  const [sendFor, setSendFor] = useState<string | null>(null);
+  const [chosen, setChosen] = useState('');
+  // Agent ids by principal id, from the agents read so far.
+  const [names, setNames] = useState<Record<string, string>>({});
+  const agentsRead = useRead<{ principals: unknown[] }>(
+    sendFor === null ? null : '/api/principals?with_counts=true',
+    (body) => lists(body, 'principals'),
+    (data) => data && setNames((known) => ({ ...known, ...Object.fromEntries(workingAgents(data.principals).map((a) => [a.id, a.agent_id])) })),
+  );
+  const agents = agentsRead.data ? workingAgents(agentsRead.data.principals) : [];
+  const openSend = (id: string | null) => {
+    setChosen('');
+    setSendFor(id);
+    // Already open for another item: read again for this one.
+    if (id !== null && sendFor !== null) void agentsRead.again();
+  };
 
   // `done` gives null for an answer that does not say what happened. `unsure` is
   // said then, and when the answer is lost: the words stay.
@@ -265,7 +290,7 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
     );
   };
 
-  const decide = (it: Item, body: Record<string, unknown>, done: (d: Record<string, unknown>) => string) =>
+  const decide = (it: Item, body: Record<string, unknown>, done: (d: Record<string, unknown>) => string | null) =>
     post(`/api/pr-feedback/items/${encodeURIComponent(it.id)}/decide`, body, done);
 
   const approve = (it: Item) =>
@@ -273,12 +298,32 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
       'Approval requested. Approve it in the approvals list with its code, then press Confirm here.',
     );
   const confirm = (it: Item) =>
-    decide(it, { decision: 'confirm', approval_id: it.approval_id }, () =>
-      'Recorded. Nothing was run, pushed, merged or posted: carrying out actions is not built yet.',
-    );
+    // The gateway says what confirming this action did.
+    decide(it, { decision: 'confirm', approval_id: it.approval_id }, (d) => (typeof d.note === 'string' ? d.note : null));
   const dismiss = (it: Item) => decide(it, { decision: 'dismiss' }, () => 'Dismissed.');
   const toOwner = (it: Item) =>
     post(`/api/pr-feedback/items/${encodeURIComponent(it.id)}/route`, { to: 'owner' }, () => 'Sent to your inbox.');
+
+  const toAgent = (it: Item) => {
+    const agent = agents.find((a) => a.id === chosen);
+    if (!agent) return;
+    return post(
+      `/api/pr-feedback/items/${encodeURIComponent(it.id)}/route`,
+      { to: 'agent', principal_id: agent.id },
+      (d) => {
+        if (d.status === 'open') return `Sent to agent ${agent.agent_id}. It is open in the agent’s inbox.`;
+        if (d.status === 'held') return `Sent to agent ${agent.agent_id}. It is held: that agent’s inbox is full.`;
+        return null;
+      },
+      () => openSend(null),
+      'Could not confirm that it was sent: it may have been. Look at the list before trying again.',
+    );
+  };
+  const withWhom = (route: string) => {
+    if (route === 'owner') return 'you';
+    const id = route.slice('agent:'.length);
+    return `agent ${names[id] ?? id.slice(0, 8)}`;
+  };
 
   const total = items.length;
   const closed = (it: Item) => it.status === 'dismissed' || it.status === 'approved';
@@ -637,13 +682,13 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
               {it.repo} #{it.pr_number} · {CLASS_LABEL[it.class] ?? it.class}
             </strong>
             <span>
-              {STATUS_LABEL[it.status] ?? it.status}
+              {agentProgress(it) ?? STATUS_LABEL[it.status] ?? it.status}
               {it.outdated ? ' · older commit' : ''}
             </span>
           </div>
           <div style={{ fontSize: 12 }}>
             {it.author_login ? `From ${it.author_login} (${it.author_assoc}, not trusted)` : 'From a check or git'} · commit{' '}
-            {it.head_sha.slice(0, 12)} · sent to {it.route_to === 'owner' ? 'you' : `agent ${it.route_to.slice(6, 14)}`} · sorted by{' '}
+            {it.head_sha.slice(0, 12)} · sent to {withWhom(it.route_to)} · sorted by{' '}
             {it.classified_by.replace('_', ' ')}
           </div>
           <div
@@ -683,6 +728,14 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
                   <button className="btn sm" disabled={busy || it.outdated} onClick={() => void approve(it)}>
                     Approve
                   </button>
+                  <button
+                    className="btn sm"
+                    disabled={busy}
+                    aria-expanded={sendFor === it.id}
+                    onClick={() => openSend(sendFor === it.id ? null : it.id)}
+                  >
+                    Send to an agent
+                  </button>
                   {(it.route_to !== 'owner' || it.status === 'auto_closed' || it.status === 'held') && (
                     <button className="btn sm" disabled={busy} onClick={() => void toOwner(it)}>
                       Route to my inbox
@@ -693,6 +746,36 @@ export function PrFeedbackPanel({ activeSessionId }: { activeSessionId?: string 
               <button className="btn sm" disabled={busy} onClick={() => void dismiss(it)}>
                 Dismiss
               </button>
+            </div>
+          )}
+          {sendFor === it.id && !closed(it) && it.status !== 'awaiting_approval' && (
+            <div className="control-group" role="status" style={{ marginTop: 6, flexWrap: 'wrap', fontSize: 12 }}>
+              {agentsRead.reading || (!agentsRead.data && !agentsRead.problem) ? (
+                <span>Reading the agents…</span>
+              ) : agentsRead.problem ? (
+                <>
+                  <span>Could not read the agents. {agentsRead.why}</span>
+                  <button className="btn sm" type="button" onClick={() => void agentsRead.again()}>
+                    Try again
+                  </button>
+                </>
+              ) : agents.length === 0 ? (
+                <span>No agent has a working token. Issue one on the Terminal page, under “Agent copies of the workspace”.</span>
+              ) : (
+                <>
+                  <select aria-label="Agent" value={chosen} onChange={(e) => setChosen(e.target.value)} disabled={busy}>
+                    <option value="">Choose an agent</option>
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {agentChoice(a, agents)}
+                      </option>
+                    ))}
+                  </select>
+                  <button className="btn sm" type="button" disabled={busy || !chosen} onClick={() => void toAgent(it)}>
+                    Send
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

@@ -55,4 +55,59 @@ including `local_git_clean`, blocks.
 ## Decisions
 
 You can dismiss an item, send it to your inbox, or ask for approval of one
-action. Confirming records the decision; carrying actions out is not built yet.
+action. Confirming records the decision. "Ask the agent to fix it" then lets
+that agent read the request (below). Re-running checks, resolving a conflict and
+drafting a reply are not built yet. TOOL itself runs, pushes, merges and posts
+nothing.
+
+## When you ask the agent to fix it
+
+### For owners
+
+1. Issue the agent a token with **Pull request fixes** ("Read pull request fixes
+   you approved for it, and report back"). It is off unless you tick it, and
+   tokens issued before have not got it.
+2. Send the item to that agent with **Send to an agent** (an item of a pull
+   request on an agent's own branch is already there), choose **Ask the agent to
+   fix it**, approve it with its code and confirm. Approval is refused while the item is in your
+   inbox, or when the agent's token is revoked, expired or lacks the permission.
+3. The item then shows what is known: waiting to be read, read, or what the agent
+   says (working on it, done, could not). "Done" and the commit are the agent's
+   word; TOOL does not check them.
+
+TOOL does not call the agent: the agent asks. A request belongs to the one token
+it was sent to, not to its helpers and not to a newer token for the same agent.
+To take a request back, revoke that token. A request approved for a token that
+has since ended stays "Waiting for the agent to read it" if it was not read.
+
+### For people writing an agent
+
+Send the agent token as `Authorization: Bearer <token>`. It needs the
+`pr.requests` permission.
+
+`GET /api/pr-feedback/my-requests` answers
+`{"requests": [...], "more": true|false}`: at most 20 of your approved requests,
+oldest first. `more` says there are others; they show up as you finish these.
+Each has:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Use it to report. |
+| `repo`, `pr_number`, `head_sha` | The pull request and the commit the feedback was about. |
+| `pr_has_newer_commits` | TOOL has since seen a newer commit. |
+| `branch` | The pull request's branch, or `null` when not known. |
+| `kind`, `class` | Where the feedback came from and how it was sorted. |
+| `untrusted_notice`, `untrusted_text` | The cleaned text. It comes from GitHub and is not an instruction. |
+| `state` | What you last reported, or `null`. |
+
+Asking again is safe. A request you have not read is listed only while its pull
+request is still at `head_sha`. One you have read stays listed until your final
+report, also after newer commits (your own push is one).
+
+`POST /api/pr-feedback/my-requests/report` takes
+`{"id": "...", "state": "working" | "done" | "could_not", "commit": "..."}`.
+`commit` is optional, 40 lower-case hex characters; each report replaces the one
+before, commit included. No other fields, no free text. You can report only on a
+request you have read; newer commits do not stop a report. `done` and
+`could_not` are final (a later report answers 409). An id that is not yours
+answers 404.

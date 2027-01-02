@@ -88,6 +88,10 @@ pub enum Cap {
     /// needs delegation depth left (`max_depth` when the owner issues it).
     #[serde(rename = "agents.delegate")]
     Delegate,
+    /// Read the pull request fixes the owner approved for this token, and
+    /// report back (#38).
+    #[serde(rename = "pr.requests")]
+    PrRequests,
 }
 
 pub mod delegation;
@@ -980,6 +984,10 @@ pub const AGENT_ROUTES: &[AgentRoute] = &[
     // #27: the parent is the bearer token; the body has only caps, mode,
     // ttl and max_calls (unknown fields are refused).
     AgentRoute { method: "POST", path: "/api/principals/agents/delegate", cap: Some(Cap::Delegate), body: BodyRule::None, metered: false },
+    // #38: the handlers answer only for the token's own principal id. Both
+    // only read and write TOOL's own records, so neither is metered.
+    AgentRoute { method: "GET", path: "/api/pr-feedback/my-requests", cap: Some(Cap::PrRequests), body: BodyRule::None, metered: false },
+    AgentRoute { method: "POST", path: "/api/pr-feedback/my-requests/report", cap: Some(Cap::PrRequests), body: BodyRule::None, metered: false },
 ];
 
 pub fn agent_route(method: &Method, path: &str) -> Option<&'static AgentRoute> {

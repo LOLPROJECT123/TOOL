@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  agentChoice,
+  agentProgress,
+  workingAgents,
   buildFetchPayload,
   buildIngestPayload,
   isCommitSha,
@@ -401,6 +404,186 @@ describe('merge readiness', () => {
     assert.match(text, /Your approval in TOOL: not known\./);
     assert.equal(elements(view.tree).filter((e) => ['textarea', 'form'].includes(e.type)).length, 0);
     view.unmount();
+  });
+});
+
+const AT = '2026-12-01T10:00:00Z';
+const ASKED = { action: 'ask_agent_to_fix', status: 'approved', route_to: 'agent:p1', agent_read_at: null, agent_state: null, agent_state_at: null, agent_commit: null };
+const SAID = new Date(AT).toLocaleString();
+
+describe('agentProgress', () => {
+  it('says what is known about a request, with its time', () => {
+    const cases = [
+      [{}, 'Waiting for the agent to read it'],
+      [{ agent_read_at: AT }, `The agent has read it (${SAID})`],
+      [{ agent_read_at: AT, agent_state: 'working', agent_state_at: AT }, `The agent says it is working on it (${SAID})`],
+      [{ agent_state: 'done', agent_state_at: AT }, `The agent says it is done (not checked by TOOL) (${SAID})`],
+      [{ agent_state: 'done', agent_state_at: AT, agent_commit: 'b'.repeat(40) }, `The agent says it is done (not checked by TOOL), commit ${'b'.repeat(12)} (${SAID})`],
+      [{ agent_state: 'could_not', agent_state_at: AT }, `The agent says it could not do it (${SAID})`],
+      [{ agent_state: 'could_not' }, 'The agent says it could not do it (time not known)'],
+    ];
+    for (const [change, words] of cases) assert.equal(agentProgress({ ...ASKED, ...change }), words);
+  });
+
+  it('says not known for what it does not understand, never done', () => {
+    for (const change of [{ agent_state: 'finished' }, { agent_state: '' }, { agent_state: undefined }, { agent_read_at: undefined }]) {
+      assert.equal(agentProgress({ ...ASKED, ...change }), 'What the agent has done with this is not known', JSON.stringify(change));
+    }
+  });
+
+  it('is only for an approved request that went to an agent', () => {
+    for (const change of [{ action: 'rerun_checks' }, { status: 'awaiting_approval' }, { status: 'dismissed' }, { route_to: 'owner' }]) {
+      assert.equal(agentProgress({ ...ASKED, ...change }), null, JSON.stringify(change));
+    }
+  });
+});
+
+describe('the list of PR feedback', () => {
+  it('shows the request’s progress in place of “not run yet”, and keeps it for other actions', async () => {
+    const item = (id, change) => ({ id, repo: 'acme/tool', pr_number: 1, head_sha: VALID_SHA_40, author_login: '', body_redacted: 'x', flags: [], class: 'ci_failure', classified_by: 'structured', ...ASKED, ...change });
+    gateway({ 'GET /api/pr-feedback/items': () => ({ items: [item('a', {}), item('b', { action: 'rerun_checks' })] }) });
+    const view = mount(PrFeedbackPanel);
+    await view.settle();
+    const text = words(view.tree);
+    assert.match(text, /Waiting for the agent to read it/);
+    assert.equal(text.split('Approved (not run yet)').length - 1, 1);
+    view.unmount();
+  });
+
+  it('says after Confirm what the gateway says', async () => {
+    const note = 'Agent coder can read this request now.';
+    const waiting = { id: 'a', repo: 'acme/tool', pr_number: 1, head_sha: VALID_SHA_40, author_login: '', body_redacted: 'x', flags: [], class: 'ci_failure', classified_by: 'structured', ...ASKED, status: 'awaiting_approval', approval_id: 'ap' };
+    gateway({
+      'GET /api/pr-feedback/items': () => ({ items: [waiting] }),
+      'POST /api/pr-feedback/items/a/decide': () => ({ note }),
+    });
+    const view = mount(PrFeedbackPanel);
+    await view.settle();
+    button(view.tree, 'Confirm approval').props.onClick();
+    await view.settle();
+    assert.equal(words(elements(view.tree).filter((e) => e.props.role === 'status')), note);
+    view.unmount();
+  });
+});
+
+const token = (id, change) => ({ id, kind: 'agent', agent_id: 'coder', active: true, revoked_at: null, caps: ['pr.requests'], ...change });
+
+describe('the agents an item can be sent to', () => {
+  it('are the agent tokens that still work', () => {
+    const rows = [
+      token('a', {}),
+      token('revoked', { active: false, revoked_at: 5 }),
+      token('expired', { active: false }),
+      token('owner', { kind: 'owner_session' }),
+      token('phone', { kind: 'device' }),
+      token('b', { agent_id: 'other', caps: ['tools.call'] }),
+    ];
+    assert.deepEqual(workingAgents(rows), [
+      { id: 'a', agent_id: 'coder', mayRead: true },
+      { id: 'b', agent_id: 'other', mayRead: false },
+    ]);
+  });
+
+  it('are named with the permission, and by id too where a name is shared', () => {
+    const all = workingAgents([token('11111111-a', {}), token('22222222-b', { caps: [] }), token('c', { agent_id: 'solo', caps: null })]);
+    assert.deepEqual(
+      all.map((a) => agentChoice(a, all)),
+      [
+        'coder (11111111): may read fix requests',
+        'coder (22222222): may not read fix requests (needs the Pull request fixes permission)',
+        'solo: not known whether it may read fix requests',
+      ],
+    );
+  });
+});
+
+/** The panel with one item in the owner's inbox, the agents answered by `principals`. */
+async function sending(principals, route = () => ({ status: 'open' })) {
+  const asked = [];
+  const posted = [];
+  const mineItem = { id: 'a', repo: 'acme/tool', pr_number: 1, head_sha: VALID_SHA_40, author_login: '', body_redacted: 'x', flags: [], class: 'ci_failure', classified_by: 'structured', route_to: 'owner', status: 'open' };
+  let sent = false;
+  gateway({
+    'GET /api/pr-feedback/items': () => ({ items: [sent ? { ...mineItem, route_to: 'agent:p1' } : mineItem] }),
+    'GET /api/principals?with_counts=true': () => principals(),
+    'POST /api/pr-feedback/items/a/route': () => route(),
+  });
+  const inner = globalThis.fetch;
+  globalThis.fetch = (url, init) => {
+    asked.push(url);
+    if (init?.body) {
+      posted.push(JSON.parse(init.body));
+      sent = true;
+    }
+    return inner(url, init);
+  };
+  const view = mount(PrFeedbackPanel);
+  await view.settle();
+  const press = async (label) => {
+    button(view.tree, label).props.onClick();
+    await view.settle();
+  };
+  const select = () => find(view.tree, (e) => e.props['aria-label'] === 'Agent');
+  const choose = async (value) => {
+    select().props.onChange({ target: { value } });
+    await view.settle();
+  };
+  const said = () => words(elements(view.tree).filter((e) => ['status', 'alert'].includes(e.props.role)));
+  return { view, asked, posted, press, select, choose, said, text: () => words(view.tree) };
+}
+
+const two = () => ({ principals: [token('p1', {}), token('p2', { agent_id: 'other' })] });
+
+describe('sending an item to an agent', () => {
+  it('reads the agents only when opened, chooses none and posts the one chosen', async () => {
+    const p = await sending(two);
+    assert.equal(p.asked.some((url) => url.startsWith('/api/principals')), false);
+    await p.press('Send to an agent');
+    assert.equal(p.select().props.value, '');
+    assert.equal(button(p.view.tree, 'Send').props.disabled, true);
+    await p.choose('p1');
+    await p.press('Send');
+    assert.deepEqual(p.posted, [{ to: 'agent', principal_id: 'p1' }]);
+    assert.match(p.said(), /Sent to agent coder\. It is open in the agent’s inbox\./);
+    assert.match(p.text(), /sent to agent coder/);
+    p.view.unmount();
+  });
+
+  it('says held apart from open, and a lost or unclear answer as unconfirmed', async () => {
+    for (const [route, said] of [
+      [() => ({ status: 'held' }), /It is held: that agent’s inbox is full\./],
+      [() => ({}), /Could not confirm that it was sent: it may have been\./],
+      [() => Promise.reject(new TypeError('Failed to fetch')), /Could not confirm that it was sent: it may have been\./],
+    ]) {
+      const p = await sending(two, route);
+      await p.press('Send to an agent');
+      await p.choose('p1');
+      await p.press('Send');
+      assert.match(p.said(), said);
+      p.view.unmount();
+    }
+  });
+
+  it('tells reading, failed and no agent apart', async () => {
+    const waiting = await sending(() => new Promise(() => {}));
+    await waiting.press('Send to an agent');
+    assert.match(waiting.said(), /Reading the agents…/);
+    waiting.view.unmount();
+
+    let answers = false;
+    const failed = await sending(() => (answers ? two() : answer(500, { error: 'Broken.' })));
+    await failed.press('Send to an agent');
+    assert.match(failed.said(), /Could not read the agents\. Broken\./);
+    assert.doesNotMatch(failed.said(), /No agent has a working token/);
+    answers = true;
+    await failed.press('Try again');
+    assert.ok(failed.select());
+    failed.view.unmount();
+
+    const none = await sending(() => ({ principals: [] }));
+    await none.press('Send to an agent');
+    assert.match(none.said(), /No agent has a working token\. Issue one on the Terminal page/);
+    none.view.unmount();
   });
 });
 
