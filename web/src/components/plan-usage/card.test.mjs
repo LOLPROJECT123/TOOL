@@ -688,10 +688,14 @@ test('complimentary tier: malformed objects are ignored without breaking the car
     { ...base, program_label: '   ' },
     { ...base, program_label: 'a'.repeat(81) },
     { ...base, program_label: 'bad\u200blabel' },
+    { ...base, program_label: 'bad\tlabel' },
+    { ...base, program_label: 'bad\nlabel' },
     { ...base, personal_non_transferable: 'yes' },
     { ...base, expires_at: 0 },
     { ...base, expires_at: -10 },
     { ...base, expires_at: 123.5 },
+    { ...base, expires_at: 1e15 },
+    { ...base, expires_at: 253_402_300_800 },
     { ...base, expires_at_iso: 'not-a-date' },
     { ...base, expired: 'no' },
   ];
@@ -703,4 +707,27 @@ test('complimentary tier: malformed objects are ignored without breaking the car
     assert.ok(words(card).includes('42% used'));
     assert.ok(!draw(card).includes('pu-complimentary'));
   }
+  assert.equal(
+    complimentaryExpiryWords({ programLabel: 'Bad', personalNonTransferable: false, expiresAt: 1e15, expiresAtIso: null, expired: false }),
+    'Expiry date unknown'
+  );
+  assert.equal(
+    complimentaryExpiryWords({ programLabel: 'Bad', personalNonTransferable: false, expiresAt: 253_402_300_800, expiresAtIso: null, expired: true }),
+    'Expired (unknown date)'
+  );
+});
+
+test('complimentary tier: disabled card hides complimentary block even if present', async () => {
+  server = answerFor(false, {
+    complimentary: {
+      program_label: 'Partner Preview',
+      personal_non_transferable: true,
+      expires_at: Math.floor(Date.parse('2026-12-29T13:00:00Z') / 1000),
+      expires_at_iso: '2026-12-29T13:00:00Z',
+      expired: false,
+    },
+  });
+  const card = await opened();
+  assert.ok(!draw(card).includes('pu-complimentary'));
+  assert.ok(!words(card).includes(COMPLIMENTARY_NOTE));
 });

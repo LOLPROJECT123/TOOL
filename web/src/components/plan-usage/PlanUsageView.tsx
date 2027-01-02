@@ -177,7 +177,7 @@ export function PlanUsageView({ view, card }: { view: View; card: Card }) {
 
       <p className="pu-quiet">Source: Reported by Claude Code.</p>
 
-      {data?.complimentary && (
+      {data?.enabled && data.complimentary && (
         <div className="pu-complimentary">
           <p>
             <strong>{data.complimentary.programLabel}</strong>
