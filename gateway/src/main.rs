@@ -226,6 +226,10 @@ async fn main() -> anyhow::Result<()> {
     // second gateway on another port with the same data folder does mark the
     // first one's reviews; each is still saved when it ends.
     ensemble::council_gate::mark_interrupted_at_start(&council_db);
+    // The same for outside agents' runs that an earlier start left running.
+    if let Err(e) = agents::runs::mark_interrupted_at_start(&council_db) {
+        tracing::warn!(error = %e, "Could not mark the cut-off runs of outside agents");
+    }
     voice::recording::sweep(&cfg.data_dir);
     scheduled::tick::start(db);
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())

@@ -3,7 +3,7 @@
 //! reply, a file name or an error text.
 //!
 //! The audit log is written before the row: without that entry nothing is run.
-#![cfg_attr(not(test), allow(dead_code))] // Only the table is used until the run manager exists.
+#![cfg_attr(not(test), allow(dead_code))] // Nothing starts a run until the routes exist.
 
 use crate::agents::channel::{Cause, End, Limits, Tally};
 use crate::db::Database;
@@ -16,6 +16,10 @@ use std::sync::LazyLock;
 pub const AUDIT_TOOL: &str = "agent_run";
 const NO_AUDIT: &str = "TOOL could not write the audit log, so nothing was run.";
 const NO_ROW: &str = "TOOL could not record the run, so nothing was run.";
+const BAD_KEY: &str = "This request key is not in the expected form, so nothing was run.";
+/// A request key is 128 random bits written as lowercase hex, so the column
+/// holds no other text.
+const KEY_LEN: usize = 32;
 
 /// New at every start of the gateway, and on the rows it makes.
 static THIS_START: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
@@ -51,8 +55,20 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             bytes_out INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL,
             exit_code INTEGER,
-            changed_files INTEGER
+            changed_files INTEGER,
+            request_key TEXT
         );",
+    )?;
+    // A table made before runs had a request key. Its rows have none.
+    let has_key = conn
+        .prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name = 'request_key'")?
+        .exists([])?;
+    if !has_key {
+        conn.execute_batch("ALTER TABLE agent_runs ADD COLUMN request_key TEXT;")?;
+    }
+    // Rows without a key do not count as the same.
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_request_key ON agent_runs (request_key);",
     )?;
     Ok(())
 }
@@ -145,6 +161,12 @@ pub struct Run {
     pub cost_usd: Option<f64>,
     pub exit_code: Option<i32>,
     pub changed_files: Option<u32>,
+    /// These four: `None` when the row does not say.
+    pub provider: Option<String>,
+    pub model_id: Option<String>,
+    pub created_at: Option<String>,
+    /// The id of the run's copy of the project.
+    pub worktree_id: Option<String>,
 }
 
 /// A run that has its row. Dropped without [`Started::finish`], as by a task
@@ -200,6 +222,20 @@ fn audit(
 
 /// Record a run that is about to start. `Err`: start nothing.
 pub fn start(db: &Database, actor: &str, new: &NewRun<'_>) -> Result<Started, String> {
+    start_keyed(db, actor, new, None)
+}
+
+/// [`start`] for a request that carries a key: no two rows have the same one.
+pub fn start_keyed(
+    db: &Database,
+    actor: &str,
+    new: &NewRun<'_>,
+    key: Option<&str>,
+) -> Result<Started, String> {
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if key.is_some_and(|key| key.len() != KEY_LEN || !key.bytes().all(hex)) {
+        return Err(BAD_KEY.into());
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let record = |outcome: &str, reason: &str| {
         audit(db, new.session_id, actor, new.adapter, new.sandbox_mode, outcome, reason)
@@ -212,8 +248,9 @@ pub fn start(db: &Database, actor: &str, new: &NewRun<'_>) -> Result<Started, St
         c.execute(
             "INSERT INTO agent_runs (id, started_by, adapter, adapter_version, session_id,
                  principal_id, worktree_id, provider, model_id, sandbox_mode, max_seconds, max_calls,
-                 max_tokens, max_reply_tokens, max_usd, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'running', ?16)",
+                 max_tokens, max_reply_tokens, max_usd, state, created_at, request_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'running', ?16,
+                 ?17)",
             params![
                 id,
                 THIS_START.as_str(),
@@ -231,6 +268,7 @@ pub fn start(db: &Database, actor: &str, new: &NewRun<'_>) -> Result<Started, St
                 new.limits.reply_tokens(),
                 new.max_usd,
                 Utc::now().to_rfc3339(),
+                key,
             ],
         )?;
         Ok(())
@@ -243,6 +281,26 @@ pub fn start(db: &Database, actor: &str, new: &NewRun<'_>) -> Result<Started, St
         return Err(NO_ROW.into());
     }
     Ok(Started { db: db.clone(), actor: actor.to_string(), id, done: false })
+}
+
+/// The id of the run that was recorded for this request key.
+pub fn by_key(db: &Database, key: &str) -> Result<Option<String>> {
+    db.with_conn(|c| {
+        let sql = "SELECT id FROM agent_runs WHERE request_key = ?1";
+        Ok(c.query_row(sql, params![key], |r| r.get(0)).optional()?)
+    })
+}
+
+/// The count found after an end that was recorded as not confirmed. The state,
+/// the exit code and the end time, which is not known, stay as recorded.
+pub fn count_changed_late(db: &Database, id: &str, changed: u32) -> Result<()> {
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE agent_runs SET changed_files = ?2 WHERE id = ?1 AND state = ?3",
+            params![id, changed, Ended::Unconfirmed.as_str()],
+        )?;
+        Ok(())
+    })
 }
 
 /// The counts of a run with no end recorded. One marked interrupted by another
@@ -335,7 +393,8 @@ pub fn mark_interrupted_at_start(db: &Database) -> Result<usize> {
 
 const SELECT_RUN: &str = "SELECT state, refused_for, ended_at, model_calls, calls_without_answer,
         input_tokens, output_tokens, tokens_estimated, bytes_in, bytes_out,
-        cost_usd, exit_code, changed_files, id
+        cost_usd, exit_code, changed_files, id, NULLIF(provider, ''), NULLIF(model_id, ''),
+        NULLIF(created_at, ''), NULLIF(worktree_id, '')
     FROM agent_runs";
 
 fn read_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
@@ -356,6 +415,10 @@ fn read_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         cost_usd: r.get(10)?,
         exit_code: r.get(11)?,
         changed_files: r.get(12)?,
+        provider: r.get(14)?,
+        model_id: r.get(15)?,
+        created_at: r.get(16)?,
+        worktree_id: r.get(17)?,
     })
 }
 
