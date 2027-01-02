@@ -269,6 +269,11 @@ async fn agent_token_gets_403_on_all_five_routes() {
 
     let cases = [
         (
+            "GET",
+            "/api/memory/search?scope_kind=global&q=foo",
+            None,
+        ),
+        (
             "POST",
             "/api/memory/supersede",
             Some(json!({
@@ -652,4 +657,246 @@ async fn nested_unknown_fields_and_superseded_import_rejected() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "superseded item import must fail with 400: {v}");
+}
+
+#[tokio::test]
+async fn search_is_strictly_scoped_and_include_global_is_opt_in() {
+    let e = env();
+    let id_a = remember_item(
+        &e.store,
+        MemoryScope::Session("sess-a".into()),
+        "alpha note",
+        "sharedneedle belongs to session alpha only",
+    );
+    remember_item(
+        &e.store,
+        MemoryScope::Session("sess-b".into()),
+        "beta note",
+        "sharedneedle belongs to session beta private",
+    );
+    remember_item(
+        &e.store,
+        MemoryScope::Bot("bot-x".into()),
+        "bot note",
+        "sharedneedle belongs to bot x internal",
+    );
+    let id_global = remember_item(
+        &e.store,
+        MemoryScope::Global,
+        "global note",
+        "sharedneedle belongs to global handbook",
+    );
+
+    // Default include_global is false: session:sess-a sees ONLY session:sess-a.
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/memory/search?scope_kind=session&scope_id=sess-a&q=sharedneedle",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["query"], "sharedneedle");
+    assert_eq!(v["scope"], json!({ "kind": "session", "id": "sess-a" }));
+    assert_eq!(v["include_global"], false);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["item"]["id"], id_a);
+    assert!(items[0]["score"].is_f64());
+    assert!(items[0]["snippet"].is_string());
+
+    // include_global=true returns session:sess-a + global, still NEVER sess-b or bot-x.
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/memory/search?scope_kind=session&scope_id=sess-a&q=sharedneedle&include_global=true&limit=10",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["include_global"], true);
+    let ids: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["item"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2, "{v}");
+    assert!(ids.contains(&id_a.as_str()));
+    assert!(ids.contains(&id_global.as_str()));
+
+    // Global scope returns only global rows.
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/memory/search?scope_kind=global&q=sharedneedle",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["item"]["id"], id_global);
+}
+
+#[tokio::test]
+async fn search_blocks_adversarial_fts5_queries_cross_scope() {
+    let e = env();
+    remember_item(
+        &e.store,
+        MemoryScope::Session("sess-a".into()),
+        "public",
+        "ordinary note in session a",
+    );
+    remember_item(
+        &e.store,
+        MemoryScope::Session("sess-b".into()),
+        "private",
+        "canaryb confidential marker inside session b",
+    );
+    remember_item(
+        &e.store,
+        MemoryScope::Bot("bot-x".into()),
+        "internal",
+        "canaryx confidential marker inside bot x",
+    );
+    remember_item(
+        &e.store,
+        MemoryScope::Global,
+        "global",
+        "canaryglobal marker inside global",
+    );
+
+    let adversarial_queries = [
+        "canaryb OR canaryx",
+        "*",
+        "ordinary OR *",
+        "canaryb NEAR/2 confidential",
+        "\"canaryb\" \"canaryx\"",
+        "scope:global canaryglobal",
+        "scope_kind:session canaryb",
+        "\"unmatched quote",
+        "(unmatched paren AND canaryb",
+        "NOT ordinary",
+    ];
+
+    for raw_q in adversarial_queries {
+        let encoded = raw_q
+            .replace('%', "%25")
+            .replace(' ', "%20")
+            .replace('"', "%22")
+            .replace('(', "%28")
+            .replace(')', "%29")
+            .replace(':', "%3A")
+            .replace('*', "%2A")
+            .replace('/', "%2F");
+        let uri = format!("/api/memory/search?scope_kind=session&scope_id=sess-a&q={encoded}");
+        let (st, v) = call(&e.app, "GET", &uri, ROOT, None).await;
+        assert!(
+            st == StatusCode::OK,
+            "adversarial query {raw_q:?} must not 500 or leak SQL: {st} {v}"
+        );
+        let items = v["items"].as_array().expect("items must be an array");
+        for it in items {
+            assert_eq!(
+                it["item"]["scope"],
+                json!({ "kind": "session", "id": "sess-a" }),
+                "unexpected scope for query {raw_q:?}: {it}"
+            );
+        }
+        let items_text = v["items"].to_string();
+        assert!(
+            !items_text.contains("canaryb")
+                && !items_text.contains("canaryx")
+                && !items_text.contains("canaryglobal"),
+            "cross-scope leak for query {raw_q:?}: {items_text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_redacts_secrets_and_validates_auth_and_params() {
+    let e = env();
+    let sample_tok = ["sk-", "live_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+    remember_item(
+        &e.store,
+        MemoryScope::Session("sess-sec".into()),
+        "token note",
+        &format!("stored credvalue {sample_tok} for test"),
+    );
+
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/memory/search?scope_kind=session&scope_id=sess-sec&q=credvalue",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let body_text = v.to_string();
+    assert!(!body_text.contains(&sample_tok), "raw token leaked: {body_text}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+
+    // Unauthenticated request gets 401 before query parsing.
+    let unauth_req = Request::builder()
+        .method("GET")
+        .uri("/api/memory/search?scope_kind=global&unknown=1")
+        .header("host", "127.0.0.1:7700")
+        .body(Body::empty())
+        .unwrap();
+    let res = e.app.clone().oneshot(unauth_req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Non-owner device principal gets 403 before query parsing.
+    let (st, dev) = call(
+        &e.app,
+        "POST",
+        "/api/principals/devices",
+        ROOT,
+        Some(json!({ "label": "phone", "caps": ["memory.read"] })),
+    )
+    .await;
+    if st == StatusCode::CREATED {
+        if let Some(dtok) = dev["token"].as_str() {
+            let (dst, _) = call(
+                &e.app,
+                "GET",
+                "/api/memory/search?scope_kind=global&q=credvalue",
+                dtok,
+                None,
+            )
+            .await;
+            assert_eq!(dst, StatusCode::FORBIDDEN);
+        }
+    }
+
+    // Validation errors: empty, whitespace, oversized, control char, hidden Unicode char,
+    // unknown query field, invalid scope_kind, limit=0/51.
+    let oversized = "a".repeat(257);
+    let bad_uris = [
+        "/api/memory/search?scope_kind=global&q=".to_string(),
+        "/api/memory/search?scope_kind=global&q=%20%20".to_string(),
+        format!("/api/memory/search?scope_kind=global&q={oversized}"),
+        "/api/memory/search?scope_kind=global&q=hello%00world".to_string(),
+        "/api/memory/search?scope_kind=global&q=hello%0Aworld".to_string(),
+        "/api/memory/search?scope_kind=global&q=hello%E2%80%8Bworld".to_string(),
+        "/api/memory/search?scope_kind=global&q=hello&extra_param=1".to_string(),
+        "/api/memory/search?scope_kind=invalid&q=hello".to_string(),
+        "/api/memory/search?scope_kind=bot&q=hello".to_string(),
+        "/api/memory/search?scope_kind=global&scope_id=unexpected&q=hello".to_string(),
+        "/api/memory/search?scope_kind=global&q=hello&limit=0".to_string(),
+        "/api/memory/search?scope_kind=global&q=hello&limit=51".to_string(),
+    ];
+    for uri in bad_uris {
+        let (st, v) = call(&e.app, "GET", &uri, ROOT, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{uri} -> {st} {v}");
+        assert!(
+            !v.to_string().contains("extra_param"),
+            "must not echo unknown query param names: {v}"
+        );
+    }
 }

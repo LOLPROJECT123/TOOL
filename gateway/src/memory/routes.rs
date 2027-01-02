@@ -9,8 +9,9 @@ use super::{validate_scope_id, MemoryItem, MemoryProvenance, MemoryScope, NewMem
 use crate::api::AppState;
 use crate::principal::{json_error, OwnerOnly};
 use axum::{
+    body::Body,
     extract::{rejection::JsonRejection, DefaultBodyLimit, Query, State},
-    http::StatusCode,
+    http::{Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -26,13 +27,16 @@ pub const MAX_SUPERSEDE_BYTES: usize = 64 * 1024;
 pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 /// Maximum number of items accepted in a single `POST /memory/import`.
 pub const MAX_IMPORT_ITEMS: usize = 500;
-/// Default result limit for `as-of` and `contradictions` queries.
+/// Default result limit for `search`, `as-of`, and `contradictions` queries.
 pub const DEFAULT_QUERY_LIMIT: usize = 50;
-/// Maximum allowed result limit for `as-of` and `contradictions` queries.
+/// Maximum allowed result limit for `search`, `as-of`, and `contradictions` queries.
 pub const MAX_QUERY_LIMIT: usize = 50;
+/// Maximum allowed UTF-8 byte length for a `GET /memory/search` query string.
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/memory/search", get(search_handler))
         .route(
             "/memory/supersede",
             post(supersede_handler).layer(DefaultBodyLimit::max(MAX_SUPERSEDE_BYTES)),
@@ -262,6 +266,83 @@ async fn supersede_handler(
         )
             .into_response(),
         Err(e) => map_supersede_error(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchQuery {
+    scope_kind: String,
+    #[serde(default)]
+    scope_id: Option<String>,
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    include_global: bool,
+}
+
+/// `GET /api/memory/search`
+async fn search_handler(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    request: Request<Body>,
+) -> Response {
+    let Query(q) = match Query::<SearchQuery>::try_from_uri(request.uri()) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "Invalid search query parameters.");
+        }
+    };
+    let scope = match parse_scope(&q.scope_kind, q.scope_id.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let q_trimmed = q.q.trim();
+    if q_trimmed.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "q must not be empty.");
+    }
+    if q_trimmed.len() > MAX_SEARCH_QUERY_BYTES {
+        return json_error(StatusCode::BAD_REQUEST, "q must not exceed 256 bytes.");
+    }
+    if q_trimmed
+        .chars()
+        .any(|c| c.is_control() || crate::pr_feedback::classify::is_hidden(c))
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "q contains disallowed control or hidden characters.",
+        );
+    }
+    let limit = match validate_limit(q.limit) {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
+    let scopes = if q.include_global && scope != MemoryScope::Global {
+        vec![scope.clone(), MemoryScope::Global]
+    } else {
+        vec![scope.clone()]
+    };
+    let allow = match ReadAllowList::new(scopes) {
+        Ok(a) => a,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    match state
+        .durable
+        .memory_store()
+        .recall(&allow, q_trimmed, limit, false)
+    {
+        Ok(items) => Json(json!({
+            "query": q_trimmed,
+            "scope": scope,
+            "include_global": q.include_global,
+            "items": items,
+        }))
+        .into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "memory search failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Memory search failed.")
+        }
     }
 }
 

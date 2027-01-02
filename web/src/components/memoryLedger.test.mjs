@@ -3,17 +3,20 @@ import assert from 'node:assert/strict';
 import {
   MAX_IMPORT_BYTES,
   MAX_IMPORT_ITEMS,
+  MAX_SEARCH_QUERY_BYTES,
   MAX_SUPERSEDE_BYTES,
   buildAsOfUrl,
   buildContradictionsUrl,
   buildExportUrl,
   buildScopeDto,
+  buildSearchUrl,
   buildSupersedePayload,
   parseAsOfInput,
   parseAsOfResponse,
   parseContradictionsResponse,
   parseExportResponse,
   parseImportResponse,
+  parseSearchResponse,
   parseSupersedeResponse,
   validateImportJson,
 } from './memoryLedger.ts';
@@ -85,6 +88,25 @@ test('URL builders validate params and encode query strings', () => {
   const expActive = buildExportUrl('global', undefined, false);
   assert.equal(expActive.ok, true);
   assert.equal(expActive.value, '/api/memory/export?scope_kind=global');
+
+  const srchDefault = buildSearchUrl('session', 'sess-a', 'deploy target', 15);
+  assert.equal(srchDefault.ok, true);
+  assert.equal(
+    srchDefault.value,
+    '/api/memory/search?scope_kind=session&scope_id=sess-a&q=deploy+target&limit=15',
+  );
+  const srchGlobal = buildSearchUrl('session', 'sess-a', 'deploy', 5, true);
+  assert.equal(srchGlobal.ok, true);
+  assert.equal(
+    srchGlobal.value,
+    '/api/memory/search?scope_kind=session&scope_id=sess-a&q=deploy&limit=5&include_global=true',
+  );
+  assert.equal(buildSearchUrl('global', 'oops', 'deploy').ok, false);
+  assert.equal(buildSearchUrl('global', '', '   ').ok, false);
+  assert.equal(buildSearchUrl('global', '', 'x'.repeat(MAX_SEARCH_QUERY_BYTES + 1)).ok, false);
+  assert.equal(buildSearchUrl('global', '', 'bad\nquery').ok, false);
+  assert.equal(buildSearchUrl('global', '', 'deploy', 0).ok, false);
+  assert.equal(buildSearchUrl('global', '', 'deploy', 51).ok, false);
 });
 
 test('buildSupersedePayload enforces exact fields and 64 KiB cap', () => {
@@ -181,6 +203,25 @@ test('validateImportJson accepts bundle or array and enforces all guards', () =>
 test('response parsers accept valid shapes and reject malformed payloads', () => {
   const item = makeItem();
   const item2 = makeItem({ id: 'mem-2', content: 'Use prod directly.', content_sha256: VALID_SHA_2 });
+
+  // search
+  const parsedSearch = parseSearchResponse({
+    query: 'staging',
+    scope: { kind: 'session', id: 'sess-a' },
+    include_global: false,
+    items: [{ item, score: 1.25, snippet: 'Use staging', prev_context: null, next_context: null }],
+  });
+  assert.equal(parsedSearch?.items.length, 1);
+  assert.equal(parsedSearch?.include_global, false);
+  assert.equal(parseSearchResponse({}), null);
+  assert.equal(
+    parseSearchResponse({ query: 'x', scope: { kind: 'global' }, include_global: 'no', items: [] }),
+    null,
+  );
+  assert.equal(
+    parseSearchResponse({ query: 'x', scope: { kind: 'global' }, include_global: false, items: [{}] }),
+    null,
+  );
 
   // as-of
   assert.deepEqual(
