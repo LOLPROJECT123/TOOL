@@ -477,6 +477,70 @@ export function parseSnapshotJson(raw: string): BuildResult<SnapshotPayload> {
   return { ok: true, payload };
 }
 
+export interface AgentProgressItem {
+  action?: string | null;
+  status?: string;
+  route_to?: string;
+  agent_read_at?: string | null;
+  agent_state?: string | null;
+  agent_state_at?: string | null;
+  agent_commit?: string | null;
+}
+
+function when(at: unknown): string {
+  const time = typeof at === 'string' ? new Date(at) : null;
+  return time && !Number.isNaN(time.getTime()) ? time.toLocaleString() : 'time not known';
+}
+
+/**
+ * What became of an approved "ask the agent to fix it" request, or null for
+ * any other item. The agent's word is shown as its word; anything not
+ * understood is "not known".
+ */
+export function agentProgress(it: AgentProgressItem): string | null {
+  if (it.action !== 'ask_agent_to_fix' || it.status !== 'approved' || !it.route_to?.startsWith('agent:')) return null;
+  const unknown = 'What the agent has done with this is not known';
+  const { agent_state: state, agent_read_at: read } = it;
+  if (state === null) {
+    if (read === null) return 'Waiting for the agent to read it';
+    return typeof read === 'string' ? `The agent has read it (${when(read)})` : unknown;
+  }
+  const at = when(it.agent_state_at);
+  if (state === 'working') return `The agent says it is working on it (${at})`;
+  if (state === 'could_not') return `The agent says it could not do it (${at})`;
+  if (state === 'done') {
+    const commit = typeof it.agent_commit === 'string' && it.agent_commit ? `, commit ${it.agent_commit.slice(0, 12)}` : '';
+    return `The agent says it is done (not checked by TOOL)${commit} (${at})`;
+  }
+  return unknown;
+}
+
+export interface WorkingAgent {
+  id: string;
+  agent_id: string;
+  /** Null when TOOL did not say what the token may do. */
+  mayRead: boolean | null;
+}
+
+/** The agent tokens that still work, from the rows of `GET /api/principals`. */
+export function workingAgents(rows: readonly unknown[]): WorkingAgent[] {
+  return rows.flatMap((row) => {
+    if (!isPlainObject(row) || row.kind !== 'agent' || row.active !== true) return [];
+    if (typeof row.id !== 'string' || typeof row.agent_id !== 'string') return [];
+    return [{ id: row.id, agent_id: row.agent_id, mayRead: Array.isArray(row.caps) ? row.caps.includes('pr.requests') : null }];
+  });
+}
+
+/** One choice in "Send to an agent". A shared name gets the start of the id. */
+export function agentChoice(agent: WorkingAgent, all: readonly WorkingAgent[]): string {
+  const shared = all.some((other) => other.id !== agent.id && other.agent_id === agent.agent_id);
+  const name = shared ? `${agent.agent_id} (${agent.id.slice(0, 8)})` : agent.agent_id;
+  if (agent.mayRead === null) return `${name}: not known whether it may read fix requests`;
+  return agent.mayRead
+    ? `${name}: may read fix requests`
+    : `${name}: may not read fix requests (needs the Pull request fixes permission)`;
+}
+
 /**
  * Validate the fetch form draft and build a strict `FetchReq` request body
  * matching `POST /api/pr-feedback/fetch`.
