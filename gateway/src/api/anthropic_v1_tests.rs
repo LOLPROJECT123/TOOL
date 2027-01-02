@@ -11,13 +11,13 @@ const ROOT: &str = "rootV1MESSAGEStoken0123456789abcdef012345";
 /// Put into request values; no refusal may carry it.
 const MARK: &str = "v1msgmark7Qz";
 
-struct Env {
-    db: Database,
+pub(super) struct Env {
+    pub(super) db: Database,
     app: Router,
     _dir: crate::test_folders::Folder,
 }
 
-fn env() -> Env {
+pub(super) fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = GatewayConfig::default();
     cfg.data_dir = dir.path().to_path_buf();
@@ -66,7 +66,7 @@ async fn send(e: &Env, token: &str, content_type: &str, body: String) -> (Status
     (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
-async fn ask(e: &Env, body: &Value) -> (StatusCode, Value) {
+pub(super) async fn ask(e: &Env, body: &Value) -> (StatusCode, Value) {
     send(e, ROOT, "application/json", body.to_string()).await
 }
 
@@ -81,7 +81,7 @@ fn request(model: &str, extra: Value) -> Value {
 }
 
 /// The bodies of the requests that reached the stand-in.
-type Bodies = Arc<Mutex<Vec<Value>>>;
+pub(super) type Bodies = Arc<Mutex<Vec<Value>>>;
 
 /// An OpenAI-style stand-in for OpenRouter. Its reply stops for `finish`, and
 /// has no token count when the model's name ends in `-uncounted`. `model` is
@@ -132,7 +132,7 @@ async fn stand_in(e: &Env, model: &str, finish: &'static str) -> Bodies {
     bodies
 }
 
-fn price(e: &Env, model: &str, output_per_m: f64) {
+pub(super) fn price(e: &Env, model: &str, output_per_m: f64) {
     crate::spend::prices::upsert(
         &e.db,
         crate::spend::prices::PriceRow {
@@ -151,18 +151,18 @@ fn price(e: &Env, model: &str, output_per_m: f64) {
     .unwrap();
 }
 
-fn count(e: &Env, from: &str) -> i64 {
+pub(super) fn count(e: &Env, from: &str) -> i64 {
     e.db.with_conn(|c| Ok(c.query_row(&format!("SELECT COUNT(*) FROM {from}"), [], |r| r.get(0))?)).unwrap()
 }
 
 /// Recorded turns. A background thread writes them, so it is waited for.
-fn turns(e: &Env) -> i64 {
+pub(super) fn turns(e: &Env) -> i64 {
     crate::trace_log::store::Recorder::global().flush();
     count(e, "trace_spans WHERE kind = 'turn'")
 }
 
 /// Nothing left the gateway and nothing was written about the request.
-fn untouched(e: &Env, to: &Bodies, what: &str) {
+pub(super) fn untouched(e: &Env, to: &Bodies, what: &str) {
     assert!(to.lock().unwrap().is_empty(), "{what}: something was sent");
     assert_eq!(count(e, "spend_ledger"), 0, "{what}: spend was reserved");
     assert_eq!(count(e, "usage_ledger"), 0, "{what}: usage was recorded");
@@ -239,7 +239,7 @@ async fn what_tool_cannot_honour_is_refused_by_name_before_anything_happens() {
     let content = |block: Value| json!({ "messages": [ { "role": "user", "content": [block] } ] });
     let wrong = [
         (json!({ "stream": true }), "stream"),
-        (json!({ "tools": [ { "name": "f", "input_schema": {} } ] }), "tools"),
+        (json!({ "tools": [ { "type": "web_search_20250305", "name": MARK } ] }), "tools.type"),
         (json!({ "tool_choice": { "type": "any" } }), "tool_choice"),
         (json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }), "thinking"),
         (json!({ "stop_sequences": [MARK] }), "stop_sequences"),
@@ -248,7 +248,7 @@ async fn what_tool_cannot_honour_is_refused_by_name_before_anything_happens() {
         (json!({ "output_format": { "type": "json_schema" } }), "output_format"),
         (json!({ "output_config": { "format": { "type": "json_schema" } } }), "output_config.format"),
         (content(json!({ "type": "image", "source": {} })), "messages.content.image"),
-        (content(json!({ "type": "tool_result", "content": MARK })), "messages.content.tool_result"),
+        (content(json!({ "type": "tool_result", "content": MARK })), "messages.content.tool_result.tool_use_id"),
         (content(json!({ "type": MARK })), "messages.content.type"),
         (json!({ "system": [ { "type": "image" } ] }), "system.image"),
         (json!({ "messages": [ { "role": "system", "content": MARK } ] }), "system"),
