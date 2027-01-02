@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { lists, readNote, useRead } from './readOrSay';
 
 // LoRA adapters (#41). Owner-only screen.
@@ -25,6 +25,37 @@ interface Finding {
   code: string;
   severity: 'block' | 'warn';
   message: string;
+}
+
+interface PolicyCheckResult {
+  name: string;
+  version_no: number;
+  target_provider: string;
+  target_model: string;
+  inferred_vendor: string;
+  allowed: boolean;
+  findings: Finding[];
+}
+
+function isPolicyCheckResult(d: unknown): d is PolicyCheckResult {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
+  const o = d as Record<string, unknown>;
+  if (typeof o.name !== 'string') return false;
+  if (typeof o.version_no !== 'number') return false;
+  if (typeof o.target_provider !== 'string') return false;
+  if (typeof o.target_model !== 'string') return false;
+  if (typeof o.allowed !== 'boolean') return false;
+  if (typeof o.inferred_vendor !== 'string') return false;
+  if (!Array.isArray(o.findings)) return false;
+  return o.findings.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const f = item as Record<string, unknown>;
+    return (
+      typeof f.code === 'string' &&
+      (f.severity === 'block' || f.severity === 'warn') &&
+      typeof f.message === 'string'
+    );
+  });
 }
 
 interface Detail extends Summary {
@@ -105,6 +136,78 @@ export function LoraAdaptersPanel() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [policyProvider, setPolicyProvider] = useState('');
+  const [policyModel, setPolicyModel] = useState('');
+  const [policyResult, setPolicyResult] = useState<PolicyCheckResult | null>(null);
+  const [policyError, setPolicyError] = useState('');
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const policySeqRef = useRef(0);
+  const policyAbortRef = useRef<AbortController | null>(null);
+
+  const selectedName = open?.name ?? '';
+  const selectedVersion = open?.version_no ?? -1;
+  const selectedManifestSha = open?.manifest_sha256 ?? '';
+  useEffect(() => {
+    policySeqRef.current += 1;
+    policyAbortRef.current?.abort();
+    policyAbortRef.current = null;
+    setPolicyResult(null);
+    setPolicyError('');
+    setPolicyBusy(false);
+  }, [selectedName, selectedVersion, selectedManifestSha]);
+
+  useEffect(() => {
+    return () => {
+      policySeqRef.current += 1;
+      policyAbortRef.current?.abort();
+    };
+  }, []);
+
+  const checkCompatibility = async (name: string) => {
+    const provider = policyProvider.trim();
+    const model = policyModel.trim();
+    if (!provider || !model) {
+      setPolicyResult(null);
+      setPolicyError('Enter both a provider and a model.');
+      return;
+    }
+    const seq = ++policySeqRef.current;
+    policyAbortRef.current?.abort();
+    const controller = new AbortController();
+    policyAbortRef.current = controller;
+    setPolicyBusy(true);
+    setPolicyResult(null);
+    setPolicyError('');
+    try {
+      const qs = new URLSearchParams({ provider, model }).toString();
+      const res = await fetch(`/api/lora-adapters/${encodeURIComponent(name)}/policy-check?${qs}`, {
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => null);
+      if (seq !== policySeqRef.current) return;
+      if (!res.ok) {
+        const msg =
+          data && typeof data === 'object' && typeof (data as Record<string, unknown>).error === 'string'
+            ? ((data as Record<string, unknown>).error as string)
+            : `Request failed (HTTP ${res.status}).`;
+        setPolicyError(msg);
+        return;
+      }
+      if (!isPolicyCheckResult(data)) {
+        setPolicyError('Unexpected policy check response.');
+        return;
+      }
+      setPolicyResult(data);
+    } catch (e) {
+      if (seq !== policySeqRef.current) return;
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
+      setPolicyError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === policySeqRef.current) {
+        setPolicyBusy(false);
+      }
+    }
+  };
 
   const rescan = async () => {
     setBusy(true);
@@ -308,6 +411,66 @@ export function LoraAdaptersPanel() {
           ))}
         </div>
       )}
+      <div style={{ borderTop: '1px solid var(--border)', marginTop: 10, paddingTop: 10 }}>
+        <strong>Target compatibility check</strong>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void checkCompatibility(d.name);
+          }}
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6, alignItems: 'center' }}
+        >
+          <input
+            type="text"
+            aria-label="Target provider"
+            placeholder="Provider (e.g. ollama, anthropic)"
+            value={policyProvider}
+            onChange={(e) => {
+              setPolicyProvider(e.target.value);
+              setPolicyResult(null);
+              setPolicyError('');
+            }}
+          />
+          <input
+            type="text"
+            aria-label="Target model"
+            placeholder="Model (e.g. qwen3, claude-sonnet-4)"
+            value={policyModel}
+            onChange={(e) => {
+              setPolicyModel(e.target.value);
+              setPolicyResult(null);
+              setPolicyError('');
+            }}
+          />
+          <button className="btn sm" type="submit" disabled={policyBusy}>
+            {policyBusy ? 'Checking…' : 'Check compatibility'}
+          </button>
+        </form>
+        {policyError && (
+          <p style={{ ...danger, marginTop: 6, marginBottom: 0 }}>{policyError}</p>
+        )}
+        {policyResult && (
+          <div style={{ marginTop: 6 }}>
+            <div>
+              <strong style={policyResult.allowed ? undefined : danger}>
+                {policyResult.allowed ? 'Allowed' : 'Blocked'}
+              </strong>{' '}
+              <span style={small}>
+                Target: {policyResult.target_provider} / {policyResult.target_model} · Inferred vendor: {policyResult.inferred_vendor}
+              </span>
+            </div>
+            {policyResult.findings.length > 0 && (
+              <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                {policyResult.findings.map((f, i) => (
+                  <li key={`${f.code}-${i}`} style={f.severity === 'block' ? danger : undefined}>
+                    [{f.severity}] {f.code}: {f.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
       <div className="control-group">
         <button
           className="btn sm"

@@ -492,6 +492,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/lora-adapters", get(list_handler).post(register_handler))
         .route("/lora-adapters/{name}", get(detail_handler))
+        .route("/lora-adapters/{name}/policy-check", get(policy_check_handler))
         .route("/lora-adapters/{name}/recheck", post(recheck_handler))
         .route("/lora-adapters/{name}/remove", post(remove_handler))
         .route("/lora-adapter-rows/{id}/remove", post(remove_row_handler))
@@ -607,6 +608,76 @@ async fn list_handler(_o: OwnerOnly, State(state): State<AppState>) -> Response 
         })
         .await,
     )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyCheckQuery {
+    provider: String,
+    model: String,
+}
+
+fn validate_target_param(value: &str, label: &str) -> Result<String, Refusal> {
+    if value.chars().any(|c| c.is_control() || crate::skill_packs::scan::is_hidden_char(c)) {
+        return Err(Refusal::Bad(format!(
+            "Query parameter '{label}' contains disallowed control or hidden characters."
+        )));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Refusal::Bad(format!("Query parameter '{label}' must not be blank.")));
+    }
+    if trimmed.len() > 128 {
+        return Err(Refusal::Bad(format!(
+            "Query parameter '{label}' must be at most 128 bytes."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn policy_check(db: &Database, name: &str, provider: &str, model: &str) -> Result<Value, Refusal> {
+    let row = find(db, name)?;
+    let Some(v) = row.verify() else {
+        return Err(Refusal::Conflict(DAMAGED.into()));
+    };
+    let inferred_vendor = license_policy::infer_vendor(provider, model);
+    let verdict = license_policy::evaluate_manifest_for_target(&v.manifest, provider, model);
+    Ok(json!({
+        "name": row.name,
+        "version_no": row.version_no,
+        "target_provider": provider,
+        "target_model": model,
+        "inferred_vendor": inferred_vendor,
+        "allowed": verdict.allowed,
+        "findings": verdict.findings,
+    }))
+}
+
+async fn policy_check_handler(
+    _o: OwnerOnly,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let query = match axum::extract::Query::<PolicyCheckQuery>::try_from_uri(request.uri()) {
+        Ok(axum::extract::Query(q)) => q,
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Query parameters must include only 'provider' and 'model'.",
+            );
+        }
+    };
+    let provider = match validate_target_param(&query.provider, "provider") {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.message()),
+    };
+    let model = match validate_target_param(&query.model, "model") {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.message()),
+    };
+    let db = state.db.clone();
+    respond(blocking(move || policy_check(&db, &name, &provider, &model)).await)
 }
 
 async fn detail_handler(_o: OwnerOnly, State(state): State<AppState>, Path(name): Path<String>) -> Response {

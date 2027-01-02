@@ -238,6 +238,7 @@ async fn agent_helper_and_phone_tokens_are_refused_on_every_route() {
         ("POST", "/api/lora-adapters", Some(m)),
         ("GET", "/api/lora-adapters", None),
         ("GET", "/api/lora-adapters/a", None),
+        ("GET", "/api/lora-adapters/a/policy-check?provider=ollama&model=qwen3", None),
         ("POST", "/api/lora-adapters/a/recheck", None),
         ("POST", "/api/lora-adapters/a/remove", None),
         ("POST", "/api/lora-adapter-rows/1/remove", None),
@@ -873,4 +874,189 @@ fn manifest_rejects_entity_exclusion_licenseref_mitnc_and_revenue_capped_spdx() 
 
     ok.expected_sha256 = Some("a".repeat(63));
     assert!(ok.validate().is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Live license policy check route (#41)
+// ---------------------------------------------------------------------------
+
+async fn call_no_auth(app: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1:7700")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+#[tokio::test]
+async fn policy_check_route_enforces_vendor_exclusions_and_license_findings() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+
+    // Adapter with "No Anthropic License" rider in text.
+    let mut no_anth = manifest("no-anth", &p, "no-anth-id");
+    no_anth.license_chain[1].text = format!("{MIT}\nNo Anthropic License\n");
+    registered(&e, &no_anth).await;
+
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/lora-adapters/no-anth/policy-check?provider=anthropic&model=claude-sonnet-4",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["name"], "no-anth");
+    assert_eq!(v["version_no"], 1);
+    assert_eq!(v["target_provider"], "anthropic");
+    assert_eq!(v["target_model"], "claude-sonnet-4");
+    assert_eq!(v["inferred_vendor"], "anthropic");
+    assert_eq!(v["allowed"], false);
+    assert!(
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "vendor_exclusion" && f["severity"] == "block"),
+        "{v}"
+    );
+
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/lora-adapters/no-anth/policy-check?provider=ollama&model=qwen3",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["inferred_vendor"], "other");
+    assert_eq!(v["allowed"], true);
+    assert!(v["findings"].as_array().unwrap().is_empty(), "{v}");
+
+    // Adapter with MITNC-1.0 stored directly (valid hash) and GLM-5.4 notice in text.
+    let mut mitnc_glm = manifest("mitnc-glm", &p, "mitnc-glm-id");
+    mitnc_glm.license_chain[1].spdx = "MITNC-1.0".into();
+    mitnc_glm.license_chain[1].text = format!("{MIT}\nGLM-5.4 license terms apply.\n");
+    let sha = super::manifest::hex(&Sha256::digest(adapter_bytes()));
+    let report = super::Report::default();
+    super::store::insert(
+        &e.db,
+        super::store::NewRow {
+            manifest: &mitnc_glm,
+            adapter_sha256: &sha,
+            base_sha256: None,
+            report: &report,
+        },
+        "owner",
+    )
+    .unwrap();
+
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/lora-adapters/mitnc-glm/policy-check?provider=ollama&model=qwen3",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["allowed"], false);
+    let findings = v["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["code"] == "non_osi_or_commercial_restriction" && f["severity"] == "block"),
+        "{v}"
+    );
+    assert!(
+        findings.iter().any(|f| f["code"] == "maas_security_review"
+            && f["severity"] == "warn"
+            && f["requires_security_review"] == true),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn policy_check_route_validates_query_auth_and_missing_adapter() {
+    let e = env();
+    let p = file(&e, "a.gguf", &adapter_bytes());
+    registered(&e, &manifest("good", &p, "good-id")).await;
+
+    // 401 for unauthenticated request (even with bad query params).
+    let (st, v) = call_no_auth(&e.app, "GET", "/api/lora-adapters/good/policy-check?bad=1").await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+
+    // 403 for non-owner agent/device principals (before query parsing).
+    let session = e
+        .db
+        .create_session("a", "local_only", "m", "ollama", "Auto", "Standard", "native")
+        .unwrap()
+        .id;
+    let body = json!({
+        "agent_id": "coder",
+        "session_id": session,
+        "caps": ["tools.call"],
+        "max_sandbox_mode": "read_only",
+        "max_depth": 1
+    });
+    let (st, v) = call(&e.app, "POST", "/api/principals/agents", ROOT, Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let agent = v["token"].as_str().unwrap().to_string();
+    let (st, v) = call(&e.app, "GET", "/api/lora-adapters/good/policy-check?bad=1", &agent, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+    // 400 with JSON error body on missing, blank, oversized, control, hidden-char, or unknown query params.
+    let oversized = "x".repeat(129);
+    let bad_queries = [
+        "".to_string(),
+        "?provider=ollama".to_string(),
+        "?model=qwen3".to_string(),
+        "?provider=%20%20&model=qwen3".to_string(),
+        "?provider=ollama&model=".to_string(),
+        format!("?provider={oversized}&model=qwen3"),
+        format!("?provider=ollama&model={oversized}"),
+        "?provider=ollama%0A&model=qwen3".to_string(),
+        "?provider=ollama&model=qwen3%07".to_string(),
+        "?provider=ollama%E2%80%8B&model=qwen3".to_string(),
+        "?provider=ollama&model=qwen3%E2%80%8B".to_string(),
+        "?provider=ollama&model=qwen3&extra=1".to_string(),
+    ];
+    for q in &bad_queries {
+        let uri = format!("/api/lora-adapters/good/policy-check{q}");
+        let (st, v) = call(&e.app, "GET", &uri, ROOT, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{q}: {v}");
+        assert!(v["error"].is_string(), "{q}: expected JSON error body, got {v}");
+    }
+
+    // 404 for unknown adapter name.
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/lora-adapters/does-not-exist/policy-check?provider=ollama&model=qwen3",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert!(v["error"].is_string(), "{v}");
+
+    // 409 for damaged adapter record.
+    sql(&e, "DROP TRIGGER lora_adapters_immutable");
+    sql(&e, "UPDATE lora_adapters SET findings_json = '{}' WHERE name = 'good'");
+    let (st, v) = call(
+        &e.app,
+        "GET",
+        "/api/lora-adapters/good/policy-check?provider=ollama&model=qwen3",
+        ROOT,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].is_string(), "{v}");
 }
