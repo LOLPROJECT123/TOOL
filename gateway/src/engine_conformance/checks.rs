@@ -16,6 +16,8 @@ pub enum Outcome {
     /// The engine refused the request itself.
     NotSupported,
     NotTested,
+    /// A figure the server gave, shown as it is: neither passed nor failed.
+    Reported,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,7 +42,8 @@ pub fn untested(note: impl Into<String>) -> Verdict {
     verdict(Outcome::NotTested, note)
 }
 
-pub const CONTEXT_FLOOR_64K: u64 = 65_536;
+/// What coding agents usually want. Below it the result says so.
+pub const CONTEXT_FLOOR_64K: u64 = 64_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Check {
@@ -110,17 +113,30 @@ impl Check {
     }
 }
 
-/// Judge whether the running server's reported loaded context per slot meets the 64k floor.
-pub fn judge_context_floor(loaded_ctx: Option<u64>) -> Verdict {
-    match loaded_ctx {
-        Some(n) if n >= CONTEXT_FLOOR_64K => {
-            works(format!("Loaded context per slot is {n} tokens (meets the {CONTEXT_FLOOR_64K}-token 64k floor)."))
+/// 8192 as "8,192".
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
         }
-        Some(n) => {
-            broken(format!("Loaded context per slot is {n} tokens (below the {CONTEXT_FLOOR_64K}-token 64k floor)."))
-        }
-        None => untested("The server did not report a loaded context size per slot."),
+        out.push(digit);
     }
+    out
+}
+
+/// Say what context per slot the running server reports. A small one is not a fault.
+pub fn judge_context_floor(loaded_ctx: Option<u64>) -> Verdict {
+    let Some(n) = loaded_ctx else {
+        return untested("The server did not report a loaded context size per slot.");
+    };
+    let mut note = format!("Context: {} tokens", grouped(n));
+    if n < CONTEXT_FLOOR_64K {
+        note += &format!(", less than the {} that coding agents usually want", grouped(CONTEXT_FLOOR_64K));
+    }
+    note.push('.');
+    verdict(Outcome::Reported, note)
 }
 
 /// What a missing answer says: never "does not work".

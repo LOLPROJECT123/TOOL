@@ -429,18 +429,19 @@ fn a_missing_answer_is_never_does_not_work() {
 
 #[test]
 fn context_floor_64k_judges_loaded_context() {
-    assert_eq!(CONTEXT_FLOOR_64K, 65_536);
-    for (loaded, expected) in [
-        (Some(65_536), Outcome::Works),
-        (Some(131_072), Outcome::Works),
-        (Some(65_535), Outcome::DoesNotWork),
-        (Some(4_096), Outcome::DoesNotWork),
-        (Some(0), Outcome::DoesNotWork),
-        (None, Outcome::NotTested),
+    assert_eq!(CONTEXT_FLOOR_64K, 64_000);
+    let usual = ", less than the 64,000 that coding agents usually want.";
+    for (loaded, note) in [
+        (131_072, "Context: 131,072 tokens.".to_string()),
+        (64_000, "Context: 64,000 tokens.".to_string()),
+        (63_999, format!("Context: 63,999 tokens{usual}")),
+        (8_192, format!("Context: 8,192 tokens{usual}")),
+        (512, format!("Context: 512 tokens{usual}")),
     ] {
-        let v = judge_context_floor(loaded);
-        assert_eq!(v.outcome, expected, "loaded={loaded:?}: {}", v.note);
+        let v = judge_context_floor(Some(loaded));
+        assert_eq!((v.outcome, v.note), (Outcome::Reported, note));
     }
+    assert_eq!(judge_context_floor(None).outcome, Outcome::NotTested);
 }
 
 #[tokio::test]
@@ -454,7 +455,7 @@ async fn a_right_answer_to_every_request_works_and_only_fixed_text_is_sent() {
     for (check, outcome) in outcomes(&run) {
         if check == "context_floor_64k" {
             // The stand-in server reports n_ctx: 4096 on /props.
-            assert_eq!(outcome, "does_not_work", "{check}: {run}");
+            assert_eq!(outcome, "reported", "{check}: {run}");
         } else {
             assert_eq!(outcome, "works", "{check}: {run}");
         }

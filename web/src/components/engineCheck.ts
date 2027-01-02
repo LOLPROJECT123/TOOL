@@ -2,7 +2,7 @@
 
 import { errorText } from './engineSettings.ts';
 
-export type Outcome = 'works' | 'does_not_work' | 'not_supported' | 'not_tested';
+export type Outcome = 'works' | 'does_not_work' | 'not_supported' | 'not_tested' | 'reported';
 export type Standing = 'current' | 'no_server' | 'other_file' | 'other_program' | 'other_settings';
 export type RunState = 'running' | 'done' | 'cancelled' | 'ended_early';
 
@@ -42,7 +42,7 @@ export const CHECK_NAMES: Record<string, string> = {
   limit: 'Stops at the limit',
   embeddings: 'Embeddings',
   pictures: 'Pictures',
-  context_floor_64k: '64k context floor',
+  context_floor_64k: 'Context',
 };
 
 export const OUTCOME_TEXT: Record<Outcome, string> = {
@@ -50,7 +50,18 @@ export const OUTCOME_TEXT: Record<Outcome, string> = {
   does_not_work: 'Does not work',
   not_supported: 'Refused by the engine as it was started',
   not_tested: 'Not tested',
+  reported: 'Reported by the server',
 };
+
+/** Stored results that judged the context as working or not read as a figure too. */
+export function asReported(r: CheckResult): CheckResult {
+  if (r.check !== 'context_floor_64k' || (r.outcome !== 'works' && r.outcome !== 'does_not_work')) return r;
+  const read = /is (\d+) tokens/.exec(r.note)?.[1];
+  if (read === undefined) return { ...r, outcome: 'reported' };
+  const tokens = Number(read);
+  const usual = tokens < 64_000 ? ', less than the 64,000 that coding agents usually want' : '';
+  return { ...r, outcome: 'reported', note: `Context: ${tokens.toLocaleString('en-US')} tokens${usual}.` };
+}
 
 export const STANDING_TEXT: Record<Standing, string> = {
   current: 'For the server that runs now',
@@ -150,7 +161,10 @@ export function engineCheckStore(send: Send = (url, init) => fetch(url, init), w
       try {
         const res = await ask('', 'GET');
         const data = res.ok ? await res.json() : null;
-        set(data && Array.isArray(data.runs) ? { data, unknown: false } : { unknown: true });
+        const runs = Array.isArray(data?.runs)
+          ? (data.runs as CheckRun[]).map((run) => ({ ...run, results: run.results.map(asReported) }))
+          : null;
+        set(runs ? { data: { ...data, runs }, unknown: false } : { unknown: true });
       } catch {
         set({ unknown: true });
       }
