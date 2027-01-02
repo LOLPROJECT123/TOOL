@@ -1086,7 +1086,7 @@ async fn redeem_passport_handler(
                     "redemption_id": req.redemption_id,
                     "scope": req.scope,
                     "tokens": req.tokens,
-                    "budget_nano_usd": req.budget_nano_usd,
+                    "budget_nano_usd": cost_nano_usd.to_string(),
                 })),
             )
                 .into_response()
