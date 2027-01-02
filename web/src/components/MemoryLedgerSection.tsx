@@ -3,11 +3,13 @@ import {
   buildAsOfUrl,
   buildContradictionsUrl,
   buildExportUrl,
+  buildSearchUrl,
   buildSupersedePayload,
   DEFAULT_QUERY_LIMIT,
   fetchAsOf,
   fetchContradictions,
   fetchExport,
+  fetchSearch,
   MAX_QUERY_LIMIT,
   parseAsOfInput,
   postImport,
@@ -20,10 +22,11 @@ import {
   type MemoryItemDto,
   type MemoryProvenance,
   type ScopeKind,
+  type SearchResponse,
   type SupersedeResponse,
 } from './memoryLedger';
 
-type LedgerTab = 'contradictions' | 'as-of' | 'supersede' | 'export-import';
+type LedgerTab = 'search' | 'contradictions' | 'as-of' | 'supersede' | 'export-import';
 
 function parseLimitInput(raw: string): number | null {
   const trimmed = raw.trim();
@@ -57,11 +60,13 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
   const [scopeKind, setScopeKind] = useState<ScopeKind>('global');
   const [scopeId, setScopeId] = useState(activeSessionId ?? '');
   const mountedRef = useRef(true);
+  const searchSeqRef = useRef(0);
   const contradictionsSeqRef = useRef(0);
   const asOfSeqRef = useRef(0);
   const supersedeSeqRef = useRef(0);
   const exportSeqRef = useRef(0);
   const importSeqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
   const contradictionsAbortRef = useRef<AbortController | null>(null);
   const asOfAbortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
@@ -70,11 +75,20 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      searchAbortRef.current?.abort();
       contradictionsAbortRef.current?.abort();
       asOfAbortRef.current?.abort();
       exportAbortRef.current?.abort();
     };
   }, []);
+
+  // Search (FTS5) state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchIncludeGlobal, setSearchIncludeGlobal] = useState(false);
+  const [searchLimit, setSearchLimit] = useState(String(DEFAULT_QUERY_LIMIT));
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [searchData, setSearchData] = useState<SearchResponse | null>(null);
 
   // Contradictions state
   const [contradictionsLimit, setContradictionsLimit] = useState(String(DEFAULT_QUERY_LIMIT));
@@ -113,6 +127,13 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
   const [importNotice, setImportNotice] = useState('');
 
   const resetReadsForScopeChange = () => {
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+    searchSeqRef.current += 1;
+    setSearchBusy(false);
+    setSearchData(null);
+    setSearchError('');
+
     contradictionsAbortRef.current?.abort();
     contradictionsAbortRef.current = null;
     contradictionsSeqRef.current += 1;
@@ -146,6 +167,48 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
     if (nextId === scopeId) return;
     resetReadsForScopeChange();
     setScopeId(nextId);
+  };
+
+  const handleSearch = async () => {
+    const limit = parseLimitInput(searchLimit);
+    if (limit === null) {
+      setSearchError(`Limit must be an integer between 1 and ${MAX_QUERY_LIMIT}.`);
+      setSearchData(null);
+      return;
+    }
+    const urlRes = buildSearchUrl(
+      scopeKind,
+      scopeKind === 'global' ? undefined : scopeId,
+      searchQuery,
+      limit,
+      searchIncludeGlobal,
+    );
+    if (!urlRes.ok) {
+      setSearchError(urlRes.error);
+      setSearchData(null);
+      return;
+    }
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const seq = ++searchSeqRef.current;
+    setSearchBusy(true);
+    setSearchError('');
+    setSearchData(null);
+    try {
+      const res = await fetchSearch(urlRes.value, controller.signal);
+      if (!mountedRef.current || seq !== searchSeqRef.current) return;
+      if (!res.ok) {
+        setSearchError(res.error);
+      } else {
+        setSearchData(res.value);
+      }
+    } finally {
+      if (mountedRef.current && seq === searchSeqRef.current) {
+        searchAbortRef.current = null;
+        setSearchBusy(false);
+      }
+    }
   };
 
   const handleLoadContradictions = async () => {
@@ -396,6 +459,15 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
           type="button"
           className="btn sm"
           role="tab"
+          aria-selected={tab === 'search'}
+          onClick={() => setTab('search')}
+        >
+          Search (FTS5)
+        </button>
+        <button
+          type="button"
+          className="btn sm"
+          role="tab"
           aria-selected={tab === 'contradictions'}
           onClick={() => setTab('contradictions')}
         >
@@ -429,6 +501,76 @@ export function MemoryLedgerSection({ activeSessionId }: { activeSessionId: stri
           Export / Import
         </button>
       </div>
+
+      {tab === 'search' && (
+        <div role="tabpanel">
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
+            <input
+              placeholder="Search query"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !searchBusy) {
+                  void handleSearch();
+                }
+              }}
+              style={{ minWidth: 220 }}
+            />
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input
+                type="checkbox"
+                checked={searchIncludeGlobal}
+                onChange={(e) => setSearchIncludeGlobal(e.target.checked)}
+              />
+              include global
+            </label>
+            <label style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+              Limit (1-{MAX_QUERY_LIMIT})
+              <input
+                type="number"
+                min={1}
+                max={MAX_QUERY_LIMIT}
+                value={searchLimit}
+                onChange={(e) => setSearchLimit(e.target.value)}
+                style={{ width: 64 }}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={searchBusy}
+              onClick={() => void handleSearch()}
+            >
+              {searchBusy ? 'Searching...' : 'Search'}
+            </button>
+          </div>
+          {searchError && (
+            <div role="alert" style={{ color: 'var(--danger, #b42318)', marginBottom: 6 }}>
+              {searchError}
+            </div>
+          )}
+          {!searchError && searchData && searchData.items.length === 0 && (
+            <p>
+              No matching memories found in {scopeLabel(searchData.scope)}
+              {searchData.include_global && searchData.scope.kind !== 'global' ? ' (including global)' : ''}.
+            </p>
+          )}
+          {searchData && searchData.items.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {searchData.items.map((entry) => (
+                <div key={entry.item.id} style={{ border: '1px solid var(--border)', padding: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                    <strong>{entry.item.title || entry.item.category}</strong>
+                    <span style={{ fontSize: 12, opacity: 0.8 }}>score: {entry.score.toFixed(3)}</span>
+                  </div>
+                  <div style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{entry.snippet || entry.item.content}</div>
+                  <ItemMeta item={entry.item} />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {tab === 'contradictions' && (
         <div role="tabpanel">

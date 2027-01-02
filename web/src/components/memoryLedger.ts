@@ -4,6 +4,7 @@
 
 export const MAX_QUERY_LIMIT = 50;
 export const DEFAULT_QUERY_LIMIT = 50;
+export const MAX_SEARCH_QUERY_BYTES = 256;
 export const MAX_IMPORT_ITEMS = 500;
 export const MAX_IMPORT_BYTES = 1024 * 1024;
 export const MAX_SUPERSEDE_BYTES = 64 * 1024;
@@ -49,6 +50,13 @@ export interface ContradictionPairDto {
   title: string;
   first: MemoryItemDto;
   second: MemoryItemDto;
+}
+
+export interface SearchResponse {
+  query: string;
+  scope: ScopeDto;
+  include_global: boolean;
+  items: ScoredMemoryDto[];
 }
 
 export interface AsOfResponse {
@@ -226,6 +234,43 @@ export function parseAsOfInput(raw: string): number | null {
   if (!Number.isFinite(ms)) return null;
   const unix = Math.floor(ms / 1000);
   return Number.isSafeInteger(unix) && unix > 0 ? unix : null;
+}
+
+export function buildSearchUrl(
+  kind: string,
+  scopeId: string | null | undefined,
+  query: string,
+  limit?: number | null,
+  includeGlobal?: boolean,
+): Result<string> {
+  const scope = buildScopeDto(kind, scopeId);
+  if (!scope.ok) return scope;
+  const trimmedQuery = typeof query === 'string' ? query.trim() : '';
+  if (!trimmedQuery) {
+    return { ok: false, error: 'Search query must not be empty.' };
+  }
+  if (byteLengthUtf8(trimmedQuery) > MAX_SEARCH_QUERY_BYTES) {
+    return {
+      ok: false,
+      error: `Search query must not exceed ${MAX_SEARCH_QUERY_BYTES} bytes.`,
+    };
+  }
+  if (hasControlChar(trimmedQuery)) {
+    return { ok: false, error: 'Search query contains disallowed control characters.' };
+  }
+  const lim = validateLimit(limit);
+  if (!lim.ok) return lim;
+
+  const params = new URLSearchParams();
+  appendScopeParams(params, scope.value);
+  params.set('q', trimmedQuery);
+  if (lim.value !== undefined) {
+    params.set('limit', String(lim.value));
+  }
+  if (includeGlobal === true) {
+    params.set('include_global', 'true');
+  }
+  return { ok: true, value: `/api/memory/search?${params.toString()}` };
 }
 
 export function buildAsOfUrl(
@@ -611,6 +656,27 @@ function parseContradictionPairDto(raw: unknown): ContradictionPairDto | null {
   };
 }
 
+export function parseSearchResponse(raw: unknown): SearchResponse | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.query !== 'string') return null;
+  const scope = parseScopeDto(raw.scope);
+  if (!scope) return null;
+  if (typeof raw.include_global !== 'boolean') return null;
+  if (!Array.isArray(raw.items)) return null;
+  const items: ScoredMemoryDto[] = [];
+  for (const entry of raw.items) {
+    const parsed = parseScoredMemoryDto(entry);
+    if (!parsed) return null;
+    items.push(parsed);
+  }
+  return {
+    query: raw.query,
+    scope,
+    include_global: raw.include_global,
+    items,
+  };
+}
+
 export function parseAsOfResponse(raw: unknown): AsOfResponse | null {
   if (!isRecord(raw)) return null;
   const scope = parseScopeDto(raw.scope);
@@ -749,6 +815,15 @@ async function fetchParsed<T>(
     return { ok: false, error: badShapeMessage };
   }
   return { ok: true, value: parsed };
+}
+
+export function fetchSearch(url: string, signal?: AbortSignal): Promise<Result<SearchResponse>> {
+  return fetchParsed(
+    url,
+    { signal: makeTimeoutSignal(signal) },
+    parseSearchResponse,
+    'Server returned an unexpected search response.',
+  );
 }
 
 export function fetchContradictions(
