@@ -505,6 +505,7 @@ export default function ProjectsScreen() {
               {orphanWaitingCards.map((card) => (
                 <div key={card.id} className="m-proj-wait-card">
                   <strong>{cardKindLabel(card.kind)}:</strong> {card.title}
+                  {card.asked_by_name ? <div className="m-note">{`Asked by agent ${card.asked_by_name}`}</div> : null}
                   {card.summary ? <div>{card.summary}</div> : null}
                   {card.kind === 'secret_request' ? (
                     <div className="m-note">Enter API keys in the full layout, under Needs you.</div>
@@ -562,6 +563,7 @@ export default function ProjectsScreen() {
                   {cards.map((card) => (
                     <div key={card.id} className="m-proj-wait-card">
                       <strong>{cardKindLabel(card.kind)}:</strong> {card.title}
+                      {card.asked_by_name ? <div className="m-note">{`Asked by agent ${card.asked_by_name}`}</div> : null}
                       {card.summary ? <div>{card.summary}</div> : null}
                       {card.kind === 'secret_request' ? (
                         <div className="m-note">Enter API keys in the full layout, under Needs you.</div>

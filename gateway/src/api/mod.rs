@@ -229,6 +229,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox", get(get_inbox_snapshot))
         .route("/inbox/stream", get(stream_inbox_counts))
         .route("/inbox/cards", post(create_inbox_card))
+        .route("/inbox/my-questions", get(my_inbox_questions))
         .route("/inbox/cards/{id}/secret", post(submit_inbox_secret))
         .route("/inbox/cards/{id}/answer", post(answer_inbox_question))
         .route("/inbox/cards/{id}/decide", post(decide_inbox_approval))
@@ -2720,7 +2721,9 @@ async fn create_inbox_card(
         )
             .into_response();
     }
-    match state.inbox.create_card(
+    // Who asked comes from the sign-in; the body has no field for it.
+    match state.inbox.create_card_for(
+        principal.as_agent(),
         &req.session_id,
         req.kind,
         &req.title,
@@ -2735,6 +2738,24 @@ async fn create_inbox_card(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// The asking agent's own questions and the owner's answers (#33). The
+/// principal is from the sign-in, never from the request.
+pub(crate) async fn my_inbox_questions(
+    principal: crate::principal::Principal,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    let Some(agent) = principal.as_agent().filter(|a| a.caps.contains(&crate::principal::Cap::InboxCards)) else {
+        return crate::principal::json_error(StatusCode::FORBIDDEN, "Only an agent token with the inbox.cards permission can use this.");
+    };
+    match state.inbox.questions_of(&agent.id) {
+        Ok(questions) => Json(questions).into_response(),
+        Err(e) => {
+            tracing::warn!(cause = %format!("{e:#}"), "Could not read an agent's questions.");
+            crate::principal::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read your questions.")
+        }
     }
 }
 

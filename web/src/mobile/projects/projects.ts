@@ -16,6 +16,8 @@ export interface InboxCard {
   created_at: string;
   /** Binds an answer to the card as it was shown. */
   payload_hash?: string;
+  /** Agent whose token created the card; absent when not known. */
+  asked_by_name?: string | null;
 }
 
 export interface InboxSnapshot {
@@ -130,7 +132,8 @@ export function parseInboxNeedsYou(raw: unknown): InboxCard[] | null {
       typeof rec.title === 'string' &&
       typeof rec.status === 'string' &&
       typeof rec.kind === 'string' &&
-      (rec.summary === undefined || rec.summary === null || typeof rec.summary === 'string')
+      (rec.summary === undefined || rec.summary === null || typeof rec.summary === 'string') &&
+      (rec.asked_by_name === undefined || rec.asked_by_name === null || typeof rec.asked_by_name === 'string')
     );
   });
   return ok ? (raw as InboxCard[]) : null;
