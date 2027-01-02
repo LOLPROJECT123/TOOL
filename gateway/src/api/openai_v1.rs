@@ -20,6 +20,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// `/v1/embeddings`. Declared here to refuse in the same shape as chat.
+#[path = "v1_embeddings.rs"]
+pub(super) mod embeddings;
+
 pub(super) async fn openai_v1_models(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.pricing.snapshot(None, 500);
     let data: Vec<serde_json::Value> = snap

@@ -1,9 +1,11 @@
 # The OpenAI-compatible endpoint
 
-Other apps can send chat requests to TOOL in the OpenAI format:
+Other apps can send chat and embedding requests to TOOL in the OpenAI format:
 
 - `GET /v1/models` lists the models in TOOL's price list.
 - `POST /v1/chat/completions` asks one model for one reply.
+- `POST /v1/embeddings` gets embeddings from a model on your computer. See
+  "Embeddings" at the end; the sections between are about chat.
 
 Local Only, the spending limit and the model integrity check apply to these
 requests as they do to chats in TOOL.
@@ -137,3 +139,64 @@ Some are not listed because nothing is lost: `stream: false`, `n: 1`,
 penalties of 0, `user`, `metadata`, `store: false`,
 `parallel_tool_calls: true`, `stream_options`, and the harmless values of the
 refused fields, such as `tool_choice: "auto"`.
+
+## Embeddings
+
+`POST /v1/embeddings` turns text into vectors with a model that an engine
+already has.
+
+- **Only engines on this computer:** `ollama`, `llamacpp`, `lmstudio` and
+  `vllm`. No hosted provider, and no other engine.
+- **Only the engine's default address.** The request has no field for an address.
+- **Only text.** `input` is one text or a list of 1 to 256 texts, none empty.
+  Token numbers are refused, because TOOL cannot check them for passwords and
+  keys.
+- **No `dimensions`.** It is refused, not left out.
+- **An engine may load a model by itself** when a request asks for one that it
+  has installed. TOOL itself downloads, loads and starts nothing for a request.
+
+| Field | Notes |
+|---|---|
+| `model` | Required. |
+| `input` | Required. See above. |
+| `provider` | As for chat: needed when the model name does not say which engine. |
+| `privacy_class` | As for chat. |
+| `encoding_format` | `float` (the default) or `base64`: each vector as little-endian 32-bit floats. TOOL encodes it itself. |
+
+Other fields are not used and are listed in `ignored_fields`, except `user` and
+`metadata`.
+
+The engine must be able to make embeddings with that model. llama.cpp's server
+does so only when started with `--embeddings`, which limits it to embeddings.
+The server TOOL starts itself is for chat and makes none.
+
+**What you send is checked like a chat message.** A password or key that TOOL
+finds is replaced before the engine sees the text, so that vector is of the
+changed text. `harness_telemetry.redacted_inputs` lists the positions (from 0)
+of the texts that were changed. Check it before you store the vectors.
+
+Local Only, Airplane Mode, the spending limit and the model integrity check
+apply. Texts are not written to TOOL's logs or records.
+
+The reply is a `list` with one `embedding` per text, in the order you sent them,
+and `usage`. Its `harness_telemetry` has `provider_used`, `resolved_model`,
+`elapsed_ms`, `dimensions` (the length of a vector), `ignored_fields`,
+`redacted_inputs` when a text was changed, and `tokens_estimated: true` when the
+engine gave no token count and `usage` holds TOOL's own estimate. `ignored_fields`
+lists at most 20 names; when there are more, `ignored_fields_more` says how many.
+
+Refusals have the shape shown under "What is refused". These get status 400
+before anything is sent or counted: `unsupported_parameter` (token numbers,
+`dimensions`), `invalid_value` (`input` or `encoding_format`),
+`unsupported_provider`, `unknown_provider`, `provider_required` and
+`unreadable_body`. A body over the size limit gets 413, another content type
+415.
+
+- **409** (`type: model_integrity`): the model file changed or did not pass its
+  check.
+- **The spending limit** (`type: budget_cap_exceeded`): 402, or 503 when TOOL
+  cannot read what it needs to check the limit.
+- **502** (`type: upstream_error`): the engine cannot be reached, answers with
+  an error or gives an answer that does not fit the texts. It is also the status
+  when one of TOOL's own checks refuses the send, for example for a model that
+  Ollama runs elsewhere. TOOL does not pass on the words of an engine's error.

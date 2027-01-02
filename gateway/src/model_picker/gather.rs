@@ -1043,7 +1043,7 @@ fn same_file(served: &str, file: &str) -> bool {
 /// "reported" only when every reply in it had a reported token count.
 fn speeds(state: &AppState) -> HashMap<(String, String), (f64, Source)> {
     let mut all: HashMap<(String, String), (Vec<f64>, Source)> = HashMap::new();
-    for u in state.db.list_usage(None).unwrap_or_default() {
+    for u in state.db.list_usage_with_speed().unwrap_or_default() {
         if u.tok_per_sec.is_finite() && u.tok_per_sec > 0.0 {
             let (v, source) = all.entry((u.provider, u.model_id)).or_insert_with(|| (Vec::new(), Source::Reported));
             v.push(u.tok_per_sec);

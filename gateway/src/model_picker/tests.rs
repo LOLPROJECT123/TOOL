@@ -2822,6 +2822,20 @@ async fn speed_is_reported_when_every_reply_in_it_had_a_reported_count() {
 }
 
 #[tokio::test]
+async fn rows_without_a_speed_do_not_push_replies_out() {
+    let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
+    let s = state(dir.path(), discovery(&[], &[]));
+    past_reply(&s, 20.0, "whole_reply");
+    // As many newer rows as are read, none with a speed: what embeddings leave.
+    for _ in 0..200 {
+        past_reply(&s, 0.0, "");
+    }
+    assert_eq!(listed_speed(&s).await, (Some(20.0), Source::Reported));
+    // Every other reader still gets the newest rows of every kind.
+    assert!(s.db.list_usage(None).unwrap().iter().all(|u| u.tok_per_sec == 0.0));
+}
+
+#[tokio::test]
 async fn speed_over_mixed_replies_is_estimated() {
     for other in ["estimated", ""] {
         let dir = crate::test_folders::Folder::from(tempfile::tempdir().unwrap());
