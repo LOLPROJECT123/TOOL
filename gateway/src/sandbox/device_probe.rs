@@ -812,6 +812,67 @@ async fn recheck_handler(_owner: crate::principal::OwnerOnly) -> Json<DeviceRepo
     Json(report(None, false, Vec::new()))
 }
 
+pub(crate) fn path_guard_self_check() -> serde_json::Value {
+    use super::srt_policy::is_path_allowed_for_srt;
+
+    const HOSTILE_CASES: &[&str] = &[
+        // traversal
+        "../etc/passwd",
+        "a/../../b",
+        // absolute
+        "/etc/passwd",
+        "\\Windows\\System32",
+        // drive / ADS
+        "C:\\foo",
+        "note.txt:stream",
+        // Win32 reserved DOS device stems
+        "CON",
+        "NUL.txt",
+        "COM\u{00B9}",
+        "LPT1.log",
+        // hidden Unicode
+        "a\u{200B}b",
+        "\u{202E}txt",
+        // control char
+        "a\0b",
+        // git metadata
+        ".git/config",
+        "sub/.GIT/hooks/pre-commit",
+        // trailing dot / space
+        "dir./file",
+        "file ",
+        // wildcard / quote
+        "a*b",
+        "\"../secret\"",
+    ];
+    const BENIGN_CASES: &[&str] = &[
+        "src/main.rs",
+        "docs/README.md",
+        "web/src/App.tsx",
+    ];
+
+    let rejected_hostile_cases = HOSTILE_CASES
+        .iter()
+        .filter(|p| !is_path_allowed_for_srt(p))
+        .count();
+    let total_hostile_cases = HOSTILE_CASES.len();
+    let allowed_benign_cases = BENIGN_CASES
+        .iter()
+        .filter(|p| is_path_allowed_for_srt(p))
+        .count();
+    let total_benign_cases = BENIGN_CASES.len();
+    let path_guard_ok = rejected_hostile_cases == total_hostile_cases
+        && allowed_benign_cases == total_benign_cases;
+
+    serde_json::json!({
+        "path_guard_ok": path_guard_ok,
+        "rejected_hostile_cases": rejected_hostile_cases,
+        "total_hostile_cases": total_hostile_cases,
+        "allowed_benign_cases": allowed_benign_cases,
+        "total_benign_cases": total_benign_cases,
+    })
+}
+
 pub(crate) fn parity_for_tier(tier: &super::SandboxTierInfo) -> serde_json::Value {
     use super::srt_policy::{evaluate_parity, ParityCheck, SandboxBackend};
     use super::SandboxTier;
@@ -840,6 +901,7 @@ pub(crate) fn parity_for_tier(tier: &super::SandboxTierInfo) -> serde_json::Valu
         "check": check,
         "verdict": verdict,
         "note": "Reflects the active OS sandbox parity check for this host. Unconfined overrides are never enabled.",
+        "path_guard_self_check": path_guard_self_check(),
     })
 }
 
