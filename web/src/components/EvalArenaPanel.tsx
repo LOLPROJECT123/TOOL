@@ -141,7 +141,7 @@ const CHANGED: Record<string, string> = {
   max_tokens: 'Max output tokens',
   skill: 'Skill',
   adapter: 'LoRA adapter',
-  tool_prompt: "TOOL's system prompt",
+  tool_prompt: "TOOL's own instructions",
   model: 'Model',
 };
 
@@ -206,7 +206,19 @@ function isAbEfficiencyReport(raw: unknown): raw is AbEfficiencyReport {
   );
 }
 
-type Change = 'strategy' | 'temperature' | 'max_tokens' | 'skill' | 'adapter';
+type Change = 'strategy' | 'temperature' | 'max_tokens' | 'skill' | 'adapter' | 'tool_prompt';
+
+/** Which arms carried TOOL's own instructions, or null where a run does not
+ *  record its arms. Runs from before the setting always sent them. */
+function instructionsLine(provenance: Record<string, unknown> | undefined): string | null {
+  const arms = provenance?.arms;
+  if (!Array.isArray(arms) || arms.length !== 2) return null;
+  const [a, b] = arms.map((x) => (x as { settings?: { tool_prompt?: unknown } } | null)?.settings?.tool_prompt);
+  if (a === undefined && b === undefined) {
+    return "TOOL's own instructions: on in both arms. This run is from before they could be switched off.";
+  }
+  return `TOOL's own instructions: ${settingValue('tool_prompt', a)} in A, ${settingValue('tool_prompt', b)} in B.`;
+}
 
 const LOCAL_ENGINES: Record<string, string> = {
   ollama: 'Ollama',
@@ -539,8 +551,9 @@ export function EvalArenaPanel() {
       model_id: model.trim(),
       endpoint: takesAddress && endpoint.trim() ? endpoint.trim() : null,
       privacy_class: !local && allowSend ? 'api_ok' : onMyComputers ? 'self_hosted' : 'local_only',
-      a,
-      b: { ...a, [change]: value },
+      // The one comparison with a fixed direction: A, the baseline, goes without.
+      a: change === 'tool_prompt' ? { ...a, tool_prompt: 'off' } : a,
+      b: { ...a, [change]: change === 'tool_prompt' ? 'on' : value },
       trials: Number(trials),
       token_cap: Number(tokenCap) || null,
     };
@@ -579,7 +592,7 @@ export function EvalArenaPanel() {
     setEstimate(null);
     setBudget('');
     setChange(c);
-    setBValue({ strategy: 'vote', temperature: '0.8', max_tokens: '2048', skill: skills[0] ?? '', adapter: adapters[0] ?? '' }[c]);
+    setBValue({ strategy: 'vote', temperature: '0.8', max_tokens: '2048', skill: skills[0] ?? '', adapter: adapters[0] ?? '', tool_prompt: 'on' }[c]);
   };
 
   const options = (list: string[], empty: string) => (
@@ -598,6 +611,8 @@ export function EvalArenaPanel() {
 
   const bField = () => {
     const props = { className: 'text-input', value: bValue };
+    // Nothing to choose: the two arms are without and with.
+    if (change === 'tool_prompt') return <input className="text-input" readOnly value="On (A runs without them)" />;
     if (change === 'strategy')
       return (
         <select {...props} onChange={(e) => edit(setBValue)(e.target.value)}>
@@ -763,6 +778,7 @@ export function EvalArenaPanel() {
                 <option value="max_tokens">Max output tokens</option>
                 <option value="skill">A skill (off in A, on in B)</option>
                 <option value="adapter">A LoRA adapter (off in A, on in B)</option>
+                <option value="tool_prompt">With and without TOOL's own instructions (without in A)</option>
               </select>,
             )}
             {labelled('B value', bField())}
@@ -921,6 +937,7 @@ export function EvalArenaPanel() {
                 <p>
                   B changes: {run.changed}. {run.results.arms[0].trials} and {run.results.arms[1].trials} trials ran.
                 </p>
+                {instructionsLine(run.provenance) && <p>{instructionsLine(run.provenance)}</p>}
                 <div style={scroll}>
                   <table className="data-table">
                     <thead>
@@ -991,7 +1008,7 @@ export function EvalArenaPanel() {
                   <h4 style={{ margin: '0 0 8px' }}>Claim check (A/B efficiency)</h4>
                   <p>
                     Checks a claimed token saving of arm B against arm A, the baseline. A verdict needs two arms that
-                    differ only in TOOL's system prompt. No setting for that exists yet, so no run gets a verdict.
+                    differ only in TOOL's own instructions: A without them, B with them.
                   </p>
                   <div style={row}>
                     {labelled(

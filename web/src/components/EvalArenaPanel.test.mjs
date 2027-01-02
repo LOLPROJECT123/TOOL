@@ -24,7 +24,7 @@ const figures = {
   upper_bound: false,
   left_out_tasks: 0,
 };
-const promptOnOff = [{ setting: 'tool_prompt', a: true, b: false }];
+const promptOnOff = [{ setting: 'tool_prompt', a: 'off', b: 'on' }];
 
 /** Opens the one stored run, types a claimed saving and checks it. */
 async function checked(report) {
@@ -73,7 +73,7 @@ describe('the claim check', () => {
 
   it('says $0 API cost for a local run and how many tasks were left out', async () => {
     const said = await checked({ ...figures, verdict: 'insufficient_tasks', differs: promptOnOff, left_out_tasks: 3 });
-    assert.match(said, /A \(baseline\): TOOL's system prompt: on\. B: TOOL's system prompt: off\./);
+    assert.match(said, /A \(baseline\): TOOL's own instructions: off\. B: TOOL's own instructions: on\./);
     assert.match(said, /Tasks left out of both arms: 3\./);
     assert.match(said, /Token savings of B against A: 50\.0%/);
     assert.match(said, /A \$0 API cost · B \$0 API cost/);
@@ -93,6 +93,58 @@ describe('the claim check', () => {
     assert.match(said, /A 100 · B 50 \(upper bounds/);
     assert.match(said, /\(upper bound\)/);
     assert.doesNotMatch(said, /Token savings/);
+  });
+});
+
+describe("TOOL's own instructions", () => {
+  it('are off in A and on in B when that comparison is chosen, and nothing starts', async () => {
+    const sent = [];
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === 'POST') sent.push([url, JSON.parse(init.body)]);
+      const estimate = { max_calls: 50, max_tokens: 1000, token_cap: 2000, paid: false };
+      return new Response(JSON.stringify(url === '/api/benchmark/runs' ? [] : url === '/api/benchmark/estimate' ? estimate : {}));
+    };
+    const screen = mount(EvalArenaPanel);
+    let tree = await screen.settle();
+    const change = elements(tree).find((e) => e.type === 'select' && e.props.value === 'strategy');
+    change.props.onChange({ target: { value: 'tool_prompt' } });
+    tree = await screen.settle();
+    elements(tree).find((e) => e.type === 'form').props.onSubmit({ preventDefault() {} });
+    await screen.settle();
+    assert.deepEqual(sent.map(([url]) => url), ['/api/benchmark/estimate']);
+    const [[, asked]] = sent;
+    assert.deepEqual([asked.a.tool_prompt, asked.b.tool_prompt], ['off', 'on']);
+    assert.deepEqual({ ...asked.a, tool_prompt: 'on' }, asked.b);
+    screen.unmount();
+  });
+
+  it('read as on in both for a run from before the setting', async () => {
+    const line = async (arms) => {
+      const going = { id: 'r1', measured: true, status: 'done', created_at: '2026-01-02T03:04:05Z', provider: 'llamacpp', model_id: 'm' };
+      const full = { arm: 'A', trials: 1, solved: 0, graded: 0, not_graded: 0, errors: 0, stopped: 0, malformed: 0, solve_rate: null, total_tokens: 0, tokens_per_task: null, usage_not_reported: 0, upper_bound: false, cost_upper_bound: false, median_ms: null, total_cost_usd: 0, cost_per_solved_usd: null, cache_hit_rate: null };
+      gateway({
+        'GET /api/discovery': () => ({}),
+        'GET /api/skill-packs': () => ({ skills: [] }),
+        'GET /api/lora-adapters': () => ({ adapters: [] }),
+        'GET /api/benchmark/table': () => ({ runs: [], more: false }),
+        'GET /api/benchmark/runs': () => [going],
+        'GET /api/benchmark/runs/r1': () => ({
+          ...going,
+          provenance: { arms },
+          results: { arms: [full, { ...full, arm: 'B' }], comparison: { sentence: 'Done.', tasks: 0 }, per_task: [], unreadable: 0 },
+        }),
+      });
+      const screen = mount(EvalArenaPanel);
+      let tree = await screen.settle();
+      button(tree, 'Show').props.onClick();
+      tree = await screen.settle();
+      const said = elements(tree).filter((e) => e.type === 'p').map(words).find((t) => t.startsWith("TOOL's own instructions"));
+      screen.unmount();
+      return said;
+    };
+    assert.match(await line([{ settings: {} }, { settings: {} }]), /on in both arms\. This run is from before/);
+    assert.match(await line([{ settings: { tool_prompt: 'off' } }, { settings: { tool_prompt: 'on' } }]), /off in A, on in B\./);
+    assert.equal(await line(undefined), undefined);
   });
 });
 
