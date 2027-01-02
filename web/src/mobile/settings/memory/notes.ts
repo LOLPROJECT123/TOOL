@@ -1,6 +1,7 @@
 // Curated memory on the phone layout: reading the list, the choices for a
 // waiting note, and the decisions, which outlive the page that made them.
 
+import type { ChangeTarget } from '../../../components/noteDiff';
 import { answerLost, GatewayProblem, getJson, onPaired, onSignOut, postJson, shortName } from '../../shell/reach';
 
 export const LIST_URL = '/api/memory/curated';
@@ -30,7 +31,20 @@ export interface Note {
   origin_privacy: string;
   origin_local_only: boolean;
   conflicts_with: string[];
+  /** Approving removes the note `supersedes` names. */
+  removes?: boolean;
+  /** That note, for a waiting change; null when it is gone. */
+  target?: ChangeTarget | null;
 }
+
+/** False for a waiting change whose note is no longer as it was. */
+export const stillFits = (n: Note) => !n.supersedes || n.target === undefined || n.target?.unchanged === true;
+
+const isTarget = (v: unknown): boolean => {
+  if (v === undefined || v === null) return true;
+  const t = v as Record<string, unknown>;
+  return text(t.content) && (t.tier === 'personal' || t.tier === 'accepted') && typeof t.unchanged === 'boolean';
+};
 
 export interface NoteList {
   notes: Note[];
@@ -56,6 +70,8 @@ const isNote = (v: unknown): boolean => {
     textOrNull(n.block_reason) &&
     textOrNull(n.supersedes) &&
     typeof n.origin_local_only === 'boolean' &&
+    (n.removes === undefined || typeof n.removes === 'boolean') &&
+    isTarget(n.target) &&
     Array.isArray(n.conflicts_with) &&
     n.conflicts_with.every(text)
   );
@@ -96,7 +112,8 @@ const PRIVACY: Record<string, [string, string]> = {
 };
 
 export function privacyWords(n: Note): string {
-  if (!n.origin_local_only) return '';
+  // A removal has no text of its own that goes anywhere.
+  if (!n.origin_local_only || n.removes) return '';
   const known = PRIVACY[n.origin_privacy];
   const written = known ? `in ${known[0]}` : 'under a stricter privacy setting';
   const only = known ? known[1] : 'used when that setting (or a stricter one) applies';
@@ -111,16 +128,22 @@ export interface Choice {
 
 export function choices(n: Note): Choice[] {
   const reject: Choice = { label: 'Reject', body: { approve: false } };
-  if (n.state === 'blocked') return [reject];
+  if (n.state === 'blocked' || !stillFits(n)) return [reject];
+  if (n.removes) return [{ label: 'Approve removal', body: { approve: true } }, reject];
   // A note from outside any chat is used in all of them once approved.
   if (!fromChat(n)) return [{ label: 'Approve for all chats', body: { approve: true } }, reject];
   const here: Choice = { label: 'Approve for that chat', body: { approve: true, scope: 'this_chat' } };
   const all: Choice = { label: 'Approve for all chats', body: { approve: true, scope: 'all_chats' } };
-  return n.origin_local_only ? [here, reject] : [here, all, reject];
+  if (n.origin_local_only) return [here, reject];
+  // A new text for an all-chats note is used in all chats or not at all.
+  return n.target?.tier === 'accepted' ? [all, reject] : [here, all, reject];
 }
 
 /** How far an approval of this note can reach, and how long it lasts. */
 export function ifApproved(n: Note): string {
+  if (n.removes) {
+    return n.target ? `If approved, it is removed from ${n.target.tier === 'personal' ? 'that chat' : 'all chats'}.` : '';
+  }
   const where = !fromChat(n) ? 'all chats' : n.origin_local_only ? 'that chat only' : 'the chats you choose';
   const days = Math.round(n.ttl_secs / 86_400);
   return `If approved, it is used in ${where}, for ${days} ${days === 1 ? 'day' : 'days'}.`;
@@ -197,7 +220,12 @@ export async function decide(note: Note, choice: Choice): Promise<void> {
       postJson(choice.body),
     );
     if (answer.id !== id || answer.state !== state) throw new GatewayProblem(200, '');
-    outcome = { text: `${approve ? 'Approved' : 'Rejected'} ${name}.`, failed: false };
+    const done = !note.removes
+      ? `${approve ? 'Approved' : 'Rejected'} ${name}.`
+      : approve
+        ? `Removed ${name}: the AI is no longer given it.`
+        : `Rejected the removal of ${name}. The note stays in use.`;
+    outcome = { text: done, failed: false };
   } catch (e) {
     const unsure = !(e instanceof GatewayProblem) || answerLost(e.status);
     const expired = e instanceof GatewayProblem && e.status === 401;

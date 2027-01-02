@@ -154,6 +154,37 @@ describe('memory notes on the phone', () => {
     p.view.unmount();
   });
 
+  it('shows a replacement and a removal as what they are, and offers no approval once the note changed', async () => {
+    const was = (more = {}) => ({ title: '', content: 'Lives in Oslo now', tier: 'personal', unchanged: true, ...more });
+    const change = (id, more) => note(id, { state: 'review', supersedes: 'old', target: was(), ...more });
+    const p = await screen({
+      [LIST]: () =>
+        list(
+          change('new', { content: 'Lives in Bergen now' }),
+          change('out', { content: 'Lives in Oslo now', removes: true }),
+          change('wide', { target: was({ tier: 'accepted' }) }),
+          change('stale', { removes: true, target: was({ unchanged: false }) }),
+          change('gone', { target: null }),
+        ),
+    });
+    assert.match(words(p.card('new')), /Changes an approved note.*Now.*Oslo.*If approved.*Bergen/);
+    assert.match(words(p.card('out')), /Removes an approved note.*Lives in Oslo now.*Removed: the AI is no longer given this note\./);
+    const labels = (id) =>
+      elements(p.card(id))
+        .filter((e) => e.type === 'button')
+        .map((e) => words(e));
+    assert.deepEqual(labels('new'), ['Approve for that chat', 'Approve for all chats', 'Reject']);
+    assert.deepEqual(labels('out'), ['Approve removal', 'Reject']);
+    assert.match(words(p.card('out')), /If approved, it is removed from that chat\./);
+    assert.doesNotMatch(words(p.card('out')), /it is used in/);
+    assert.deepEqual(labels('wide'), ['Approve for all chats', 'Reject']);
+    for (const id of ['stale', 'gone']) {
+      assert.deepEqual(labels(id), ['Reject'], id);
+      assert.match(words(p.card(id)), /has changed or is no longer in use/, id);
+    }
+    p.view.unmount();
+  });
+
   it('says how far an approval reaches and how long it lasts, before the press', async () => {
     const p = await screen({
       [LIST]: () =>

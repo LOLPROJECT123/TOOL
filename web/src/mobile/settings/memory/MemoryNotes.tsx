@@ -15,11 +15,14 @@ import {
   isWaiting,
   parseNotes,
   privacyWords,
+  stillFits,
   watchDecisions,
   whenDecided,
   type Note,
   type NoteList,
 } from './notes';
+import { noteChange } from '../../../components/NoteChange';
+import { CHANGED_SINCE } from '../../../components/noteDiff';
 import '../settings.css';
 
 const UNREAD = 'Could not read the memory notes';
@@ -83,29 +86,38 @@ export function MemoryNotes() {
 
   /** What approving would replace: only a note in use, or one a cut list may hold. */
   const replaces = (n: Note) => {
-    if (!list || n.state !== 'review' || !n.supersedes) return null;
+    if (!list || n.state !== 'review' || !n.supersedes || n.target !== undefined) return null;
     const old = all.find((o) => o.id === n.supersedes);
     if (old) return isInUse(old, list.now) ? `Approving replaces: “${old.content}”` : null;
     return cutOff ? 'Approving replaces a note that is not listed here.' : null;
   };
+
+  /** For a waiting change: the note it is about, as the gateway holds it. */
+  const changing = (n: Note) => (isWaiting(n) && n.supersedes && n.target ? n.target : null);
 
   const card = (n: Note) => (
     <li key={n.id} data-note={n.id} className="ms-principal-card">
       <div className="ms-principal-top">
         <strong>{n.title || 'Note'}</strong>
         {n.state === 'blocked' && <span className="ms-badge ms-badge-warn">Blocked, can only be rejected</span>}
-        {replaces(n) && <span className="ms-badge">Changes an approved note</span>}
+        {n.removes && <span className="ms-badge">Removes an approved note</span>}
+        {!n.removes && (replaces(n) || changing(n)) && <span className="ms-badge">Changes an approved note</span>}
         {n.state === 'review' && !n.supersedes && n.conflicts_with.length > 0 && (
           <span className="ms-badge">Has the title of an approved note</span>
         )}
       </div>
-      <span style={{ whiteSpace: 'pre-wrap' }}>{n.content}</span>
+      {changing(n) ? (
+        noteChange(changing(n)!, n.removes ? null : n)
+      ) : (
+        <span style={{ whiteSpace: 'pre-wrap' }}>{n.content}</span>
+      )}
+      {isWaiting(n) && !stillFits(n) && <span className="ms-item-error">{CHANGED_SINCE}</span>}
       <span className="ms-item-sub">
         {cameFrom(n)} · added {day(n.created_at)}
       </span>
       {n.rationale && <span className="ms-item-sub">Why: {n.rationale}</span>}
       {isInUse(n, list?.now ?? 0) && <span className="ms-item-sub">Used in {n.tier === 'personal' ? 'that chat only' : 'all chats'}.</span>}
-      {isWaiting(n) && n.state !== 'blocked' && <span className="ms-item-sub">{ifApproved(n)}</span>}
+      {isWaiting(n) && n.state !== 'blocked' && stillFits(n) &&<span className="ms-item-sub">{ifApproved(n)}</span>}
       {privacyWords(n) && <span className="ms-item-sub">{privacyWords(n)}</span>}
       {n.block_reason && <span className="ms-item-error">{n.block_reason}</span>}
       {replaces(n) && <span className="ms-item-sub">{replaces(n)}</span>}

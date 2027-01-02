@@ -6,6 +6,8 @@ import { isStoppedReply, Run, STOP_FAILED, stoppedNote } from '../stops';
 
 interface Suggested {
   proposed: number;
+  /** Of those proposed, how many change or remove a note in use. */
+  changes?: number;
   /** Stored, but only to be rejected. */
   blocked: number;
   left_out: number;
@@ -37,7 +39,8 @@ const isSuggested = (body: unknown): body is Suggested => {
 
 export const LOST = 'Could not confirm that notes were suggested. Look at the waiting list before asking again.';
 export const WHERE_SET = 'on the Metrics, Usage & Pricing page, under "Utility models, prices and model suggestion"';
-const LEFT_OUT_WHY = 'repeats, too long, more than five, something like a secret, or unreadable characters';
+const LEFT_OUT_WHY =
+  'repeats, too long, more than five, something like a secret, unreadable characters, a change that could not be matched to one note or was turned down before, or new text from a chat with a stricter privacy setting than the note';
 
 const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
 
@@ -45,6 +48,7 @@ function suggestedWords(s: Suggested): string {
   const found = s.proposed === 0 ? 'No new notes were proposed.' : `${count(s.proposed, 'note')} proposed. Nothing is used until you approve it.`;
   return [
     found,
+    !!s.changes && `${s.changes} of these would change or remove a note in use.`,
     s.blocked > 0 && `${s.blocked} read like instructions to the AI: stored as blocked, and can only be rejected.`,
     s.left_out > 0 ? `${s.left_out} left out (${LEFT_OUT_WHY}).` : '0 left out.',
     s.not_saved > 0 && `${s.not_saved} not saved.`,
