@@ -6,7 +6,7 @@ use crate::api::AppState;
 use crate::db::Database;
 use crate::providers::{ChatMessage, GenerationRequest};
 use chrono::{DateTime, Utc};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -22,6 +22,9 @@ const WATCH_EVERY: Duration = Duration::from_millis(100);
 const ERROR_CAP: usize = 300;
 
 pub(super) const SHORT_PROMPT: &str = "Name three colours.";
+/// Several requests at once are measured with this one: a reply long enough to
+/// give a writing speed.
+pub(super) const TOGETHER_PROMPT: &str = "Write a story about a lighthouse keeper in about two hundred words.";
 const PARAGRAPH: &str = "A small library opens at nine in the morning and closes at six in the evening. \
     Readers borrow books for three weeks and may renew them twice if nobody else is waiting. \
     The reading room has long tables, green lamps and a clock that runs two minutes fast. ";
@@ -38,6 +41,8 @@ pub(super) struct Target {
     pub base_url: String,
     pub model: String,
     pub per_slot: Option<u64>,
+    /// Slots the running server says it has.
+    pub slots: Option<u64>,
 }
 
 /// Characters of the long prompt for a slot of `per_slot` tokens, or `None`
@@ -80,22 +85,29 @@ async fn load(client: Option<&reqwest::Client>, base_url: &str) -> Option<(f64, 
 
 /// Calls to this server or this model in the spend ledger: those still being
 /// answered that began since `gateway`, and all that began since `since`.
-/// Only read.
-pub(super) fn ledger(db: &Database, model: &str, gateway: DateTime<Utc>, since: DateTime<Utc>) -> Option<(usize, usize)> {
+/// Calls of the runs in `own` are not counted. Only read.
+pub(super) fn ledger(
+    db: &Database,
+    model: &str,
+    gateway: DateTime<Utc>,
+    since: DateTime<Utc>,
+    own: &[String],
+) -> Option<(usize, usize)> {
     let from = gateway.min(since).format("%Y-%m-%dT%H:%M:%S").to_string();
-    let rows: Vec<(String, String, String, String)> = db
+    let rows: Vec<(String, String, String, String, String)> = db
         .with_conn(|c| {
             let mut q = c.prepare(
-                "SELECT provider, model_id, status, created_at FROM spend_ledger WHERE status = 'reserved' OR created_at >= ?1",
+                "SELECT provider, model_id, status, created_at, run_id FROM spend_ledger
+                 WHERE status = 'reserved' OR created_at >= ?1",
             )?;
-            let rows = q.query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = q.query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .ok()?;
     let (mut open, mut begun) = (0, 0);
-    for (provider, id, status, at) in rows {
+    for (provider, id, status, at, run) in rows {
         let local = crate::providers::is_local_engine(&provider) || provider == "openai_compat";
-        if !(provider == "llamacpp" || (local && id == model)) {
+        if !(provider == "llamacpp" || (local && id == model)) || own.contains(&run) {
             continue;
         }
         let Ok(at) = DateTime::parse_from_rfc3339(&at) else { continue };
@@ -114,6 +126,12 @@ pub(super) struct Reply {
     pub sample: Sample,
     pub busy: bool,
     pub could_tell: bool,
+    /// The most requests the server said it was working on during this call.
+    pub working: u64,
+    pub started: Instant,
+    pub ended: Instant,
+    /// The ledger run of this call.
+    pub run: String,
 }
 
 /// Resolves once the owner cancels.
@@ -127,12 +145,15 @@ fn short_error(e: &str) -> String {
 
 /// Send one prompt, with a reservation of its own, as any model call is sent.
 /// `tag` goes first, in a system message, so that an earlier call with another
-/// tag does not serve the prompt from the cache.
+/// tag does not serve the prompt from the cache. `alongside` is how many calls
+/// of this measurement are sent together, this one included: more requests at
+/// the server than that are somebody else's.
 pub(super) async fn call(
     state: &AppState,
     target: &Target,
     tag: &str,
     prompt: String,
+    alongside: u32,
     client: Option<&reqwest::Client>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Reply, Halt> {
@@ -154,8 +175,10 @@ pub(super) async fn call(
         return Err(Halt::Cancelled);
     }
     let before = load(client, &target.base_url).await;
-    let busy = AtomicBool::new(before.is_some_and(|(working, waiting)| working > 0.0 || waiting > 0.0));
+    let others = f64::from(alongside.saturating_sub(1));
+    let busy = AtomicBool::new(before.is_some_and(|(working, waiting)| working > others || waiting > 0.0));
     let told = AtomicBool::new(before.is_some());
+    let most = AtomicU64::new(0);
 
     let limits = crate::spend::RunLimits::from_env().map_err(|e| Halt::Failed(short_error(&e.to_string())))?;
     let run = crate::spend::Run::start("owner", limits);
@@ -166,9 +189,10 @@ pub(super) async fn call(
         loop {
             tokio::time::sleep(WATCH_EVERY).await;
             match load(client, &target.base_url).await {
-                // One of them is this call.
+                // This call and those sent with it are among them.
                 Some((working, waiting)) => {
-                    if working > 1.0 || waiting > 0.0 {
+                    most.fetch_max(working as u64, SeqCst);
+                    if working > f64::from(alongside) || waiting > 0.0 {
                         busy.store(true, SeqCst);
                     }
                 }
@@ -203,10 +227,19 @@ pub(super) async fn call(
     let sample = Sample {
         read,
         write: timings.map(|t| t.write_tok_per_sec),
+        written: timings.map(|t| t.written_tokens),
         cached: timings.and_then(|t| t.prompt_tokens_cached),
         prompt_tokens: timings.and_then(|t| Some(t.prompt_tokens_read + t.prompt_tokens_cached?)),
         total_ms,
         too_few,
     };
-    Ok(Reply { sample, busy: busy.load(SeqCst), could_tell: told.load(SeqCst) })
+    Ok(Reply {
+        sample,
+        busy: busy.load(SeqCst),
+        could_tell: told.load(SeqCst),
+        working: most.load(SeqCst),
+        started,
+        ended: Instant::now(),
+        run: run.id().to_string(),
+    })
 }

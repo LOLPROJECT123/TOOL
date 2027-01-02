@@ -25,6 +25,16 @@
   width: 100%;
 }
 
+.engine-measure .em-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.engine-measure .em-check input {
+  width: auto;
+}
+
 .engine-measure .em-result {
   border-top: 1px solid var(--border, #ccc);
   padding-top: 8px;

@@ -952,6 +952,286 @@ async fn only_the_owner_can_use_the_routes() {
     assert_eq!(code, StatusCode::UNAUTHORIZED);
 }
 
+// --- Several requests at once ---
+
+impl T {
+    /// Measure with several at once and wait. The routes are not asked
+    /// meanwhile, so only the measurement asks the stand-in how busy it is.
+    async fn measured_together(&self) -> Value {
+        let (code, reply) = self.post(json!({ "sha256": self.sha(), "together": true })).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{reply}");
+        self.finished_stored().await
+    }
+
+    fn together_chats(&self) -> usize {
+        self.chats().iter().filter(|(_, user)| user == calls::TOGETHER_PROMPT).count()
+    }
+}
+
+async fn with_slots(slots: u32) -> T {
+    setup_with(|r| r.parallel = Some(slots)).await
+}
+
+fn levels(result: &Value) -> Vec<Value> {
+    result["sides"][0]["figures"]["together"]["levels"].as_array().cloned().unwrap_or_else(|| panic!("{result}"))
+}
+
+#[tokio::test]
+async fn several_at_once_overlap_and_give_the_speed_of_each_request() {
+    let t = with_slots(4).await;
+    let result = t.measured_together().await;
+    assert_eq!(result["state"], "done", "{result}");
+    assert_eq!(result["sides"][0]["figures"]["together"]["slots"], 4);
+    let all = levels(&result);
+    let speeds: Vec<(u64, u64, f64, f64, f64)> = all
+        .iter()
+        .map(|l| {
+            let n = |name: &str| l[name].as_f64().unwrap_or_else(|| panic!("{name}: {l}"));
+            (l["level"].as_u64().unwrap(), l["speeds"].as_u64().unwrap(), n("speed_median"), n("speed_min"), n("speed_max"))
+        })
+        .collect();
+    assert_eq!(speeds, [(1, 3, 100.0, 100.0, 100.0), (2, 6, 91.0, 90.0, 92.0), (4, 12, 73.0, 70.0, 76.0)]);
+    for l in &all {
+        assert_eq!(l["overlapped"], true, "{l}");
+        // The measurement's own calls are not somebody else's.
+        assert_eq!(l["disturbed"], false, "{l}");
+        assert_eq!(l["could_tell"], true, "{l}");
+        assert!(l["failed"].is_null() && l["time_max"].as_f64() >= l["time_median"].as_f64(), "{l}");
+    }
+    assert_eq!(t.together_chats(), 21);
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn levels_never_go_above_the_slots_and_without_them_none_is_run() {
+    let t = with_slots(2).await;
+    let result = t.measured_together().await;
+    let run: Vec<u64> = levels(&result).iter().map(|l| l["level"].as_u64().unwrap()).collect();
+    assert_eq!(run, [1, 2], "{result}");
+
+    t.restart_as(t.request()).await;
+    let result = t.measured_together().await;
+    let together = &result["sides"][0]["figures"]["together"];
+    assert_eq!(together["not_run"], "Not run: the server has 1 slot, so it answers one request at a time.");
+    assert_eq!(together["levels"], json!([]));
+
+    t.file("no-slots", "");
+    let result = t.measured_together().await;
+    let together = &result["sides"][0]["figures"]["together"];
+    assert_eq!(together["not_run"], "Not run: the server did not say how many slots it has.");
+    assert!(together["slots"].is_null());
+
+    // Not asked for: not measured.
+    let before = t.together_chats();
+    t.begin(None).await;
+    let result = t.finished().await;
+    assert!(result["sides"][0]["figures"]["together"].is_null(), "{result}");
+    assert_eq!(t.together_chats(), before);
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn another_request_on_the_server_during_a_level_is_said() {
+    let t = with_slots(2).await;
+    t.file("foreign", "");
+    let result = t.measured_together().await;
+    assert_eq!(result["sides"][0]["figures"]["disturbed"], false, "{result}");
+    assert!(levels(&result).iter().all(|l| l["disturbed"] == true), "{result}");
+    // Each round once more.
+    assert_eq!(t.together_chats(), 18);
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_chat_turn_during_a_level_is_not_one_of_its_own_calls() {
+    let t = with_slots(2).await;
+    t.file("hold-level", "");
+    let (code, reply) = t.post(json!({ "sha256": t.sha(), "together": true })).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{reply}");
+    t.until_step("1 at once").await;
+    let chat = crate::providers::GenerationRequest {
+        provider: "llamacpp".into(),
+        model_id: "tiny-q4.gguf".into(),
+        endpoint: t.host.status().await.endpoint,
+        privacy_class: "local_only".into(),
+        explanation_level: "Standard".into(),
+        messages: Vec::new(),
+        temperature: 0.0,
+        max_tokens: 16,
+        context_limit: 4096,
+    };
+    let run = crate::spend::Run::start("owner", crate::spend::RunLimits { max_usd: 1.0, max_steps: 8 });
+    let permit = crate::spend::reserve(&t.state.db, &run, &chat).unwrap();
+    std::fs::remove_file(t.bin.join("hold-level")).unwrap();
+    let result = t.finished_stored().await;
+    assert_eq!(levels(&result)[0]["disturbed"], true, "{result}");
+    drop(permit);
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn cancel_during_several_at_once_ends_them_all() {
+    // Four slots, so that a level would come after the one cancelled.
+    let t = with_slots(4).await;
+    t.file("hold-level", "2");
+    let (code, reply) = t.post(json!({ "sha256": t.sha(), "together": true })).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{reply}");
+    let open = || {
+        let text = t.chats_text();
+        text.lines().filter(|l| l.contains("-A-l2-")).count()
+    };
+    for _ in 0..1200 {
+        if open() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(open(), 2, "the stand-in never had both calls");
+    t.cancel().await;
+    let result = t.finished().await;
+    assert_eq!(result["state"], "cancelled", "{result}");
+    assert!(result["sides"][0]["figures"].is_null());
+
+    // The stand-in, still holding them, sees both connections end.
+    let ended = || std::fs::read_to_string(t.bin.join("ended")).unwrap_or_default();
+    for _ in 0..1200 {
+        if ended().lines().count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut calls: Vec<String> = ended().lines().map(String::from).collect();
+    calls.sort();
+    assert!(calls.len() == 2 && calls[0].ends_with("-c0") && calls[1].ends_with("-c1"), "{calls:?}");
+    // Level 1's three calls and these two: nothing was begun afterwards.
+    assert_eq!(t.together_chats(), 5, "{:?}", t.chats());
+    let reserved: i64 = t
+        .state
+        .db
+        .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM spend_ledger WHERE status = 'reserved'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(reserved, 0);
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_failed_request_fails_its_level_and_keeps_the_rest() {
+    let t = with_slots(2).await;
+    t.file("fail-level", "");
+    let result = t.measured_together().await;
+    assert_eq!(result["state"], "done", "{result}");
+    assert_eq!(spread(&result, 0, "long_write").3, 3);
+    let all = levels(&result);
+    assert_eq!(all[0]["speeds"], 3, "{result}");
+    assert!(all[1]["failed"].as_str().is_some_and(|w| w.starts_with("The server did not answer:")), "{result}");
+    assert!(all[1]["speed_median"].is_null() && all[1]["speeds"] == 0, "{result}");
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn a_speed_from_too_few_written_tokens_is_not_given() {
+    let t = with_slots(2).await;
+    t.file("few-written", "");
+    let result = t.measured_together().await;
+    for l in levels(&result) {
+        assert!(l["speed_median"].is_null() && l["speeds"] == 0 && l["too_few"] == true, "{l}");
+        assert!(l["time_median"].is_number(), "{l}");
+    }
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn requests_answered_one_after_another_are_not_counted_as_together() {
+    let t = with_slots(2).await;
+    t.file("serial", "");
+    let result = t.measured_together().await;
+    assert_eq!(levels(&result)[1]["overlapped"], false, "{result}");
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[tokio::test]
+async fn without_the_servers_count_the_call_times_show_the_overlap() {
+    let t = with_slots(2).await;
+    t.file("no-load", "");
+    let result = t.measured_together().await;
+    let two = &levels(&result)[1];
+    assert_eq!((two["overlapped"].as_bool(), two["could_tell"].as_bool()), (Some(true), Some(false)), "{result}");
+    t.host.stop(&t.state.db, "owner").await;
+}
+
+#[test]
+fn figures_stored_before_several_at_once_read_as_not_measured() {
+    let old = r#"{"rows":[],"long_chars":0,"long_tokens":null,"long_tokens_estimated":false,
+        "shortened":false,"long_skipped":null,"disturbed":false,"could_tell":true}"#;
+    let read: Figures = serde_json::from_str(old).unwrap();
+    assert!(read.together.is_none());
+}
+
+#[test]
+fn the_middle_of_an_even_number_of_values_is_rounded() {
+    let sample = |write: f64, total_ms: f64| report::Sample {
+        write: Some(write),
+        written: Some(100),
+        total_ms,
+        ..Default::default()
+    };
+    let level = report::level(2, &[sample(54.8, 500.2), sample(54.9, 501.4)]);
+    let speed = level.speed_median.unwrap();
+    assert_eq!(speed, (speed * 10.0).round() / 10.0, "more than one decimal");
+    assert!((speed - 54.85).abs() < 0.06, "{speed}");
+    assert_eq!(level.time_median, Some(501.0));
+}
+
+#[test]
+fn levels_are_compared_only_where_both_are_whole_and_slots_match() {
+    let level = |speed: f64| report::Level {
+        level: 2,
+        speed_median: Some(speed),
+        speed_min: Some(speed),
+        speed_max: Some(speed),
+        speeds: 6,
+        time_median: Some(500.0),
+        time_min: Some(500.0),
+        time_max: Some(500.0),
+        times: 6,
+        overlapped: true,
+        ..Default::default()
+    };
+    let side = |slots: u64, level: report::Level| Figures {
+        together: Some(report::Together { slots: Some(slots), not_run: None, levels: vec![level] }),
+        ..Default::default()
+    };
+    let a = side(2, level(100.0));
+    assert_eq!(
+        texts(&a, &side(2, level(120.0))),
+        [
+            "2 at once: writing speed per request: 20 % faster with B (6 values each).",
+            "2 at once: total time: No clear difference.",
+        ]
+    );
+    let not = |other: Figures| texts(&a, &other)[0].clone();
+    assert_eq!(
+        not(side(4, level(120.0))),
+        "Several at once: Not compared: A and B ran with different numbers of slots."
+    );
+    let change = |edit: fn(&mut report::Level)| {
+        let mut other = level(120.0);
+        edit(&mut other);
+        not(side(2, other))
+    };
+    let said = "2 at once: writing speed per request: Not compared:";
+    assert_eq!(change(|l| l.failed = Some("x".into())), format!("{said} a request failed."));
+    assert_eq!(change(|l| l.disturbed = true), format!("{said} something else used the model while measuring."));
+    assert_eq!(
+        change(|l| l.overlapped = false),
+        format!("{said} not all requests were seen being answered at the same time.")
+    );
+    assert_eq!(change(|l| l.too_few = true), format!("{said} too few tokens were written to give a speed."));
+    assert_eq!(change(|l| l.speeds = 5), format!("{said} unknown."));
+    // One side without the part: nothing is said about levels.
+    assert!(texts(&a, &Figures::default()).is_empty());
+}
+
 // --- What two sides say ---
 
 fn figures(values: [f64; 3], long_chars: usize) -> Figures {

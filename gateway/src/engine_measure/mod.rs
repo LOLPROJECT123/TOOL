@@ -324,6 +324,9 @@ struct StartMeasure {
     change: Option<ObjectOnly<Saved>>,
     #[serde(default)]
     confirm_restart: bool,
+    /// Also measure several requests at once.
+    #[serde(default)]
+    together: bool,
 }
 
 type Refusal = (StatusCode, String);
@@ -398,7 +401,7 @@ async fn plan(measurer: &Measurer, state: &AppState, actor: String, body: StartM
         figures_a: None,
         figures_b: None,
     };
-    Ok((run::Plan { id, actor, old, new, count, new_per_slot }, entry))
+    Ok((run::Plan { id, actor, old, new, count, new_per_slot, together: body.together }, entry))
 }
 
 async fn start_handler(

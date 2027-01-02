@@ -42,6 +42,36 @@ TOOL sent another request to it (a chat turn, for instance). If that happens
 again, the result says "Something else used the model while measuring". Where the
 server does not report how busy it is, the result says that TOOL could not tell.
 
+## Several requests at once
+
+Agents, a phone and the desktop can ask one local model at the same time. Tick
+**Also measure several requests at once** to see what each request gets then. It
+is off unless ticked, and makes a measurement longer.
+
+After the rounds above, TOOL sends 1, then 2, then 4 requests together, 3 rounds
+each, never more at once than the slots the running server says it has. With 1
+slot, or when the server does not say how many it has, this part is not run and
+the result says why. Every request is a call like any other, with a fixed prompt
+that gets a longer reply than the short one above.
+
+Each level shows, per request, over all its calls:
+
+* the writing speed the engine reported: middle value, slowest and fastest, and
+  how many values these come from. A reply of fewer than 32 written tokens gives
+  no speed;
+* the total time by TOOL's clock: middle value and longest.
+
+No sum of speeds is shown. A level says so when not all its requests were seen
+being answered at the same time (by the server's own count, or by the call times
+where it reports none), or when something else used the model. A disturbed round
+is repeated once. If one request fails, the others of its round are ended, the
+level says that it failed and why, and the other figures stay. **Cancel** ends
+all of them.
+
+In a comparison, a level is compared only when A and B have the same number of
+slots and both have every value of it. A result without this part reads "not
+measured".
+
 ## Comparing one changed setting
 
 Pick exactly one setting and a value for B. After you confirm, TOOL measures the
@@ -86,7 +116,7 @@ checks the file once more.
 For the owner only: `GET` and `POST /api/engine-measure`, `POST
 /api/engine-measure/cancel` and `DELETE /api/engine-measure/{id}`. A `POST`
 names the model file's SHA-256 as the page saw it, and may carry `change` (one
-setting) with `confirm_restart`.
+setting) with `confirm_restart`, and `together` for several requests at once.
 
 ## Limits
 

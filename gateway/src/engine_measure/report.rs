@@ -11,6 +11,8 @@ pub(super) const ROUNDS: usize = 3;
 pub(super) struct Sample {
     pub read: Option<f64>,
     pub write: Option<f64>,
+    /// Tokens written, as the engine counted them.
+    pub written: Option<i64>,
     pub cached: Option<i64>,
     /// Prompt tokens as the engine counted them, read and cached.
     pub prompt_tokens: Option<i64>,
@@ -69,6 +71,73 @@ pub(super) struct Figures {
     pub disturbed: bool,
     /// The server said at every call how busy it was.
     pub could_tell: bool,
+    /// Several requests at once; `None`: not measured.
+    #[serde(default)]
+    pub together: Option<Together>,
+}
+
+/// Several requests answered at the same time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Together {
+    /// Slots the server said it has.
+    pub slots: Option<u64>,
+    /// Why no level was run.
+    pub not_run: Option<String>,
+    pub levels: Vec<Level>,
+}
+
+/// What each request got when `level` of them were sent together. The figures
+/// are over all calls of the rounds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Level {
+    pub level: u32,
+    /// Writing speed per request, as the engine reported it.
+    pub speed_median: Option<f64>,
+    /// The slowest request.
+    pub speed_min: Option<f64>,
+    pub speed_max: Option<f64>,
+    pub speeds: usize,
+    /// Total time per request, measured by TOOL.
+    pub time_median: Option<f64>,
+    pub time_min: Option<f64>,
+    /// The longest.
+    pub time_max: Option<f64>,
+    pub times: usize,
+    /// A reply was too short to give a speed.
+    pub too_few: bool,
+    /// All `level` requests were answered at the same time in every round.
+    pub overlapped: bool,
+    pub disturbed: bool,
+    pub could_tell: bool,
+    /// Why a call of this level failed; then it has no figures.
+    pub failed: Option<String>,
+}
+
+/// A writing speed is given only where at least this many tokens were written.
+const LEAST_WRITTEN: i64 = 32;
+const TOO_FEW_WRITTEN: &str = "too few tokens were written to give a speed";
+
+/// The figures of `samples`; the other fields are left to the caller.
+pub(super) fn level(level: u32, samples: &[Sample]) -> Level {
+    let short = |s: &Sample| s.written.is_some_and(|n| n < LEAST_WRITTEN);
+    let speeds: Vec<f64> = samples.iter().filter(|s| !short(s)).filter_map(|s| s.write).collect();
+    let times: Vec<f64> = samples.iter().map(|s| s.total_ms.round()).collect();
+    let (count, timed) = (speeds.len(), times.len());
+    let (speed, time) = (spread(speeds), spread(times));
+    Level {
+        level,
+        // The middle of an even number of values is a mean: round it like them.
+        speed_median: speed.map(|s| (s.0 * 10.0).round() / 10.0),
+        speed_min: speed.map(|s| s.1),
+        speed_max: speed.map(|s| s.2),
+        speeds: count,
+        time_median: time.map(|s| s.0.round()),
+        time_min: time.map(|s| s.1),
+        time_max: time.map(|s| s.2),
+        times: timed,
+        too_few: samples.iter().any(short),
+        ..Default::default()
+    }
 }
 
 /// Key, label and unit of every row.
@@ -146,8 +215,9 @@ fn number(v: f64) -> String {
     }
 }
 
-/// What row `a` and row `b` say. Both have all rounds.
-fn compare(a: &Row, b: &Row) -> Option<String> {
+/// What row `a` and row `b` say. Both have all their values; `each` says how
+/// many that is.
+fn compare(a: &Row, b: &Row, each: &str) -> Option<String> {
     let (a_mid, a_min, a_max) = (a.median?, a.min?, a.max?);
     let (b_mid, b_min, b_max) = (b.median?, b.min?, b.max?);
     if a_max >= b_min && b_max >= a_min {
@@ -156,7 +226,7 @@ fn compare(a: &Row, b: &Row) -> Option<String> {
     if a.unit == "tokens" {
         let more = if b_mid > a_mid { "more" } else { "fewer" };
         return Some(format!(
-            "{more} tokens came from the cache with B: {} against {} with A ({ROUNDS} runs each).",
+            "{more} tokens came from the cache with B: {} against {} with A ({each}).",
             number(b_mid),
             number(a_mid)
         ));
@@ -170,7 +240,57 @@ fn compare(a: &Row, b: &Row) -> Option<String> {
         (_, true) => "faster",
         (_, false) => "slower",
     };
-    Some(format!("{percent} % {how} with B ({ROUNDS} runs each)."))
+    Some(format!("{percent} % {how} with B ({each})."))
+}
+
+/// What B's several requests at once say beside A's, level by level.
+fn level_verdicts(a: &Together, b: &Together) -> Vec<Verdict> {
+    if a.slots != b.slots {
+        return vec![Verdict {
+            key: "together".into(),
+            text: "Several at once: Not compared: A and B ran with different numbers of slots.".into(),
+        }];
+    }
+    let mut all = Vec::new();
+    for one in &a.levels {
+        let Some(two) = b.levels.iter().find(|l| l.level == one.level) else { continue };
+        let wanted = ROUNDS * one.level as usize;
+        let either = |is: fn(&Level) -> bool| is(one) || is(two);
+        let reason = if either(|l| l.failed.is_some()) {
+            Some("a request failed")
+        } else if either(|l| l.disturbed) {
+            Some("something else used the model while measuring")
+        } else if either(|l| !l.overlapped) {
+            Some("not all requests were seen being answered at the same time")
+        } else {
+            None
+        };
+        let name = format!("{} at once", one.level);
+        let row = |l: &Level, write: bool| Row {
+            key: String::new(),
+            label: String::new(),
+            unit: if write { "tok_per_sec" } else { "ms" }.into(),
+            median: if write { l.speed_median } else { l.time_median },
+            min: if write { l.speed_min } else { l.time_min },
+            max: if write { l.speed_max } else { l.time_max },
+            runs: if write { l.speeds } else { l.times },
+            note: None,
+        };
+        for (write, key, what) in [(true, "write", "writing speed per request"), (false, "total", "total time")] {
+            let (x, y) = (row(one, write), row(two, write));
+            let text = match reason {
+                Some(why) => format!("Not compared: {why}."),
+                None if write && either(|l| l.too_few) => format!("Not compared: {TOO_FEW_WRITTEN}."),
+                None if x.runs < wanted || y.runs < wanted => "Not compared: unknown.".into(),
+                None => match compare(&x, &y, &format!("{wanted} values each")) {
+                    Some(text) => text,
+                    None => continue,
+                },
+            };
+            all.push(Verdict { key: format!("together_{}_{key}", one.level), text: format!("{name}: {what}: {text}") });
+        }
+    }
+    all
 }
 
 /// What B's figures say beside A's. Nothing is claimed where a side was
@@ -182,6 +302,10 @@ pub(super) fn verdicts(a: &Figures, b: &Figures) -> Vec<Verdict> {
             text: "No comparison: something else used the model while measuring.".into(),
         }];
     }
+    let levels = match (&a.together, &b.together) {
+        (Some(a), Some(b)) => level_verdicts(a, b),
+        _ => Vec::new(),
+    };
     a.rows
         .iter()
         .filter_map(|row| {
@@ -193,9 +317,10 @@ pub(super) fn verdicts(a: &Figures, b: &Figures) -> Vec<Verdict> {
             } else if row.runs < ROUNDS || other.runs < ROUNDS {
                 "Not compared: unknown.".to_string()
             } else {
-                compare(row, other)?
+                compare(row, other, &format!("{ROUNDS} runs each"))?
             };
             Some(Verdict { key: row.key.clone(), text: format!("{}: {text}", row.label) })
         })
+        .chain(levels)
         .collect()
 }

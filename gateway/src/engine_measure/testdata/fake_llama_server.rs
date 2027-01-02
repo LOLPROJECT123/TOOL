@@ -1,6 +1,7 @@
 // A stand-in for llama-server, compiled by the engine_measure tests. It only
 // uses std. Files next to the program steer it.
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -40,6 +41,13 @@ struct Server {
     never_ready: bool,
     /// Answers about its load given while it was busy with two.
     busy_told: AtomicU32,
+    /// Calls that arrived, per round of several at once.
+    arrived: Mutex<HashMap<String, u32>>,
+    /// The load to be reported, and how often it has been since asked for.
+    wanted: AtomicU32,
+    wanted_told: AtomicU32,
+    /// Held while a call is answered, when only one at a time is.
+    one: Mutex<()>,
 }
 
 impl Server {
@@ -53,7 +61,8 @@ impl Server {
 
 fn append(path: &Path, line: &str) {
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-    writeln!(f, "{line}").unwrap();
+    // One write: requests answered at once write here at the same time.
+    f.write_all(format!("{line}\n").as_bytes()).unwrap();
 }
 
 fn main() {
@@ -79,6 +88,10 @@ fn main() {
         long: Mutex::default(),
         never_ready: false,
         busy_told: AtomicU32::new(0),
+        arrived: Mutex::default(),
+        wanted: AtomicU32::new(0),
+        wanted_told: AtomicU32::new(0),
+        one: Mutex::default(),
     };
     append(&dir.join("key"), &server.key);
     let layers = server.value("--gpu-layers").or_else(|| server.value("--n-gpu-layers"));
@@ -110,8 +123,7 @@ fn main() {
 }
 
 /// Speeds and times that agree with each other, as TOOL checks.
-fn timings(read_n: u64, read: f64, cached: u64, write: f64) -> String {
-    let written = 20u64;
+fn timings(read_n: u64, read: f64, cached: u64, written: u64, write: f64) -> String {
     format!(
         r#""timings":{{"cache_n":{cached},"prompt_n":{read_n},"prompt_ms":{},"prompt_per_second":{read},"predicted_n":{written},"predicted_ms":{},"predicted_per_second":{write}}}"#,
         read_n as f64 / read * 1000.0,
@@ -174,13 +186,77 @@ fn chat(server: &Server, body: &str) -> String {
     let extra = if server.dir.join("no-timings").exists() {
         String::new()
     } else {
-        format!(",{}", timings(read_n, read, cached, write))
+        format!(",{}", timings(read_n, read, cached, 20, write))
     };
     server.working.fetch_sub(1, SeqCst);
     format!(
         r#"{{"choices":[{{"message":{{"content":"red"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"completion_tokens":20}}{extra}}}"#,
         read_n + cached
     )
+}
+
+/// One of several requests at once. Answered only once all of its round have
+/// arrived and the server has said it is working on them, within ten seconds.
+fn together(server: &Server, body: &str, conn: &mut TcpStream) -> (&'static str, String) {
+    server.calls.fetch_add(1, SeqCst);
+    append(&server.dir.join("chats"), body);
+    // "Note <id>-<side>-l<level>-r<round><attempt>-c<call>."
+    let tag = body.split("Note ").nth(1).and_then(|t| t.split('.').next()).unwrap_or("");
+    let parts: Vec<&str> = tag.split('-').collect();
+    let number = |i: usize| parts.get(i).and_then(|p| p.get(1..)).and_then(|p| p.parse::<u32>().ok());
+    let (level, call) = (number(2).unwrap_or(1), number(4).unwrap_or(0));
+    let round = tag.rsplit_once('-').map_or(tag, |(round, _)| round).to_string();
+    let there = |name: &str| server.dir.join(name).exists();
+    let alone = there("serial").then(|| server.one.lock().unwrap());
+    // `foreign`: somebody else's request beside each of them.
+    let mine = 1 + u32::from(there("foreign"));
+    server.working.fetch_add(mine, SeqCst);
+    {
+        let mut arrived = server.arrived.lock().unwrap();
+        let count = arrived.entry(round.clone()).or_insert(0);
+        *count += 1;
+        if alone.is_some() || *count == level {
+            server.wanted_told.store(0, SeqCst);
+            server.wanted.store(if alone.is_some() { 1 } else { level }, SeqCst);
+        }
+    }
+    // `hold-level`: held while the file names this level, or nothing. A caller
+    // that ends the connection meanwhile is noted in `ended`.
+    let held = || server.file("hold-level").is_some_and(|h| h.trim().is_empty() || h.trim() == level.to_string());
+    conn.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    while held() {
+        let gone = match conn.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        };
+        if gone {
+            server.working.fetch_sub(mine, SeqCst);
+            append(&server.dir.join("ended"), tag);
+            return ("200 OK", "{}".to_string());
+        }
+    }
+    for _ in 0..500 {
+        let all = alone.is_some() || server.arrived.lock().unwrap()[&round] >= level;
+        if all && (there("no-load") || server.wanted_told.load(SeqCst) > 2 * level) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.working.fetch_sub(mine, SeqCst);
+    // `fail-level`: the second of two fails.
+    if there("fail-level") && level == 2 && call == 1 {
+        return ("500 Internal Server Error", r#"{"error":{"message":"out of memory"}}"#.to_string());
+    }
+    // `few-written`: the reply ends after a few words.
+    let written = if there("few-written") { 5 } else { 100 };
+    // Fewer tokens a second the more are answered at once; B with Top-k more.
+    let faster = if server.value("--top-k").is_some() { 1.5 } else { 1.0 };
+    let write = (110.0 - 10.0 * f64::from(level) + 2.0 * f64::from(call)) * faster;
+    let reply = format!(
+        r#"{{"choices":[{{"message":{{"content":"red"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":30,"completion_tokens":{written}}},{}}}"#,
+        timings(30, 1000.0, 0, written, write)
+    );
+    ("200 OK", reply)
 }
 
 fn answer(mut conn: TcpStream, server: &Server) {
@@ -216,7 +292,8 @@ fn answer(mut conn: TcpStream, server: &Server) {
             let number = |flag: &str| server.value(flag).and_then(|v| v.parse::<u64>().ok());
             let slots = number("--parallel").unwrap_or(1);
             let per_slot = number("--ctx-size").map_or(4096, |c| c / slots);
-            ("200 OK", format!(r#"{{"default_generation_settings":{{"n_ctx":{per_slot}}},"total_slots":{slots}}}"#))
+            let total = if server.dir.join("no-slots").exists() { String::new() } else { format!(r#","total_slots":{slots}"#) };
+            ("200 OK", format!(r#"{{"default_generation_settings":{{"n_ctx":{per_slot}}}{total}}}"#))
         }
         "/metrics" if keyed => {
             let working = server.working.load(SeqCst);
@@ -228,8 +305,12 @@ fn answer(mut conn: TcpStream, server: &Server) {
             if working > 1 {
                 server.busy_told.fetch_add(1, SeqCst);
             }
+            if working >= server.wanted.load(SeqCst) && working > 0 {
+                server.wanted_told.fetch_add(1, SeqCst);
+            }
             ("200 OK", text)
         }
+        "/v1/chat/completions" if keyed && body.contains("lighthouse keeper") => together(server, &body, &mut conn),
         "/v1/chat/completions" if keyed => ("200 OK", chat(server, &body)),
         _ => ("401 Unauthorized", "{}".to_string()),
     };
