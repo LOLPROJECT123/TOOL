@@ -205,7 +205,7 @@ impl Step {
 /// What was read from the named programs' windows at one time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
-    /// Given by the session; a step must name the newest one.
+    /// Given by the session (monotonic generation); a step must name the newest one.
     pub number: u64,
     pub windows: Vec<WindowRef>,
     pub elements: Vec<Element>,
@@ -290,6 +290,7 @@ pub enum Refusal {
     NeedsYes,
     Never(Never),
     NotNamed,
+    StaleLook,
     Changed,
     Covered,
     Password,
@@ -343,6 +344,7 @@ impl fmt::Display for Refusal {
             Refusal::NeedsYes => "This step needs your yes.",
             Refusal::Never(never) => never.sentence(),
             Refusal::NotNamed => "This app was not named for this session.",
+            Refusal::StaleLook => "This element came from an older look. TOOL has to look again.",
             Refusal::Changed => "The window changed. TOOL has to look again.",
             Refusal::Covered => "Another window is over it.",
             Refusal::Password => "This is a password field. TOOL does not read or fill those.",

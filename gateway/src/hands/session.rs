@@ -300,7 +300,8 @@ impl Session {
         look.windows.retain(|w| self.apps.contains(&w.app) && why_never(w).is_none());
         let windows: Vec<u64> = look.windows.iter().map(|w| w.id).collect();
         look.elements.retain(|e| windows.contains(&e.window));
-        self.looks += 1;
+        let next = self.looks.checked_add(1).ok_or(Refusal::StaleLook)?;
+        self.looks = next;
         look.number = self.looks;
         self.look = Some(look);
         Ok(())
