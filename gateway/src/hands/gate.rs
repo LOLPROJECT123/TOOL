@@ -79,12 +79,16 @@ pub(in crate::hands) fn resolve(
     let Some(target) = step.target() else {
         return Ok((window_now(desk, window.ok_or(Refusal::Changed)?)?, None));
     };
-    let look = look.ok_or(Refusal::Changed)?;
+    let look = match (look, target) {
+        (Some(l), _) => l,
+        (None, Target::Seen { .. }) => return Err(Refusal::StaleLook),
+        (None, Target::Named { .. }) => return Err(Refusal::Changed),
+    };
     let app_of = |id: u64| look.windows.iter().find(|w| w.id == id).map(|w| &w.app);
     let element = match target {
         Target::Seen { look: number, el } => {
             if *number != look.number {
-                return Err(Refusal::Changed);
+                return Err(Refusal::StaleLook);
             }
             look.elements.iter().find(|e| e.short == *el).ok_or(Refusal::Changed)?
         }

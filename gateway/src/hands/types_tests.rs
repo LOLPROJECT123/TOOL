@@ -21,6 +21,7 @@ fn the_sentences_are_exact() {
         (never(Never::Administrator), "TOOL does not control windows that run as administrator."),
         (never(Never::Unknown), "TOOL cannot tell what program this window belongs to, so it does not control it."),
         (Refusal::NotNamed, "This app was not named for this session."),
+        (Refusal::StaleLook, "This element came from an older look. TOOL has to look again."),
         (Refusal::Changed, "The window changed. TOOL has to look again."),
         (Refusal::Covered, "Another window is over it."),
         (Refusal::Password, "This is a password field. TOOL does not read or fill those."),

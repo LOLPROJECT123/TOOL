@@ -11,7 +11,7 @@ use super::trace_report::{
 };
 use super::types::Kind;
 use crate::sandbox::redact_persisted;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 const RECORDED_NAME_CHARS: usize = 80;
+pub(in crate::hands) const RECORD_DB_FILE: &str = "hands.db";
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS hands_steps (
@@ -131,31 +132,7 @@ impl SqliteRecord {
                 "hands record lock poisoned",
             )))
         })?;
-        let limit = (MAX_REPORT_STEPS + 1) as i64;
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, at_unix_ms, program, step, element_kind, element_name, text, decided, outcome
-             FROM hands_steps
-             WHERE session_id = ?1
-             ORDER BY at_unix_ms ASC, id ASC
-             LIMIT ?2",
-        )?;
-        let rows: Vec<StoredStep> = stmt
-            .query_map(params![session_id, limit], |row| {
-                Ok(StoredStep {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    at_unix_ms: row.get(2)?,
-                    program: row.get(3)?,
-                    step: row.get(4)?,
-                    element_kind: row.get(5)?,
-                    element_name: row.get(6)?,
-                    text: row.get(7)?,
-                    decided: row.get(8)?,
-                    outcome: row.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        query_rows_for_session(&conn, session_id)
     }
 
     /// Export a redacted, SHA-256-verified `TraceReport` for `session_id`.
@@ -183,6 +160,85 @@ impl SqliteRecord {
         let conn = self.conn.lock().unwrap();
         f(&conn)
     }
+}
+
+fn query_rows_for_session(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<StoredStep>> {
+    let limit = (MAX_REPORT_STEPS + 1) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, at_unix_ms, program, step, element_kind, element_name, text, decided, outcome
+         FROM hands_steps
+         WHERE session_id = ?1
+         ORDER BY at_unix_ms ASC, id ASC
+         LIMIT ?2",
+    )?;
+    let rows: Vec<StoredStep> = stmt
+        .query_map(params![session_id, limit], |row| {
+            Ok(StoredStep {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                at_unix_ms: row.get(2)?,
+                program: row.get(3)?,
+                step: row.get(4)?,
+                element_kind: row.get(5)?,
+                element_name: row.get(6)?,
+                text: row.get(7)?,
+                decided: row.get(8)?,
+                outcome: row.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Read-only export of a portable, SHA-256-verified `TraceReport` from `path`.
+/// Never creates the database file or executes schema/write statements.
+pub(in crate::hands) fn read_trace_report(
+    path: &Path,
+    session_id: Option<&str>,
+) -> Result<TraceReport, ReportError> {
+    if let Some(sid) = session_id {
+        if !is_valid_session_id(sid) {
+            return Err(ReportError::EmptySessionId);
+        }
+    }
+    if !path.exists() {
+        return build_report(session_id.unwrap_or("none"), &[]);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| ReportError::Storage(e.to_string()))?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| ReportError::Storage(e.to_string()))?;
+
+    let target_session = match session_id {
+        Some(sid) => sid.to_string(),
+        None => {
+            let latest: Option<String> = conn
+                .query_row(
+                    "SELECT session_id FROM hands_steps ORDER BY at_unix_ms DESC, id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| ReportError::Storage(e.to_string()))?;
+            match latest {
+                Some(sid) => sid,
+                None => return build_report("none", &[]),
+            }
+        }
+    };
+
+    let steps = query_rows_for_session(&conn, &target_session)
+        .map_err(|e| ReportError::Storage(e.to_string()))?;
+    if steps.len() > MAX_REPORT_STEPS {
+        return Err(ReportError::TooManySteps {
+            count: steps.len(),
+            max: MAX_REPORT_STEPS,
+        });
+    }
+    build_report(&target_session, &steps)
 }
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {

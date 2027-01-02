@@ -148,7 +148,7 @@ fn an_old_look_a_changed_element_a_cover_and_a_silent_app_are_refused() {
     let mut r = on();
     let old = r.open("File");
     r.look();
-    assert_eq!(r.clear(&old), Err(Refusal::Changed));
+    assert_eq!(r.clear(&old), Err(Refusal::StaleLook));
     let open = r.open("File");
     r.desk.change(|w| w.elements[1].name = "Edit".into());
     assert_eq!(r.clear(&open), Err(Refusal::Changed));
@@ -369,8 +369,55 @@ fn a_waiting_step_is_refused_after_a_newer_look() {
     r.look();
     r.sign(SignAnswer::Continue).unwrap();
     r.go();
-    assert_eq!(r.run(), Some(Err(Refusal::Changed)));
+    assert_eq!(r.run(), Some(Err(Refusal::StaleLook)));
     assert!(r.did().is_empty());
+}
+
+#[test]
+fn stale_look_ref_is_refused_even_when_identical_element_exists() {
+    // Missing look fails closed with StaleLook for any element-targeted step.
+    let mut r_no_look = rig();
+    r_no_look.s.arm(vec![notepad()], Limits::default()).unwrap();
+    r_no_look.sign(SignAnswer::Start).unwrap();
+    r_no_look.go();
+    assert!(r_no_look.s.newest_look().is_none());
+    let missing_look_step = Step::Open { target: Target::Seen { look: 1, el: "e1".into() } };
+    assert_eq!(r_no_look.clear(&missing_look_step), Err(Refusal::StaleLook));
+
+    // (a) Element ref from generation N works while current_look.number == N.
+    let mut r = on();
+    let gen_n = r.s.newest_look().unwrap().number;
+    assert!(gen_n >= 1);
+    let el_n = r.seen("File");
+    let Target::Seen { look: ref_gen, el: ref_short } = el_n.clone() else {
+        panic!("expected Target::Seen");
+    };
+    assert_eq!(ref_gen, gen_n);
+    let open_n = Step::Open { target: el_n.clone() };
+    assert_eq!(r.clear(&open_n), Ok(()));
+    let snapshot_before = r.s.newest_look().unwrap().elements.clone();
+
+    // (b) Taking a new look advances generation strictly to N + 1.
+    r.look();
+    let gen_n_plus_1 = r.s.newest_look().unwrap().number;
+    assert_eq!(gen_n_plus_1, gen_n + 1);
+    let snapshot_after = r.s.newest_look().unwrap().elements.clone();
+    assert_eq!(snapshot_before, snapshot_after, "elements are identical across looks");
+
+    // (c) Reusing the old element ref from generation N is strictly refused
+    //     with Refusal::StaleLook even though an identical element exists.
+    assert_eq!(r.clear(&open_n), Err(Refusal::StaleLook));
+
+    // Also generation 0 and a future generation fail closed with StaleLook.
+    let zero_ref = Step::Open { target: Target::Seen { look: 0, el: ref_short.clone() } };
+    let future_ref =
+        Step::Open { target: Target::Seen { look: gen_n_plus_1 + 5, el: ref_short.clone() } };
+    assert_eq!(r.clear(&zero_ref), Err(Refusal::StaleLook));
+    assert_eq!(r.clear(&future_ref), Err(Refusal::StaleLook));
+
+    // Re-targeting with the current generation N + 1 succeeds.
+    let open_n_plus_1 = Step::Open { target: Target::Seen { look: gen_n_plus_1, el: ref_short } };
+    assert_eq!(r.clear(&open_n_plus_1), Ok(()));
 }
 
 /// `Cleared`, the proof of a real hand, the state On, a yes and the act each

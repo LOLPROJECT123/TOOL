@@ -100,3 +100,153 @@ async fn the_status_address_is_for_the_owner_only() {
         }
     }
 }
+
+#[tokio::test]
+async fn trace_report_route_is_owner_only_read_only_and_deterministic() {
+    use crate::hands::desk::{Decided, Outcome, Record, StepRecord};
+    use crate::hands::record_db::{SqliteRecord, RECORD_DB_FILE};
+    use crate::hands::trace_report::{verify_report, TraceReport};
+    use crate::hands::types::Kind;
+    use std::time::{Duration, UNIX_EPOCH};
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let db = state.db.clone();
+    let db_path = dir.path().join(RECORD_DB_FILE);
+
+    // Handler enforces OwnerOnly even without outer middleware.
+    let bare = crate::hands::routes().with_state(state.clone());
+    let req = Request::builder().uri("/hands/trace-report").body(Body::empty()).unwrap();
+    assert_eq!(bare.oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let app = crate::api::build_router(state);
+    let (_, agent) = crate::principal::issue_agent(
+        &db,
+        &crate::principal::IssueAgent {
+            agent_id: "helper-trace".into(),
+            session_id: "s-trace".into(),
+            caps: vec![crate::principal::Cap::ToolsCall],
+            max_sandbox_mode: None,
+            ttl_minutes: None,
+            max_calls: None,
+            max_depth: None,
+        },
+    )
+    .unwrap();
+    let (_, phone) = crate::principal::issue_device(
+        &db,
+        &crate::principal::IssueDevice {
+            name: "phone-trace".into(),
+            scopes: vec![crate::principal::DeviceScope::ReadApprovals],
+            ttl_days: None,
+        },
+    )
+    .unwrap();
+
+    // Non-owner and unauthenticated callers are strictly refused.
+    for (token, expected) in [
+        (agent.as_str(), StatusCode::FORBIDDEN),
+        (phone.as_str(), StatusCode::FORBIDDEN),
+        ("", StatusCode::UNAUTHORIZED),
+    ] {
+        let req = Request::builder()
+            .uri("/api/hands/trace-report")
+            .header("host", "127.0.0.1:7700")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+
+    // No hands.db present -> 200 with empty honest report, zero files created.
+    assert!(!db_path.exists());
+    let req = Request::builder()
+        .uri("/api/hands/trace-report")
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {ROOT}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 16_384).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["available"], serde_json::json!(false));
+    assert_eq!(body["state"], serde_json::json!("off"));
+    assert_eq!(body["why"], serde_json::json!(crate::hands::NOT_BUILT));
+    let empty_report: TraceReport = serde_json::from_value(body["report"].clone()).unwrap();
+    assert_eq!(empty_report.step_count, 0);
+    assert!(empty_report.steps.is_empty());
+    verify_report(&empty_report).unwrap();
+    assert!(!db_path.exists(), "GET /hands/trace-report must not create hands.db");
+
+    // Invalid session_id query param -> 400 Bad Request, available == false.
+    let req = Request::builder()
+        .uri("/api/hands/trace-report?session_id=%20")
+        .header("host", "127.0.0.1:7700")
+        .header("authorization", format!("Bearer {ROOT}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["available"], serde_json::json!(false));
+
+    // Persist real rows in hands.db and confirm deterministic canonical SHA-256.
+    let session = Uuid::new_v4();
+    let record = SqliteRecord::open(&db_path).unwrap();
+    let step_1 = StepRecord {
+        id: Uuid::new_v4(),
+        session,
+        at: UNIX_EPOCH + Duration::from_millis(1_000),
+        program: "notepad.exe".into(),
+        step: "press".into(),
+        element: Some((Kind::Button, "Save".into())),
+        text: None,
+        decided: Decided::OwnerYes,
+    };
+    let step_2 = StepRecord {
+        id: Uuid::new_v4(),
+        session,
+        at: UNIX_EPOCH + Duration::from_millis(2_000),
+        program: "notepad.exe".into(),
+        step: "type".into(),
+        element: Some((Kind::TextField, "Editor".into())),
+        text: Some("hello".into()),
+        decided: Decided::FreeStep,
+    };
+    record.before(&step_1).unwrap();
+    record.after(step_1.id, Outcome::Done).unwrap();
+    record.before(&step_2).unwrap();
+    record.after(step_2.id, Outcome::Unconfirmed).unwrap();
+    drop(record);
+
+    let mut digests = Vec::new();
+    for uri in [
+        "/api/hands/trace-report".to_string(),
+        format!("/api/hands/trace-report?session_id={session}"),
+    ] {
+        let req = Request::builder()
+            .uri(&uri)
+            .header("host", "127.0.0.1:7700")
+            .header("authorization", format!("Bearer {ROOT}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16_384).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["available"], serde_json::json!(false));
+        assert_eq!(body["state"], serde_json::json!("off"));
+        let report: TraceReport = serde_json::from_value(body["report"].clone()).unwrap();
+        assert_eq!(report.session_id, session.to_string());
+        assert_eq!(report.step_count, 2);
+        assert_eq!(report.steps[0].id, step_1.id.to_string());
+        assert_eq!(report.steps[1].id, step_2.id.to_string());
+        verify_report(&report).unwrap();
+        digests.push(report.report_sha256);
+    }
+    assert_eq!(digests[0], digests[1]);
+}
